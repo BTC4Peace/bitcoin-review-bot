@@ -60,11 +60,11 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 Store secrets encrypted at rest with `cmdkey` instead of plaintext User environment variables:
 
 ```powershell
-cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass:<your-fine-grained-pat>
-cmdkey /generic:bitcoin-review-bot/DEEPSEEK_API_KEY /user:token /pass:<your-deepseek-api-key>
-cmdkey /generic:bitcoin-review-bot/NTFY_TOPIC /user:token /pass:<your-ntfy-topic>
+cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass:
+cmdkey /generic:bitcoin-review-bot/DEEPSEEK_API_KEY /user:token /pass
+cmdkey /generic:bitcoin-review-bot/NTFY_TOPIC /user:token /pass
 # Optional (only if your ntfy topic requires auth):
-cmdkey /generic:bitcoin-review-bot/NTFY_TOKEN /user:token /pass:<your-ntfy-token>
+cmdkey /generic:bitcoin-review-bot/NTFY_TOKEN /user:token /pass:
 ```
 
 Set `BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1` to disable Credential Manager lookups (for example, in isolated test environments).
