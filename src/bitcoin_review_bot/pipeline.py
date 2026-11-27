@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
+from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import BotConfig
 from bitcoin_review_bot.git_ops import (
     build_diff_context,
@@ -40,6 +42,8 @@ def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageRes
     try:
         res = backend.run_stage(request)
     except Exception as exc:
+        err = redact_secrets(str(exc))
+        print(f"[{request.stage_name} ({backend.name})] failed: {err}", file=sys.stderr)
         return StageResult(
             stage_name=request.stage_name,
             backend_name=backend.name,
@@ -50,9 +54,11 @@ def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageRes
             rounds_used=0,
             help_wanted=False,
             ok=False,
-            error=str(exc),
+            error=err,
         )
     if not res.ok:
+        err = redact_secrets(res.error or f"{res.stage_name} failed")
+        print(f"[{res.stage_name} ({res.backend_name})] failed: {err}", file=sys.stderr)
         return res
     if not res.body.strip():
         return StageResult(

@@ -12,7 +12,7 @@ flowchart LR
     GHQ -->|periodic poll-once / --interval| BOT["bitcoin-review-bot"]
     BOT -->|1. checkout| GIT["Isolated Detached Git Clone"]
     BOT -->|2a. blind Audit A| DS["DeepSeek API\n(isolated python -I worker)"]
-    BOT -->|2b. blind Audit B| AGY["Antigravity CLI (agy)\n(--mode=plan --sandbox)"]
+    BOT -->|2b. blind Audit B| AGY["Antigravity CLI (agy)\n(read-only stream-json + sandbox)"]
     DS --> JUDGE["3. Verification Judge\n(agy / Gemini Neon)"]
     AGY --> JUDGE
     JUDGE -->|4. sanitized comment + label swap| GH["GitHub PR\n(needs-audit -> audited)"]
@@ -21,7 +21,7 @@ flowchart LR
 ### Pipeline Stages
 
 1. **Audit A (`deepseek_api`)** — Blind first-pass audit via DeepSeek Reasoner inside an isolated `python -I` subshell with path-jailed read-only repository tools (`read_file`, `grep_code`, `list_dir`).
-2. **Audit B (`agy_cli`)** — Independent blind audit via Antigravity CLI (`agy`) in read-only `--mode=plan --sandbox` from an empty working directory.
+2. **Audit B (`agy_cli`)** — Independent blind audit via Antigravity CLI (`agy`) using read-only `stream-json` + `--sandbox` with explicit deny rules for commands, writes, web, and MCP from an empty working directory.
 3. **Verification Judge (`agy_cli`)** — Independently verifies every claimed finding from Audit A and Audit B against the repository before producing the final grounded review. Automatically degrades gracefully if one auditor fails (`fallback_on_failure = true`).
 4. **Publishing & Triage** — Strips unsafe Markdown/HTML embeds, enforces GitHub's comment size cap (`65,000` chars), posts the review, removes `needs-audit`, adds `audited`, and attaches `help wanted` if a high/critical issue is confirmed.
 

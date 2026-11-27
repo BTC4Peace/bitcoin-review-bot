@@ -53,7 +53,7 @@ api_key_env = "DEEPSEEK_API_KEY"
 
 [backends.agy_cli]
 kind = "agy_cli"
-model = "gemini-neon"
+model = "gemini-4-neon-high"
 cli_path = "agy"
 extra_args = []
 sandbox = true

@@ -35,6 +35,16 @@ def _extract_prompt(argv, stdin_text):
         if a.startswith("--prompt="):
             val = a.split("=", 1)[1]
             return stdin_text if val == "-" else val
+    stripped = stdin_text.strip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped.splitlines()[0])
+            if isinstance(obj, dict) and obj.get("event") == "user":
+                msg = obj.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                    return msg["content"]
+        except Exception:
+            pass
     return stdin_text
 
 

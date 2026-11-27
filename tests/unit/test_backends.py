@@ -421,12 +421,13 @@ sys.exit(cfg.get("exit_code", 0))
             self.assertEqual(call0["cwd_entries"], [])
             self.assertNotEqual(Path(call0["cwd"]).resolve(), repo.resolve())
             self.assertGreater(call0["stdin_len"], 46_000)
-            self.assertIn("--mode=plan", call0["argv"])
-            self.assertIn("--sandbox", call0["argv"])
+            self.assertIn("--input-format", call0["argv"])
             self.assertIn("--output-format", call0["argv"])
-            self.assertIn("json", call0["argv"])
+            self.assertIn("stream-json", call0["argv"])
+            self.assertIn("--disable-slash-commands", call0["argv"])
+            self.assertIn("--sandbox", call0["argv"])
             self.assertIn("--add-dir", call0["argv"])
-            self.assertEqual(call0["argv"][-2:], ["-p", "-"])
+            self.assertIn("--settings", call0["argv"])
             self.assertIn("PATH", call0["env"])
             for k in (*_ALL_13_SECRETS.keys(), "GIT_CONFIG_COUNT"):
                 self.assertNotIn(k, call0["env"])
@@ -546,8 +547,87 @@ sys.stdout.write(json.dumps({{"status": "success", "response": f"read {{len(prom
             res = backend.run_stage(req)
             self.assertTrue(res.ok, msg=res.error)
             expected_prompt = f"{req.system_prompt}\n\n{req.user_content}"
-            self.assertEqual(received_file.read_text(encoding="utf-8"), expected_prompt)
+            received_msg = json.loads(received_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(received_msg["event"], "user")
+            self.assertEqual(received_msg["message"]["content"], expected_prompt)
             self.assertEqual(json.loads(cwd_entries_file.read_text(encoding="utf-8")), [])
+
+    def test_agy_cli_parses_stream_json_ndjson_events_and_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            bin_dir = root / "bin"
+            repo.mkdir()
+            work.mkdir()
+            bin_dir.mkdir()
+
+            helper_py = root / "stream_agy.py"
+            helper_py.write_text(
+                """
+import json, sys
+
+line = sys.stdin.readline()
+msg = json.loads(line)
+assert msg["event"] == "user"
+assert "CHECK_MARKER" in msg["message"]["content"]
+events = [
+    {"event": "init", "init": {"model": "gemini-4-neon-high", "permission_mode": "request-review"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "view_file"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response"}},
+    {
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "response": "Verified clean.\\nTriage: routine",
+            "num_turns": 1,
+            "usage": {
+                "input_tokens": 14700,
+                "output_tokens": 358,
+                "thinking_tokens": 298,
+                "cache_read_tokens": 10086,
+                "total_tokens": 15058,
+            },
+        },
+    },
+]
+for ev in events:
+    sys.stdout.write(json.dumps(ev) + "\\n")
+""",
+                encoding="utf-8",
+            )
+            shim_path = _make_executable_agy_shim(bin_dir, helper_py)
+            cfg = BackendConfig(
+                name="agy_cli",
+                kind="agy_cli",
+                model="gemini-4-neon-high",
+                cli_path=str(shim_path),
+                sandbox=True,
+            )
+            backend = AgyCliBackend("agy_cli", cfg)
+            req = StageRequest(
+                stage_name="Audit B",
+                mode="audit",
+                system_prompt="SYS",
+                user_content="CHECK_MARKER",
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=10,
+                soft_timeout_s=10.0,
+                hard_timeout_s=15.0,
+            )
+            res = backend.run_stage(req)
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertEqual(res.model, "gemini-4-neon-high")
+            self.assertEqual(res.usage.prompt, 14700)
+            self.assertEqual(res.usage.cache_hit, 10086)
+            self.assertEqual(res.usage.completion, 358)
+            self.assertEqual(res.usage.reasoning, 298)
+            self.assertEqual(res.usage.total, 15058)
+            self.assertEqual(res.usage.tool_calls, 1)
+            self.assertEqual(res.rounds_used, 2)
+            self.assertIn("Verified clean.", res.body)
 
     def test_agy_cli_large_stdin_timeout_without_draining_kills_grandchild(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

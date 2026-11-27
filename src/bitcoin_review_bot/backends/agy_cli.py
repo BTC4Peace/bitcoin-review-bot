@@ -27,7 +27,25 @@ from bitcoin_review_bot.config import BackendConfig
 from bitcoin_review_bot.models import TokenUsage
 from bitcoin_review_bot.prompt import detect_help_wanted, sanitize_markdown
 
-DEFAULT_AGY_MODEL = "gemini-neon"
+DEFAULT_AGY_MODEL = "gemini-4-neon-high"
+
+_READONLY_AGY_SETTINGS: dict[str, Any] = {
+    "toolPermission": "request-review",
+    "agentMode": "",
+    "allowNonWorkspaceAccess": False,
+    "disableSlashCommands": True,
+    "permissions": {
+        "allow": [],
+        "deny": [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "mcp(*)",
+        ],
+    },
+}
 
 AGY_ENV_ALLOWLIST: tuple[str, ...] = (
     "PATH",
@@ -74,9 +92,13 @@ AGY_ENV_ALLOWLIST: tuple[str, ...] = (
 def _extract_usage_and_model(
     data: dict[str, Any],
     default_model: str,
+    *,
+    init_model: str = "",
+    stream_tool_calls: int = 0,
+    stream_rounds: int = 0,
 ) -> tuple[TokenUsage, str, int]:
-    """Parse token usage, model name, and rounds_used from agy JSON envelope."""
-    resolved_model = default_model
+    """Parse token usage, model name, and rounds_used from agy JSON / stream-json envelope."""
+    resolved_model = init_model.strip() or default_model
     stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
     models_map = stats.get("models") if isinstance(stats.get("models"), dict) else {}
 
@@ -104,7 +126,7 @@ def _extract_usage_and_model(
         if first_model:
             resolved_model = first_model
         if api_calls <= 0:
-            api_calls = 1
+            api_calls = max(1, stream_rounds)
         return (
             TokenUsage(
                 prompt=prompt,
@@ -113,7 +135,7 @@ def _extract_usage_and_model(
                 reasoning=reasoning,
                 total=total,
                 api_calls=api_calls,
-                tool_calls=tool_calls,
+                tool_calls=max(tool_calls, stream_tool_calls),
             ),
             resolved_model,
             api_calls,
@@ -122,16 +144,65 @@ def _extract_usage_and_model(
     usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     if isinstance(data.get("model"), str) and data["model"].strip():
         resolved_model = data["model"].strip()
+    rounds = max(1, stream_rounds, int(data.get("num_turns") or 0))
+    tool_calls = max(stream_tool_calls, int(usage_raw.get("tool_calls") or 0))
     usage = TokenUsage(
         prompt=int(usage_raw.get("input_tokens") or usage_raw.get("prompt_tokens") or 0),
-        cache_hit=int(usage_raw.get("cached_tokens") or 0),
+        cache_hit=int(usage_raw.get("cache_read_tokens") or usage_raw.get("cached_tokens") or 0),
         completion=int(usage_raw.get("output_tokens") or usage_raw.get("completion_tokens") or 0),
-        reasoning=int(usage_raw.get("reasoning_tokens") or 0),
+        reasoning=int(usage_raw.get("thinking_tokens") or usage_raw.get("reasoning_tokens") or 0),
         total=int(usage_raw.get("total_tokens") or 0),
-        api_calls=1,
-        tool_calls=int(usage_raw.get("tool_calls") or 0),
+        api_calls=rounds,
+        tool_calls=tool_calls,
     )
-    return usage, resolved_model, 1
+    return usage, resolved_model, rounds
+
+
+def _parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any], str, int, int]:
+    """Parse either a single JSON object or stream-json NDJSON events from agy stdout.
+
+    Returns (result_envelope, init_model, stream_tool_calls, stream_rounds).
+    """
+    lines = [ln.strip() for ln in raw_stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("agy CLI produced empty stdout.")
+
+    # Single JSON object (classic --output-format json or single-line shim)
+    if len(lines) == 1:
+        parsed = json.loads(lines[0])
+        if not isinstance(parsed, dict):
+            raise TypeError(f"agy CLI returned non-object JSON ({type(parsed).__name__}).")
+        if parsed.get("event") == "result" and isinstance(parsed.get("result"), dict):
+            return parsed["result"], "", 0, 0
+        return parsed, "", 0, 0
+
+    # Multi-line NDJSON (--output-format stream-json)
+    init_model = ""
+    tool_calls = 0
+    agent_rounds = 0
+    result_envelope: dict[str, Any] | None = None
+    for line in lines:
+        ev = json.loads(line)
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("event")
+        if ev_type == "init" and isinstance(ev.get("init"), dict):
+            m = ev["init"].get("model")
+            if isinstance(m, str) and m.strip():
+                init_model = m.strip()
+        elif ev_type == "step_update" and isinstance(ev.get("step_update"), dict):
+            su = ev["step_update"]
+            if su.get("state") == "DONE":
+                if su.get("step_type") == "tool":
+                    tool_calls += 1
+                elif su.get("step_type") == "agent_response":
+                    agent_rounds += 1
+        elif ev_type == "result" and isinstance(ev.get("result"), dict):
+            result_envelope = ev["result"]
+
+    if result_envelope is None:
+        raise ValueError("agy CLI stream-json output did not contain a terminal result event.")
+    return result_envelope, init_model, tool_calls, agent_rounds
 
 
 class _WindowsJobObject:
@@ -301,32 +372,39 @@ class AgyCliBackend(ReviewerBackend):
         raw_cli = self.cfg.cli_path.strip() or "agy"
         return shutil.which(raw_cli) or raw_cli
 
-    def build_command(self, request: StageRequest) -> list[str]:
+    def build_command(self, request: StageRequest, *, settings_path: Path | None = None) -> list[str]:
         cli_exe = self._resolve_cli_path()
-        cmd = [cli_exe, "--mode=plan"]
+        cmd = [
+            cli_exe,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]
         if self.cfg.sandbox:
             cmd.append("--sandbox")
-        cmd.extend(
-            [
-                "--output-format",
-                "json",
-                "--add-dir",
-                str(request.repo_root),
-            ]
-        )
+        model_slug = self.cfg.model.strip()
+        if model_slug and "--model" not in self.cfg.extra_args:
+            cmd.extend(["--model", model_slug])
+        cmd.extend(["--add-dir", str(request.repo_root)])
+        if settings_path is not None and "--settings" not in self.cfg.extra_args:
+            cmd.extend(["--settings", str(settings_path)])
         cmd.extend(self.cfg.extra_args)
-        cmd.extend(["-p", "-"])
         return cmd
 
     def run_stage(self, request: StageRequest) -> StageResult:
         start_time = time.monotonic()
         default_model = self.cfg.model.strip() or DEFAULT_AGY_MODEL
-        cmd = self.build_command(request)
         child_env = build_clean_subprocess_env(
             allowlist_keys=AGY_ENV_ALLOWLIST,
             strip_git_config=True,
         )
         prompt_text = f"{request.system_prompt}\n\n{request.user_content}"
+        ndjson_payload = (
+            json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False)
+            + "\n"
+        )
 
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
@@ -339,8 +417,12 @@ class AgyCliBackend(ReviewerBackend):
             tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_cwd_") as cwd_dir,
             tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_prompt_") as prompt_dir,
         ):
-            prompt_path = Path(prompt_dir) / "prompt.txt"
-            prompt_path.write_bytes(prompt_text.encode("utf-8", errors="replace"))
+            settings_path = Path(prompt_dir) / "settings.json"
+            settings_path.write_text(json.dumps(_READONLY_AGY_SETTINGS), encoding="utf-8")
+            cmd = self.build_command(request, settings_path=settings_path)
+
+            prompt_path = Path(prompt_dir) / "prompt.jsonl"
+            prompt_path.write_bytes(ndjson_payload.encode("utf-8", errors="replace"))
             win_job = _WindowsJobObject() if os.name == "nt" else None
             job_assigned = False
             try:
@@ -430,7 +512,7 @@ class AgyCliBackend(ReviewerBackend):
             )
 
         try:
-            data = json.loads(raw_stdout)
+            data, init_model, stream_tool_calls, stream_rounds = _parse_agy_output(raw_stdout)
         except json.JSONDecodeError as exc:
             return StageResult(
                 stage_name=request.stage_name,
@@ -444,8 +526,7 @@ class AgyCliBackend(ReviewerBackend):
                 ok=False,
                 error=redact_secrets(f"agy CLI returned malformed JSON: {exc}"),
             )
-
-        if not isinstance(data, dict):
+        except (TypeError, ValueError) as exc:
             return StageResult(
                 stage_name=request.stage_name,
                 backend_name=self.name,
@@ -456,7 +537,7 @@ class AgyCliBackend(ReviewerBackend):
                 rounds_used=0,
                 help_wanted=False,
                 ok=False,
-                error=f"agy CLI returned non-object JSON ({type(data).__name__}).",
+                error=redact_secrets(str(exc)),
             )
 
         status_val = str(data.get("status") or "").strip().lower()
@@ -500,7 +581,13 @@ class AgyCliBackend(ReviewerBackend):
                 error="agy CLI returned an empty response.",
             )
 
-        usage, resolved_model, rounds_used = _extract_usage_and_model(data, default_model)
+        usage, resolved_model, rounds_used = _extract_usage_and_model(
+            data,
+            default_model,
+            init_model=init_model,
+            stream_tool_calls=stream_tool_calls,
+            stream_rounds=stream_rounds,
+        )
         return StageResult(
             stage_name=request.stage_name,
             backend_name=self.name,
