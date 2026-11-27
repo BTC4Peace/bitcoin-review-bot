@@ -81,14 +81,14 @@ class TestTier1WorkflowR1(unittest.TestCase):
         self.assertEqual(matches, [], msg=f"Reviewer python files still in .github/: {matches}")
 
     # --- F2: Refactor review-upstream-merges.yml (5 tests) ---
-    def test_f2_workflow_yaml_parses_and_uses_workflow_dispatch_only(self) -> None:
+    def test_f2_workflow_yaml_parses_and_configures_schedule_and_dispatch(self) -> None:
         raw, wf = self._load_review_yml()
         on_block = wf.get("on", {})
         self.assertIsInstance(on_block, dict)
         self.assertIn("workflow_dispatch", on_block)
-        self.assertNotIn("schedule", on_block)
+        self.assertIn("schedule", on_block)
+        self.assertIn("*/30 * * * *", raw)
         self.assertIn("rewind_merges", on_block["workflow_dispatch"].get("inputs", {}))
-        self.assertRegex(raw, r"(?m)^\s*#\s*TODO:.*schedule|^\s*#\s*schedule:")
 
     def test_f2_workflow_has_zero_ai_calls_or_secrets(self) -> None:
         raw, wf = self._load_review_yml()
@@ -146,8 +146,11 @@ class TestTier1WorkflowR1(unittest.TestCase):
 
     # --- F4: Preserve other workflows (5 tests) ---
     def test_f4_cleanup_review_branches_workflow_exists_and_valid_yaml(self) -> None:
-        _, wf = self._load_cleanup_yml()
-        self.assertIn("workflow_dispatch", wf.get("on", {}))
+        raw, wf = self._load_cleanup_yml()
+        on_block = wf.get("on", {})
+        self.assertIn("workflow_dispatch", on_block)
+        self.assertIn("schedule", on_block)
+        self.assertIn("15 0 * * *", raw)
         self.assertIn("cleanup", wf.get("jobs", {}))
 
     def test_f4_cleanup_workflow_targets_only_review_branches(self) -> None:
