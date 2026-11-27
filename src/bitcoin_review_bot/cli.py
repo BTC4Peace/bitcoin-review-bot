@@ -11,8 +11,15 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 
+from bitcoin_review_bot.backends import SUPPORTED_BACKEND_KINDS
 from bitcoin_review_bot.backends.base import redact_secrets
-from bitcoin_review_bot.config import BotConfig, ConfigError, load_config, resolve_secret
+from bitcoin_review_bot.config import (
+    BotConfig,
+    ConfigError,
+    apply_pipeline_overrides,
+    load_config,
+    resolve_secret,
+)
 from bitcoin_review_bot.github_client import (
     CrossRepositoryError,
     GitHubClientError,
@@ -247,6 +254,30 @@ def _cmd_review_pr(cfg: BotConfig, pr_number: int, *, secrets: Sequence[str]) ->
         lock.release()
 
 
+def _add_role_override_args(parser: argparse.ArgumentParser, *, default: object) -> None:
+    parser.add_argument(
+        "--audit-a",
+        dest="audit_a",
+        default=default,
+        metavar="BACKEND",
+        help="Override [pipeline].audit_a with a named backend from [backends.<name>].",
+    )
+    parser.add_argument(
+        "--audit-b",
+        dest="audit_b",
+        default=default,
+        metavar="BACKEND",
+        help="Override [pipeline].audit_b with a named backend from [backends.<name>].",
+    )
+    parser.add_argument(
+        "--judge",
+        dest="judge",
+        default=default,
+        metavar="BACKEND",
+        help="Override [pipeline].judge with a named backend from [backends.<name>].",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -259,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to TOML configuration file (e.g. config.toml).",
     )
+    _add_role_override_args(parser, default=None)
     subparsers = parser.add_subparsers(dest="command", required=True)
     poll_once = subparsers.add_parser(
         "poll-once",
@@ -271,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="Optional polling interval in seconds; when set, runs continuously until interrupted.",
     )
+    _add_role_override_args(poll_once, default=argparse.SUPPRESS)
     review_pr = subparsers.add_parser(
         "review-pr",
         help="Review a specific pull request number (rejects cross-repository forks).",
@@ -280,7 +313,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Pull request number to review.",
     )
+    _add_role_override_args(review_pr, default=argparse.SUPPRESS)
     return parser
+
+
+def _validate_active_backend_kinds(cfg: BotConfig) -> None:
+    for role, bname in (
+        ("audit_a", cfg.pipeline.audit_a),
+        ("audit_b", cfg.pipeline.audit_b),
+        ("judge", cfg.pipeline.judge),
+    ):
+        kind = cfg.backends[bname].kind
+        if kind not in SUPPORTED_BACKEND_KINDS:
+            raise ConfigError(
+                f"pipeline.{role} backend {bname!r} has unsupported kind {kind!r} "
+                f"(supported: {sorted(SUPPORTED_BACKEND_KINDS)})."
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -290,6 +338,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         cfg = load_config(args.config)
+        cfg = apply_pipeline_overrides(
+            cfg,
+            audit_a=args.audit_a,
+            audit_b=args.audit_b,
+            judge=args.judge,
+        )
+        _validate_active_backend_kinds(cfg)
         gh_token = resolve_secret(cfg.repository.github_token_env, required=True)
     except ConfigError as exc:
         _log_stderr(f"Configuration error: {exc}")

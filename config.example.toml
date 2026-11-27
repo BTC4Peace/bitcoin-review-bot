@@ -31,6 +31,11 @@ max_draft_bytes = 60000
 github_token_env = "GH_TOKEN"
 
 [pipeline]
+# Assign any configured [backends.<name>] profile to each stage.
+# Default: DeepSeek Audit A + Gemini 4 Neon Audit B + Gemini 4 Neon Judge.
+# To use DeepSeek as Judge (halving Antigravity quota usage), simply set:
+#   judge = "deepseek_api"
+# You can also override per run on the CLI with --audit-a / --audit-b / --judge.
 audit_a = "deepseek_api"
 audit_b = "agy_cli"
 judge = "agy_cli"
@@ -58,16 +63,16 @@ cli_path = "agy"
 extra_args = []
 sandbox = true
 
-# Optional extensible backend examples (uncomment and configure [pipeline] to use):
-# [backends.gemini_api]
-# kind = "gemini_api"
-# model = "gemini-2.5-pro"
-# api_url = "https://generativelanguage.googleapis.com/v1beta/models"
-# api_key_env = "GEMINI_API_KEY"
+# Optional additional named profiles (uncomment and reference from [pipeline] or CLI flags):
+# [backends.deepseek_chat]
+# kind = "deepseek_api"
+# model = "deepseek-chat"
+# api_url = "https://api.deepseek.com/chat/completions"
+# api_key_env = "DEEPSEEK_API_KEY"
 #
-# [backends.grok_cli]
-# kind = "grok_cli"
-# model = "grok-3"
-# cli_path = "grok"
+# [backends.agy_neon_medium]
+# kind = "agy_cli"
+# model = "gemini-4-neon-medium"
+# cli_path = "agy"
 # extra_args = []
 # sandbox = true

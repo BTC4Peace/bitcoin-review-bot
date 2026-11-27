@@ -11,6 +11,7 @@ from pathlib import Path
 from bitcoin_review_bot.config import (
     BotConfig,
     ConfigError,
+    apply_pipeline_overrides,
     load_config,
     resolve_secret,
 )
@@ -312,6 +313,45 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(req.mode, "audit")
         self.assertEqual(pipe_res.pr_number, 42)
         self.assertTrue(pipe_res.ok)
+
+    def test_apply_pipeline_overrides_and_multiple_named_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toml_text = (
+                _BASE_VALID_TOML
+                + """
+[backends.deepseek_judge]
+kind = "deepseek_api"
+model = "deepseek-reasoner"
+api_url = "https://api.deepseek.com/chat/completions"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[backends.gemini_medium]
+kind = "agy_cli"
+model = "gemini-4-neon-medium"
+cli_path = "agy"
+sandbox = true
+"""
+            )
+            cfg = load_config(_write_toml(root, toml_text))
+            self.assertIs(apply_pipeline_overrides(cfg), cfg)
+
+            swapped = apply_pipeline_overrides(
+                cfg,
+                audit_a="deepseek_api",
+                audit_b="gemini_medium",
+                judge="deepseek_judge",
+            )
+            self.assertEqual(swapped.pipeline.audit_a, "deepseek_api")
+            self.assertEqual(swapped.pipeline.audit_b, "gemini_medium")
+            self.assertEqual(swapped.pipeline.judge, "deepseek_judge")
+            # Original config remains untouched (frozen)
+            self.assertEqual(cfg.pipeline.judge, "agy_cli")
+
+            with self.assertRaises(ConfigError):
+                apply_pipeline_overrides(cfg, judge="nonexistent")
+            with self.assertRaises(ConfigError):
+                apply_pipeline_overrides(cfg, audit_a="   ")
 
 
 if __name__ == "__main__":

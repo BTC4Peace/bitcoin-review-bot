@@ -13,6 +13,11 @@ from bitcoin_review_bot.backends.deepseek_api import DeepSeekApiBackend
 from bitcoin_review_bot.config import BackendConfig
 
 
+SUPPORTED_BACKEND_KINDS: frozenset[str] = frozenset(
+    {"deepseek_api", "openai_compat", "agy_cli"}
+)
+
+
 def create_backend(name: str, cfg: BackendConfig) -> ReviewerBackend:
     """Instantiate a ReviewerBackend from a validated BackendConfig."""
     if cfg.kind in ("deepseek_api", "openai_compat"):
@@ -27,6 +32,7 @@ __all__ = [
     "DeepSeekApiBackend",
     "ReviewerBackend",
     "STRIPPED_SECRET_ENV_KEYS",
+    "SUPPORTED_BACKEND_KINDS",
     "StageRequest",
     "StageResult",
     "create_backend",

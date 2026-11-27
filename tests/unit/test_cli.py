@@ -373,6 +373,82 @@ class CliTests(unittest.TestCase):
                 token_env="GH_TOKEN",
             )
 
+    def test_cli_stage_role_overrides_before_and_after_subcommand_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            pr = _make_pr(55, labels=("needs-audit",))
+            seen_pipelines: list[tuple[str, str, str]] = []
+
+            def _capture_pipeline(cfg, pr_obj):  # noqa: ANN001
+                seen_pipelines.append((cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge))
+                return PipelineResult(pr_number=pr_obj.number, final_markdown="OK", ok=True)
+
+            env = {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", side_effect=_capture_pipeline),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment"),
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels"),
+            ):
+                # Override after subcommand: DeepSeek Audit A, Gemini Audit B, DeepSeek Judge
+                rc1 = main(["--config", str(cfg_path), "review-pr", "55", "--judge", "deepseek_api"])
+                # Override before subcommand: swap A and B, DeepSeek Judge
+                rc2 = main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "--audit-a",
+                        "agy_cli",
+                        "--audit-b",
+                        "deepseek_api",
+                        "--judge",
+                        "deepseek_api",
+                        "review-pr",
+                        "55",
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                seen_pipelines,
+                [
+                    ("deepseek_api", "agy_cli", "deepseek_api"),
+                    ("agy_cli", "deepseek_api", "deepseek_api"),
+                ],
+            )
+
+            # Unknown backend override fails fast with exit code 2
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr") as mock_get_pr,
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc_bad = main(["--config", str(cfg_path), "review-pr", "55", "--judge", "no_such_ai"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("--judge", stderr_buf.getvalue())
+            mock_get_pr.assert_not_called()
+
+            # Unsupported backend kind on active role fails fast with exit code 2
+            bad_kind_cfg = root / "bad_kind.toml"
+            bad_kind_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + '\n[backends.future_ai]\nkind = "grok_cli"\nmodel = "grok-3"\n',
+                encoding="utf-8",
+            )
+            stderr_buf2 = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr") as mock_get_pr2,
+                mock.patch("sys.stderr", stderr_buf2),
+            ):
+                rc_kind = main(["--config", str(bad_kind_cfg), "review-pr", "55", "--judge", "future_ai"])
+            self.assertEqual(rc_kind, 2)
+            self.assertIn("unsupported kind", stderr_buf2.getvalue().lower())
+            mock_get_pr2.assert_not_called()
+
     def test_dunder_main_executes_cli(self) -> None:
         stdout_buf = io.StringIO()
         with (

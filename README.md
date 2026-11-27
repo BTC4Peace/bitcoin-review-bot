@@ -20,10 +20,12 @@ flowchart LR
 
 ### Pipeline Stages
 
-1. **Audit A (`deepseek_api`)** — Blind first-pass audit via DeepSeek Reasoner inside an isolated `python -I` subshell with path-jailed read-only repository tools (`read_file`, `grep_code`, `list_dir`).
-2. **Audit B (`agy_cli`)** — Independent blind audit via Antigravity CLI (`agy`) using read-only `stream-json` + `--sandbox` with explicit deny rules for commands, writes, web, and MCP from an empty working directory.
-3. **Verification Judge (`agy_cli`)** — Independently verifies every claimed finding from Audit A and Audit B against the repository before producing the final grounded review. Automatically degrades gracefully if one auditor fails (`fallback_on_failure = true`).
-4. **Publishing & Triage** — Strips unsafe Markdown/HTML embeds, enforces GitHub's comment size cap (`65,000` chars), posts the review, removes `needs-audit`, adds `audited`, and attaches `help wanted` if a high/critical issue is confirmed.
+Every stage (`audit_a`, `audit_b`, and `judge`) is **modular**: assign any configured `[backends.<name>]` profile in `config.toml` or override any role on the CLI (`--audit-a`, `--audit-b`, `--judge`). Supported backends currently include **DeepSeek (`deepseek_api` / `openai_compat`)** and **Gemini 4 Neon via Antigravity CLI (`agy_cli`)**, and you can define multiple named profiles (e.g. `deepseek_reasoner`, `deepseek_chat`, `gemini-4-neon-high`, `gemini-4-neon-medium`).
+
+1. **Audit A** (default: `deepseek_api`) — Blind first-pass audit. With `deepseek_api`, runs inside an isolated `python -I` subshell with path-jailed read-only repository tools (`read_file`, `grep_code`, `list_dir`).
+2. **Audit B** (default: `agy_cli`) — Independent blind audit. With `agy_cli`, runs Antigravity CLI (`agy`) in read-only `stream-json` + `--sandbox` mode with explicit deny rules for commands, writes, web, and MCP from an empty working directory.
+3. **Verification Judge** (default: `agy_cli`, easily swappable to `deepseek_api`) — Independently verifies every claimed finding from Audit A and Audit B against the repository before producing the final grounded review. Automatically degrades gracefully if one auditor or the Judge fails (`fallback_on_failure = true`), preferring the non-Judge auditor when Judge fails.
+4. **Publishing & Triage** — Strips unsafe Markdown/HTML embeds and local `file://`/filesystem paths, enforces GitHub's comment size cap (`65,000` chars), posts the review, removes `needs-audit`, adds `audited`, and attaches `help wanted` if a high/critical issue is confirmed.
 
 ## Requirements
 
@@ -79,7 +81,14 @@ Store credentials in a root- or service-owned `0600` environment file (see `depl
 2. Edit `config.toml`:
    - Set `[repository].owner_repo` to your target `owner/repo`.
    - Set `[repository].clone_dir` and `[repository].work_dir` — they **must be strictly disjoint** (neither inside the other) and outside personal files.
-   - Optionally customize `[pipeline]` backend assignments (`deepseek_api`, `agy_cli`, `gemini_api`, `grok_cli`, or any OpenAI-compatible endpoint).
+   - Assign any configured `[backends.<name>]` profile to `audit_a`, `audit_b`, and `judge` under `[pipeline]`. For example, to run **DeepSeek Audit A + Gemini 4 Neon Audit B + DeepSeek Judge**:
+
+     ```toml
+     [pipeline]
+     audit_a = "deepseek_api"
+     audit_b = "agy_cli"
+     judge = "deepseek_api"
+     ```
 
 3. Validate your configuration:
 
@@ -98,6 +107,10 @@ bitcoin-review-bot --config config.toml poll-once --interval 300
 
 # 3. Review one specific PR number on demand (refuses cross-repository fork PRs)
 bitcoin-review-bot --config config.toml review-pr 123
+
+# 4. Override any stage backend per run without editing config.toml
+bitcoin-review-bot --config config.toml review-pr 123 --judge deepseek_api
+bitcoin-review-bot --config config.toml review-pr 123 --audit-a deepseek_api --audit-b agy_cli --judge deepseek_api
 ```
 
 You can also run via `python -m bitcoin_review_bot --config config.toml <subcommand>`.

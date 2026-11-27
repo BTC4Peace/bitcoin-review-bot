@@ -7,7 +7,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -532,3 +532,32 @@ def load_config(path: Path) -> BotConfig:
         pipeline=pipeline,
         backends=backends,
     )
+
+
+def apply_pipeline_overrides(
+    cfg: BotConfig,
+    *,
+    audit_a: str | None = None,
+    audit_b: str | None = None,
+    judge: str | None = None,
+) -> BotConfig:
+    """Return a BotConfig with validated runtime overrides for audit_a/audit_b/judge."""
+    updates: dict[str, str] = {}
+    for role, flag, raw in (
+        ("audit_a", "--audit-a", audit_a),
+        ("audit_b", "--audit-b", audit_b),
+        ("judge", "--judge", judge),
+    ):
+        if raw is None:
+            continue
+        chosen = _as_nonempty_str(raw, flag)
+        if chosen not in cfg.backends:
+            raise ConfigError(
+                f"{flag} references unknown backend {chosen!r} "
+                f"(available: {sorted(cfg.backends)})."
+            )
+        updates[role] = chosen
+
+    if not updates:
+        return cfg
+    return replace(cfg, pipeline=replace(cfg.pipeline, **updates))

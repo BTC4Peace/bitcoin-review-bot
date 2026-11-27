@@ -216,7 +216,7 @@ class DeepSeekApiBackend(ReviewerBackend):
                 )
 
             raw_body = str(data.get("body") or "")
-            clean_body = sanitize_markdown(raw_body).strip()
+            clean_body = sanitize_markdown(raw_body, repo_root=request.repo_root).strip()
             if not clean_body:
                 return StageResult(
                     stage_name=request.stage_name,

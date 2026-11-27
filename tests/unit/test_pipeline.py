@@ -303,6 +303,84 @@ class PipelineTests(unittest.TestCase):
                 pr.head_sha,
             )
 
+    def test_deepseek_audit_a_gemini_audit_b_deepseek_judge_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_sha = _init_git_repo(clone_dir, {"src/net.cpp": "int n = 1;\n"}, "Base")
+            merge_sha = _commit_files(clone_dir, {"src/net.cpp": "int n = 2;\n"}, "Update net")
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_a="deepseek_api",
+                audit_b="agy_cli",
+                judge="deepseek_api",
+            )
+            pr = PullRequestInfo(
+                number=104,
+                title="Swap judge to DeepSeek",
+                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/104",
+                base_ref="review/base-104",
+                head_ref="review/merge-104",
+                base_sha=base_sha,
+                head_sha=merge_sha,
+                is_cross_repository=False,
+            )
+
+            # Happy path: DeepSeek runs Audit A + Judge; Gemini runs Audit B
+            stub_ds = _StubBackend(
+                "deepseek_api",
+                [
+                    _stage_ok("Audit A", "deepseek_api", "DS_AUDIT_A", "deepseek-reasoner", 1000),
+                    _stage_ok("Judge", "deepseek_api", "DS_JUDGE_VERIFIED\nTriage: routine", "deepseek-reasoner", 2500),
+                ],
+            )
+            stub_gem = _StubBackend(
+                "agy_cli",
+                [_stage_ok("Audit B", "agy_cli", "GEM_AUDIT_B", "gemini-4-neon-high", 1500)],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_ds, "agy_cli": stub_gem},
+                sync_clone=False,
+            )
+            self.assertTrue(res.ok)
+            self.assertFalse(res.degraded)
+            self.assertEqual([r.stage_name for r in stub_ds.requests], ["Audit A", "Judge"])
+            self.assertEqual([r.stage_name for r in stub_gem.requests], ["Audit B"])
+            self.assertIn("DS_AUDIT_A", stub_ds.requests[1].user_content)
+            self.assertIn("GEM_AUDIT_B", stub_ds.requests[1].user_content)
+            self.assertIn("| Audit A | `deepseek-reasoner` |", res.final_markdown)
+            self.assertIn("| Audit B | `gemini-4-neon-high` |", res.final_markdown)
+            self.assertIn("| Judge | `deepseek-reasoner` |", res.final_markdown)
+
+            # Fallback path: DeepSeek Judge fails -> prefers Audit B (Gemini) since judge == audit_a
+            stub_ds_fail = _StubBackend(
+                "deepseek_api",
+                [
+                    _stage_ok("Audit A", "deepseek_api", "DS_AUDIT_A", "deepseek-reasoner"),
+                    _stage_fail("Judge", "deepseek_api", "deepseek timeout"),
+                ],
+            )
+            stub_gem_ok = _StubBackend(
+                "agy_cli",
+                [_stage_ok("Audit B", "agy_cli", "GEM_AUDIT_B_SURVIVOR\nTriage: routine", "gemini-4-neon-high")],
+            )
+            res_fb = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_ds_fail, "agy_cli": stub_gem_ok},
+                sync_clone=False,
+            )
+            self.assertTrue(res_fb.ok)
+            self.assertTrue(res_fb.degraded)
+            self.assertIn("GEM_AUDIT_B_SURVIVOR", res_fb.final_markdown)
+            self.assertIn("`deepseek_api` synthesizer failed", res_fb.banner)
+
 
 if __name__ == "__main__":
     unittest.main()
