@@ -3,8 +3,8 @@
 # Secrets are NEVER stored in this file; set environment variables instead.
 
 [repository]
-# Switch target repository here (no code changes required):
-owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+# Target GitHub repository ("owner/repo"):
+owner_repo = "your-owner/your-repo"
 
 # Dedicated detached clone & scratch/lock directories.
 # MUST be strictly disjoint (neither may be inside the other) and outside personal files.
@@ -19,7 +19,7 @@ work_dir = "./data/work"
 # work_dir = "/var/lib/bitcoin-review-bot/work"
 
 # Optional override; defaults to "https://github.com/<owner_repo>.git"
-# clone_url = "https://github.com/BTC4Peace/bitcoin-agentic-workflow.git"
+# clone_url = "https://github.com/your-owner/your-repo.git"
 
 queue_label = "needs-audit"
 reviewed_label = "audited"

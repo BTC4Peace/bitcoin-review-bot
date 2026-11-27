@@ -18,7 +18,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertTrue(cfg_path.is_file(), f"Missing {cfg_path}")
 
         cfg = load_config(cfg_path)
-        self.assertEqual(cfg.repository.owner_repo, "BTC4Peace/bitcoin-agentic-workflow")
+        self.assertEqual(cfg.repository.owner_repo, "your-owner/your-repo")
         self.assertNotEqual(cfg.repository.clone_dir, cfg.repository.work_dir)
         self.assertFalse(cfg.repository.work_dir.is_relative_to(cfg.repository.clone_dir))
         self.assertFalse(cfg.repository.clone_dir.is_relative_to(cfg.repository.work_dir))
