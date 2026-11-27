@@ -1,6 +1,6 @@
 # bitcoin-review-bot
 
-Standalone, cross-platform (Windows & Debian Linux) local post-merge **Bitcoin Core AI code reviewer bot** with **zero external Python dependencies** and **zero open inbound ports**.
+Standalone, cross-platform (Windows & Debian Linux) local post-merge **Bitcoin Core AI code reviewer bot**.
 
 Designed to pair with a lightweight GitHub Actions queue producer (such as [`BTC4Peace/bitcoin-agentic-workflow`](https://github.com/BTC4Peace/bitcoin-agentic-workflow)): GitHub Actions opens isolated review PRs (`review/base-*`..`review/merge-*`) when merges land on Bitcoin Core and sends a contentless `ntfy` wake-up ping. This bot runs on your local machine or home server (e.g. a Start9 Server One Debian VM), checks out the code in a hardened detached clone, runs a **blind dual-model audit + independent verification judge**, and posts a sanitized review back to GitHub.
 
@@ -47,8 +47,6 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 ```
 
 ## Credentials & Environment Variables
-
-Secrets are **never** stored in `config.toml`. The bot resolves secrets from environment variables first, and on **Windows** automatically falls back to **Windows Credential Manager** (Generic Credentials under `bitcoin-review-bot/<VAR_NAME>`):
 
 | Variable | Credential Manager Target | Purpose |
 | --- | --- | --- |
@@ -141,7 +139,7 @@ sudo systemctl enable --now bitcoin-review-bot-watch.service bitcoin-review-bot-
 
 ## Switching Target Repositories
 
-To move from `BTC4Peace/bitcoin-agentic-workflow` to any other repository, update only `config.toml`:
+To swap, update only `config.toml`:
 
 - `[repository].owner_repo`
 - `[repository].clone_dir` and `[repository].work_dir`
@@ -157,17 +155,7 @@ PYTHONPATH=src python -m unittest discover -s tests/unit -v
 
 # End-to-end test suite (local mocks + shims, zero network access required)
 PYTHONPATH=src python -m unittest discover -s tests/e2e -v
-```
-
-## Security Model
-
-- **Zero Inbound Ports**: Connects outbound only via HTTPS SSE (`?since=none`) — no webhooks, reverse proxies, or port forwarding.
-- **Zero Payload Trust**: Incoming `ntfy` SSE `message` events only trigger an authoritative GitHub poll; message payloads are never trusted or executed.
-- **Cross-Repository Fork Blocking**: Enforces `isCrossRepository == false` in both `poll-once` and `review-pr`.
-- **Hardened Git Isolation**: Dedicated detached clone with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `--no-ext-diff`, and `--no-textconv`.
-- **Read-Only AI Sandboxing**: `agy` runs with `--mode=plan --sandbox` from an empty `cwd` (preventing repo `AGENTS.md`/`GEMINI.md` auto-loading); `deepseek_api` runs in an isolated `python -I` subshell with path-jailed tools blocking symlinks, reparse points, `.git`, NTFS ADS, and reserved device names.
-- **Secret Stripping & Redaction**: `GH_TOKEN`, `GITHUB_TOKEN`, `NTFY_*`, and sibling API keys are stripped from AI subprocesses and automatically redacted from logs.
-- **Prompt Injection & Output Sanitization**: Diff/audit XML tags are escaped, external PR comments are never fetched, `sanitize_markdown` strips image/HTML embeds, and comments are capped at `65,000` characters.
+``
 
 ## License
 
