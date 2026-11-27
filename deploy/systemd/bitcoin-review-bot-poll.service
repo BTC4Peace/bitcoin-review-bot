@@ -1,0 +1,26 @@
+[Unit]
+Description=Bitcoin Review Bot (Periodic GitHub Poll Fallback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bitcoin-review-bot
+Group=bitcoin-review-bot
+WorkingDirectory=/var/lib/bitcoin-review-bot
+EnvironmentFile=/etc/bitcoin-review-bot/env
+ExecStart=/opt/bitcoin-review-bot/.venv/bin/python -m bitcoin_review_bot --config /etc/bitcoin-review-bot/config.toml poll-once
+
+# Systemd security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/bitcoin-review-bot
+
+[Install]
+WantedBy=multi-user.target

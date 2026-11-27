@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic Fallback Poll Timer for Bitcoin Review Bot
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=bitcoin-review-bot-poll.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,300 @@
+"""Unit tests for bitcoin_review_bot.providers."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_review_bot.config import BackendConfig
+from bitcoin_review_bot.models import TokenUsage
+from bitcoin_review_bot.prompt import FINAL_ROUND_NUDGE
+from bitcoin_review_bot.providers import create_provider, create_provider_from_config
+from bitcoin_review_bot.providers.base import (
+    MAX_ALLOWED_TOOL_ROUNDS,
+    MAX_TOOL_CALLS_PER_ROUND,
+    BaseProvider,
+    ToolCall,
+    TurnResult,
+    run_provider_stage,
+)
+from bitcoin_review_bot.providers.gemini import GeminiProvider
+from bitcoin_review_bot.providers.openai_compat import OpenAICompatProvider
+from bitcoin_review_bot.tools import TOOL_SPECS
+
+
+class _FakeClock:
+    def __init__(self, step: float = 0.0) -> None:
+        self.now = 100.0
+        self.step = step
+
+    def __call__(self) -> float:
+        val = self.now
+        self.now += self.step
+        return val
+
+
+class _ScriptedProvider(BaseProvider):
+    def __init__(self, turns: list[TurnResult]) -> None:
+        self.turns = list(turns)
+        self.allow_tools_history: list[bool] = []
+        self.nudges: list[str] = []
+        self.tool_results_history: list[list[tuple[ToolCall, str]]] = []
+
+    def init_conversation(self, system_prompt: str, user_content: str) -> None:
+        return None
+
+    def call_turn(self, *, allow_tools: bool, timeout_s=None, deadline_monotonic=None) -> TurnResult:
+        self.allow_tools_history.append(allow_tools)
+        return self.turns.pop(0)
+
+    def append_tool_results(self, turn: TurnResult, results: list[tuple[ToolCall, str]]) -> None:
+        self.tool_results_history.append(results)
+
+    def append_final_nudge(self, nudge_text: str) -> None:
+        self.nudges.append(nudge_text)
+
+
+class ProvidersTests(unittest.TestCase):
+    def test_registry_creation_and_validation(self) -> None:
+        ds = create_provider("deepseek_api", api_key="sk-ds")
+        self.assertIsInstance(ds, OpenAICompatProvider)
+
+        compat_cfg = BackendConfig(
+            name="custom",
+            kind="openai_compat",
+            model="qwen-coder",
+            api_url="https://llm.example.com/v1/chat/completions",
+            api_key_env="CUSTOM_KEY",
+        )
+        compat = create_provider_from_config(compat_cfg, api_key="sk-custom")
+        self.assertIsInstance(compat, OpenAICompatProvider)
+
+        gem = create_provider("gemini_api", api_key="gem-key")
+        self.assertIsInstance(gem, GeminiProvider)
+
+        with self.assertRaises(ValueError):
+            create_provider("unknown_provider", api_key="sk-x")
+        with self.assertRaises(ValueError):
+            create_provider("openai_compat", model="m", api_url="", api_key="sk-x")
+        with self.assertRaises(ValueError):
+            create_provider("gemini_api", model="bad/model", api_key="sk-x")
+
+    def test_openai_compat_headers_reasoning_content_and_usage(self) -> None:
+        prov = OpenAICompatProvider(
+            provider_name="deepseek_api",
+            api_url="https://api.deepseek.com/chat/completions",
+            model="deepseek-reasoner",
+            api_key="sk-secret-abc",
+            tool_specs=TOOL_SPECS,
+        )
+        prov.init_conversation("sys", "usr")
+
+        turn1_resp = {
+            "model": "deepseek-reasoner",
+            "usage": {
+                "prompt_tokens": 100,
+                "prompt_cache_hit_tokens": 40,
+                "completion_tokens": 25,
+                "completion_tokens_details": {"reasoning_tokens": 10},
+                "total_tokens": 125,
+            },
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "COT_KEEP_ME",
+                        "tool_calls": [
+                            {"id": "tc1", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}
+                        ],
+                    },
+                }
+            ],
+        }
+        turn2_resp = {
+            "model": "deepseek-reasoner",
+            "usage": {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250},
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": "Final review"},
+                }
+            ],
+        }
+
+        captured_calls: list[tuple[str, dict[str, str], dict]] = []
+
+        def fake_post(url, headers, payload, **kwargs):
+            captured_calls.append((url, dict(headers), dict(payload)))
+            return turn1_resp if len(captured_calls) == 1 else turn2_resp
+
+        with mock.patch("bitcoin_review_bot.providers.openai_compat.post_json", side_effect=fake_post):
+            t1 = prov.call_turn(allow_tools=True)
+            self.assertEqual(t1.usage.cache_hit, 40)
+            self.assertEqual(t1.usage.reasoning, 10)
+            self.assertEqual(t1.usage.api_calls, 1)
+            self.assertEqual(len(t1.tool_calls), 1)
+            prov.append_tool_results(t1, [(t1.tool_calls[0], "file.cpp")])
+            prov.append_final_nudge("Write now.")
+            t2 = prov.call_turn(allow_tools=False)
+
+        self.assertIn("Output truncated by model max-token limit.", t2.text)
+        self.assertEqual(captured_calls[0][1]["Authorization"], "Bearer sk-secret-abc")
+        self.assertNotIn("sk-secret-abc", str(captured_calls[0][2]))
+        self.assertEqual(captured_calls[0][2]["tool_choice"], "auto")
+        self.assertEqual(captured_calls[1][2]["tool_choice"], "none")
+        msgs = captured_calls[1][2]["messages"]
+        asst = [m for m in msgs if m["role"] == "assistant"][0]
+        self.assertEqual(asst["reasoning_content"], "COT_KEEP_ME")
+
+    def test_gemini_provider_headers_thought_signature_and_nudge_merge(self) -> None:
+        prov = GeminiProvider(model="gemini-2.5-pro", api_key="gem-secret", tool_specs=TOOL_SPECS)
+        prov.init_conversation("sys", "usr")
+
+        resp1 = {
+            "modelVersion": "gemini-2.5-pro",
+            "usageMetadata": {
+                "promptTokenCount": 500,
+                "cachedContentTokenCount": 100,
+                "candidatesTokenCount": 40,
+                "thoughtsTokenCount": 20,
+                "totalTokenCount": 560,
+            },
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "internal", "thought": True},
+                            {"functionCall": {"id": "f1", "name": "list_dir", "args": {}}, "thoughtSignature": "SIG_123"},
+                        ],
+                    },
+                }
+            ],
+        }
+        resp2 = {
+            "modelVersion": "gemini-2.5-pro",
+            "usageMetadata": {"promptTokenCount": 600, "candidatesTokenCount": 50},
+            "candidates": [
+                {
+                    "finishReason": "MAX_TOKENS",
+                    "content": {"role": "model", "parts": [{"text": "Done."}]},
+                }
+            ],
+        }
+
+        calls: list[tuple[dict, dict]] = []
+
+        def fake_post(url, headers, payload, **kwargs):
+            calls.append((dict(headers), dict(payload)))
+            return resp1 if len(calls) == 1 else resp2
+
+        with mock.patch("bitcoin_review_bot.providers.gemini.post_json", side_effect=fake_post):
+            t1 = prov.call_turn(allow_tools=True)
+            self.assertEqual(t1.usage.completion, 60)
+            self.assertEqual(t1.usage.reasoning, 20)
+            self.assertEqual(t1.usage.api_calls, 1)
+            prov.append_tool_results(t1, [(t1.tool_calls[0], "src/")])
+            prov.append_final_nudge("Final nudge")
+            t2 = prov.call_turn(allow_tools=False)
+
+        self.assertEqual(calls[0][0]["x-goog-api-key"], "gem-secret")
+        self.assertIn("MAX_TOKENS", t2.text)
+        contents = calls[1][1]["contents"]
+        self.assertEqual(contents[1]["parts"][1]["thoughtSignature"], "SIG_123")
+        # Nudge merged into trailing user turn rather than consecutive user roles
+        self.assertEqual(contents[-1]["role"], "user")
+        self.assertEqual(contents[-1]["parts"][-1], {"text": "Final nudge"})
+
+    def test_run_provider_stage_caps_rounds_tools_timeouts_and_sanitizes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+
+            # Test MAX_TOOL_CALLS_PER_ROUND = 10 cap and max_rounds nudge
+            many_calls = [ToolCall(id=f"c{i}", name="list_dir", args={}) for i in range(13)]
+            prov = _ScriptedProvider(
+                [
+                    TurnResult(text="", tool_calls=many_calls, usage=TokenUsage(prompt=10, api_calls=1)),
+                    TurnResult(text="", tool_calls=[ToolCall(id="x", name="list_dir", args={})], usage=TokenUsage(prompt=20, api_calls=1)),
+                    TurnResult(text="Audit ![img](https://evil/a.png)\nTriage: routine", usage=TokenUsage(prompt=30, api_calls=1)),
+                ]
+            )
+            res = run_provider_stage(
+                prov,
+                repo_root=repo,
+                system_prompt="sys",
+                user_content="usr",
+                max_rounds=2,
+                soft_timeout_s=100.0,
+                hard_timeout_s=200.0,
+                default_model="m1",
+            )
+            self.assertEqual(res.rounds_used, 3)
+            self.assertEqual(res.usage.api_calls, 3)
+            self.assertEqual(res.usage.tool_calls, MAX_TOOL_CALLS_PER_ROUND + 1)
+            self.assertIn("Skipped: max 10 tool calls", prov.tool_results_history[0][10][1])
+            self.assertEqual(prov.allow_tools_history, [True, True, False])
+            self.assertEqual(prov.nudges, [FINAL_ROUND_NUDGE])
+            self.assertNotIn("![img]", res.text)
+
+            # Test MAX_ALLOWED_TOOL_ROUNDS ceiling (20)
+            twenty = [
+                TurnResult(text="", tool_calls=[ToolCall(id=f"r{i}", name="list_dir", args={})])
+                for i in range(MAX_ALLOWED_TOOL_ROUNDS)
+            ] + [TurnResult(text="Done")]
+            prov_ceil = _ScriptedProvider(twenty)
+            res_ceil = run_provider_stage(
+                prov_ceil,
+                repo_root=repo,
+                system_prompt="s",
+                user_content="u",
+                max_rounds=99,
+            )
+            self.assertEqual(res_ceil.rounds_used, MAX_ALLOWED_TOOL_ROUNDS + 1)
+            self.assertEqual(res_ceil.text, "Done")
+
+            # Test soft_timeout_s triggers FINAL_ROUND_NUDGE early
+            prov_soft = _ScriptedProvider(
+                [
+                    TurnResult(text="", tool_calls=[ToolCall(id="t1", name="list_dir", args={})]),
+                    TurnResult(text="Forced by soft timeout"),
+                ]
+            )
+            res_soft = run_provider_stage(
+                prov_soft,
+                repo_root=repo,
+                system_prompt="s",
+                user_content="u",
+                max_rounds=10,
+                soft_timeout_s=1.5,
+                hard_timeout_s=50.0,
+                clock=_FakeClock(step=1.0),
+            )
+            self.assertEqual(res_soft.text, "Forced by soft timeout")
+            self.assertEqual(prov_soft.allow_tools_history, [True, False])
+
+            # Test hard_timeout_s raises TimeoutError
+            prov_hard = _ScriptedProvider([TurnResult(text="never reached")])
+            with self.assertRaises(TimeoutError):
+                run_provider_stage(
+                    prov_hard,
+                    repo_root=repo,
+                    system_prompt="s",
+                    user_content="u",
+                    hard_timeout_s=0.5,
+                    clock=_FakeClock(step=1.0),
+                )
+
+            # Test empty final output raises RuntimeError
+            prov_empty = _ScriptedProvider([TurnResult(text="   \n  ")])
+            with self.assertRaises(RuntimeError):
+                run_provider_stage(prov_empty, repo_root=repo, system_prompt="s", user_content="u")
+
+
+if __name__ == "__main__":
+    unittest.main()

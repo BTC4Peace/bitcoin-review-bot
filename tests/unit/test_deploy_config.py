@@ -1,0 +1,124 @@
+"""Unit tests for config.example.toml, pyproject.toml, README.md, and deploy templates."""
+
+from __future__ import annotations
+
+import tomllib
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from bitcoin_review_bot.config import load_config
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class DeployAndConfigTests(unittest.TestCase):
+    def test_config_example_loads_cleanly_with_expected_defaults(self) -> None:
+        cfg_path = _PROJECT_ROOT / "config.example.toml"
+        self.assertTrue(cfg_path.is_file(), f"Missing {cfg_path}")
+
+        cfg = load_config(cfg_path)
+        self.assertEqual(cfg.repository.owner_repo, "BTC4Peace/bitcoin-agentic-workflow")
+        self.assertNotEqual(cfg.repository.clone_dir, cfg.repository.work_dir)
+        self.assertFalse(cfg.repository.work_dir.is_relative_to(cfg.repository.clone_dir))
+        self.assertFalse(cfg.repository.clone_dir.is_relative_to(cfg.repository.work_dir))
+        self.assertEqual(cfg.repository.queue_label, "needs-audit")
+        self.assertEqual(cfg.repository.reviewed_label, "audited")
+        self.assertEqual(cfg.repository.help_wanted_label, "help wanted")
+        self.assertEqual(cfg.pipeline.audit_a, "deepseek_api")
+        self.assertEqual(cfg.pipeline.audit_b, "agy_cli")
+        self.assertEqual(cfg.pipeline.judge, "agy_cli")
+        self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
+
+    def test_pyproject_and_readme_requirements(self) -> None:
+        pyproject_path = _PROJECT_ROOT / "pyproject.toml"
+        readme_path = _PROJECT_ROOT / "README.md"
+        self.assertTrue(pyproject_path.is_file())
+        self.assertTrue(readme_path.is_file())
+
+        py_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        self.assertEqual(py_data["project"]["dependencies"], [])
+        self.assertIn(">=3.11", py_data["project"]["requires-python"])
+        self.assertEqual(
+            py_data["project"]["scripts"]["bitcoin-review-bot"],
+            "bitcoin_review_bot.cli:main",
+        )
+
+        readme = readme_path.read_text(encoding="utf-8")
+        for needle in (
+            "GH_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "NTFY_TOKEN",
+            "agy",
+            "watch",
+            "poll-once",
+            "review-pr",
+            "Task Scheduler",
+            "systemd",
+            "owner_repo",
+        ):
+            self.assertIn(needle, readme)
+
+    def test_windows_deploy_scripts_and_xml_templates(self) -> None:
+        win_dir = _PROJECT_ROOT / "deploy" / "windows"
+        install_ps1 = win_dir / "install-tasks.ps1"
+        uninstall_ps1 = win_dir / "uninstall-tasks.ps1"
+        poll_xml = win_dir / "bitcoin-review-bot-poll.xml"
+        watch_xml = win_dir / "bitcoin-review-bot-watch.xml"
+
+        for path in (install_ps1, uninstall_ps1, poll_xml, watch_xml):
+            self.assertTrue(path.is_file(), f"Missing {path}")
+
+        inst_text = install_ps1.read_text(encoding="utf-8")
+        self.assertIn("Register-ScheduledTask", inst_text)
+        self.assertIn("bitcoin_review_bot", inst_text)
+        self.assertIn("--config", inst_text)
+        self.assertIn("poll-once", inst_text)
+
+        uninst_text = uninstall_ps1.read_text(encoding="utf-8")
+        self.assertIn("Unregister-ScheduledTask", uninst_text)
+
+        poll_root = ET.fromstring(poll_xml.read_text(encoding="utf-8"))
+        watch_root = ET.fromstring(watch_xml.read_text(encoding="utf-8"))
+        self.assertTrue(poll_root.tag.endswith("Task"))
+        self.assertTrue(watch_root.tag.endswith("Task"))
+        self.assertIn("poll-once", poll_xml.read_text(encoding="utf-8"))
+        self.assertIn("watch", watch_xml.read_text(encoding="utf-8"))
+
+    def test_systemd_units_and_env_example(self) -> None:
+        sys_dir = _PROJECT_ROOT / "deploy" / "systemd"
+        watch_svc = sys_dir / "bitcoin-review-bot-watch.service"
+        poll_svc = sys_dir / "bitcoin-review-bot-poll.service"
+        poll_timer = sys_dir / "bitcoin-review-bot-poll.timer"
+        env_example = sys_dir / "env.example"
+
+        for path in (watch_svc, poll_svc, poll_timer, env_example):
+            self.assertTrue(path.is_file(), f"Missing {path}")
+
+        for svc_path, subcmd in ((watch_svc, "watch"), (poll_svc, "poll-once")):
+            txt = svc_path.read_text(encoding="utf-8")
+            self.assertIn("[Unit]", txt)
+            self.assertIn("[Service]", txt)
+            self.assertIn("[Install]", txt)
+            self.assertIn("ExecStart=", txt)
+            self.assertIn("--config", txt)
+            self.assertIn(subcmd, txt)
+            self.assertIn("EnvironmentFile=", txt)
+            self.assertIn("NoNewPrivileges=yes", txt)
+            self.assertIn("PrivateTmp=yes", txt)
+
+        timer_txt = poll_timer.read_text(encoding="utf-8")
+        self.assertIn("[Unit]", timer_txt)
+        self.assertIn("[Timer]", timer_txt)
+        self.assertIn("[Install]", timer_txt)
+        self.assertIn("Unit=bitcoin-review-bot-poll.service", timer_txt)
+
+        env_txt = env_example.read_text(encoding="utf-8")
+        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY", "NTFY_TOKEN"):
+            self.assertIn(key, env_txt)
+        for prefix in ("ghp_", "github_pat_", "sk-", "tk_"):
+            self.assertNotIn(prefix, env_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

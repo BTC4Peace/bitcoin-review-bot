@@ -1,0 +1,372 @@
+"""Isolated git execution, detached clone synchronization, diff strategy, and XML boundary escaping."""
+
+from __future__ import annotations
+
+import html
+import os
+import re
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from bitcoin_review_bot.models import DiffPayload
+
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_ESCAPE_TAGS_RE = re.compile(
+    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b)\b)",
+    re.IGNORECASE,
+)
+_STRIPPED_GIT_ENV_KEYS = (
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+)
+_GIT_OPTS_WITH_VALUE = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--exec-path",
+        "--attr-source",
+    }
+)
+_GIT_DIFF_SUBCOMMANDS = frozenset(
+    {"diff", "show", "log", "diff-tree", "diff-index", "diff-files"}
+)
+_ALLOWED_CLONE_SCHEMES = frozenset({"http", "https", "file", "ssh", "git"})
+_DOS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
+
+
+def isolated_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a clean git environment isolated from global/system/env git config.
+
+    Preserves SSL_CERT_FILE, SSL_CERT_DIR, GIT_SSL_CAINFO, and GIT_CONFIG_COUNT
+    (while run_git's CLI flags still override GIT_CONFIG_COUNT with highest precedence).
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    for key in _STRIPPED_GIT_ENV_KEYS:
+        env.pop(key, None)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _inject_diff_safety_flags(args: Sequence[str]) -> list[str]:
+    """Inject --no-ext-diff and --no-textconv after diff-capable git subcommands."""
+    out = list(args)
+    idx = 0
+    while idx < len(out):
+        token = out[idx]
+        if token == "--":
+            return out
+        if token in _GIT_OPTS_WITH_VALUE:
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        if token in _GIT_DIFF_SUBCOMMANDS:
+            try:
+                end_opts = out.index("--", idx + 1)
+            except ValueError:
+                end_opts = len(out)
+            existing_opts = out[idx + 1 : end_opts]
+            to_insert = [
+                flag
+                for flag in ("--no-ext-diff", "--no-textconv")
+                if flag not in existing_opts
+            ]
+            if to_insert:
+                out[idx + 1 : idx + 1] = to_insert
+        return out
+    return out
+
+
+_inject_no_ext_diff = _inject_diff_safety_flags
+
+
+def run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    timeout_s: float = 120.0,
+    env: Mapping[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Execute git with fsmonitor, hooks, external diff, and textconv disabled inside an isolated environment."""
+    cmd = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        *_inject_diff_safety_flags(args),
+    ]
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=isolated_git_env(env),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=check,
+    )
+
+
+def _validate_sha(sha: str, label: str = "sha") -> str:
+    if not isinstance(sha, str) or not _GIT_SHA_RE.fullmatch(sha):
+        raise ValueError(f"Invalid git {label}: {sha!r}")
+    return sha
+
+
+def _validate_repo_url(repo_url: str) -> str:
+    if not isinstance(repo_url, str):
+        raise ValueError("repo_url must be a string.")
+    cleaned = repo_url.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        raise ValueError(f"Invalid repository URL/path: {repo_url!r}")
+    lowered = cleaned.lower()
+    if _REMOTE_HELPER_PREFIX_RE.match(cleaned) or lowered.startswith(("ext:", "fd:")):
+        raise ValueError(f"Repository URL must not use git remote-helper transport: {repo_url!r}")
+    if "://" in cleaned:
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError(f"Repository URL must not contain whitespace: {repo_url!r}")
+        parsed = urlsplit(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme not in _ALLOWED_CLONE_SCHEMES:
+            raise ValueError(f"Unsupported repository URL scheme {parsed.scheme!r}: {repo_url!r}")
+        if scheme != "file":
+            if (
+                not parsed.netloc
+                or not parsed.hostname
+                or parsed.netloc.startswith("-")
+                or parsed.hostname.startswith("-")
+            ):
+                raise ValueError(f"Repository URL must include a valid host: {repo_url!r}")
+    elif not _DOS_DRIVE_RE.match(cleaned):
+        first_sep = min(
+            (idx for idx in (cleaned.find("/"), cleaned.find("\\")) if idx != -1),
+            default=len(cleaned),
+        )
+        colon_idx = cleaned.find(":")
+        if colon_idx != -1 and colon_idx < first_sep:
+            if any(ch.isspace() for ch in cleaned):
+                raise ValueError(f"Repository URL must not contain whitespace: {repo_url!r}")
+            target = cleaned[:colon_idx]
+            path_part = cleaned[colon_idx + 1 :]
+            if not target or not path_part:
+                raise ValueError(f"Invalid SCP-style repository URL: {repo_url!r}")
+            if "@" in target:
+                user, host = target.rsplit("@", 1)
+                if not user or user.startswith("-") or not host or host.startswith("-"):
+                    raise ValueError(f"Invalid SCP-style repository URL: {repo_url!r}")
+            elif target.startswith("-"):
+                raise ValueError(f"Invalid SCP-style repository URL: {repo_url!r}")
+    return cleaned
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool, int]:
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0 (got {max_bytes}).")
+    encoded = text.encode("utf-8", errors="replace")
+    orig_bytes = len(encoded)
+    if orig_bytes <= max_bytes:
+        return text, False, orig_bytes
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True, orig_bytes
+
+
+def ensure_detached_clone(
+    repo_url: str,
+    clone_dir: Path,
+    base_sha: str,
+    merge_sha: str,
+) -> Path:
+    """Ensure clone_dir exists, has both base_sha and merge_sha, and is cleanly checked out at merge_sha."""
+    validated_url = _validate_repo_url(repo_url)
+    validated_base = _validate_sha(base_sha, "base_sha")
+    validated_merge = _validate_sha(merge_sha, "merge_sha")
+    target_dir = Path(clone_dir)
+
+    if (target_dir / ".git").exists():
+        current_url = run_git(
+            ["remote", "get-url", "origin"],
+            cwd=target_dir,
+            check=False,
+        )
+        if current_url.returncode != 0:
+            run_git(["remote", "add", "origin", "--", validated_url], cwd=target_dir)
+        elif current_url.stdout.strip() != validated_url:
+            run_git(["remote", "set-url", "origin", "--", validated_url], cwd=target_dir)
+        run_git(["fetch", "--prune", "origin"], cwd=target_dir, timeout_s=600.0)
+    else:
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        run_git(
+            ["clone", "--no-checkout", "--", validated_url, str(target_dir)],
+            cwd=target_dir.parent,
+            timeout_s=600.0,
+        )
+
+    for sha in (validated_base, validated_merge):
+        probe = run_git(
+            ["cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=target_dir,
+            check=False,
+        )
+        if probe.returncode != 0:
+            run_git(["fetch", "origin", sha], cwd=target_dir, timeout_s=600.0)
+            run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=target_dir, check=True)
+
+    run_git(["checkout", "--detach", "--force", validated_merge], cwd=target_dir)
+    run_git(["clean", "-fdx"], cwd=target_dir)
+    return target_dir
+
+
+def build_diff_context(
+    clone_dir: Path,
+    base_sha: str,
+    merge_sha: str,
+    *,
+    max_diff_bytes: int = 200_000,
+    exclude_paths: Sequence[str] = (":!src/qt/locale/*.ts",),
+) -> DiffPayload:
+    """Extract commit metadata and -W -> -U3 diff context for base_sha..merge_sha."""
+    validated_base = _validate_sha(base_sha, "base_sha")
+    validated_merge = _validate_sha(merge_sha, "merge_sha")
+    if max_diff_bytes < 0:
+        raise ValueError(f"max_diff_bytes must be >= 0 (got {max_diff_bytes}).")
+    repo_dir = Path(clone_dir)
+    rev_range = f"{validated_base}..{validated_merge}"
+
+    title = run_git(["log", "-1", "--format=%s", validated_merge], cwd=repo_dir).stdout.rstrip("\r\n")
+    body = run_git(["log", "-1", "--format=%b", validated_merge], cwd=repo_dir).stdout.rstrip("\r\n")
+
+    pathspecs = [".", *exclude_paths]
+    name_only = run_git(
+        ["-c", "core.quotePath=false", "diff", "--name-only", rev_range, "--", *pathspecs],
+        cwd=repo_dir,
+    ).stdout
+    changed_files = tuple(line for line in name_only.splitlines() if line)
+
+    diff_stat = run_git(
+        ["-c", "core.quotePath=false", "diff", "--stat", rev_range, "--", *pathspecs],
+        cwd=repo_dir,
+    ).stdout.rstrip("\r\n")
+
+    diff_w = run_git(
+        ["-c", "core.quotePath=false", "diff", "-W", rev_range, "--", *pathspecs],
+        cwd=repo_dir,
+    ).stdout
+    diff_w_bytes = len(diff_w.encode("utf-8", errors="replace"))
+    if diff_w_bytes <= max_diff_bytes:
+        diff_text = diff_w
+        diff_mode = "full function context (-W), complete"
+        truncated = False
+        original_diff_bytes = diff_w_bytes
+    else:
+        diff_u3 = run_git(
+            ["-c", "core.quotePath=false", "diff", "-U3", rev_range, "--", *pathspecs],
+            cwd=repo_dir,
+        ).stdout
+        diff_u3_bytes = len(diff_u3.encode("utf-8", errors="replace"))
+        if diff_u3_bytes <= max_diff_bytes:
+            diff_text = diff_u3
+            diff_mode = "compact unified diff (-U3), complete"
+            truncated = False
+            original_diff_bytes = diff_u3_bytes
+        else:
+            diff_text, truncated, original_diff_bytes = _truncate_utf8_bytes(diff_u3, max_diff_bytes)
+            diff_mode = (
+                f"compact unified diff (-U3), TRUNCATED from {original_diff_bytes} to {max_diff_bytes} bytes"
+            )
+
+    return DiffPayload(
+        base_sha=validated_base,
+        merge_sha=validated_merge,
+        title=title,
+        body=body,
+        diff_stat=diff_stat,
+        diff=diff_text,
+        diff_mode=diff_mode,
+        changed_files=changed_files,
+        truncated=truncated,
+        original_diff_bytes=original_diff_bytes,
+    )
+
+
+def escape_tags(text: str) -> str:
+    """Escape XML boundary tags in untrusted commit metadata, diffs, and draft audits."""
+    return _ESCAPE_TAGS_RE.sub(r"&lt;\1", text)
+
+
+def format_audit_user_content(payload: DiffPayload) -> str:
+    """Render untrusted commit metadata, diff stat, and diff wrapped in XML boundaries."""
+    return (
+        "<commit_metadata>\n"
+        f"Commit: {payload.merge_sha}\n"
+        f"Title: {escape_tags(payload.title)}\n\n"
+        "Commit message:\n"
+        f"{escape_tags(payload.body)}\n"
+        "</commit_metadata>\n\n"
+        "<diff_stat>\n"
+        f"{escape_tags(payload.diff_stat)}\n"
+        "</diff_stat>\n\n"
+        f'<diff mode="{html.escape(payload.diff_mode, quote=True)}">\n'
+        f"{escape_tags(payload.diff)}\n"
+        "</diff>\n"
+    )
+
+
+def _format_audit_attrs(provider: str, model: str) -> str:
+    parts: list[str] = []
+    if provider:
+        parts.append(f'provider="{html.escape(provider, quote=True)}"')
+    if model:
+        parts.append(f'model="{html.escape(model, quote=True)}"')
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def format_synthesizer_user_content(
+    payload: DiffPayload,
+    audit_a: str,
+    audit_b: str,
+    *,
+    max_draft_bytes: int = 60_000,
+    audit_a_provider: str = "",
+    audit_a_model: str = "",
+    audit_b_provider: str = "",
+    audit_b_model: str = "",
+) -> str:
+    """Render synthesizer user content with UTF-8-safe draft truncation before XML tag escaping."""
+    base_content = format_audit_user_content(payload)
+    draft_a, _, _ = _truncate_utf8_bytes(audit_a, max_draft_bytes)
+    draft_b, _, _ = _truncate_utf8_bytes(audit_b, max_draft_bytes)
+    attrs_a = _format_audit_attrs(audit_a_provider, audit_a_model)
+    attrs_b = _format_audit_attrs(audit_b_provider, audit_b_model)
+    return (
+        f"{base_content}\n"
+        f"<audit_a{attrs_a}>\n"
+        f"{escape_tags(draft_a)}\n"
+        "</audit_a>\n\n"
+        f"<audit_b{attrs_b}>\n"
+        f"{escape_tags(draft_b)}\n"
+        "</audit_b>\n"
+    )

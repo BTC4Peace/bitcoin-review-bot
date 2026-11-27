@@ -1,0 +1,80 @@
+# Standalone configuration template for bitcoin-review-bot.
+# Copy to config.toml and adjust paths, topic, and target repository.
+# Secrets are NEVER stored in this file; set environment variables instead.
+
+[repository]
+# Switch target repository here (no code changes required):
+owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+
+# Dedicated detached clone & scratch/lock directories.
+# MUST be strictly disjoint (neither may be inside the other) and outside personal files.
+# Cross-platform relative defaults:
+clone_dir = "./data/clone"
+work_dir = "./data/work"
+# Windows production example:
+# clone_dir = "C:/bitcoin-review-bot/clone"
+# work_dir = "C:/bitcoin-review-bot/work"
+# Debian / Start9 Server One VM production example:
+# clone_dir = "/var/lib/bitcoin-review-bot/clone"
+# work_dir = "/var/lib/bitcoin-review-bot/work"
+
+# Optional override; defaults to "https://github.com/<owner_repo>.git"
+# clone_url = "https://github.com/BTC4Peace/bitcoin-agentic-workflow.git"
+
+queue_label = "needs-audit"
+reviewed_label = "audited"
+help_wanted_label = "help wanted"
+diff_exclude_paths = [":!src/qt/locale/*.ts"]
+max_diff_bytes = 200000
+max_draft_bytes = 60000
+github_token_env = "GH_TOKEN"
+
+[ntfy]
+url = "https://ntfy.sh"
+topic = "btc-review-wakeup-change-me"
+token_env = "NTFY_TOKEN"
+socket_timeout_s = 90.0
+reconnect_initial_s = 2.0
+reconnect_max_s = 120.0
+
+[pipeline]
+audit_a = "deepseek_api"
+audit_b = "agy_cli"
+judge = "agy_cli"
+fallback_on_failure = true
+max_rounds_src = 16
+max_rounds_other = 10
+synth_max_rounds_src = 10
+synth_max_rounds_other = 8
+audit_soft_timeout_s = 330.0
+audit_hard_timeout_s = 420.0
+judge_soft_timeout_s = 240.0
+judge_hard_timeout_s = 300.0
+max_comment_chars = 65000
+
+[backends.deepseek_api]
+kind = "deepseek_api"
+model = "deepseek-reasoner"
+api_url = "https://api.deepseek.com/chat/completions"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[backends.agy_cli]
+kind = "agy_cli"
+model = "gemini-neon"
+cli_path = "agy"
+extra_args = []
+sandbox = true
+
+# Optional extensible backend examples (uncomment and configure [pipeline] to use):
+# [backends.gemini_api]
+# kind = "gemini_api"
+# model = "gemini-2.5-pro"
+# api_url = "https://generativelanguage.googleapis.com/v1beta/models"
+# api_key_env = "GEMINI_API_KEY"
+#
+# [backends.grok_cli]
+# kind = "grok_cli"
+# model = "grok-3"
+# cli_path = "grok"
+# extra_args = []
+# sandbox = true

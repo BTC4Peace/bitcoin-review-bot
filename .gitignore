@@ -1,0 +1,34 @@
+# Python build & bytecode artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Local runtime configuration, secrets, and working data (NEVER commit)
+config.toml
+.env
+.env.*
+!deploy/systemd/env.example
+data/
+*.log
+*.lock
+
+# Test & coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
