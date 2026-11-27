@@ -66,6 +66,31 @@ class PromptTests(unittest.TestCase):
 
         self.assertEqual(sanitize_markdown("Wait!! Keep [link](https://bitcoin.org)!"), "Wait!! Keep [link](https://bitcoin.org)!")
 
+    def test_sanitize_markdown_strips_file_urls_and_local_repo_paths(self) -> None:
+        repo_root = "C:/Users/alice/.gemini/scratch/bot/data/clone"
+        raw = (
+            "Bug in [README.md](file:///C:/Users/alice/.gemini/scratch/bot/data/clone/contrib/seeds/README.md#L13-L21) "
+            "and [`makeseeds.py`](file:///C:/Users/alice/outside/secret.py#L6) "
+            "and bare file:///C:/Users/alice/.gemini/scratch/bot/data/clone/src/validation.cpp#L42 "
+            "and external file:///etc/passwd "
+            "and raw C:\\Users\\alice\\.gemini\\scratch\\bot\\data\\clone\\src\\net.cpp "
+            "while keeping [upstream](https://github.com/bitcoin/bitcoin/pull/36818)."
+        )
+        cleaned = sanitize_markdown(raw, repo_root=repo_root)
+        self.assertNotIn("file://", cleaned.lower())
+        self.assertNotIn("alice", cleaned.lower())
+        self.assertNotIn("/etc/passwd", cleaned)
+        self.assertIn("`contrib/seeds/README.md#L13-L21`", cleaned)
+        self.assertIn("`makeseeds.py`", cleaned)
+        self.assertIn("`src/validation.cpp#L42`", cleaned)
+        self.assertIn("[local-path-redacted]", cleaned)
+        self.assertIn("src\\net.cpp", cleaned)
+        self.assertIn("[upstream](https://github.com/bitcoin/bitcoin/pull/36818)", cleaned)
+
+        # Without repo_root, file:// URLs are still stripped cleanly
+        no_root = sanitize_markdown("See [README.md](file:///home/bob/repo/README.md#L1) now.")
+        self.assertEqual(no_root, "See `README.md` now.")
+
     def test_detect_help_wanted(self) -> None:
         self.assertTrue(detect_help_wanted("6. Verdict\nTriage: help-wanted\n"))
         self.assertFalse(detect_help_wanted("6. Verdict\nTriage: routine\n"))

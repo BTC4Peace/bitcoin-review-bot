@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from bitcoin_review_bot.models import TokenUsage
 
@@ -25,7 +27,7 @@ OUTPUT FORMAT:
 - Write a post-merge audit (do not say "safe to merge" or "I would ACK" — this commit is already merged). Focus on explaining what changed, flagging regressions or missed edge cases worth a follow-up PR, and pointing a human auditor to the highest-risk lines.
 - Prefix actionable findings with a severity tag: **`[Bug]`**, **`[Risk]`**, **`[Follow-up]`**, or **`[Nit]`**.
 - If a section has no impact (e.g. Consensus or Locking on a docs-only merge), keep it to a single concise line (`None.`).
-- Be concrete, cite exact file paths, line numbers, and symbol names, and avoid filler.
+- Be concrete, cite exact repo-relative file paths in backticks (e.g. `src/validation.cpp:120`), line numbers, and symbol names, and avoid filler. Never emit `file://` links or absolute local filesystem paths.
 
 Structure your final audit in Markdown with these sections:
 1. **Summary** — What this merge changes and its motivation.
@@ -58,7 +60,7 @@ OUTPUT FORMAT:
 - Write one clean, unified post-merge audit (do not say "safe to merge" or "I would ACK").
 - Prefix actionable findings with a severity tag: **`[Bug]`**, **`[Risk]`**, **`[Follow-up]`**, or **`[Nit]`**.
 - If a section has no impact, keep it to a single concise line (`None.`).
-- Be concrete, cite verified file paths, line numbers, and symbol names, and avoid filler.
+- Be concrete, cite verified repo-relative file paths in backticks (e.g. `src/validation.cpp:120`), line numbers, and symbol names, and avoid filler. Never emit `file://` links or absolute local filesystem paths.
 
 Structure your final audit in Markdown with these sections:
 1. **Summary** — What this merge changes and its motivation.
@@ -80,12 +82,79 @@ _TRIAGE_RE = re.compile(
     r"(?im)^[ \t]*(?:(?:#{1,6}|>+|[-*]|\d+[.)])[ \t]+)*(?:(?:#{1,6}|>+)[ \t]*)?[*_`]{0,3}Triage[*_`]{0,3}[ \t]*:[ \t]*[*_`]{0,3}[ \t]*[*_`]{0,3}(help-wanted|routine)[*_`]{0,3}(?![A-Za-z0-9_-])"
 )
 _BUG_TAG_RE = re.compile(r"\[\s*Bug\s*\]")
+_FILE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((file://[^)\s]+)\)", re.IGNORECASE)
+_BARE_FILE_URL_RE = re.compile(r"file://[^\s<>)\]]+", re.IGNORECASE)
 
 
-def sanitize_markdown(text: str) -> str:
-    """Neutralize external Markdown/HTML images to prevent tracking pixels."""
+def _normalize_file_url_path(file_url: str) -> tuple[str, str]:
+    """Extract normalized POSIX-like path and optional #fragment from a file:// URL."""
+    parsed = urlsplit(file_url)
+    path_str = unquote(parsed.path or "")
+    # Windows file:///C:/Users/... yields '/C:/Users/...'
+    if re.match(r"^/[A-Za-z]:/", path_str):
+        path_str = path_str[1:]
+    path_str = path_str.replace("\\", "/")
+    frag = f"#{parsed.fragment}" if parsed.fragment else ""
+    return path_str, frag
+
+
+def _repo_relative_from_posix(path_str: str, repo_root_posix: str) -> str | None:
+    if not repo_root_posix:
+        return None
+    prefix = repo_root_posix.rstrip("/") + "/"
+    if path_str.lower().startswith(prefix.lower()):
+        return path_str[len(prefix) :]
+    return None
+
+
+def _strip_local_paths(text: str, repo_root: Path | str | None = None) -> str:
+    """Rewrite file:// links and local repo_root prefixes to repo-relative citations."""
+    repo_posix = ""
+    repo_variants: list[str] = []
+    if repo_root is not None:
+        raw_root = Path(repo_root)
+        for candidate in {raw_root, raw_root.resolve()}:
+            posix = candidate.as_posix().rstrip("/")
+            if not repo_posix:
+                repo_posix = posix
+            repo_variants.append(posix + "/")
+            win = str(candidate).rstrip("\\/")
+            repo_variants.append(win + "\\")
+            repo_variants.append(win + "/")
+
+    def _replace_md_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        url = match.group(2)
+        path_str, frag = _normalize_file_url_path(url)
+        rel = _repo_relative_from_posix(path_str, repo_posix)
+        if rel:
+            return f"`{rel}{frag}`"
+        if label.startswith("`") and label.endswith("`"):
+            return label
+        return f"`{label}`" if label else "`[local-file]`"
+
+    text = _FILE_MD_LINK_RE.sub(_replace_md_link, text)
+
+    def _replace_bare_url(match: re.Match[str]) -> str:
+        path_str, frag = _normalize_file_url_path(match.group(0))
+        rel = _repo_relative_from_posix(path_str, repo_posix)
+        if rel:
+            return f"`{rel}{frag}`"
+        return "[local-path-redacted]"
+
+    text = _BARE_FILE_URL_RE.sub(_replace_bare_url, text)
+
+    for prefix in sorted(set(repo_variants), key=len, reverse=True):
+        text = re.sub(re.escape(prefix), "", text, flags=re.IGNORECASE)
+
+    return text
+
+
+def sanitize_markdown(text: str, *, repo_root: Path | str | None = None) -> str:
+    """Neutralize external Markdown/HTML images and strip local file:// or repo paths."""
     text = re.sub(r"!+(?=\[)", "", text)
     text = re.sub(r"<(?=\s*/?\s*img\b)", "&lt;", text, flags=re.IGNORECASE)
+    text = _strip_local_paths(text, repo_root=repo_root)
     return text
 
 
@@ -171,6 +240,7 @@ def assemble_review_markdown(
     *,
     banner: str = "",
     max_chars: int = MAX_GITHUB_COMMENT_CHARS,
+    repo_root: Path | str | None = None,
 ) -> str:
     """Assemble sanitized review body, optional banner, and collapsible stats within max_chars."""
     stats_block = (
@@ -180,9 +250,9 @@ def assemble_review_markdown(
         f"{stats_table}\n"
         "</details>\n"
     )
-    clean_banner = sanitize_markdown(banner.strip())
+    clean_banner = sanitize_markdown(banner.strip(), repo_root=repo_root)
     prefix = f"{clean_banner}\n\n" if clean_banner else ""
-    content = sanitize_markdown(body.strip())
+    content = sanitize_markdown(body.strip(), repo_root=repo_root)
     max_body_chars = max_chars - len(prefix) - len(stats_block)
     if len(content) > max_body_chars:
         notice = "\n\n... [review truncated to fit GitHub comment limit]"

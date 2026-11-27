@@ -146,12 +146,20 @@ def _extract_usage_and_model(
         resolved_model = data["model"].strip()
     rounds = max(1, stream_rounds, int(data.get("num_turns") or 0))
     tool_calls = max(stream_tool_calls, int(usage_raw.get("tool_calls") or 0))
+    raw_input = int(usage_raw.get("input_tokens") or usage_raw.get("prompt_tokens") or 0)
+    cache_hit = int(usage_raw.get("cache_read_tokens") or usage_raw.get("cached_tokens") or 0)
+    # In agy's stream-json/json usage envelope, input_tokens excludes cache_read_tokens.
+    prompt = raw_input + cache_hit if "cache_read_tokens" in usage_raw else raw_input
+    completion = int(usage_raw.get("output_tokens") or usage_raw.get("completion_tokens") or 0)
+    reasoning = int(usage_raw.get("thinking_tokens") or usage_raw.get("reasoning_tokens") or 0)
+    raw_total = int(usage_raw.get("total_tokens") or 0)
+    total = max(raw_total, prompt + completion) if "cache_read_tokens" in usage_raw else raw_total
     usage = TokenUsage(
-        prompt=int(usage_raw.get("input_tokens") or usage_raw.get("prompt_tokens") or 0),
-        cache_hit=int(usage_raw.get("cache_read_tokens") or usage_raw.get("cached_tokens") or 0),
-        completion=int(usage_raw.get("output_tokens") or usage_raw.get("completion_tokens") or 0),
-        reasoning=int(usage_raw.get("thinking_tokens") or usage_raw.get("reasoning_tokens") or 0),
-        total=int(usage_raw.get("total_tokens") or 0),
+        prompt=prompt,
+        cache_hit=cache_hit,
+        completion=completion,
+        reasoning=reasoning,
+        total=total,
         api_calls=rounds,
         tool_calls=tool_calls,
     )
@@ -566,7 +574,7 @@ class AgyCliBackend(ReviewerBackend):
         )
         if not isinstance(raw_resp, str):
             raw_resp = ""
-        clean_body = sanitize_markdown(raw_resp).strip()
+        clean_body = sanitize_markdown(raw_resp, repo_root=request.repo_root).strip()
         if not clean_body:
             return StageResult(
                 stage_name=request.stage_name,

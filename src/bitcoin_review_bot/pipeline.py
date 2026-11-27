@@ -236,7 +236,7 @@ def run_review_pipeline(
             error="; ".join(err_parts) or "Review pipeline failed.",
         )
 
-    clean_body = sanitize_markdown(chosen.body).strip()
+    clean_body = sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir).strip()
     help_wanted = detect_help_wanted(clean_body)
     stats_table = format_combined_stats_table(stages)
     final_markdown = assemble_review_markdown(
@@ -244,6 +244,7 @@ def run_review_pipeline(
         stats_table,
         banner=banner,
         max_chars=cfg.pipeline.max_comment_chars,
+        repo_root=cfg.repository.clone_dir,
     )
     return PipelineResult(
         pr_number=pr.number,
