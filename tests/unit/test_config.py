@@ -11,9 +11,7 @@ from pathlib import Path
 from bitcoin_review_bot.config import (
     BotConfig,
     ConfigError,
-    NtfyConfig,
     load_config,
-    resolve_ntfy_topic,
     resolve_secret,
 )
 from bitcoin_review_bot.models import (
@@ -37,10 +35,6 @@ _BASE_VALID_TOML = """
 owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
 clone_dir = "./clones/bitcoin"
 work_dir = "./work"
-
-[ntfy]
-url = "https://ntfy.example.com/"
-topic = "btc-review-wakeup"
 
 [pipeline]
 audit_a = "deepseek_api"
@@ -87,13 +81,6 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.repository.max_draft_bytes, 60_000)
             self.assertEqual(cfg.repository.github_token_env, "GH_TOKEN")
 
-            self.assertEqual(cfg.ntfy.url, "https://ntfy.example.com")
-            self.assertEqual(cfg.ntfy.topic, "btc-review-wakeup")
-            self.assertEqual(cfg.ntfy.token_env, "NTFY_TOKEN")
-            self.assertEqual(cfg.ntfy.socket_timeout_s, 90.0)
-            self.assertEqual(cfg.ntfy.reconnect_initial_s, 2.0)
-            self.assertEqual(cfg.ntfy.reconnect_max_s, 120.0)
-
             self.assertEqual(cfg.pipeline.max_rounds_src, 16)
             self.assertEqual(cfg.pipeline.max_rounds_other, 10)
             self.assertEqual(cfg.pipeline.synth_max_rounds_src, 10)
@@ -136,16 +123,6 @@ class ConfigTests(unittest.TestCase):
                     cfg_u = load_config(_write_toml(root, toml_u, "valid_url.toml"))
                     self.assertEqual(cfg_u.repository.clone_url, valid_clone_url)
 
-    def test_http_ntfy_url_allowed_and_empty_token_env_allowed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            toml_text = _BASE_VALID_TOML.replace(
-                'url = "https://ntfy.example.com/"',
-                'url = "http://127.0.0.1:8080/"\ntoken_env = ""',
-            )
-            cfg = load_config(_write_toml(Path(tmp), toml_text))
-            self.assertEqual(cfg.ntfy.url, "http://127.0.0.1:8080")
-            self.assertEqual(cfg.ntfy.token_env, "")
-
     def test_missing_and_invalid_toml_raise_config_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -163,6 +140,10 @@ class ConfigTests(unittest.TestCase):
             with_limits = _BASE_VALID_TOML + "\n[limits]\nmax_rounds_src = 12\n"
             with self.assertRaises(ConfigError):
                 load_config(_write_toml(root, with_limits, "limits.toml"))
+
+            with_ntfy = _BASE_VALID_TOML + '\n[ntfy]\nurl = "https://ntfy.sh"\n'
+            with self.assertRaises(ConfigError):
+                load_config(_write_toml(root, with_ntfy, "ntfy.toml"))
 
             # Add typo inside [pipeline]
             with_typo = _BASE_VALID_TOML.replace(
@@ -215,14 +196,7 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(_write_toml(root, bad, "bool_pipe.toml"))
 
-            bad_ntfy = _BASE_VALID_TOML.replace(
-                'topic = "btc-review-wakeup"',
-                'topic = "btc-review-wakeup"\nsocket_timeout_s = true',
-            )
-            with self.assertRaises(ConfigError):
-                load_config(_write_toml(root, bad_ntfy, "bool_ntfy.toml"))
-
-    def test_rejects_invalid_urls_topics_env_names_and_timeouts(self) -> None:
+    def test_rejects_invalid_urls_env_names_and_timeouts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cases = [
@@ -240,19 +214,6 @@ class ConfigTests(unittest.TestCase):
                 ("clone_url_ssh_user_dash_host", _BASE_VALID_TOML.replace('work_dir = "./work"', 'work_dir = "./work"\nclone_url = "ssh://git@-oProxyCommand=evil/repo.git"')),
                 ("clone_url_scp_space", _BASE_VALID_TOML.replace('work_dir = "./work"', 'work_dir = "./work"\nclone_url = "git@github.com:org/repo with space.git"')),
                 ("clone_url_scp_dash_host", _BASE_VALID_TOML.replace('work_dir = "./work"', 'work_dir = "./work"\nclone_url = "git@-evil.com:org/repo.git"')),
-                ("ntfy_ftp", _BASE_VALID_TOML.replace("https://ntfy.example.com/", "ftp://ntfy.example.com")),
-                ("ntfy_invalid_ipv6", _BASE_VALID_TOML.replace("https://ntfy.example.com/", "https://[invalid")),
-                ("ntfy_hostless_at", _BASE_VALID_TOML.replace("https://ntfy.example.com/", "https://@")),
-                ("ntfy_hostless_user_at", _BASE_VALID_TOML.replace("https://ntfy.example.com/", "https://user:@")),
-                ("ntfy_ctrl_nul", _BASE_VALID_TOML.replace("https://ntfy.example.com/", "https://ntfy.example.com/\\u0000")),
-                ("ntfy_ctrl_del", _BASE_VALID_TOML.replace("https://ntfy.example.com/", "https://ntfy.example.com/\\u007f")),
-                ("ntfy_topic_slash", _BASE_VALID_TOML.replace("btc-review-wakeup", "bad/topic")),
-                ("ntfy_topic_backslash", _BASE_VALID_TOML.replace("btc-review-wakeup", "bad\\\\topic")),
-                ("ntfy_topic_dot", _BASE_VALID_TOML.replace("btc-review-wakeup", ".")),
-                ("ntfy_topic_dotdot", _BASE_VALID_TOML.replace("btc-review-wakeup", "..")),
-                ("ntfy_topic_ctrl_nul", _BASE_VALID_TOML.replace("btc-review-wakeup", "btc\\u0000topic")),
-                ("ntfy_topic_ctrl_del", _BASE_VALID_TOML.replace("btc-review-wakeup", "btc\\u007ftopic")),
-                ("ntfy_reconnect", _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"', 'topic = "btc-review-wakeup"\nreconnect_initial_s = 30.0\nreconnect_max_s = 10.0')),
                 ("api_http", _BASE_VALID_TOML.replace("https://api.deepseek.com/v1/chat/completions", "http://api.deepseek.com/v1/chat/completions")),
                 ("api_invalid_ipv6", _BASE_VALID_TOML.replace("https://api.deepseek.com/v1/chat/completions", "https://[invalid")),
                 ("api_hostless_at", _BASE_VALID_TOML.replace("https://api.deepseek.com/v1/chat/completions", "https://@")),
@@ -260,7 +221,7 @@ class ConfigTests(unittest.TestCase):
                 ("inline_secret", _BASE_VALID_TOML.replace("DEEPSEEK_API_KEY", "sk-1234567890")),
                 ("unknown_backend", _BASE_VALID_TOML.replace('judge = "agy_cli"', 'judge = "missing_backend"')),
                 ("bad_timeout_order", _BASE_VALID_TOML.replace('judge = "agy_cli"', 'judge = "agy_cli"\naudit_soft_timeout_s = 500.0\naudit_hard_timeout_s = 400.0')),
-                ("nan_timeout", _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"', 'topic = "btc-review-wakeup"\nsocket_timeout_s = nan')),
+                ("nan_timeout", _BASE_VALID_TOML.replace('judge = "agy_cli"', 'judge = "agy_cli"\naudit_soft_timeout_s = nan')),
             ]
             for idx, (label, content) in enumerate(cases):
                 with self.subTest(label=label):
@@ -279,40 +240,6 @@ class ConfigTests(unittest.TestCase):
             resolve_secret("EMPTY_KEY", environ=env, required=True)
         with self.assertRaises(ConfigError):
             resolve_secret("sk-inline-secret", environ=env, required=False)
-
-    def test_ntfy_topic_env_config_and_resolution(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # Omitting literal topic defaults to topic_env = "NTFY_TOPIC"
-            toml_env_only = _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"\n', "")
-            cfg = load_config(_write_toml(root, toml_env_only, "topic_env_default.toml"))
-            self.assertEqual(cfg.ntfy.topic, "")
-            self.assertEqual(cfg.ntfy.topic_env, "NTFY_TOPIC")
-
-            self.assertEqual(
-                resolve_ntfy_topic(cfg.ntfy, environ={"NTFY_TOPIC": "  secret-topic-42 \n"}),
-                "secret-topic-42",
-            )
-            with self.assertRaises(ConfigError):
-                resolve_ntfy_topic(cfg.ntfy, environ={})
-            with self.assertRaises(ConfigError):
-                resolve_ntfy_topic(cfg.ntfy, environ={"NTFY_TOPIC": "bad/topic"})
-            with self.assertRaises(ConfigError):
-                resolve_ntfy_topic(cfg.ntfy, environ={"NTFY_TOPIC": ".."})
-
-            # Both topic omitted and topic_env empty must fail validation
-            toml_no_topic = _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"', 'topic_env = ""')
-            with self.assertRaises(ConfigError):
-                load_config(_write_toml(root, toml_no_topic, "no_topic.toml"))
-
-            # Inline topic value in topic_env must be rejected
-            toml_bad_env = _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"', 'topic_env = "btc-review-wakeup"')
-            with self.assertRaises(ConfigError):
-                load_config(_write_toml(root, toml_bad_env, "bad_topic_env.toml"))
-
-            # Explicit literal topic takes precedence when provided
-            literal_cfg = NtfyConfig(url="https://ntfy.example.com", topic="inline-topic", topic_env="NTFY_TOPIC")
-            self.assertEqual(resolve_ntfy_topic(literal_cfg, environ={}), "inline-topic")
 
     def test_models_contracts(self) -> None:
         u1 = TokenUsage(prompt=100, cache_hit=40, completion=20, reasoning=5, total=120, api_calls=1, tool_calls=2)

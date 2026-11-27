@@ -168,12 +168,11 @@ class TestTier1BackendsPipeline(unittest.TestCase):
                     "GITHUB_TOKEN": "ghs_secret",
                     "DEEPSEEK_API_KEY": "sk-secret",
                     "GEMINI_API_KEY": "gem-secret",
-                    "NTFY_TOKEN": "ntfy-secret",
                 },
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             for call in ws.agy_shim.read_calls():
-                for key in ("GH_TOKEN", "GITHUB_TOKEN", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "NTFY_TOKEN"):
+                for key in ("GH_TOKEN", "GITHUB_TOKEN", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"):
                     self.assertNotIn(key, call["env"], msg=f"Secret {key} leaked to agy!")
 
     def test_f10_agy_preserves_os_and_auth_allowlist_env(self) -> None:

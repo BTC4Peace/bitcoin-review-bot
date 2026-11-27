@@ -257,7 +257,7 @@ class GitHubClientTests(unittest.TestCase):
                         "GH_TOKEN": "ghp_outer_only",
                         "GITHUB_TOKEN": "ghp_other",
                         "DEEPSEEK_API_KEY": "sk_leak",
-                        "NTFY_TOKEN": "tk_leak",
+                        "GEMINI_API_KEY": "gem_leak",
                     },
                     clear=False,
                 ),
@@ -270,7 +270,7 @@ class GitHubClientTests(unittest.TestCase):
             self.assertEqual(seen_envs[0]["GH_TOKEN"], "ghp_outer_only")
             self.assertNotIn("GITHUB_TOKEN", seen_envs[0])
             self.assertNotIn("DEEPSEEK_API_KEY", seen_envs[0])
-            self.assertNotIn("NTFY_TOKEN", seen_envs[0])
+            self.assertNotIn("GEMINI_API_KEY", seen_envs[0])
 
         # REST fallback when gh binary is absent
         rest_pulls = [

@@ -17,7 +17,7 @@ if str(_E2E_DIR) not in sys.path:
 from harness import (  # noqa: E402
     DeepSeekTurn,
     E2EWorkspace,
-    WatchProcess,
+    PollLoopProcess,
 )
 
 
@@ -51,14 +51,14 @@ def _setup_pr(
     return pair, pr
 
 
-def _wait_for(predicate, *, timeout_s: float = 12.0, msg: str = "", wp: WatchProcess | None = None) -> None:
+def _wait_for(predicate, *, timeout_s: float = 12.0, msg: str = "", wp: PollLoopProcess | None = None) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
             return
         if wp is not None and wp.proc.poll() is not None:
             raise AssertionError(
-                f"watch exited prematurely (rc={wp.proc.returncode}): {msg}\n"
+                f"poll-once --interval exited prematurely (rc={wp.proc.returncode}): {msg}\n"
                 f"stdout={wp.stdout_text}\nstderr={wp.stderr_text}"
             )
         time.sleep(0.05)
@@ -178,15 +178,15 @@ class TestTier5Adversarial(unittest.TestCase):
                     p_poll.communicate(timeout=5.0)
             self.assertEqual(len(ws.mock_github.state.get_comments(ws.owner_repo, 503)), 1)
 
-    def test_t5_watch_wakeup_waits_for_active_poll_once_lock_then_completes_review(self) -> None:
+    def test_t5_poll_interval_skips_when_locked_then_completes_new_pr_on_next_tick(self) -> None:
         with E2EWorkspace() as ws:
             ws.write_config()
-            wp = ws.start_watch()
+            wp = ws.start_poll_loop(interval_s=0.3)
             self.addCleanup(wp.stop)
             _wait_for(
-                lambda: ws.mock_ntfy.state.first_sse_connected.is_set() and len(ws.mock_github.state.requests) >= 1,
+                lambda: len(ws.mock_github.state.requests) >= 1,
                 timeout_s=10.0,
-                msg="watch connected SSE and completed initial empty startup poll",
+                msg="poll loop completed initial empty startup poll",
                 wp=wp,
             )
 
@@ -209,9 +209,8 @@ class TestTier5Adversarial(unittest.TestCase):
                     msg="poll-once started DeepSeek review for PR #504",
                     wp=wp,
                 )
-                # Add PR #505 AFTER poll-once already snapshotted GitHub, then push SSE wakeup to watch
+                # Add PR #505 AFTER poll-once already snapshotted GitHub
                 _setup_pr(ws, merge_files={"src/second.cpp": "int s = 2;\n"}, pr_number=505)
-                ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message="")
 
                 out, err = p_poll.communicate(timeout=15.0)
                 self.assertEqual(p_poll.returncode, 0, msg=f"stdout={out}\nstderr={err}")
@@ -223,11 +222,10 @@ class TestTier5Adversarial(unittest.TestCase):
             _wait_for(
                 lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 505)) == 1,
                 timeout_s=15.0,
-                msg="watch waited for review.lock and completed PR #505",
+                msg="poll loop picked up PR #505 after review.lock released",
                 wp=wp,
             )
             self.assertEqual(len(ws.mock_github.state.get_comments(ws.owner_repo, 504)), 1)
-            self.assertNotIn("skipping wakeup poll cycle", wp.stderr_text)
 
     def test_t5_github_rest_fallback_end_to_end_when_gh_absent(self) -> None:
         with E2EWorkspace() as ws:
@@ -270,82 +268,48 @@ class TestTier5Adversarial(unittest.TestCase):
             self.assertIn(("DELETE", f"/repos/{ws.owner_repo}/issues/506/labels/needs-audit"), seen_endpoints)
             self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 506)), {"audited", "help wanted"})
 
-    def test_t5_ntfy_sse_302_redirect_refused_without_token_leak_and_recovers(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.expected_bearer_token = "tk_e2e_secret_ntfy_token_12345"
-            ws.mock_ntfy.state.get_faults.append((302, {"Location": ws.mock_deepseek.trap_url}))
-            ws.write_config()
-
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for(
-                lambda: ws.mock_ntfy.state.first_sse_connected.is_set() and ws.mock_ntfy.state.sse_connect_count >= 2,
-                timeout_s=12.0,
-                msg="watch recovered to 200 SSE after 302 redirect",
-                wp=wp,
-            )
-
-            _setup_pr(ws, merge_files={"src/ntfy302.cpp": "int n = 1;\n"}, pr_number=507)
-            ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message="")
-            _wait_for(
-                lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 507)) == 1,
-                timeout_s=15.0,
-                msg="watch processed PR #507 after recovering from 302 SSE fault",
-                wp=wp,
-            )
-            wp.stop()
-
-            self.assertEqual(ws.mock_deepseek.state.redirect_trap_requests, [])
-            self.assertIn("302", wp.stderr_text)
-            self.assertNotIn("tk_e2e_secret_ntfy_token_12345", wp.stderr_text)
-            self.assertNotIn("tk_e2e_secret_ntfy_token_12345", wp.stdout_text)
-
     def test_t5_custom_secret_env_names_redacted_on_failure_and_stripped_from_ai(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"src/custom_sec.cpp": "int cs = 1;\n"}, pr_number=508)
             ws.write_config(
                 repository={"github_token_env": "MY_CUSTOM_GH"},
-                ntfy={"token_env": "MY_CUSTOM_NTFY"},
                 backends={"deepseek_api": {"api_key_env": "MY_CUSTOM_DS"}},
             )
             custom_gh = "ghp_custom_secret_value_xyz"
-            custom_ntfy = "tk_custom_ntfy_value_xyz"
             custom_ds = "sk_custom_ds_value_xyz"
 
             ws.mock_github.state.queue_fault(
                 f"POST /repos/{ws.owner_repo}/issues/508/comments",
                 401,
-                f'{{"message": "Bad credentials {custom_gh} {custom_ntfy} {custom_ds}"}}',
+                f'{{"message": "Bad credentials {custom_gh} {custom_ds}"}}',
             )
             proc = ws.run_cli(
                 ["poll-once"],
-                env_removals=("GH_TOKEN", "NTFY_TOKEN", "DEEPSEEK_API_KEY"),
+                env_removals=("GH_TOKEN", "DEEPSEEK_API_KEY"),
                 env_overrides={
                     "MY_CUSTOM_GH": custom_gh,
-                    "MY_CUSTOM_NTFY": custom_ntfy,
                     "MY_CUSTOM_DS": custom_ds,
                 },
             )
             self.assertEqual(proc.returncode, 1, msg=proc.stderr)
             combined_out = proc.stdout + "\n" + proc.stderr
-            for secret_val in (custom_gh, custom_ntfy, custom_ds):
+            for secret_val in (custom_gh, custom_ds):
                 self.assertNotIn(secret_val, combined_out)
             self.assertIn("[REDACTED]", proc.stderr)
 
             agy_calls = ws.agy_shim.read_calls()
             self.assertGreaterEqual(len(agy_calls), 2)
             for call in agy_calls:
-                for env_name in ("MY_CUSTOM_GH", "MY_CUSTOM_NTFY", "MY_CUSTOM_DS", "GH_TOKEN", "NTFY_TOKEN", "DEEPSEEK_API_KEY"):
+                for env_name in ("MY_CUSTOM_GH", "MY_CUSTOM_DS", "GH_TOKEN", "DEEPSEEK_API_KEY"):
                     self.assertNotIn(env_name, call["env"])
                 env_dump = str(call["env"])
-                for secret_val in (custom_gh, custom_ntfy, custom_ds):
+                for secret_val in (custom_gh, custom_ds):
                     self.assertNotIn(secret_val, env_dump)
 
             ds_reqs = ws.mock_deepseek.state.requests
             self.assertGreaterEqual(len(ds_reqs), 1)
             for req in ds_reqs:
                 self.assertNotIn(custom_gh, str(req.headers) + req.raw_body)
-                self.assertNotIn(custom_ntfy, str(req.headers) + req.raw_body)
 
     def test_t5_deepseek_stubborn_tool_calls_on_nudge_falls_back_gracefully_to_audit_b(self) -> None:
         with E2EWorkspace() as ws:

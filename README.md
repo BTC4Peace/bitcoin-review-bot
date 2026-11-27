@@ -2,15 +2,15 @@
 
 Standalone, cross-platform (Windows & Debian Linux) local post-merge **Bitcoin Core AI code reviewer bot**.
 
-Designed to pair with a lightweight GitHub Actions queue producer (such as [`BTC4Peace/bitcoin-agentic-workflow`](https://github.com/BTC4Peace/bitcoin-agentic-workflow)): GitHub Actions opens isolated review PRs (`review/base-*`..`review/merge-*`) when merges land on Bitcoin Core and sends a contentless `ntfy` wake-up ping. This bot runs on your local machine or home server (e.g. a Start9 Server One Debian VM), checks out the code in a hardened detached clone, runs a **blind dual-model audit + independent verification judge**, and posts a sanitized review back to GitHub.
+Designed to pair with a lightweight GitHub Actions queue producer (such as [`BTC4Peace/bitcoin-agentic-workflow`](https://github.com/BTC4Peace/bitcoin-agentic-workflow)): GitHub Actions opens isolated review PRs (`review/base-*`..`review/merge-*`) with the `needs-audit` label when merges land on Bitcoin Core. This bot polls GitHub from your local machine or home server (e.g. a Start9 Server One Debian VM), checks out the code in a hardened detached clone, runs a **blind dual-model audit + independent verification judge**, and posts a sanitized review back to GitHub.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    GHA["GitHub Actions\n(creates review PR + needs-audit)"] -->|contentless ping| NTFY["ntfy.sh / self-hosted ntfy\n(HTTPS SSE)"]
-    NTFY -->|outbound SSE wake-up| BOT["bitcoin-review-bot\n(watch / poll-once)"]
-    BOT -->|1. poll queue & checkout| GIT["Isolated Detached Git Clone"]
+    GHA["GitHub Actions\n(creates review PR + needs-audit)"] --> GHQ["GitHub PR Queue\n(needs-audit label)"]
+    GHQ -->|periodic poll-once / --interval| BOT["bitcoin-review-bot"]
+    BOT -->|1. checkout| GIT["Isolated Detached Git Clone"]
     BOT -->|2a. blind Audit A| DS["DeepSeek API\n(isolated python -I worker)"]
     BOT -->|2b. blind Audit B| AGY["Antigravity CLI (agy)\n(--mode=plan --sandbox)"]
     DS --> JUDGE["3. Verification Judge\n(agy / Gemini Neon)"]
@@ -52,19 +52,14 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 | --- | --- | --- |
 | `GH_TOKEN` | `bitcoin-review-bot/GH_TOKEN` | Fine-grained GitHub PAT scoped **only** to the target repository (`Pull requests: Read & write`, `Issues: Read & write`, `Contents: Read` if private). Kept strictly in the outer bot process and stripped from all AI subprocesses. |
 | `DEEPSEEK_API_KEY` | `bitcoin-review-bot/DEEPSEEK_API_KEY` | Official DeepSeek API key for `deepseek_api` (Audit A). |
-| `NTFY_TOPIC` | `bitcoin-review-bot/NTFY_TOPIC` | Secret `ntfy` topic name (matching `NTFY_TOPIC` in GitHub Actions) so topic names never sit in plaintext `config.toml`. |
-| `NTFY_TOKEN` | `bitcoin-review-bot/NTFY_TOKEN` | Optional Bearer token for subscribing to a protected `ntfy` topic. |
 
 ### Windows (Recommended: Windows Credential Manager)
 
-Store secrets encrypted at rest with `cmdkey` instead of plaintext User environment variables:
+Store secrets encrypted at rest with `cmdkey` (omit the value after `/pass` so `cmdkey` prompts interactively and your keys are never saved in PowerShell history):
 
 ```powershell
-cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass:
+cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass
 cmdkey /generic:bitcoin-review-bot/DEEPSEEK_API_KEY /user:token /pass
-cmdkey /generic:bitcoin-review-bot/NTFY_TOPIC /user:token /pass
-# Optional (only if your ntfy topic requires auth):
-cmdkey /generic:bitcoin-review-bot/NTFY_TOKEN /user:token /pass:
 ```
 
 Set `BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1` to disable Credential Manager lookups (for example, in isolated test environments).
@@ -84,7 +79,6 @@ Store credentials in a root- or service-owned `0600` environment file (see `depl
 2. Edit `config.toml`:
    - Set `[repository].owner_repo` to your target `owner/repo`.
    - Set `[repository].clone_dir` and `[repository].work_dir` — they **must be strictly disjoint** (neither inside the other) and outside personal files.
-   - Set `[ntfy].url` to match your GitHub Actions `NTFY_URL` (the topic itself is read from `NTFY_TOPIC` via environment variable or Windows Credential Manager).
    - Optionally customize `[pipeline]` backend assignments (`deepseek_api`, `agy_cli`, `gemini_api`, `grok_cli`, or any OpenAI-compatible endpoint).
 
 3. Validate your configuration:
@@ -96,11 +90,11 @@ Store credentials in a root- or service-owned `0600` environment file (see `depl
 ## CLI Usage
 
 ```bash
-# 1. Run a startup catch-up poll, then listen to outbound ntfy SSE wake-ups (?since=none)
-bitcoin-review-bot --config config.toml watch
-
-# 2. Run a single GitHub queue poll-and-review cycle (used by OS fallback timers)
+# 1. Run a single GitHub queue poll-and-review cycle (recommended for OS timers)
 bitcoin-review-bot --config config.toml poll-once
+
+# 2. Poll continuously on a fixed interval (e.g. every 300 seconds / 5 minutes; Ctrl+C to stop)
+bitcoin-review-bot --config config.toml poll-once --interval 300
 
 # 3. Review one specific PR number on demand (refuses cross-repository fork PRs)
 bitcoin-review-bot --config config.toml review-pr 123
@@ -112,23 +106,22 @@ You can also run via `python -m bitcoin_review_bot --config config.toml <subcomm
 
 ### Windows Task Scheduler
 
-Helper scripts and Task Scheduler 1.2 XML templates are in `deploy/windows/`:
+Helper scripts and a Task Scheduler 1.2 XML template live in `deploy/windows/`:
 
-- `deploy/windows/install-tasks.ps1` — Registers `BitcoinReviewBot-PollOnce` (periodic offline catch-up) and optionally `-InstallWatch` (`BitcoinReviewBot-Watch` at logon).
-- `deploy/windows/uninstall-tasks.ps1` — Cleanly removes the scheduled tasks.
-- `deploy/windows/bitcoin-review-bot-poll.xml` & `deploy/windows/bitcoin-review-bot-watch.xml` — Importable XML templates.
+- `deploy/windows/install-tasks.ps1` — Registers `BitcoinReviewBot-PollOnce` (polls every 5 minutes by default; customizable with `-PollIntervalMinutes`).
+- `deploy/windows/uninstall-tasks.ps1` — Cleanly removes the scheduled task.
+- `deploy/windows/bitcoin-review-bot-poll.xml` — Importable XML template.
 
 ```powershell
-.\deploy\windows\install-tasks.ps1 -ConfigPath "C:\bitcoin-review-bot\config.toml" -WorkingDir "C:\bitcoin-review-bot" -InstallWatch
+.\deploy\windows\install-tasks.ps1 -ConfigPath "C:\bitcoin-review-bot\config.toml" -WorkingDir "C:\bitcoin-review-bot"
 ```
 
 ### Debian / Start9 Server One VM (`systemd`)
 
 Hardened unit files (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`) live in `deploy/systemd/`:
 
-- `deploy/systemd/bitcoin-review-bot-watch.service` — Always-on `watch` daemon.
-- `deploy/systemd/bitcoin-review-bot-poll.service` — Oneshot `poll-once` fallback service.
-- `deploy/systemd/bitcoin-review-bot-poll.timer` — Persistent 10-minute fallback timer to catch anything missed while offline.
+- `deploy/systemd/bitcoin-review-bot-poll.service` — Oneshot `poll-once` service.
+- `deploy/systemd/bitcoin-review-bot-poll.timer` — Persistent 5-minute timer (catches anything queued while offline).
 - `deploy/systemd/env.example` — Template for `/etc/bitcoin-review-bot/env` (`chmod 600`).
 
 ```bash
@@ -136,7 +129,7 @@ sudo cp deploy/systemd/env.example /etc/bitcoin-review-bot/env
 sudo chmod 600 /etc/bitcoin-review-bot/env
 sudo cp deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now bitcoin-review-bot-watch.service bitcoin-review-bot-poll.timer
+sudo systemctl enable --now bitcoin-review-bot-poll.timer
 ```
 
 ## Switching Target Repositories
@@ -145,7 +138,7 @@ To swap, update only `config.toml`:
 
 - `[repository].owner_repo`
 - `[repository].clone_dir` and `[repository].work_dir`
-- Optionally `[repository].queue_label`, `reviewed_label`, `help_wanted_label`, and `NTFY_TOPIC`
+- Optionally `[repository].queue_label`, `reviewed_label`, and `help_wanted_label`
 
 No Python code changes are needed.
 

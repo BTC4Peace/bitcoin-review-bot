@@ -1,10 +1,10 @@
 [Unit]
-Description=Periodic Fallback Poll Timer for Bitcoin Review Bot
+Description=Periodic GitHub Queue Poll Timer for Bitcoin Review Bot
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=10min
-RandomizedDelaySec=30s
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
 Persistent=true
 Unit=bitcoin-review-bot-poll.service
 

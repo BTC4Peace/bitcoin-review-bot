@@ -1,7 +1,7 @@
 # Standalone configuration template for bitcoin-review-bot.
 # Copy to config.toml and adjust paths and target repository.
-# Secrets (including your ntfy topic) are NEVER stored in this file; use
-# Windows Credential Manager or environment variables instead.
+# Secrets are NEVER stored in this file; use Windows Credential Manager or
+# environment variables instead.
 
 [repository]
 # Target GitHub repository ("owner/repo"):
@@ -29,18 +29,6 @@ diff_exclude_paths = [":!src/qt/locale/*.ts"]
 max_diff_bytes = 200000
 max_draft_bytes = 60000
 github_token_env = "GH_TOKEN"
-
-[ntfy]
-url = "https://ntfy.sh"
-# Resolved from env var or Windows Credential Manager (bitcoin-review-bot/NTFY_TOPIC).
-# Keeps private ntfy.sh topic names out of plaintext config.toml.
-topic_env = "NTFY_TOPIC"
-# Optional inline override if using a non-secret/local ntfy topic:
-# topic = "btc-review-wakeup"
-token_env = "NTFY_TOKEN"
-socket_timeout_s = 90.0
-reconnect_initial_s = 2.0
-reconnect_max_s = 120.0
 
 [pipeline]
 audit_a = "deepseek_api"

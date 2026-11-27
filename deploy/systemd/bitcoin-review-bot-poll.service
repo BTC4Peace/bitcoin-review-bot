@@ -1,5 +1,5 @@
 [Unit]
-Description=Bitcoin Review Bot (Periodic GitHub Poll Fallback)
+Description=Bitcoin Review Bot (Periodic GitHub Queue Poll)
 After=network-online.target
 Wants=network-online.target
 

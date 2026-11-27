@@ -20,7 +20,6 @@ from harness import (  # noqa: E402
     parse_yaml,
     resolve_r1_repo_dir,
     simulate_review_upstream_merges,
-    validate_ntfy_step_logic,
     validate_rewind_merges_bash_rule,
 )
 
@@ -65,14 +64,7 @@ class TestTier2WorkflowR1(unittest.TestCase):
     def test_f1_scripts_not_restored_in_workflow_steps(self) -> None:
         raw, _ = self._review_raw_and_parsed()
         for pat in ("git checkout", "git restore", ".github/scripts", "curl ", "wget "):
-            if pat in ("curl ", "wget "):
-                # curl is only allowed in the contentless ntfy step, not downloading scripts
-                for line in raw.splitlines():
-                    if "curl" in line:
-                        self.assertNotIn(".py", line)
-                        self.assertNotIn("scripts", line)
-            else:
-                self.assertNotIn(pat, raw, msg=f"Unexpected {pat!r} in review-upstream-merges.yml")
+            self.assertNotIn(pat, raw, msg=f"Unexpected {pat!r} in review-upstream-merges.yml")
 
     def test_f1_no_pip_install_or_external_deps_in_workflow(self) -> None:
         for yml_path in (self.review_yml_path, self.cleanup_yml_path):
@@ -96,9 +88,8 @@ class TestTier2WorkflowR1(unittest.TestCase):
         self.assertEqual(del_log.returncode, 0, msg=del_log.stderr)
         del_sha = del_log.stdout.strip()
         self.assertNotEqual(del_sha, "", "Expected a deletion commit removing .github/scripts")
-        revs = _git_r1(self.repo_dir, "rev-list", f"{del_sha}^..HEAD").stdout.splitlines()
-        # Check del_sha through HEAD (excluding parent before deletion)
-        revs_after = _git_r1(self.repo_dir, "rev-list", f"{del_sha}..HEAD").stdout.splitlines()
+        # Check del_sha and all commits descending from it along ancestry path to HEAD
+        revs_after = _git_r1(self.repo_dir, "rev-list", "--ancestry-path", f"{del_sha}..HEAD").stdout.splitlines()
         for rev in [del_sha, *revs_after]:
             tree = _git_r1(self.repo_dir, "ls-tree", "-r", "--name-only", rev.strip(), ".github/scripts")
             self.assertEqual(tree.stdout.strip(), "", msg=f".github/scripts present in commit {rev}")
@@ -127,8 +118,6 @@ class TestTier2WorkflowR1(unittest.TestCase):
                 github_url=ws.mock_github.url,
                 owner_repo=ws.owner_repo,
                 cert_pem=ws.cert_bundle.cert_pem,
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="r1-cap",
             )
             self.assertEqual(res.created_count, 5)
             self.assertEqual(len(ws.mock_github.state.prs.get(ws.owner_repo, {})), 5)
@@ -189,80 +178,6 @@ class TestTier2WorkflowR1(unittest.TestCase):
             self.assertTrue(pr["title"].endswith("..."))
             self.assertLessEqual(len(pr["body"]), 65_000)
             self.assertIn("[commit message truncated]", pr["body"])
-
-    # --- F3 (5 tests) ---
-    def test_f3_ntfy_not_sent_when_zero_new_merges(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.seed_repo.create_branch("upstream-tracker", "master")
-            res = simulate_review_upstream_merges(
-                workflow_path=self.review_yml_path,
-                seed_repo=ws.seed_repo,
-                github_url=ws.mock_github.url,
-                owner_repo=ws.owner_repo,
-                cert_pem=ws.cert_bundle.cert_pem,
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="r1-zero",
-            )
-            self.assertEqual(res.created_count, 0)
-            self.assertFalse(res.ntfy_outcome["sent"])
-            self.assertEqual(len(ws.mock_ntfy.state.post_events), 0)
-
-    def test_f3_ntfy_never_uses_get_or_query_payload(self) -> None:
-        _, wf = self._review_raw_and_parsed()
-        ntfy_step = next(s for s in wf["jobs"]["sync-merges"]["steps"] if "ntfy" in str(s.get("name", "")).lower())
-        script = ntfy_step["run"]
-        self.assertIn("-X POST", script)
-        self.assertNotIn("-X GET", script)
-        self.assertNotIn("?", re.search(r'target_url="[^"]+"', script).group(0))
-        with E2EWorkspace() as ws:
-            validate_ntfy_step_logic(
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="r1-post-only",
-                ntfy_token="",
-                created_count=1,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            self.assertEqual(len(ws.mock_ntfy.state.post_events), 1)
-            self.assertEqual(ws.mock_ntfy.state.post_events[0].query, "")
-
-    def test_f3_ntfy_skipped_gracefully_when_url_or_topic_unset(self) -> None:
-        res1 = validate_ntfy_step_logic(ntfy_url="", ntfy_topic="topic", ntfy_token="", created_count=1)
-        self.assertFalse(res1["sent"])
-        res2 = validate_ntfy_step_logic(ntfy_url="https://ntfy.example", ntfy_topic="", ntfy_token="", created_count=1)
-        self.assertFalse(res2["sent"])
-        res3 = validate_ntfy_step_logic(ntfy_url="http://insecure.example", ntfy_topic="t", ntfy_token="", created_count=1)
-        self.assertFalse(res3["sent"])
-
-    def test_f3_ntfy_connection_refused_or_500_does_not_abort_tracker(self) -> None:
-        # Find an unused closed port for connection-refused test
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            closed_port = sock.getsockname()[1]
-        res = validate_ntfy_step_logic(
-            ntfy_url=f"https://127.0.0.1:{closed_port}",
-            ntfy_topic="r1-down",
-            ntfy_token="",
-            created_count=1,
-        )
-        self.assertEqual(res["exit_code"], 0)
-        self.assertTrue(res.get("fail_soft"))
-
-    def test_f3_ntfy_never_leaks_gh_token_in_headers_or_body(self) -> None:
-        _, wf = self._review_raw_and_parsed()
-        ntfy_step = next(s for s in wf["jobs"]["sync-merges"]["steps"] if "ntfy" in str(s.get("name", "")).lower())
-        self.assertNotIn("GH_TOKEN", str(ntfy_step))
-        self.assertNotIn("GITHUB_TOKEN", str(ntfy_step))
-        with E2EWorkspace() as ws:
-            validate_ntfy_step_logic(
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="r1-noleak",
-                ntfy_token="only-ntfy-tok",
-                created_count=1,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            ev = ws.mock_ntfy.state.post_events[0]
-            self.assertEqual(ev.body, "")
-            self.assertEqual(ev.headers.get("Authorization"), "Bearer only-ntfy-tok")
 
     # --- F4 (5 tests) ---
     def test_f4_cleanup_workflow_refuses_non_review_branches(self) -> None:

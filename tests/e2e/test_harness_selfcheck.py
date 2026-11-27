@@ -22,7 +22,6 @@ if str(_E2E_DIR) not in sys.path:
 from harness import (  # noqa: E402
     DeepSeekTurn,
     E2EWorkspace,
-    SseScriptStep,
     check_bash_balance,
     eval_existing_pr_jq,
     eval_upstream_labels_jq,
@@ -188,47 +187,6 @@ class TestHarnessSelfCheck(unittest.TestCase):
             )
             self.assertEqual(proc_edit.returncode, 0, msg=proc_edit.stderr)
             self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 42), ["audited"])
-
-    def test_mock_ntfy_sse_and_post(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.expected_bearer_token = "tk_e2e_secret_ntfy_token_12345"
-            ws.mock_ntfy.state.queue_sse_script(
-                [
-                    SseScriptStep(raw_bytes=b": comment line\n\n"),
-                    SseScriptStep(raw_bytes=b'event: open\ndata: {"event":"open"}\n\n'),
-                    SseScriptStep(raw_bytes=b'event: keepalive\ndata: {"event":"keepalive"}\n\n'),
-                    SseScriptStep(
-                        raw_bytes=(
-                            b'event: message\n'
-                            b'data: {"id":"1","event":"message",\n'
-                            b'data: "topic":"e2e-review-wake","message":"wake"}\n\n'
-                        )
-                    ),
-                    SseScriptStep(drop_connection=True),
-                ]
-            )
-            ctx = ssl.create_default_context(cafile=str(ws.cert_bundle.cert_pem))
-            req = urllib.request.Request(
-                f"{ws.mock_ntfy.url}/e2e-review-wake/sse?since=none",
-                headers={"Authorization": "Bearer tk_e2e_secret_ntfy_token_12345"},
-            )
-            with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
-                body = resp.read().decode("utf-8")
-            self.assertIn("event: open", body)
-            self.assertIn("event: keepalive", body)
-            self.assertIn("event: message", body)
-            self.assertIn(": comment line", body)
-
-            # POST wake-up
-            post_req = urllib.request.Request(
-                f"{ws.mock_ntfy.url}/e2e-review-wake",
-                data=b"",
-                headers={"Authorization": "Bearer tk_e2e_secret_ntfy_token_12345", "Content-Length": "0"},
-                method="POST",
-            )
-            with urllib.request.urlopen(post_req, context=ctx, timeout=5) as resp:
-                self.assertEqual(resp.status, 200)
-            self.assertEqual(len(ws.mock_ntfy.state.post_events), 1)
 
     def test_mock_deepseek_multiturn_302_trap_and_429(self) -> None:
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -397,12 +355,12 @@ class TestHarnessSelfCheck(unittest.TestCase):
                     counts_by_tier[key] += n_tests
 
         self.assertEqual(skip_violations, [], msg=f"Forbidden skip calls found: {skip_violations}")
-        self.assertEqual(counts_by_tier["tier1"], 70, msg=f"Tier 1 count mismatch: {counts_by_tier}")
-        self.assertEqual(counts_by_tier["tier2"], 70, msg=f"Tier 2 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier1"], 63, msg=f"Tier 1 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier2"], 63, msg=f"Tier 2 count mismatch: {counts_by_tier}")
         self.assertEqual(counts_by_tier["tier3"], 16, msg=f"Tier 3 count mismatch: {counts_by_tier}")
         self.assertEqual(counts_by_tier["tier4"], 8, msg=f"Tier 4 count mismatch: {counts_by_tier}")
         self.assertEqual(
             counts_by_tier["tier1"] + counts_by_tier["tier2"] + counts_by_tier["tier3"] + counts_by_tier["tier4"],
-            164,
+            150,
         )
-        self.assertEqual(counts_by_tier["tier5"], 7, msg=f"Tier 5 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier5"], 6, msg=f"Tier 5 count mismatch: {counts_by_tier}")

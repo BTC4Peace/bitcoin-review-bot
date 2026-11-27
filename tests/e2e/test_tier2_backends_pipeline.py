@@ -13,7 +13,7 @@ if str(_E2E_DIR) not in sys.path:
 
 from harness import DeepSeekTurn, E2EWorkspace  # noqa: E402
 
-ALL_13_STRIPPED_SECRETS = {
+ALL_STRIPPED_SECRETS = {
     "GH_TOKEN": "secret_gh_token",
     "GITHUB_TOKEN": "secret_github_token",
     "DEEPSEEK_API_KEY": "sk-e2e-secret-deepseek-key-12345",
@@ -22,9 +22,6 @@ ALL_13_STRIPPED_SECRETS = {
     "AI_API_KEY": "secret_ai_key",
     "GROK_API_KEY": "secret_grok_key",
     "XAI_API_KEY": "secret_xai_key",
-    "NTFY_TOKEN": "secret_ntfy_token",
-    "NTFY_USER": "secret_ntfy_user",
-    "NTFY_PASS": "secret_ntfy_pass",
     "ACTIONS_RUNTIME_TOKEN": "secret_actions_runtime",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "secret_actions_id",
 }
@@ -138,36 +135,36 @@ class TestTier2BackendsPipeline(unittest.TestCase):
             self.assertNotIn("\x00\x01\x02\x03BINARY", all_tool_text)
             self.assertLess(len(all_tool_text), 200_000)
 
-    def test_f9_deepseek_api_worker_strips_gh_token_ntfy_and_sibling_keys(self) -> None:
+    def test_f9_deepseek_api_worker_strips_gh_token_and_sibling_keys(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"src/worker_strip.cpp": "int w = 1;\n"}, pr_number=125)
             ws.mock_deepseek.state.queue_turns([DeepSeekTurn(status=401)] * 3)
             ws.agy_shim.set_rules([{"response": "Audit B fallback.\nTriage: routine"}])
             ws.write_config()
-            proc = ws.run_cli(["poll-once"], env_overrides=ALL_13_STRIPPED_SECRETS)
+            proc = ws.run_cli(["poll-once"], env_overrides=ALL_STRIPPED_SECRETS)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             # Only DEEPSEEK_API_KEY was used in Authorization header; sibling keys never sent or leaked
             for req in ws.mock_deepseek.state.requests:
-                self.assertEqual(req.headers.get("Authorization"), f"Bearer {ALL_13_STRIPPED_SECRETS['DEEPSEEK_API_KEY']}")
-                for k, v in ALL_13_STRIPPED_SECRETS.items():
+                self.assertEqual(req.headers.get("Authorization"), f"Bearer {ALL_STRIPPED_SECRETS['DEEPSEEK_API_KEY']}")
+                for k, v in ALL_STRIPPED_SECRETS.items():
                     if k != "DEEPSEEK_API_KEY":
                         self.assertNotIn(v, json.dumps(req.headers))
                         self.assertNotIn(v, req.raw_body)
             combined_out = proc.stdout + proc.stderr + ws.mock_github.state.get_comments(ws.owner_repo, 125)[0]["body"]
-            for secret_val in ALL_13_STRIPPED_SECRETS.values():
+            for secret_val in ALL_STRIPPED_SECRETS.values():
                 self.assertNotIn(secret_val, combined_out)
 
     # --- F10 (5 tests) ---
-    def test_f10_agy_strips_all_13_secret_env_keys(self) -> None:
+    def test_f10_agy_strips_all_secret_env_keys(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"src/strip13.cpp": "int s = 1;\n"}, pr_number=126)
             ws.write_config()
-            proc = ws.run_cli(["poll-once"], env_overrides=ALL_13_STRIPPED_SECRETS)
+            proc = ws.run_cli(["poll-once"], env_overrides=ALL_STRIPPED_SECRETS)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             calls = ws.agy_shim.read_calls()
             self.assertGreaterEqual(len(calls), 2)
             for call in calls:
-                for key in ALL_13_STRIPPED_SECRETS:
+                for key in ALL_STRIPPED_SECRETS:
                     self.assertNotIn(key, call["env"], msg=f"Secret env var {key!r} leaked into agy subprocess")
 
     def test_f10_agy_nonzero_exit_or_malformed_json_triggers_clean_failure(self) -> None:

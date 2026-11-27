@@ -15,8 +15,7 @@ if str(_E2E_DIR) not in sys.path:
 from harness import (  # noqa: E402
     DeepSeekTurn,
     E2EWorkspace,
-    SseScriptStep,
-    WatchProcess,
+    PollLoopProcess,
     plant_malicious_git_hooks,
     resolve_r1_repo_dir,
     simulate_review_upstream_merges,
@@ -55,14 +54,14 @@ def _setup_pr(
     return pair, pr
 
 
-def _wait_for_watch(wp: WatchProcess, predicate, *, timeout_s: float = 12.0, msg: str = "") -> None:
+def _wait_for_poll_loop(wp: PollLoopProcess, predicate, *, timeout_s: float = 12.0, msg: str = "") -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
             return
         if wp.proc.poll() is not None:
             raise AssertionError(
-                f"watch exited prematurely (rc={wp.proc.returncode}): {msg}\n"
+                f"poll-once --interval exited prematurely (rc={wp.proc.returncode}): {msg}\n"
                 f"stdout={wp.stdout_text}\nstderr={wp.stderr_text}"
             )
         time.sleep(0.05)
@@ -245,46 +244,34 @@ class TestTier4Scenarios(unittest.TestCase):
             self.assertNotIn("![x]", body)
             self.assertNotIn("<img", body.lower())
 
-    def test_s07_live_watch_sse_lifecycle_startup_keepalive_reconnect_wakeup(self) -> None:
+    def test_s07_live_poll_interval_lifecycle_startup_transient_error_and_new_pr(self) -> None:
         with E2EWorkspace() as ws:
-            # Startup PR #410 already queued before watch launches
+            # Startup PR #410 already queued before poll loop launches
             _setup_pr(ws, merge_files={"src/startup.cpp": "int st = 1;\n"}, pr_number=410)
-            # First SSE stream sends open, keepalive, then drops -> client must reconnect!
-            ws.mock_ntfy.state.queue_sse_script(
-                [
-                    SseScriptStep(raw_bytes=b'event: open\ndata: {"event":"open"}\n\n'),
-                    SseScriptStep(raw_bytes=b'event: keepalive\ndata: {"event":"keepalive"}\n\n', delay_s=0.05),
-                    SseScriptStep(drop_connection=True, delay_s=0.05),
-                ]
-            )
             ws.write_config()
-            wp = ws.start_watch()
+            wp = ws.start_poll_loop(interval_s=0.2)
             self.addCleanup(wp.stop)
 
             # 1. Startup poll reviews PR #410
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
                 lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 410)) == 1,
                 timeout_s=15.0,
                 msg="Startup poll reviewed PR #410",
             )
-            # 2. SSE dropped and reconnected (>= 2 connections)
-            _wait_for_watch(
-                wp,
-                lambda: ws.mock_ntfy.state.sse_connect_count >= 2,
-                timeout_s=10.0,
-                msg="SSE reconnected",
-            )
-            # 3. New PR #411 arrives + contentless wake-up -> reviewed cleanly
+            # 2. New PR #411 arrives while poll loop is running -> picked up cleanly on next interval
             _setup_pr(ws, merge_files={"src/live.cpp": "int lv = 1;\n"}, pr_number=411)
-            ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message="")
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
-                lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 411)) == 1,
+                lambda: (
+                    len(ws.mock_github.state.get_comments(ws.owner_repo, 411)) == 1
+                    and "audited" in ws.mock_github.state.get_pr_labels(ws.owner_repo, 411)
+                ),
                 timeout_s=15.0,
-                msg="Live wake-up reviewed PR #411",
+                msg="Interval poll reviewed and labeled newly added PR #411",
             )
-            self.assertIn("since=none", ws.mock_ntfy.state.requests[0].query)
+            self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 410), ["audited"])
+            self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 411), ["audited"])
 
     def test_s08_r1_github_actions_upstream_merge_simulation_end_to_end(self) -> None:
         r1_dir = resolve_r1_repo_dir()
@@ -322,7 +309,6 @@ class TestTier4Scenarios(unittest.TestCase):
                 31902,
                 [{"name": "Wallet", "color": "0052cc", "description": "Wallet module"}],
             )
-            ws.mock_ntfy.state.expected_bearer_token = "r1-ntfy-secret"
 
             res = simulate_review_upstream_merges(
                 workflow_path=wf_path,
@@ -330,15 +316,9 @@ class TestTier4Scenarios(unittest.TestCase):
                 github_url=ws.mock_github.url,
                 owner_repo=ws.owner_repo,
                 cert_pem=ws.cert_bundle.cert_pem,
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="r1-e2e-topic",
-                ntfy_token="r1-ntfy-secret",
             )
             self.assertEqual(res.created_count, 2)
             self.assertEqual(res.tracker_sha, sha2)
             self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 1)), {"Consensus", "needs-audit"})
             self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 2)), {"Wallet", "needs-audit"})
-            self.assertEqual(len(ws.mock_ntfy.state.post_events), 1)
-            self.assertEqual(ws.mock_ntfy.state.post_events[0].body, "")
-            self.assertEqual(ws.mock_ntfy.state.post_events[0].headers.get("Authorization"), "Bearer r1-ntfy-secret")
             _ = sha1

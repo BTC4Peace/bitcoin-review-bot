@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult
-from bitcoin_review_bot.config import BackendConfig, BotConfig, NtfyConfig, PipelineConfig, RepositoryConfig
+from bitcoin_review_bot.config import BackendConfig, BotConfig, PipelineConfig, RepositoryConfig
 from bitcoin_review_bot.git_ops import run_git
 from bitcoin_review_bot.models import PullRequestInfo, TokenUsage
 from bitcoin_review_bot.pipeline import run_review_pipeline
@@ -71,7 +71,6 @@ def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
             clone_dir=clone_dir,
             work_dir=work_dir,
         ),
-        ntfy=NtfyConfig(url="https://ntfy.example.com", topic="btc-wake"),
         pipeline=pipe,
         backends={
             "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="deepseek-reasoner"),

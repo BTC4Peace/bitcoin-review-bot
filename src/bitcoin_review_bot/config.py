@@ -20,11 +20,10 @@ from bitcoin_review_bot.credentials import (
 
 _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_TOPIC_INVALID_RE = re.compile(r"[\s/?#]")
 _DOS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
 
-_TOP_LEVEL_KEYS = frozenset({"repository", "ntfy", "pipeline", "backends"})
+_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends"})
 _REPO_KEYS = frozenset(
     {
         "owner_repo",
@@ -38,17 +37,6 @@ _REPO_KEYS = frozenset(
         "max_diff_bytes",
         "max_draft_bytes",
         "github_token_env",
-    }
-)
-_NTFY_KEYS = frozenset(
-    {
-        "url",
-        "topic",
-        "topic_env",
-        "token_env",
-        "socket_timeout_s",
-        "reconnect_initial_s",
-        "reconnect_max_s",
     }
 )
 _PIPELINE_KEYS = frozenset(
@@ -102,17 +90,6 @@ class RepositoryConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class NtfyConfig:
-    url: str
-    topic: str = ""
-    topic_env: str = "NTFY_TOPIC"
-    token_env: str = "NTFY_TOKEN"
-    socket_timeout_s: float = 90.0
-    reconnect_initial_s: float = 2.0
-    reconnect_max_s: float = 120.0
-
-
-@dataclass(frozen=True, slots=True)
 class PipelineConfig:
     audit_a: str = "deepseek_api"
     audit_b: str = "agy_cli"
@@ -144,7 +121,6 @@ class BackendConfig:
 @dataclass(frozen=True, slots=True)
 class BotConfig:
     repository: RepositoryConfig
-    ntfy: NtfyConfig
     pipeline: PipelineConfig
     backends: dict[str, BackendConfig]
 
@@ -346,35 +322,6 @@ def resolve_secret(
     return secret
 
 
-def _validate_ntfy_topic_value(topic: str, field_name: str = "ntfy.topic") -> str:
-    cleaned = _as_nonempty_str(topic, field_name)
-    if (
-        _TOPIC_INVALID_RE.search(cleaned)
-        or "\\" in cleaned
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
-        or cleaned in (".", "..")
-    ):
-        raise ConfigError(
-            f"{field_name} must be a valid single path segment without whitespace, "
-            f"control characters, '/', '\\', '?', or '#': {cleaned!r}"
-        )
-    return cleaned
-
-
-def resolve_ntfy_topic(
-    cfg: NtfyConfig,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> str:
-    """Resolve and validate the ntfy topic from config, environment, or Windows Credential Manager."""
-    if cfg.topic:
-        return _validate_ntfy_topic_value(cfg.topic, "ntfy.topic")
-    if cfg.topic_env:
-        resolved = resolve_secret(cfg.topic_env, environ=environ, required=True)
-        return _validate_ntfy_topic_value(resolved, f"ntfy topic ({cfg.topic_env})")
-    raise ConfigError("Missing required ntfy.topic_env (or ntfy.topic).")
-
-
 def load_config(path: Path) -> BotConfig:
     """Load and validate BotConfig from a TOML file."""
     config_path = Path(path)
@@ -395,12 +342,10 @@ def load_config(path: Path) -> BotConfig:
     base_dir = config_path.resolve().parent
 
     repo_tbl = _require_table(raw, "repository", required=True)
-    ntfy_tbl = _require_table(raw, "ntfy", required=True)
     pipe_tbl = _require_table(raw, "pipeline", required=False)
     backends_tbl = _require_table(raw, "backends", required=True)
 
     _check_unknown_keys(repo_tbl, _REPO_KEYS, "repository")
-    _check_unknown_keys(ntfy_tbl, _NTFY_KEYS, "ntfy")
     _check_unknown_keys(pipe_tbl, _PIPELINE_KEYS, "pipeline")
 
     # RepositoryConfig
@@ -470,41 +415,6 @@ def load_config(path: Path) -> BotConfig:
         max_diff_bytes=max_diff_bytes,
         max_draft_bytes=max_draft_bytes,
         github_token_env=github_token_env,
-    )
-
-    # NtfyConfig
-    if "url" not in ntfy_tbl:
-        raise ConfigError("Missing required ntfy.url.")
-    ntfy_url = _validate_url(
-        ntfy_tbl["url"],
-        "ntfy.url",
-        allowed_schemes=("http", "https"),
-        allow_query_fragment=False,
-    )
-    topic_env = _validate_env_name(ntfy_tbl.get("topic_env", "NTFY_TOPIC"), "ntfy.topic_env", allow_empty=True)
-    if "topic" in ntfy_tbl:
-        topic = _validate_ntfy_topic_value(ntfy_tbl["topic"], "ntfy.topic")
-    else:
-        topic = ""
-    if not topic and not topic_env:
-        raise ConfigError("Missing required ntfy.topic_env (or ntfy.topic).")
-    token_env = _validate_env_name(ntfy_tbl.get("token_env", "NTFY_TOKEN"), "ntfy.token_env", allow_empty=True)
-    socket_timeout_s = _as_positive_float(ntfy_tbl.get("socket_timeout_s", 90.0), "ntfy.socket_timeout_s")
-    reconnect_initial_s = _as_positive_float(ntfy_tbl.get("reconnect_initial_s", 2.0), "ntfy.reconnect_initial_s")
-    reconnect_max_s = _as_positive_float(ntfy_tbl.get("reconnect_max_s", 120.0), "ntfy.reconnect_max_s")
-    if reconnect_max_s < reconnect_initial_s:
-        raise ConfigError(
-            f"ntfy.reconnect_max_s ({reconnect_max_s}) must be >= ntfy.reconnect_initial_s ({reconnect_initial_s})."
-        )
-
-    ntfy = NtfyConfig(
-        url=ntfy_url,
-        topic=topic,
-        topic_env=topic_env,
-        token_env=token_env,
-        socket_timeout_s=socket_timeout_s,
-        reconnect_initial_s=reconnect_initial_s,
-        reconnect_max_s=reconnect_max_s,
     )
 
     # Backends
@@ -619,7 +529,6 @@ def load_config(path: Path) -> BotConfig:
 
     return BotConfig(
         repository=repository,
-        ntfy=ntfy,
         pipeline=pipeline,
         backends=backends,
     )

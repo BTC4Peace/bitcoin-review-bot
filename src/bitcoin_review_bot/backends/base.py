@@ -17,10 +17,6 @@ STRIPPED_SECRET_ENV_KEYS: tuple[str, ...] = (
     "AI_API_KEY",
     "GROK_API_KEY",
     "XAI_API_KEY",
-    "NTFY_TOPIC",
-    "NTFY_TOKEN",
-    "NTFY_USER",
-    "NTFY_PASS",
     "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 )

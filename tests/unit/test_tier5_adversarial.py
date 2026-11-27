@@ -21,13 +21,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from bitcoin_review_bot.backends.deepseek_api import DeepSeekApiBackend
-from bitcoin_review_bot.config import BackendConfig, ConfigError, NtfyConfig, load_config
+from bitcoin_review_bot.config import BackendConfig, ConfigError, load_config
 from bitcoin_review_bot.git_ops import build_diff_context, isolated_git_env, run_git
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.http_client import _NoRedirectHandler
 from bitcoin_review_bot.lock import FileLock, LockBusyError
 from bitcoin_review_bot.models import StageRequest, TokenUsage
-from bitcoin_review_bot.ntfy_client import NtfySubscriber
 from bitcoin_review_bot.prompt import assemble_review_markdown, detect_help_wanted, format_stats_table
 from bitcoin_review_bot.providers.base import BaseProvider, ToolCall, TurnResult, run_provider_stage
 from bitcoin_review_bot.tools import execute_tool, resolve_repo_path, tool_grep_code, tool_read_file
@@ -39,10 +38,6 @@ _BASE_TOML = """
 owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
 clone_dir = "./clones/bitcoin"
 work_dir = "./work"
-
-[ntfy]
-url = "{ntfy_url}"
-topic = "btc-review-wakeup"
 
 [pipeline]
 audit_a = "deepseek_api"
@@ -139,26 +134,18 @@ class Tier5AdversarialUnitTests(unittest.TestCase):
                 ],
             )
 
-    def test_config_rejects_url_userinfo_and_ntfy_query_fragment(self) -> None:
+    def test_config_rejects_url_userinfo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            valid_ntfy = "https://ntfy.example.com"
-            valid_api = "https://api.deepseek.com/v1/chat/completions"
             bad_cases = [
-                ("ntfy_userpass", "https://user:secret@ntfy.example.com", valid_api),
-                ("ntfy_useronly", "https://user@ntfy.example.com", valid_api),
-                ("ntfy_query", "https://ntfy.example.com?foo=bar", valid_api),
-                ("ntfy_fragment", "https://ntfy.example.com#frag", valid_api),
-                ("ntfy_bare_q", "https://ntfy.example.com?", valid_api),
-                ("ntfy_bare_hash", "https://ntfy.example.com#", valid_api),
-                ("api_userpass", valid_ntfy, "https://user:secret@api.deepseek.com/v1/chat/completions"),
-                ("api_useronly", valid_ntfy, "https://user@api.deepseek.com/v1/chat/completions"),
+                ("api_userpass", "https://user:secret@api.deepseek.com/v1/chat/completions"),
+                ("api_useronly", "https://user@api.deepseek.com/v1/chat/completions"),
             ]
-            for idx, (label, ntfy_url, api_url) in enumerate(bad_cases):
+            for idx, (label, api_url) in enumerate(bad_cases):
                 with self.subTest(label=label):
                     cfg_path = root / f"bad_{idx}.toml"
                     cfg_path.write_text(
-                        _BASE_TOML.format(ntfy_url=ntfy_url, api_url=api_url).lstrip(),
+                        _BASE_TOML.format(api_url=api_url).lstrip(),
                         encoding="utf-8",
                     )
                     with self.assertRaises(ConfigError):
@@ -233,186 +220,6 @@ class Tier5AdversarialUnitTests(unittest.TestCase):
             ):
                 with self.assertRaises(LockBusyError):
                     FileLock(posix_lock_path, blocking=True, timeout_s=0.1, poll_interval_s=0.01).acquire()
-
-    def test_ntfy_chunked_sse_stream_302_redirect_refusal_and_oversized_line_recovery(self) -> None:
-        # 1. Live HTTP/1.1 Transfer-Encoding: chunked SSE stream
-        def _chunk(data: bytes) -> bytes:
-            return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
-
-        class _ChunkedHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Transfer-Encoding", "chunked")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(_chunk(b'event: open\ndata: {"event":"open"}\n\n'))
-                self.wfile.write(_chunk(b'event: message\ndata: {"event":"message"}\n\n'))
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-
-            def log_message(self, *args: object) -> None:
-                return None
-
-        srv_chunked = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedHandler)
-        srv_chunked.daemon_threads = True
-        t_chunked = threading.Thread(target=srv_chunked.serve_forever, daemon=True)
-        t_chunked.start()
-        try:
-            wakeups: list[str] = []
-            cfg = NtfyConfig(
-                url=f"http://127.0.0.1:{srv_chunked.server_address[1]}",
-                topic="chunked-topic",
-                token_env="",
-                socket_timeout_s=5.0,
-            )
-            sub = NtfySubscriber(cfg, on_wakeup=lambda: wakeups.append("woke"))
-            self.assertTrue(sub.listen_once())
-            self.assertEqual(wakeups, ["woke"])
-        finally:
-            srv_chunked.shutdown()
-            srv_chunked.server_close()
-            t_chunked.join(timeout=2)
-
-        # 2. 302 redirect refusal (never contacts trap, never leaks NTFY_TOKEN in run_forever)
-        trap_hits: list[str] = []
-
-        class _TrapHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                trap_hits.append(self.path)
-                self.send_response(200)
-                self.end_headers()
-
-            def log_message(self, *args: object) -> None:
-                return None
-
-        srv_trap = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrapHandler)
-        srv_trap.daemon_threads = True
-        t_trap = threading.Thread(target=srv_trap.serve_forever, daemon=True)
-        t_trap.start()
-        trap_url = f"http://127.0.0.1:{srv_trap.server_address[1]}/steal"
-
-        mode_state = {"reqs": 0}
-
-        class _RedirectAndRecoverHandler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_GET(self) -> None:
-                mode_state["reqs"] += 1
-                if self.path.startswith("/redir/"):
-                    self.send_response(302)
-                    self.send_header("Location", trap_url)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                if mode_state["reqs"] == 1:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(b"data: " + (b"X" * 40) + b"\n")
-                    self.wfile.flush()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(b"event: message\ndata: recovered\n\n")
-                self.wfile.flush()
-
-            def log_message(self, *args: object) -> None:
-                return None
-
-        srv_main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectAndRecoverHandler)
-        srv_main.daemon_threads = True
-        t_main = threading.Thread(target=srv_main.serve_forever, daemon=True)
-        t_main.start()
-        try:
-            base = f"http://127.0.0.1:{srv_main.server_address[1]}"
-            sub_302 = NtfySubscriber(
-                NtfyConfig(
-                    url=base,
-                    topic="redir",
-                    token_env="NTFY_T5_TOK",
-                    socket_timeout_s=5.0,
-                    reconnect_initial_s=0.05,
-                    reconnect_max_s=0.1,
-                ),
-            )
-            with mock.patch.dict(os.environ, {"NTFY_T5_TOK": "ntfy_t5_secret_xyz"}, clear=False):
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    sub_302.listen_once()
-                self.assertEqual(ctx.exception.code, 302)
-                ctx.exception.close()
-            self.assertEqual(trap_hits, [])
-
-            # Also test run_forever() 302 handling + token redaction when stopping on 2nd attempt
-            stderr_302 = io.StringIO()
-            stop_302 = threading.Event()
-            sub_302_loop = NtfySubscriber(
-                NtfyConfig(
-                    url=base,
-                    topic="redir",
-                    token_env="NTFY_T5_TOK",
-                    socket_timeout_s=5.0,
-                    reconnect_initial_s=0.02,
-                    reconnect_max_s=0.05,
-                ),
-                stop_event=stop_302,
-            )
-            orig_wait = stop_302.wait
-
-            def _stop_after_first_wait(timeout: float | None = None) -> bool:
-                stop_302.set()
-                return orig_wait(0)
-
-            with (
-                mock.patch.dict(os.environ, {"NTFY_T5_TOK": "ntfy_t5_secret_xyz"}, clear=False),
-                mock.patch.object(stop_302, "wait", side_effect=_stop_after_first_wait),
-                mock.patch("sys.stderr", stderr_302),
-            ):
-                sub_302_loop.run_forever()
-            self.assertEqual(trap_hits, [])
-            self.assertIn("302", stderr_302.getvalue())
-            self.assertNotIn("ntfy_t5_secret_xyz", stderr_302.getvalue())
-
-            # 3. Oversized SSE line recovery via run_forever()
-            mode_state["reqs"] = 0
-            recovered: list[str] = []
-            stop_rec = threading.Event()
-            stderr_rec = io.StringIO()
-
-            def _on_wake() -> None:
-                recovered.append("ok")
-                stop_rec.set()
-
-            sub_rec = NtfySubscriber(
-                NtfyConfig(
-                    url=base,
-                    topic="oversize",
-                    token_env="",
-                    socket_timeout_s=5.0,
-                    reconnect_initial_s=0.02,
-                    reconnect_max_s=0.05,
-                ),
-                on_wakeup=_on_wake,
-                stop_event=stop_rec,
-                max_line_bytes=16,
-            )
-            with mock.patch("sys.stderr", stderr_rec):
-                sub_rec.run_forever()
-            self.assertEqual(recovered, ["ok"])
-            self.assertGreaterEqual(mode_state["reqs"], 2)
-            self.assertIn("MAX_LINE_BYTES", stderr_rec.getvalue())
-        finally:
-            srv_main.shutdown()
-            srv_main.server_close()
-            t_main.join(timeout=2)
-            srv_trap.shutdown()
-            srv_trap.server_close()
-            t_trap.join(timeout=2)
 
     def test_provider_stage_rejects_stubborn_tool_calls_on_nudge_and_deepseek_missing_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

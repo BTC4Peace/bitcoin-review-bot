@@ -319,52 +319,11 @@ def check_bash_balance(script: str) -> tuple[bool, str]:
     return True, ""
 
 
-def validate_ntfy_step_logic(
-    *,
-    ntfy_url: str,
-    ntfy_topic: str,
-    ntfy_token: str,
-    created_count: int,
-    cert_pem: Path | None = None,
-) -> dict[str, Any]:
-    """Mirror the bash ntfy step logic from review-upstream-merges.yml and return outcome."""
-    if created_count <= 0:
-        return {"sent": False, "reason": "created_count_zero"}
-    if not ntfy_url or not ntfy_topic:
-        return {"sent": False, "reason": "unset"}
-    if '"' in ntfy_url or "\\" in ntfy_url or re.search(r"[\s\x00-\x1f\x7f]", ntfy_url):
-        return {"sent": False, "reason": "invalid_url_chars"}
-    cleaned_url = ntfy_url.rstrip("/")
-    if not re.fullmatch(r"https://[^/]+(/.*)?", cleaned_url):
-        return {"sent": False, "reason": "non_https_url"}
-    cleaned_topic = ntfy_topic.strip("/")
-    if not re.fullmatch(r"[A-Za-z0-9._~-]+", cleaned_topic):
-        return {"sent": False, "reason": "invalid_topic"}
-    if ntfy_token and ('"' in ntfy_token or "\\" in ntfy_token or re.search(r"[\x00-\x1f\x7f]", ntfy_token)):
-        return {"sent": False, "reason": "invalid_token"}
-
-    target = f"{cleaned_url}/{cleaned_topic}"
-    headers = {"Content-Length": "0"}
-    if ntfy_token:
-        headers["Authorization"] = f"Bearer {ntfy_token}"
-    ctx = ssl.create_default_context(cafile=str(cert_pem)) if cert_pem else None
-    req = urllib.request.Request(target, data=b"", headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            return {"sent": True, "http_code": resp.status, "exit_code": 0}
-    except urllib.error.HTTPError as exc:
-        # Fail-soft: workflow exits 0 with warning
-        return {"sent": True, "http_code": exc.code, "exit_code": 0, "fail_soft": True}
-    except Exception as exc:
-        return {"sent": True, "http_code": 0, "exit_code": 0, "fail_soft": True, "error": str(exc)}
-
-
 @dataclass
 class SimulationResult:
     created_count: int
     created_prs: list[dict[str, Any]]
     tracker_sha: str
-    ntfy_outcome: dict[str, Any]
 
 
 def simulate_review_upstream_merges(
@@ -374,13 +333,10 @@ def simulate_review_upstream_merges(
     github_url: str,
     owner_repo: str,
     cert_pem: Path,
-    ntfy_url: str = "",
-    ntfy_topic: str = "",
-    ntfy_token: str = "",
     rewind_merges: str = "0",
     queue_label: str = "needs-audit",
 ) -> SimulationResult:
-    """Deterministic Python simulation of review-upstream-merges.yml against real git + mock GitHub + mock ntfy."""
+    """Deterministic Python simulation of review-upstream-merges.yml against real git + mock GitHub."""
     wf = parse_yaml(workflow_path.read_text(encoding="utf-8"))
     steps = wf["jobs"]["sync-merges"]["steps"]
     create_step = next(s for s in steps if s.get("id") == "create_prs")
@@ -502,16 +458,8 @@ def simulate_review_upstream_merges(
         created_count += 1
         created_prs.append(pr_obj)
 
-    ntfy_outcome = validate_ntfy_step_logic(
-        ntfy_url=ntfy_url,
-        ntfy_topic=ntfy_topic,
-        ntfy_token=ntfy_token,
-        created_count=created_count,
-        cert_pem=cert_pem,
-    )
     return SimulationResult(
         created_count=created_count,
         created_prs=created_prs,
         tracker_sha=tracker_sha,
-        ntfy_outcome=ntfy_outcome,
     )

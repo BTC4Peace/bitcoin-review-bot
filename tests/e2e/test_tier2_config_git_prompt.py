@@ -70,7 +70,7 @@ class TestTier2ConfigGitPrompt(unittest.TestCase):
             self.assertNotIn("No module named", out1)
             self.assertRegex(out1, r"(?i)toml|invalid|parse|decode|ConfigError")
 
-            ws.write_config(raw_toml='[repository]\nowner_repo = "a/b"\n[ntfy]\nurl = "https://ntfy.sh"\ntopic = "t"\n[backends.agy_cli]\nkind = "agy_cli"\n')
+            ws.write_config(raw_toml='[repository]\nowner_repo = "a/b"\n[backends.agy_cli]\nkind = "agy_cli"\n')
             p2 = ws.run_cli(["poll-once"])
             self.assertNotEqual(p2.returncode, 0)
             out2 = p2.stdout + p2.stderr

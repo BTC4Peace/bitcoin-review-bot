@@ -13,12 +13,10 @@ if str(_E2E_DIR) not in sys.path:
     sys.path.insert(0, str(_E2E_DIR))
 
 from harness import (  # noqa: E402
-    E2EWorkspace,
     check_bash_balance,
     eval_upstream_labels_jq,
     parse_yaml,
     resolve_r1_repo_dir,
-    validate_ntfy_step_logic,
 )
 
 
@@ -103,8 +101,10 @@ class TestTier1WorkflowR1(unittest.TestCase):
             "run_reviewer",
             "finalize_review",
             "reviewer/",
+            "ntfy",
+            "NTFY_",
         ):
-            self.assertNotIn(forbidden, raw, msg=f"Forbidden AI reference {forbidden!r} in review-upstream-merges.yml")
+            self.assertNotIn(forbidden, raw, msg=f"Forbidden reference {forbidden!r} in review-upstream-merges.yml")
         steps = wf["jobs"]["sync-merges"]["steps"]
         self.assertGreaterEqual(len(steps), 3)
         for step in steps:
@@ -143,79 +143,6 @@ class TestTier1WorkflowR1(unittest.TestCase):
         self.assertIn("origin/upstream-tracker", raw)
         self.assertIn("git merge-base --is-ancestor", raw)
         self.assertIn('git push origin "${target_sha}:refs/heads/upstream-tracker"', raw)
-
-    # --- F3: Contentless ntfy signal in workflow (5 tests) ---
-    def test_f3_workflow_sends_ntfy_post_when_created_count_positive(self) -> None:
-        raw, wf = self._load_review_yml()
-        steps = wf["jobs"]["sync-merges"]["steps"]
-        ntfy_step = next((s for s in steps if "ntfy" in str(s.get("name", "")).lower()), None)
-        self.assertIsNotNone(ntfy_step, "Missing ntfy wake-up step")
-        cond = str(ntfy_step.get("if", ""))
-        self.assertIn("steps.create_prs.outputs.created_count != '0'", cond)
-        self.assertIn("steps.create_prs.outputs.created_count != ''", cond)
-        self.assertIn("-X POST", ntfy_step["run"])
-
-    def test_f3_workflow_ntfy_signal_is_contentless(self) -> None:
-        _, wf = self._load_review_yml()
-        ntfy_step = next(s for s in wf["jobs"]["sync-merges"]["steps"] if "ntfy" in str(s.get("name", "")).lower())
-        run_script = ntfy_step["run"]
-        self.assertIn("Content-Length: 0", run_script)
-        for leaked in ("$PR_TITLE", "$PR_BODY", "$PR_URL", "$TITLE", "$BODY", "$SHA", "-d ", "--data"):
-            self.assertNotIn(leaked, run_script, msg=f"ntfy signal must be contentless, found {leaked!r}")
-
-    def test_f3_workflow_ntfy_uses_private_topic_from_secrets_or_vars(self) -> None:
-        _, wf = self._load_review_yml()
-        ntfy_step = next(s for s in wf["jobs"]["sync-merges"]["steps"] if "ntfy" in str(s.get("name", "")).lower())
-        env = ntfy_step.get("env", {})
-        self.assertIn("secrets.NTFY_URL", str(env.get("NTFY_URL", "")))
-        self.assertIn("secrets.NTFY_TOPIC", str(env.get("NTFY_TOPIC", "")))
-        with E2EWorkspace() as ws:
-            res = validate_ntfy_step_logic(
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="priv-topic-99",
-                ntfy_token="tok99",
-                created_count=1,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            self.assertTrue(res["sent"])
-            self.assertEqual(res["http_code"], 200)
-            self.assertEqual(ws.mock_ntfy.state.post_events[0].path, "/priv-topic-99")
-            self.assertEqual(ws.mock_ntfy.state.post_events[0].body, "")
-
-    def test_f3_workflow_ntfy_supports_optional_bearer_auth(self) -> None:
-        _, wf = self._load_review_yml()
-        ntfy_step = next(s for s in wf["jobs"]["sync-merges"]["steps"] if "ntfy" in str(s.get("name", "")).lower())
-        env = ntfy_step.get("env", {})
-        self.assertIn("secrets.NTFY_TOKEN", str(env.get("NTFY_TOKEN", "")))
-        self.assertIn("Authorization: Bearer", ntfy_step["run"])
-        with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.expected_bearer_token = "secret-ntfy-bearer"
-            res = validate_ntfy_step_logic(
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="priv-auth",
-                ntfy_token="secret-ntfy-bearer",
-                created_count=2,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            self.assertEqual(res["http_code"], 200)
-
-    def test_f3_workflow_ntfy_is_fail_soft(self) -> None:
-        _, wf = self._load_review_yml()
-        ntfy_step = next(s for s in wf["jobs"]["sync-merges"]["steps"] if "ntfy" in str(s.get("name", "")).lower())
-        run_script = ntfy_step["run"]
-        self.assertIn("|| curl_rc=$?", run_script)
-        self.assertIn("exit 0", run_script)
-        with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.post_faults.append(500)
-            res = validate_ntfy_step_logic(
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="priv-failsoft",
-                ntfy_token="",
-                created_count=1,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            self.assertEqual(res["exit_code"], 0)
-            self.assertTrue(res.get("fail_soft"))
 
     # --- F4: Preserve other workflows (5 tests) ---
     def test_f4_cleanup_review_branches_workflow_exists_and_valid_yaml(self) -> None:

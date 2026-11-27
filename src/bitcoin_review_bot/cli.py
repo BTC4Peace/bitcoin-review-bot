@@ -1,13 +1,13 @@
-"""Command-line interface (`watch`, `poll-once`, `review-pr`) for bitcoin-review-bot."""
+"""Command-line interface (`poll-once`, `review-pr`) for bitcoin-review-bot."""
 
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import signal
 import sys
 import threading
-import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -23,7 +23,6 @@ from bitcoin_review_bot.github_client import (
 )
 from bitcoin_review_bot.lock import FileLock, LockBusyError
 from bitcoin_review_bot.models import PullRequestInfo
-from bitcoin_review_bot.ntfy_client import NtfyConfigError, NtfySubscriber
 from bitcoin_review_bot.pipeline import run_review_pipeline
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -37,7 +36,7 @@ def _collect_known_secrets(cfg: BotConfig, gh_token: str) -> list[str]:
     secrets: list[str] = []
     if gh_token:
         secrets.append(gh_token)
-    for env_name in [cfg.ntfy.topic_env, cfg.ntfy.token_env, *(b.api_key_env for b in cfg.backends.values())]:
+    for env_name in (b.api_key_env for b in cfg.backends.values()):
         if env_name:
             try:
                 val = resolve_secret(env_name, required=False)
@@ -167,6 +166,48 @@ def _cmd_poll_once(cfg: BotConfig, *, secrets: Sequence[str]) -> int:
         lock.release()
 
 
+def _cmd_poll_loop(
+    cfg: BotConfig,
+    interval_s: float,
+    *,
+    secrets: Sequence[str],
+    stop_event: threading.Event | None = None,
+) -> int:
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        _log_stderr(f"--interval must be a finite number > 0 (got {interval_s}).", secrets)
+        return 2
+
+    stop = stop_event if stop_event is not None else threading.Event()
+    installed_handlers: list[tuple[int, object]] = []
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: object) -> None:
+            stop.set()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev = signal.getsignal(sig)
+                    signal.signal(sig, _handle_signal)
+                    installed_handlers.append((sig, prev))
+                except (OSError, ValueError):
+                    pass
+
+    try:
+        while not stop.is_set():
+            _cmd_poll_once(cfg, secrets=secrets)
+            if stop.wait(interval_s):
+                break
+        return 0
+    finally:
+        stop.set()
+        for sig, prev in installed_handlers:
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
+
+
 def _cmd_review_pr(cfg: BotConfig, pr_number: int, *, secrets: Sequence[str]) -> int:
     if pr_number <= 0:
         _log_stderr(f"PR number must be > 0 (got {pr_number}).", secrets)
@@ -206,78 +247,6 @@ def _cmd_review_pr(cfg: BotConfig, pr_number: int, *, secrets: Sequence[str]) ->
         lock.release()
 
 
-def _cmd_watch(cfg: BotConfig, *, secrets: Sequence[str]) -> int:
-    cfg.repository.work_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = cfg.repository.work_dir / "review.lock"
-    stop_event = threading.Event()
-    poll_serialize = threading.Lock()
-
-    def _run_locked_poll(*, wait_if_busy: bool) -> None:
-        with poll_serialize:
-            if stop_event.is_set():
-                return
-            lock = FileLock(lock_path, blocking=False)
-            deadline = time.monotonic() + (60.0 if wait_if_busy else 0.0)
-            acquired = False
-            while not stop_event.is_set():
-                try:
-                    lock.acquire()
-                    acquired = True
-                    break
-                except LockBusyError:
-                    if not wait_if_busy or time.monotonic() >= deadline:
-                        _log_stderr("review.lock busy; skipping wakeup poll cycle.", secrets)
-                        return
-                    stop_event.wait(0.2)
-            if not acquired:
-                return
-            try:
-                _run_poll_cycle(cfg, secrets=secrets)
-            except Exception as exc:
-                _log_stderr(f"watch poll cycle failed: {exc}", secrets)
-            finally:
-                lock.release()
-
-    try:
-        subscriber = NtfySubscriber(
-            cfg.ntfy,
-            on_wakeup=lambda: _run_locked_poll(wait_if_busy=True),
-            stop_event=stop_event,
-        )
-    except NtfyConfigError as exc:
-        _log_stderr(f"Invalid ntfy configuration: {exc}", secrets)
-        return 2
-
-    installed_handlers: list[tuple[int, object]] = []
-    if threading.current_thread() is threading.main_thread():
-        def _handle_signal(_signum: int, _frame: object) -> None:
-            subscriber.stop()
-
-        for sig_name in ("SIGINT", "SIGTERM"):
-            sig = getattr(signal, sig_name, None)
-            if sig is not None:
-                try:
-                    prev = signal.getsignal(sig)
-                    signal.signal(sig, _handle_signal)
-                    installed_handlers.append((sig, prev))
-                except (OSError, ValueError):
-                    pass
-
-    try:
-        # Execute one authoritative startup poll before entering the SSE loop.
-        _run_locked_poll(wait_if_busy=True)
-        if not stop_event.is_set():
-            subscriber.run_forever()
-        return 0
-    finally:
-        subscriber.stop()
-        for sig, prev in installed_handlers:
-            try:
-                signal.signal(sig, prev)  # type: ignore[arg-type]
-            except (OSError, ValueError):
-                pass
-
-
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -291,13 +260,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to TOML configuration file (e.g. config.toml).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser(
-        "watch",
-        help="Run a startup poll and subscribe to ntfy SSE wake-ups.",
-    )
-    subparsers.add_parser(
+    poll_once = subparsers.add_parser(
         "poll-once",
-        help="Run a single GitHub queue poll-and-review cycle (OS timer target).",
+        help="Poll the GitHub review queue once, or repeat continuously with --interval SECONDS.",
+    )
+    poll_once.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Optional polling interval in seconds; when set, runs continuously until interrupted.",
     )
     review_pr = subparsers.add_parser(
         "review-pr",
@@ -326,11 +298,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     secrets = _collect_known_secrets(cfg, gh_token)
 
     if args.command == "poll-once":
+        if args.interval is not None:
+            return _cmd_poll_loop(cfg, args.interval, secrets=secrets)
         return _cmd_poll_once(cfg, secrets=secrets)
     if args.command == "review-pr":
         return _cmd_review_pr(cfg, args.pr_number, secrets=secrets)
-    if args.command == "watch":
-        return _cmd_watch(cfg, secrets=secrets)
 
     _log_stderr(f"Unknown command: {args.command}", secrets)
     return 2

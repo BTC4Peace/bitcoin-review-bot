@@ -25,9 +25,6 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.repository.queue_label, "needs-audit")
         self.assertEqual(cfg.repository.reviewed_label, "audited")
         self.assertEqual(cfg.repository.help_wanted_label, "help wanted")
-        self.assertEqual(cfg.ntfy.topic, "")
-        self.assertEqual(cfg.ntfy.topic_env, "NTFY_TOPIC")
-        self.assertEqual(cfg.ntfy.token_env, "NTFY_TOKEN")
         self.assertEqual(cfg.pipeline.audit_a, "deepseek_api")
         self.assertEqual(cfg.pipeline.audit_b, "agy_cli")
         self.assertEqual(cfg.pipeline.judge, "agy_cli")
@@ -51,26 +48,24 @@ class DeployAndConfigTests(unittest.TestCase):
         for needle in (
             "GH_TOKEN",
             "DEEPSEEK_API_KEY",
-            "NTFY_TOPIC",
-            "NTFY_TOKEN",
             "agy",
-            "watch",
             "poll-once",
+            "--interval",
             "review-pr",
             "Task Scheduler",
             "systemd",
             "owner_repo",
         ):
             self.assertIn(needle, readme)
+        self.assertNotIn("ntfy", readme.lower())
 
     def test_windows_deploy_scripts_and_xml_templates(self) -> None:
         win_dir = _PROJECT_ROOT / "deploy" / "windows"
         install_ps1 = win_dir / "install-tasks.ps1"
         uninstall_ps1 = win_dir / "uninstall-tasks.ps1"
         poll_xml = win_dir / "bitcoin-review-bot-poll.xml"
-        watch_xml = win_dir / "bitcoin-review-bot-watch.xml"
 
-        for path in (install_ps1, uninstall_ps1, poll_xml, watch_xml):
+        for path in (install_ps1, uninstall_ps1, poll_xml):
             self.assertTrue(path.is_file(), f"Missing {path}")
 
         inst_text = install_ps1.read_text(encoding="utf-8")
@@ -83,33 +78,28 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("Unregister-ScheduledTask", uninst_text)
 
         poll_root = ET.fromstring(poll_xml.read_text(encoding="utf-8"))
-        watch_root = ET.fromstring(watch_xml.read_text(encoding="utf-8"))
         self.assertTrue(poll_root.tag.endswith("Task"))
-        self.assertTrue(watch_root.tag.endswith("Task"))
         self.assertIn("poll-once", poll_xml.read_text(encoding="utf-8"))
-        self.assertIn("watch", watch_xml.read_text(encoding="utf-8"))
 
     def test_systemd_units_and_env_example(self) -> None:
         sys_dir = _PROJECT_ROOT / "deploy" / "systemd"
-        watch_svc = sys_dir / "bitcoin-review-bot-watch.service"
         poll_svc = sys_dir / "bitcoin-review-bot-poll.service"
         poll_timer = sys_dir / "bitcoin-review-bot-poll.timer"
         env_example = sys_dir / "env.example"
 
-        for path in (watch_svc, poll_svc, poll_timer, env_example):
+        for path in (poll_svc, poll_timer, env_example):
             self.assertTrue(path.is_file(), f"Missing {path}")
 
-        for svc_path, subcmd in ((watch_svc, "watch"), (poll_svc, "poll-once")):
-            txt = svc_path.read_text(encoding="utf-8")
-            self.assertIn("[Unit]", txt)
-            self.assertIn("[Service]", txt)
-            self.assertIn("[Install]", txt)
-            self.assertIn("ExecStart=", txt)
-            self.assertIn("--config", txt)
-            self.assertIn(subcmd, txt)
-            self.assertIn("EnvironmentFile=", txt)
-            self.assertIn("NoNewPrivileges=yes", txt)
-            self.assertIn("PrivateTmp=yes", txt)
+        txt = poll_svc.read_text(encoding="utf-8")
+        self.assertIn("[Unit]", txt)
+        self.assertIn("[Service]", txt)
+        self.assertIn("[Install]", txt)
+        self.assertIn("ExecStart=", txt)
+        self.assertIn("--config", txt)
+        self.assertIn("poll-once", txt)
+        self.assertIn("EnvironmentFile=", txt)
+        self.assertIn("NoNewPrivileges=yes", txt)
+        self.assertIn("PrivateTmp=yes", txt)
 
         timer_txt = poll_timer.read_text(encoding="utf-8")
         self.assertIn("[Unit]", timer_txt)
@@ -118,7 +108,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("Unit=bitcoin-review-bot-poll.service", timer_txt)
 
         env_txt = env_example.read_text(encoding="utf-8")
-        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY", "NTFY_TOPIC", "NTFY_TOKEN"):
+        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY"):
             self.assertIn(key, env_txt)
         for prefix in ("ghp_", "github_pat_", "sk-", "tk_"):
             self.assertNotIn(prefix, env_txt)

@@ -1,8 +1,7 @@
-"""Tier 1 Category-Partition E2E tests for ntfy SSE, GitHub Poller/Publisher & CLI/Deploy (F12–F14, 15 tests)."""
+"""Tier 1 Category-Partition E2E tests for Interval Polling, GitHub Poller/Publisher & CLI/Deploy (F12–F14, 13 tests)."""
 
 from __future__ import annotations
 
-import subprocess
 import sys
 import time
 import tomllib
@@ -13,7 +12,7 @@ _E2E_DIR = Path(__file__).resolve().parent
 if str(_E2E_DIR) not in sys.path:
     sys.path.insert(0, str(_E2E_DIR))
 
-from harness import E2EWorkspace, PROJECT_ROOT, SseScriptStep, WatchProcess  # noqa: E402
+from harness import E2EWorkspace, PROJECT_ROOT, PollLoopProcess  # noqa: E402
 
 
 def _setup_pr(
@@ -40,101 +39,69 @@ def _setup_pr(
     return pair, pr
 
 
-def _wait_for_watch(wp: WatchProcess, predicate, *, timeout_s: float = 10.0, msg: str = "") -> None:
+def _wait_for_poll_loop(wp: PollLoopProcess, predicate, *, timeout_s: float = 10.0, msg: str = "") -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
             return
         if wp.proc.poll() is not None:
             raise AssertionError(
-                f"watch exited prematurely (rc={wp.proc.returncode}): {msg}\n"
+                f"poll-once --interval exited prematurely (rc={wp.proc.returncode}): {msg}\n"
                 f"stdout={wp.stdout_text}\nstderr={wp.stderr_text}"
             )
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for condition ({timeout_s}s): {msg}\nstderr={wp.stderr_text}")
 
 
-class TestTier1NtfyGithubCli(unittest.TestCase):
-    # --- F12: Outbound ntfy SSE receiver (5 tests) ---
-    def test_f12_watch_subscribes_sse_with_since_none(self) -> None:
+class TestTier1PollingGithubCli(unittest.TestCase):
+    # --- F12: Continuous --interval polling mode (3 tests) ---
+    def test_f12_poll_interval_runs_startup_poll_and_picks_up_new_pr(self) -> None:
         with E2EWorkspace() as ws:
             ws.write_config()
-            wp = ws.start_watch()
+            wp = ws.start_poll_loop(interval_s=0.2)
             self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: len(ws.mock_ntfy.state.requests) >= 1, msg="SSE GET request")
-            req = ws.mock_ntfy.state.requests[0]
-            self.assertEqual(req.method, "GET")
-            self.assertIn("e2e-review-wake", req.path)
-            self.assertIn("since=none", req.query)
-
-    def test_f12_watch_sends_bearer_token_when_token_env_set(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.expected_bearer_token = "tk_e2e_secret_ntfy_token_12345"
-            ws.write_config()
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.sse_connect_count >= 1, msg="Authenticated SSE connect")
-            req = ws.mock_ntfy.state.requests[0]
-            self.assertEqual(req.headers.get("Authorization"), "Bearer tk_e2e_secret_ntfy_token_12345")
-
-    def test_f12_watch_wakes_and_reviews_on_sse_message_event(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.write_config()
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.first_sse_connected.is_set(), msg="SSE connect")
+            _wait_for_poll_loop(
+                wp,
+                lambda: len(ws.mock_github.state.requests) >= 1,
+                msg="initial startup poll",
+            )
             _setup_pr(ws, merge_files={"src/wake.cpp": "int w = 1;\n"}, pr_number=201)
-            ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message="")
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
                 lambda: (
                     len(ws.mock_github.state.get_comments(ws.owner_repo, 201)) >= 1
                     and "needs-audit" not in ws.mock_github.state.get_pr_labels(ws.owner_repo, 201)
                 ),
                 timeout_s=15.0,
-                msg="PR #201 reviewed and labeled after SSE wake-up",
+                msg="PR #201 reviewed on subsequent interval poll",
             )
             self.assertEqual(len(ws.mock_github.state.get_comments(ws.owner_repo, 201)), 1)
             self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 201), ["audited"])
 
-    def test_f12_watch_ignores_open_and_keepalive_events(self) -> None:
+    def test_f12_poll_interval_repeats_at_configured_cadence(self) -> None:
         with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.queue_sse_script(
-                [
-                    SseScriptStep(raw_bytes=b'event: open\ndata: {"event":"open"}\n\n'),
-                    SseScriptStep(raw_bytes=b'event: keepalive\ndata: {"event":"keepalive"}\n\n', delay_s=0.1),
-                    SseScriptStep(raw_bytes=b'event: keepalive\ndata: {"event":"keepalive"}\n\n', delay_s=0.1),
-                ]
-            )
             ws.write_config()
-            wp = ws.start_watch()
+            t0 = time.monotonic()
+            wp = ws.start_poll_loop(interval_s=0.25)
             self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.sse_connect_count >= 1, msg="SSE open")
-            time.sleep(0.5)
-            # Only the initial startup poll should have queried GitHub; keepalives must NOT trigger extra polls
-            gql_or_pulls = [
-                r for r in ws.mock_github.state.requests
-                if r.path in ("/graphql", f"/repos/{ws.owner_repo}/pulls")
-            ]
-            self.assertLessEqual(len(gql_or_pulls), 1, msg=f"Keepalives triggered extra GitHub polls: {gql_or_pulls}")
-
-    def test_f12_watch_reconnects_after_sse_stream_drop(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.queue_sse_script(
-                [
-                    SseScriptStep(raw_bytes=b'event: open\ndata: {"event":"open"}\n\n'),
-                    SseScriptStep(drop_connection=True, delay_s=0.1),
-                ]
-            )
-            ws.write_config()
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
-                lambda: ws.mock_ntfy.state.sse_connect_count >= 2,
+                lambda: len(ws.mock_github.state.requests) >= 3,
                 timeout_s=8.0,
-                msg="SSE reconnect after drop",
+                msg="3 periodic GitHub poll requests",
             )
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.35)
+
+    def test_f12_poll_interval_stops_cleanly_when_terminated(self) -> None:
+        with E2EWorkspace() as ws:
+            ws.write_config()
+            wp = ws.start_poll_loop(interval_s=5.0)
+            _wait_for_poll_loop(wp, lambda: len(ws.mock_github.state.requests) >= 1, msg="first poll")
+            t0 = time.monotonic()
+            wp.stop(timeout_s=5.0)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertIsNotNone(wp.proc.poll())
 
     # --- F13: GitHub queue poller & publisher (5 tests) ---
     def test_f13_poll_once_reviews_same_repo_pr_with_queue_label(self) -> None:
@@ -189,7 +156,6 @@ class TestTier1NtfyGithubCli(unittest.TestCase):
             ws.write_config()
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            # Outer GitHub client sent GH_TOKEN, AI stages did NOT receive GH_TOKEN
             gh_reqs = [r for r in ws.mock_github.state.requests if r.path.startswith(("/graphql", "/repos/"))]
             self.assertTrue(gh_reqs)
             self.assertTrue(
@@ -206,8 +172,9 @@ class TestTier1NtfyGithubCli(unittest.TestCase):
             proc = ws.run_cli(["--help"], include_config_flag=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             out = proc.stdout + proc.stderr
-            for sub in ("watch", "poll-once", "review-pr"):
+            for sub in ("poll-once", "review-pr"):
                 self.assertIn(sub, out)
+            self.assertNotIn("watch", out)
 
     def test_f14_review_pr_subcommand_reviews_specific_pr(self) -> None:
         with E2EWorkspace() as ws:

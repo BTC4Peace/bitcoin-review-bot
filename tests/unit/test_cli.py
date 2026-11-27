@@ -6,16 +6,15 @@ import io
 import os
 import runpy
 import signal
-import socketserver
 import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
-from bitcoin_review_bot.cli import build_parser, main
+from bitcoin_review_bot.cli import _cmd_poll_loop, build_parser, main
+from bitcoin_review_bot.config import load_config
 from bitcoin_review_bot.lock import LockBusyError
 from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
 
@@ -29,11 +28,6 @@ owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
 clone_dir = "{(root / 'clone').as_posix()}"
 work_dir = "{(root / 'work').as_posix()}"
 github_token_env = "GH_TOKEN"
-
-[ntfy]
-url = "https://ntfy.example.com"
-topic = "btc-wake"
-token_env = "NTFY_TOKEN"
 
 [backends.deepseek_api]
 kind = "deepseek_api"
@@ -77,16 +71,24 @@ class CliTests(unittest.TestCase):
     def test_help_and_parser_validation(self) -> None:
         parser = build_parser()
         help_text = parser.format_help()
-        for sub in ("watch", "poll-once", "review-pr"):
+        for sub in ("poll-once", "review-pr"):
             self.assertIn(sub, help_text)
+        self.assertNotIn("watch", help_text)
 
         stdout_buf = io.StringIO()
         with mock.patch("sys.stdout", stdout_buf):
             with self.assertRaises(SystemExit) as cm:
                 main(["--help"])
         self.assertEqual(cm.exception.code, 0)
-        for sub in ("watch", "poll-once", "review-pr"):
+        for sub in ("poll-once", "review-pr"):
             self.assertIn(sub, stdout_buf.getvalue())
+
+        stdout_poll = io.StringIO()
+        with mock.patch("sys.stdout", stdout_poll):
+            with self.assertRaises(SystemExit) as cm_poll:
+                main(["--config", "cfg.toml", "poll-once", "--help"])
+        self.assertEqual(cm_poll.exception.code, 0)
+        self.assertIn("--interval", stdout_poll.getvalue())
 
         stderr_buf = io.StringIO()
         with mock.patch("sys.stderr", stderr_buf):
@@ -111,7 +113,11 @@ class CliTests(unittest.TestCase):
             cfg_path = _write_test_config(root)
             stderr_buf2 = io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": ""}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
                 mock.patch("sys.stderr", stderr_buf2),
             ):
                 rc2 = main(["--config", str(cfg_path), "poll-once"])
@@ -140,7 +146,11 @@ class CliTests(unittest.TestCase):
 
             stderr_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_cli_test_12345"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
                 mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=prs),
                 mock.patch("bitcoin_review_bot.cli.run_review_pipeline", side_effect=_fake_pipeline),
                 mock.patch("bitcoin_review_bot.cli.post_pr_comment", side_effect=_fake_comment),
@@ -168,7 +178,11 @@ class CliTests(unittest.TestCase):
             with (
                 mock.patch.dict(
                     os.environ,
-                    {"GH_TOKEN": "ghp_cli_secret_9876", "NTFY_TOKEN": "tk_cli_secret_5432"},
+                    {
+                        "GH_TOKEN": "ghp_cli_secret_9876",
+                        "DEEPSEEK_API_KEY": "sk-cli-secret-5432",
+                        "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+                    },
                     clear=False,
                 ),
                 mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[pr]),
@@ -178,7 +192,7 @@ class CliTests(unittest.TestCase):
                 ),
                 mock.patch(
                     "bitcoin_review_bot.cli.post_pr_comment",
-                    side_effect=RuntimeError("HTTP 500 token=ghp_cli_secret_9876"),
+                    side_effect=RuntimeError("HTTP 500 token=ghp_cli_secret_9876 key=sk-cli-secret-5432"),
                 ),
                 mock.patch("bitcoin_review_bot.cli.update_pr_labels") as mock_labels,
                 mock.patch("sys.stderr", stderr_buf),
@@ -188,6 +202,7 @@ class CliTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             mock_labels.assert_not_called()
             self.assertNotIn("ghp_cli_secret_9876", stderr_buf.getvalue())
+            self.assertNotIn("sk-cli-secret-5432", stderr_buf.getvalue())
             self.assertIn("[REDACTED]", stderr_buf.getvalue())
 
     def test_poll_once_pipeline_failure_and_lock_busy(self) -> None:
@@ -197,7 +212,11 @@ class CliTests(unittest.TestCase):
 
             stderr_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_cli_test_12345"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
                 mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[pr]),
                 mock.patch(
                     "bitcoin_review_bot.cli.run_review_pipeline",
@@ -214,7 +233,11 @@ class CliTests(unittest.TestCase):
 
             # Busy lock exits 0 without hitting GitHub
             with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_cli_test_12345"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
                 mock.patch("bitcoin_review_bot.cli.FileLock.acquire", side_effect=LockBusyError("busy")),
                 mock.patch("bitcoin_review_bot.cli.list_pending_prs") as mock_list,
                 mock.patch("sys.stderr", io.StringIO()),
@@ -223,13 +246,97 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc_busy, 0)
             mock_list.assert_not_called()
 
+    def test_poll_once_interval_validation_loop_sigint_and_worker_thread_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = _write_test_config(Path(td))
+
+            # Non-positive / non-finite --interval rejected with exit code 2
+            for bad_interval in ("0", "-5", "nan", "inf"):
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                        clear=False,
+                    ),
+                    mock.patch("sys.stderr", stderr_buf),
+                ):
+                    rc_bad = main(["--config", str(cfg_path), "poll-once", "--interval", bad_interval])
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("--interval", stderr_buf.getvalue())
+
+            # Main-thread SIGINT stops continuous loop cleanly in < 1s and restores handler
+            poll_calls = 0
+            second_poll = threading.Event()
+
+            def _fake_list(*args, **kwargs):  # noqa: ANN001
+                nonlocal poll_calls
+                poll_calls += 1
+                if poll_calls >= 2:
+                    second_poll.set()
+                return []
+
+            def _trigger_sigint() -> None:
+                if second_poll.wait(3.0):
+                    time.sleep(0.05)
+                    signal.raise_signal(signal.SIGINT)
+
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            sig_thread = threading.Thread(target=_trigger_sigint, daemon=True)
+            sig_thread.start()
+            t0 = time.monotonic()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
+                mock.patch("bitcoin_review_bot.cli.list_pending_prs", side_effect=_fake_list),
+            ):
+                rc = main(["--config", str(cfg_path), "poll-once", "--interval", "0.05"])
+            elapsed = time.monotonic() - t0
+            sig_thread.join(2.0)
+
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(poll_calls, 2)
+            self.assertLess(elapsed, 2.0)
+            self.assertIs(signal.getsignal(signal.SIGINT), orig_sigint)
+
+            # Safe on a worker thread (no signal.signal ValueError) with explicit stop_event
+            cfg = load_config(cfg_path)
+            worker_stop = threading.Event()
+            worker_polls = 0
+
+            def _worker_list(*args, **kwargs):  # noqa: ANN001
+                nonlocal worker_polls
+                worker_polls += 1
+                if worker_polls >= 2:
+                    worker_stop.set()
+                return []
+
+            worker_rc: list[int] = []
+            with mock.patch("bitcoin_review_bot.cli.list_pending_prs", side_effect=_worker_list):
+                t = threading.Thread(
+                    target=lambda: worker_rc.append(
+                        _cmd_poll_loop(cfg, 0.02, secrets=(), stop_event=worker_stop)
+                    )
+                )
+                t.start()
+                t.join(timeout=5.0)
+            self.assertEqual(worker_rc, [0])
+            self.assertGreaterEqual(worker_polls, 2)
+
     def test_review_pr_refuses_cross_repo_and_accepts_same_repo_without_queue_label(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_path = _write_test_config(Path(td))
 
             stderr_buf = io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_cli_test_12345"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
                 mock.patch("bitcoin_review_bot.cli.get_pr", return_value=_make_pr(40, is_cross_repository=True)),
                 mock.patch("bitcoin_review_bot.cli.run_review_pipeline") as mock_pipe,
                 mock.patch("sys.stderr", stderr_buf),
@@ -242,7 +349,11 @@ class CliTests(unittest.TestCase):
             # Same-repo PR without queue_label still reviews and omits queue_label from remove
             same_pr = _make_pr(41, is_cross_repository=False, labels=())
             with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_cli_test_12345"}, clear=False),
+                mock.patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"},
+                    clear=False,
+                ),
                 mock.patch("bitcoin_review_bot.cli.get_pr", return_value=same_pr),
                 mock.patch(
                     "bitcoin_review_bot.cli.run_review_pipeline",
@@ -262,52 +373,6 @@ class CliTests(unittest.TestCase):
                 token_env="GH_TOKEN",
             )
 
-    def test_watch_startup_poll_wakeup_signal_restore_and_worker_thread_safe(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg_path = _write_test_config(Path(td))
-            poll_calls = 0
-
-            def _fake_list(*args, **kwargs):  # noqa: ANN001
-                nonlocal poll_calls
-                poll_calls += 1
-                return []
-
-            class _FakeSubscriber:
-                def __init__(self, cfg, *, on_wakeup=None, stop_event=None, **kwargs):  # noqa: ANN001
-                    self.on_wakeup = on_wakeup
-                    self.stop_event = stop_event
-                    self.stopped = False
-
-                def run_forever(self) -> None:
-                    if self.on_wakeup is not None:
-                        self.on_wakeup()
-                    self.stop()
-
-                def stop(self) -> None:
-                    self.stopped = True
-                    if self.stop_event is not None:
-                        self.stop_event.set()
-
-            orig_sigint = signal.getsignal(signal.SIGINT)
-            with (
-                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_cli_test_12345"}, clear=False),
-                mock.patch("bitcoin_review_bot.cli.list_pending_prs", side_effect=_fake_list),
-                mock.patch("bitcoin_review_bot.cli.NtfySubscriber", _FakeSubscriber),
-            ):
-                rc = main(["--config", str(cfg_path), "watch"])
-                self.assertEqual(rc, 0)
-                self.assertEqual(poll_calls, 2)  # 1 startup poll + 1 wakeup poll
-                self.assertIs(signal.getsignal(signal.SIGINT), orig_sigint)
-
-                # Safe when invoked on a non-main thread (skips signal.signal ValueError)
-                thread_rc: list[int] = []
-                t = threading.Thread(
-                    target=lambda: thread_rc.append(main(["--config", str(cfg_path), "watch"]))
-                )
-                t.start()
-                t.join(timeout=5)
-                self.assertEqual(thread_rc, [0])
-
     def test_dunder_main_executes_cli(self) -> None:
         stdout_buf = io.StringIO()
         with (
@@ -317,133 +382,7 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 runpy.run_module("bitcoin_review_bot", run_name="__main__")
         self.assertEqual(cm.exception.code, 0)
-        self.assertIn("watch", stdout_buf.getvalue())
-
-    def test_watch_live_idle_stream_stop_and_sigint_clean_exit(self) -> None:
-        hold = threading.Event()
-        conn = threading.Event()
-
-        class _IdleSseHandler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-                self.wfile.write(b"event: open\ndata: {}\n\n")
-                self.wfile.flush()
-                conn.set()
-                hold.wait(timeout=5.0)
-
-            def log_message(self, *args: object) -> None:
-                return None
-
-        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _IdleSseHandler)
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                cfg_path = root / "config.toml"
-                cfg_path.write_text(
-                    f"""
-[repository]
-owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
-clone_dir = "{(root / 'clone').as_posix()}"
-work_dir = "{(root / 'work').as_posix()}"
-github_token_env = "GH_TOKEN"
-
-[ntfy]
-url = "http://127.0.0.1:{srv.server_address[1]}"
-topic = "btc-wake"
-token_env = ""
-socket_timeout_s = 10.0
-
-[backends.deepseek_api]
-kind = "deepseek_api"
-model = "deepseek-reasoner"
-api_url = "https://api.deepseek.com/chat/completions"
-api_key_env = "DEEPSEEK_API_KEY"
-
-[backends.agy_cli]
-kind = "agy_cli"
-model = "gemini-neon"
-cli_path = "agy"
-sandbox = true
-""",
-                    encoding="utf-8",
-                )
-
-                # 1) Non-main thread watch stopped via NtfySubscriber.stop() exits rc==0 in < 1s
-                from bitcoin_review_bot.ntfy_client import NtfySubscriber
-
-                captured_subs: list[NtfySubscriber] = []
-                real_sub_cls = NtfySubscriber
-
-                def _capture_sub(*args, **kwargs):  # noqa: ANN001
-                    sub = real_sub_cls(*args, **kwargs)
-                    captured_subs.append(sub)
-                    return sub
-
-                rcs: list[int] = []
-                stderr_buf = io.StringIO()
-                with (
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "GH_TOKEN": "ghp_cli_test_12345",
-                            "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
-                        },
-                        clear=False,
-                    ),
-                    mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[]),
-                    mock.patch("bitcoin_review_bot.cli.NtfySubscriber", side_effect=_capture_sub),
-                    mock.patch("sys.stderr", stderr_buf),
-                ):
-                    t = threading.Thread(
-                        target=lambda: rcs.append(main(["--config", str(cfg_path), "watch"])),
-                        daemon=True,
-                    )
-                    t.start()
-                    self.assertTrue(conn.wait(3.0))
-                    time.sleep(0.05)
-                    t0 = time.monotonic()
-                    captured_subs[0].stop()
-                    t.join(2.0)
-                    elapsed = time.monotonic() - t0
-                self.assertFalse(t.is_alive())
-                self.assertLess(elapsed, 1.0)
-                self.assertEqual(rcs, [0])
-
-                # 2) Main-thread SIGINT exits rc==0 in < 1s
-                conn.clear()
-
-                def _trigger_sigint() -> None:
-                    if conn.wait(3.0):
-                        time.sleep(0.05)
-                        signal.raise_signal(signal.SIGINT)
-
-                sig_thread = threading.Thread(target=_trigger_sigint, daemon=True)
-                sig_thread.start()
-                t0_sig = time.monotonic()
-                with (
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "GH_TOKEN": "ghp_cli_test_12345",
-                            "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
-                        },
-                        clear=False,
-                    ),
-                    mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[]),
-                ):
-                    rc_sig = main(["--config", str(cfg_path), "watch"])
-                elapsed_sig = time.monotonic() - t0_sig
-                sig_thread.join(2.0)
-                self.assertEqual(rc_sig, 0)
-                self.assertLess(elapsed_sig, 1.2)
-        finally:
-            hold.set()
-            srv.shutdown()
-            srv.server_close()
+        self.assertIn("poll-once", stdout_buf.getvalue())
 
 
 if __name__ == "__main__":

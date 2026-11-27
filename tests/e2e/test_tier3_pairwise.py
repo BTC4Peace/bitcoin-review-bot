@@ -17,7 +17,7 @@ from harness import (  # noqa: E402
     DeepSeekTurn,
     E2EWorkspace,
     PROJECT_ROOT,
-    WatchProcess,
+    PollLoopProcess,
     make_large_function_file,
     parse_yaml,
     plant_malicious_git_hooks,
@@ -56,14 +56,14 @@ def _setup_pr(
     return pair, pr
 
 
-def _wait_for_watch(wp: WatchProcess, predicate, *, timeout_s: float = 10.0, msg: str = "") -> None:
+def _wait_for_poll_loop(wp: PollLoopProcess, predicate, *, timeout_s: float = 10.0, msg: str = "") -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
             return
         if wp.proc.poll() is not None:
             raise AssertionError(
-                f"watch exited prematurely (rc={wp.proc.returncode}): {msg}\n"
+                f"poll-once --interval exited prematurely (rc={wp.proc.returncode}): {msg}\n"
                 f"stdout={wp.stdout_text}\nstderr={wp.stderr_text}"
             )
         time.sleep(0.05)
@@ -71,16 +71,15 @@ def _wait_for_watch(wp: WatchProcess, predicate, *, timeout_s: float = 10.0, msg
 
 
 class TestTier3Pairwise(unittest.TestCase):
-    def test_p01_ntfy_sse_wakeup_and_github_poll_cross_repo_filter(self) -> None:
+    def test_p01_poll_interval_and_github_poll_cross_repo_filter(self) -> None:
         with E2EWorkspace() as ws:
             ws.write_config()
-            wp = ws.start_watch()
+            wp = ws.start_poll_loop(interval_s=0.2)
             self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.first_sse_connected.is_set(), msg="SSE connect")
+            _wait_for_poll_loop(wp, lambda: len(ws.mock_github.state.requests) >= 1, msg="startup poll")
             _setup_pr(ws, merge_files={"src/valid.cpp": "int v = 1;\n"}, pr_number=301, is_cross_repository=False)
             _setup_pr(ws, merge_files={"src/spoof.cpp": "int s = 1;\n"}, pr_number=302, is_cross_repository=True)
-            ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message="")
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
                 lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 301)) == 1,
                 timeout_s=15.0,
@@ -219,24 +218,23 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 310)), {"reviewed-ok", "needs-human"})
 
-    def test_p09_malicious_ntfy_payload_ignored_and_authoritative_github_query(self) -> None:
+    def test_p09_poll_interval_authoritative_github_query_skips_cross_repo_and_unlabeled(self) -> None:
         with E2EWorkspace() as ws:
             ws.write_config()
-            wp = ws.start_watch()
+            wp = ws.start_poll_loop(interval_s=0.2)
             self.addCleanup(wp.stop)
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
-                lambda: ws.mock_ntfy.state.first_sse_connected.is_set() and len(ws.mock_github.state.requests) >= 1,
-                msg="SSE connect and startup poll",
+                lambda: len(ws.mock_github.state.requests) >= 1,
+                msg="initial empty startup poll",
             )
             _setup_pr(ws, merge_files={"src/realq.cpp": "int r = 1;\n"}, pr_number=311, labels=["needs-audit"])
             _setup_pr(ws, merge_files={"src/ignore.cpp": "int ig = 1;\n"}, pr_number=312, is_cross_repository=True)
-            ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message='{"pr_number": 312, "skip": [311]}')
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
                 lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 311)) == 1,
                 timeout_s=15.0,
-                msg="Authoritative PR #311 reviewed despite malicious ntfy payload",
+                msg="Authoritative PR #311 reviewed on interval poll",
             )
             self.assertEqual(ws.mock_github.state.get_comments(ws.owner_repo, 312), [])
 
@@ -276,33 +274,28 @@ class TestTier3Pairwise(unittest.TestCase):
             for call in agy_calls:
                 self.assertNotIn("GH_TOKEN", call["env"])
                 self.assertNotIn("DEEPSEEK_API_KEY", call["env"])
-                self.assertNotIn("NTFY_TOKEN", call["env"])
             ds_reqs = ws.mock_deepseek.state.requests
             self.assertGreaterEqual(len(ds_reqs), 1)
             for req in ds_reqs:
                 self.assertNotIn("ghp_e2e_secret_gh_token_12345", str(req.headers) + req.raw_body)
-                self.assertNotIn("tk_e2e_secret_ntfy_token_12345", str(req.headers) + req.raw_body)
             self.assertTrue(
                 any("ghp_e2e_secret_gh_token_12345" in r.headers.get("Authorization", "") for r in ws.mock_github.state.requests)
             )
 
-    def test_p12_concurrent_sse_wakeup_and_poll_once_lock_serialization(self) -> None:
+    def test_p12_concurrent_poll_interval_and_poll_once_lock_serialization(self) -> None:
         with E2EWorkspace() as ws:
-            ws.write_config()
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.first_sse_connected.is_set(), msg="SSE connect")
             _setup_pr(ws, merge_files={"src/ser.cpp": "int s = 1;\n"}, pr_number=316)
             ws.mock_deepseek.state.queue_turns([DeepSeekTurn(sleep_s=2.0, content="Serialized A.\nTriage: routine")])
-            ws.mock_ntfy.state.push_sse_message("e2e-review-wake", message="")
-            # Wait until watch enters DeepSeek review
-            _wait_for_watch(wp, lambda: len(ws.mock_deepseek.state.requests) >= 1, timeout_s=10.0, msg="watch started review")
+            ws.write_config()
+            wp = ws.start_poll_loop(interval_s=0.3)
+            self.addCleanup(wp.stop)
+            _wait_for_poll_loop(wp, lambda: len(ws.mock_deepseek.state.requests) >= 1, timeout_s=10.0, msg="poll loop started review")
             p_timer = ws.run_cli(["poll-once"], timeout_s=10.0)
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
                 lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 316)) >= 1,
                 timeout_s=15.0,
-                msg="watch completed review",
+                msg="poll loop completed review",
             )
             self.assertEqual(p_timer.returncode, 0, msg=p_timer.stderr)
             self.assertIn("review.lock", p_timer.stderr)
@@ -311,14 +304,13 @@ class TestTier3Pairwise(unittest.TestCase):
     def test_p13_windows_and_debian_config_paths_align_with_deploy_templates(self) -> None:
         win_ps1 = (PROJECT_ROOT / "deploy" / "windows" / "install-tasks.ps1").read_text(encoding="utf-8")
         sys_poll = (PROJECT_ROOT / "deploy" / "systemd" / "bitcoin-review-bot-poll.service").read_text(encoding="utf-8")
-        sys_watch = (PROJECT_ROOT / "deploy" / "systemd" / "bitcoin-review-bot-watch.service").read_text(encoding="utf-8")
+        sys_timer = (PROJECT_ROOT / "deploy" / "systemd" / "bitcoin-review-bot-poll.timer").read_text(encoding="utf-8")
         self.assertIn("--config", win_ps1)
         self.assertIn("poll-once", sys_poll)
-        self.assertIn("watch", sys_watch)
         self.assertIn("--config", sys_poll)
-        self.assertIn("--config", sys_watch)
+        self.assertIn("bitcoin-review-bot-poll.service", sys_timer)
 
-    def test_p14_r1_workflow_pr_creation_label_copy_and_contentless_ntfy(self) -> None:
+    def test_p14_r1_workflow_pr_creation_and_label_copy(self) -> None:
         r1_dir = resolve_r1_repo_dir()
         wf_path = r1_dir / ".github" / "workflows" / "review-upstream-merges.yml"
         with E2EWorkspace() as ws:
@@ -340,14 +332,10 @@ class TestTier3Pairwise(unittest.TestCase):
                 github_url=ws.mock_github.url,
                 owner_repo=ws.owner_repo,
                 cert_pem=ws.cert_bundle.cert_pem,
-                ntfy_url=ws.mock_ntfy.url,
-                ntfy_topic="p14-wake",
             )
             self.assertEqual(res.created_count, 1)
             self.assertEqual(res.tracker_sha, sha)
             self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 1)), {"P2P", "needs-audit"})
-            self.assertEqual(len(ws.mock_ntfy.state.post_events), 1)
-            self.assertEqual(ws.mock_ntfy.state.post_events[0].body, "")
 
     def test_p15_r1_scripts_deleted_zero_ai_calls_and_cleanup_preserved(self) -> None:
         r1_dir = resolve_r1_repo_dir()

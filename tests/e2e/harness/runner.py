@@ -17,7 +17,6 @@ from .gh_shim import GhShim
 from .git_factory import SeedRepo
 from .mock_deepseek import MockDeepSeekServer
 from .mock_github import MockGitHubServer
-from .mock_ntfy import MockNtfyServer
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SRC_DIR = PROJECT_ROOT / "src"
@@ -52,8 +51,8 @@ def _toml_val(val: Any) -> str:
     return f'"{s}"'
 
 
-class WatchProcess:
-    """Bounded Popen handle for `watch` subcommand tests."""
+class PollLoopProcess:
+    """Bounded Popen handle for `poll-once --interval` tests."""
 
     def __init__(self, proc: subprocess.Popen[str]) -> None:
         self.proc = proc
@@ -128,7 +127,6 @@ class E2EWorkspace:
 
         self.mock_github = MockGitHubServer(self.cert_bundle).start()
         self.mock_github.state.register_git_repo(owner_repo, self.seed_repo.git_dir)
-        self.mock_ntfy = MockNtfyServer(self.cert_bundle).start()
         self.mock_deepseek = MockDeepSeekServer(self.cert_bundle).start()
 
         self.gh_shim = GhShim(
@@ -139,14 +137,13 @@ class E2EWorkspace:
             default_repo=owner_repo,
         )
         self.agy_shim = AgyShim(self.bin_dir, self.shim_state_dir)
-        self._watch_procs: list[WatchProcess] = []
+        self._poll_procs: list[PollLoopProcess] = []
         self._closed = False
 
     def write_config(
         self,
         *,
         repository: Mapping[str, Any] | None = None,
-        ntfy: Mapping[str, Any] | None = None,
         pipeline: Mapping[str, Any] | None = None,
         backends: Mapping[str, Mapping[str, Any]] | None = None,
         raw_toml: str | None = None,
@@ -172,17 +169,6 @@ class E2EWorkspace:
             repo_cfg["clone_url"] = f"{self.mock_github.url}/{self.owner_repo}.git"
         if repository:
             repo_cfg.update(repository)
-
-        ntfy_cfg: dict[str, Any] = {
-            "url": self.mock_ntfy.url,
-            "topic": "e2e-review-wake",
-            "token_env": "NTFY_TOKEN",
-            "socket_timeout_s": 5.0,
-            "reconnect_initial_s": 0.2,
-            "reconnect_max_s": 1.0,
-        }
-        if ntfy:
-            ntfy_cfg.update(ntfy)
 
         pipe_cfg: dict[str, Any] = {
             "audit_a": "deepseek_api",
@@ -226,9 +212,6 @@ class E2EWorkspace:
         lines: list[str] = ["[repository]"]
         for k, v in repo_cfg.items():
             lines.append(f"{k} = {_toml_val(v)}")
-        lines.append("\n[ntfy]")
-        for k, v in ntfy_cfg.items():
-            lines.append(f"{k} = {_toml_val(v)}")
         lines.append("\n[pipeline]")
         for k, v in pipe_cfg.items():
             lines.append(f"{k} = {_toml_val(v)}")
@@ -258,7 +241,6 @@ class E2EWorkspace:
         env["GITHUB_GRAPHQL_URL"] = f"{self.mock_github.url}/graphql"
         env["GITHUB_SERVER_URL"] = self.mock_github.url
         env["GH_TOKEN"] = "ghp_e2e_secret_gh_token_12345"
-        env["NTFY_TOKEN"] = "tk_e2e_secret_ntfy_token_12345"
         env["DEEPSEEK_API_KEY"] = "sk-e2e-secret-deepseek-key-12345"
         env["BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER"] = "1"
         env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -305,17 +287,27 @@ class E2EWorkspace:
             check=False,
         )
 
-    def start_watch(
+    def start_poll_loop(
         self,
         *,
+        interval_s: float = 0.25,
         config_path: Path | None = None,
         env_overrides: Mapping[str, str] | None = None,
         env_removals: Sequence[str] = (),
-    ) -> WatchProcess:
+    ) -> PollLoopProcess:
         if not self.config_path.exists() and config_path is None:
             self.write_config()
         cfg = config_path or self.config_path
-        cmd = [sys.executable, "-m", "bitcoin_review_bot", "--config", str(cfg), "watch"]
+        cmd = [
+            sys.executable,
+            "-m",
+            "bitcoin_review_bot",
+            "--config",
+            str(cfg),
+            "poll-once",
+            "--interval",
+            str(interval_s),
+        ]
         proc = subprocess.Popen(
             cmd,
             cwd=str(self.caller_cwd),
@@ -325,18 +317,17 @@ class E2EWorkspace:
             encoding="utf-8",
             errors="replace",
         )
-        wp = WatchProcess(proc)
-        self._watch_procs.append(wp)
+        wp = PollLoopProcess(proc)
+        self._poll_procs.append(wp)
         return wp
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for wp in self._watch_procs:
+        for wp in self._poll_procs:
             wp.stop()
-        self._watch_procs.clear()
-        self.mock_ntfy.stop()
+        self._poll_procs.clear()
         self.mock_github.stop()
         self.mock_deepseek.stop()
         time.sleep(0.05)

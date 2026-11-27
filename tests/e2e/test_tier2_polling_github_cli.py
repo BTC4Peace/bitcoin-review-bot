@@ -1,4 +1,4 @@
-"""Tier 2 Boundary & Security E2E tests for ntfy SSE, GitHub Poller/Publisher & CLI/Deploy (F12–F14, 15 tests)."""
+"""Tier 2 Boundary & Security E2E tests for Interval Polling, GitHub Poller/Publisher & CLI/Deploy (F12–F14, 13 tests)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ _E2E_DIR = Path(__file__).resolve().parent
 if str(_E2E_DIR) not in sys.path:
     sys.path.insert(0, str(_E2E_DIR))
 
-from harness import DeepSeekTurn, E2EWorkspace, PROJECT_ROOT, SseScriptStep, WatchProcess  # noqa: E402
+from harness import DeepSeekTurn, E2EWorkspace, PROJECT_ROOT, PollLoopProcess  # noqa: E402
 
 
 def _setup_pr(
@@ -41,110 +41,53 @@ def _setup_pr(
     return pair, pr
 
 
-def _wait_for_watch(wp: WatchProcess, predicate, *, timeout_s: float = 10.0, msg: str = "") -> None:
+def _wait_for_poll_loop(wp: PollLoopProcess, predicate, *, timeout_s: float = 10.0, msg: str = "") -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
             return
         if wp.proc.poll() is not None:
             raise AssertionError(
-                f"watch exited prematurely (rc={wp.proc.returncode}): {msg}\n"
+                f"poll-once --interval exited prematurely (rc={wp.proc.returncode}): {msg}\n"
                 f"stdout={wp.stdout_text}\nstderr={wp.stderr_text}"
             )
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting ({timeout_s}s): {msg}\nstderr={wp.stderr_text}")
 
 
-class TestTier2NtfyGithubCli(unittest.TestCase):
-    # --- F12 (5 tests) ---
-    def test_f12_watch_ignores_malicious_ntfy_payload_fields(self) -> None:
+class TestTier2PollingGithubCli(unittest.TestCase):
+    # --- F12 (3 tests) ---
+    def test_f12_poll_interval_rejects_invalid_values(self) -> None:
         with E2EWorkspace() as ws:
-            # PR #250 is a cross-repo fork PR; PR #251 has NO queue label.
-            # Malicious ntfy payload claims PR #250 / #251 and tries URL/repo injection.
-            _setup_pr(ws, merge_files={"src/f.cpp": "int f = 1;\n"}, pr_number=250, is_cross_repository=True)
-            _setup_pr(ws, merge_files={"src/g.cpp": "int g = 1;\n"}, pr_number=251, labels=["other"])
             ws.write_config()
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(
-                wp,
-                lambda: ws.mock_ntfy.state.first_sse_connected.is_set()
-                and len(ws.mock_github.state.requests) >= 1,
-                msg="SSE connect and startup poll",
-            )
-            before_reqs = len(ws.mock_github.state.requests)
-            ws.mock_ntfy.state.push_sse_message(
-                "e2e-review-wake",
-                message='{"pr_number": 250, "repo": "evil/repo", "cmd": "; rm -rf /"}',
-                extra_fields={"click": "https://evil.invalid/steal", "pr_number": 251},
-            )
-            _wait_for_watch(
-                wp,
-                lambda: len(ws.mock_github.state.requests) > before_reqs,
-                timeout_s=8.0,
-                msg="watch queried GitHub after ntfy wakeup",
-            )
-            self.assertEqual(ws.mock_github.state.get_comments(ws.owner_repo, 250), [])
-            self.assertEqual(ws.mock_github.state.get_comments(ws.owner_repo, 251), [])
-            self.assertEqual(len(ws.mock_deepseek.state.requests), 0)
+            for bad in ("0", "-10", "nan", "inf"):
+                proc = ws.run_cli(["poll-once", "--interval", bad])
+                self.assertEqual(proc.returncode, 2, msg=f"Expected rc=2 for --interval {bad}: {proc.stderr}")
+                self.assertIn("--interval", proc.stderr)
 
-    def test_f12_watch_exponential_backoff_on_repeated_sse_errors(self) -> None:
+    def test_f12_poll_interval_recovers_after_transient_github_error(self) -> None:
         with E2EWorkspace() as ws:
-            ws.mock_ntfy.state.get_faults.extend([500, 502, 503])
-            ws.write_config(ntfy={"reconnect_initial_s": 0.25, "reconnect_max_s": 2.0})
-            wp = ws.start_watch()
+            _setup_pr(ws, merge_files={"src/rec.cpp": "int r = 1;\n"}, pr_number=252)
+            # First poll fails with 500; second poll succeeds
+            ws.mock_github.state.queue_fault("POST /graphql", 500, '{"message": "Transient error"}')
+            ws.mock_github.state.queue_fault(f"GET /repos/{ws.owner_repo}/pulls", 500, '{"message": "Transient error"}')
+            ws.write_config()
+            wp = ws.start_poll_loop(interval_s=0.2)
             self.addCleanup(wp.stop)
-            _wait_for_watch(
+            _wait_for_poll_loop(
                 wp,
-                lambda: len(ws.mock_ntfy.state.sse_connect_timestamps) >= 4,
-                timeout_s=10.0,
-                msg="4 SSE attempts after 3 errors",
-            )
-            ts = ws.mock_ntfy.state.sse_connect_timestamps
-            # Total elapsed across 3 retries with backoff should exceed minimal tight-loop (<0.1s)
-            self.assertGreater(ts[3] - ts[0], 0.35)
-
-    def test_f12_watch_recovers_after_socket_timeout_without_crashing(self) -> None:
-        with E2EWorkspace() as ws:
-            # First connection stays silent past socket_timeout_s=0.4s, causing client timeout & reconnect
-            ws.mock_ntfy.state.queue_sse_script([SseScriptStep(raw_bytes=b'event: open\ndata: {"event":"open"}\n\n')])
-            ws.write_config(ntfy={"socket_timeout_s": 0.4, "reconnect_initial_s": 0.1, "reconnect_max_s": 0.5})
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(
-                wp,
-                lambda: ws.mock_ntfy.state.sse_connect_count >= 2,
-                timeout_s=8.0,
-                msg="Reconnect after socket_timeout_s",
+                lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 252)) == 1,
+                timeout_s=15.0,
+                msg="PR #252 reviewed on subsequent poll after transient 500",
             )
             self.assertIsNone(wp.proc.poll())
 
-    def test_f12_watch_handles_sse_comments_and_multiline_data(self) -> None:
+    def test_f12_poll_interval_no_listening_port_opened_by_bot(self) -> None:
         with E2EWorkspace() as ws:
             ws.write_config()
-            wp = ws.start_watch()
+            wp = ws.start_poll_loop(interval_s=2.0)
             self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.first_sse_connected.is_set(), msg="SSE connect")
-            _setup_pr(ws, merge_files={"src/multi.cpp": "int m = 1;\n"}, pr_number=252)
-            ws.mock_ntfy.state.push_sse_raw(
-                ": heartbeat comment\n\n"
-                "event: message\n"
-                'data: {"id":"m1","event":"message",\n'
-                'data: "topic":"e2e-review-wake","message":"wake"}\n\n'
-            )
-            _wait_for_watch(
-                wp,
-                lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 252)) >= 1,
-                timeout_s=15.0,
-                msg="PR #252 reviewed after multiline SSE data",
-            )
-
-    def test_f12_watch_no_listening_port_opened_by_bot(self) -> None:
-        with E2EWorkspace() as ws:
-            ws.write_config()
-            wp = ws.start_watch()
-            self.addCleanup(wp.stop)
-            _wait_for_watch(wp, lambda: ws.mock_ntfy.state.first_sse_connected.is_set(), msg="SSE connect")
+            _wait_for_poll_loop(wp, lambda: len(ws.mock_github.state.requests) >= 1, msg="first poll")
             pid = str(wp.proc.pid)
             if os.name == "nt":
                 net = subprocess.run(
@@ -179,7 +122,6 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
     def test_f13_comment_post_retries_or_preserves_queue_label_on_github_failure(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"src/postfail.cpp": "int p = 1;\n"}, pr_number=254)
-            # Fail all comment POST attempts
             for _ in range(6):
                 ws.mock_github.state.queue_fault(f"POST /repos/{ws.owner_repo}/issues/254/comments", 500)
             ws.write_config()
@@ -191,7 +133,6 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
             ]
             self.assertGreaterEqual(len(comment_posts), 1, "Comment POST must have been attempted")
             self.assertEqual(ws.mock_github.state.get_comments(ws.owner_repo, 254), [])
-            # Queue label MUST still be intact so next run retries
             self.assertIn("needs-audit", ws.mock_github.state.get_pr_labels(ws.owner_repo, 254))
 
     def test_f13_unparseable_pr_branch_or_missing_shas_skipped_safely(self) -> None:
@@ -211,7 +152,6 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertGreaterEqual(len(ws.mock_github.state.requests), 1)
-            # Corrupt PR must not be audited or commented on, while valid PR #259 proceeds cleanly
             self.assertEqual(ws.mock_github.state.get_comments(ws.owner_repo, 255), [])
             self.assertEqual(len(ws.mock_github.state.get_comments(ws.owner_repo, 259)), 1)
             self.assertEqual(len(ws.mock_deepseek.state.requests), 1)
@@ -233,7 +173,6 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
                 errors="replace",
             )
             try:
-                # Wait until p1 has entered DeepSeek request (so p1 holds the concurrency lock)
                 deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     if len(ws.mock_deepseek.state.requests) >= 1:
@@ -247,7 +186,6 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
                 p2 = ws.run_cli(["poll-once"], timeout_s=10.0)
                 out1, err1 = p1.communicate(timeout=20.0)
                 self.assertEqual(p1.returncode, 0, msg=f"First run failed: {out1}\n{err1}")
-                # Only 1 review comment may be posted (p2 skipped or refused due to active lock)
                 self.assertEqual(len(ws.mock_github.state.get_comments(ws.owner_repo, 256)), 1)
                 self.assertEqual(len(ws.mock_deepseek.state.requests), 1)
                 _ = p2
@@ -307,7 +245,7 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
         env_example = PROJECT_ROOT / "deploy" / "systemd" / "env.example"
         self.assertTrue(env_example.is_file(), f"Missing {env_example}")
         text = env_example.read_text(encoding="utf-8")
-        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY", "NTFY_TOKEN"):
+        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY"):
             self.assertIn(key, text)
         for real_pat in (r"ghp_[A-Za-z0-9]{20,}", r"github_pat_[A-Za-z0-9_]{20,}", r"sk-[A-Za-z0-9]{20,}", r"tk_[A-Za-z0-9]{20,}"):
             self.assertNotRegex(text, real_pat)
@@ -321,7 +259,6 @@ class TestTier2NtfyGithubCli(unittest.TestCase):
             p1 = ws.run_cli(["poll-once"])
             self.assertNotEqual(p1.returncode, 0)
 
-            # Next run must acquire lock cleanly and succeed now that AI backends recover
             ws.mock_deepseek.state.queue_turns([DeepSeekTurn(content="Recovered.\nTriage: routine")])
             ws.agy_shim.set_rules(
                 [

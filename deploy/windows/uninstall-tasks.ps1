@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string[]]$TaskNames = @("BitcoinReviewBot-PollOnce", "BitcoinReviewBot-Watch")
+    [string[]]$TaskNames = @("BitcoinReviewBot-PollOnce")
 )
 
 $ErrorActionPreference = "Stop"
