@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from bitcoin_review_bot.backends.base import redact_secrets
-from bitcoin_review_bot.config import NtfyConfig, resolve_secret
+from bitcoin_review_bot.config import ConfigError, NtfyConfig, resolve_ntfy_topic, resolve_secret
 from bitcoin_review_bot.http_client import _NoRedirectHandler
 
 MAX_SSE_LINE_BYTES: int = 64 * 1024
@@ -265,7 +265,12 @@ class NtfySubscriber:
         max_event_bytes: int = MAX_SSE_EVENT_BYTES,
     ) -> None:
         self.cfg = cfg
-        self.sse_url = build_sse_url(cfg.url, cfg.topic, require_https=require_https)
+        try:
+            resolved_topic = resolve_ntfy_topic(cfg)
+        except ConfigError as exc:
+            raise NtfyConfigError(str(exc)) from exc
+        self._topic = resolved_topic
+        self.sse_url = build_sse_url(cfg.url, resolved_topic, require_https=require_https)
         self.on_wakeup = on_wakeup
         self.wakeup_event = wakeup_event
         self.stop_event = stop_event if stop_event is not None else threading.Event()
@@ -276,6 +281,14 @@ class NtfySubscriber:
 
     def _resolve_token(self) -> str:
         return resolve_secret(self.cfg.token_env, required=False)
+
+    def _secrets_to_redact(self, token: str = "") -> list[str]:
+        items: list[str] = []
+        if token:
+            items.append(token)
+        if self._topic:
+            items.append(self._topic)
+        return items
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
         if self._ssl_context is not None:
@@ -303,7 +316,7 @@ class NtfySubscriber:
                 self.on_wakeup()
             except Exception as exc:
                 token = self._resolve_token()
-                msg = redact_secrets(f"ntfy wakeup callback error: {exc}", [token])
+                msg = redact_secrets(f"ntfy wakeup callback error: {exc}", self._secrets_to_redact(token))
                 print(msg, file=sys.stderr)
 
     def _dispatch_event(self, ev: SseEvent) -> bool:
@@ -469,7 +482,7 @@ class NtfySubscriber:
                 attempt = min(attempt + 1, 20)
                 msg = redact_secrets(
                     f"ntfy SSE HTTP {exc.code}: {exc.reason}; reconnecting in {delay:.2f}s",
-                    [token],
+                    self._secrets_to_redact(token),
                 )
                 print(msg, file=sys.stderr)
                 self.stop_event.wait(delay)
@@ -486,7 +499,7 @@ class NtfySubscriber:
                 attempt = min(attempt + 1, 20)
                 msg = redact_secrets(
                     f"ntfy SSE connection error ({type(exc).__name__}: {exc}); reconnecting in {delay:.2f}s",
-                    [token],
+                    self._secrets_to_redact(token),
                 )
                 print(msg, file=sys.stderr)
                 self.stop_event.wait(delay)

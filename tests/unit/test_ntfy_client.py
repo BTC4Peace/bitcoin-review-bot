@@ -398,6 +398,43 @@ class NtfyClientTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_subscriber_resolves_topic_from_env_or_credential_manager_and_redacts_topic(self) -> None:
+        cfg = NtfyConfig(url="https://ntfy.example.com", topic="", topic_env="NTFY_SECRET_TOPIC", token_env="")
+
+        # Missing from both env and Credential Manager raises NtfyConfigError
+        with (
+            mock.patch.dict(os.environ, {"BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}, clear=False),
+            self.assertRaises(NtfyConfigError),
+        ):
+            os.environ.pop("NTFY_SECRET_TOPIC", None)
+            NtfySubscriber(cfg)
+
+        # Resolves from Credential Manager fallback when env var is unset
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch("bitcoin_review_bot.config.credential_manager_enabled", return_value=True),
+            mock.patch("bitcoin_review_bot.config.lookup_credential_manager", return_value="cred-mgr-secret-topic-99") as mock_lookup,
+        ):
+            os.environ.pop("NTFY_SECRET_TOPIC", None)
+            sub = NtfySubscriber(cfg)
+        mock_lookup.assert_called_once_with("NTFY_SECRET_TOPIC")
+        self.assertEqual(sub.sse_url, "https://ntfy.example.com/cred-mgr-secret-topic-99/sse?since=none")
+
+        # Connection errors containing the secret topic name must redact it from stderr
+        stop_event = threading.Event()
+        sub.stop_event = stop_event
+        stderr_buf = io.StringIO()
+
+        with (
+            mock.patch.object(sub, "listen_once", side_effect=RuntimeError("failed https://ntfy.example.com/cred-mgr-secret-topic-99/sse")),
+            mock.patch.object(stop_event, "wait", side_effect=lambda _d: stop_event.set() or True),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            sub.run_forever()
+
+        self.assertNotIn("cred-mgr-secret-topic-99", stderr_buf.getvalue())
+        self.assertIn("[REDACTED]", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

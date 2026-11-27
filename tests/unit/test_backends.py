@@ -36,6 +36,7 @@ _ALL_13_SECRETS = {
     "AI_API_KEY": "sec_ai",
     "GROK_API_KEY": "sec_grok",
     "XAI_API_KEY": "sec_xai",
+    "NTFY_TOPIC": "sec_ntfy_topic",
     "NTFY_TOKEN": "sec_ntfy_t",
     "NTFY_USER": "sec_ntfy_u",
     "NTFY_PASS": "sec_ntfy_p",

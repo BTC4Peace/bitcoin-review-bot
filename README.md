@@ -52,6 +52,7 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 | --- | --- | --- |
 | `GH_TOKEN` | `bitcoin-review-bot/GH_TOKEN` | Fine-grained GitHub PAT scoped **only** to the target repository (`Pull requests: Read & write`, `Issues: Read & write`, `Contents: Read` if private). Kept strictly in the outer bot process and stripped from all AI subprocesses. |
 | `DEEPSEEK_API_KEY` | `bitcoin-review-bot/DEEPSEEK_API_KEY` | Official DeepSeek API key for `deepseek_api` (Audit A). |
+| `NTFY_TOPIC` | `bitcoin-review-bot/NTFY_TOPIC` | Secret `ntfy` topic name (matching `NTFY_TOPIC` in GitHub Actions) so topic names never sit in plaintext `config.toml`. |
 | `NTFY_TOKEN` | `bitcoin-review-bot/NTFY_TOKEN` | Optional Bearer token for subscribing to a protected `ntfy` topic. |
 
 ### Windows (Recommended: Windows Credential Manager)
@@ -61,6 +62,7 @@ Store secrets encrypted at rest with `cmdkey` instead of plaintext User environm
 ```powershell
 cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass:<your-fine-grained-pat>
 cmdkey /generic:bitcoin-review-bot/DEEPSEEK_API_KEY /user:token /pass:<your-deepseek-api-key>
+cmdkey /generic:bitcoin-review-bot/NTFY_TOPIC /user:token /pass:<your-ntfy-topic>
 # Optional (only if your ntfy topic requires auth):
 cmdkey /generic:bitcoin-review-bot/NTFY_TOKEN /user:token /pass:<your-ntfy-token>
 ```
@@ -82,7 +84,7 @@ Store credentials in a root- or service-owned `0600` environment file (see `depl
 2. Edit `config.toml`:
    - Set `[repository].owner_repo` to your target `owner/repo`.
    - Set `[repository].clone_dir` and `[repository].work_dir` — they **must be strictly disjoint** (neither inside the other) and outside personal files.
-   - Set `[ntfy].url` and `[ntfy].topic` to match your GitHub Actions workflow secrets.
+   - Set `[ntfy].url` to match your GitHub Actions `NTFY_URL` (the topic itself is read from `NTFY_TOPIC` via environment variable or Windows Credential Manager).
    - Optionally customize `[pipeline]` backend assignments (`deepseek_api`, `agy_cli`, `gemini_api`, `grok_cli`, or any OpenAI-compatible endpoint).
 
 3. Validate your configuration:
@@ -143,7 +145,7 @@ To swap, update only `config.toml`:
 
 - `[repository].owner_repo`
 - `[repository].clone_dir` and `[repository].work_dir`
-- Optionally `[repository].queue_label`, `reviewed_label`, `help_wanted_label`, and `[ntfy].topic`
+- Optionally `[repository].queue_label`, `reviewed_label`, `help_wanted_label`, and `NTFY_TOPIC`
 
 No Python code changes are needed.
 
@@ -155,7 +157,7 @@ PYTHONPATH=src python -m unittest discover -s tests/unit -v
 
 # End-to-end test suite (local mocks + shims, zero network access required)
 PYTHONPATH=src python -m unittest discover -s tests/e2e -v
-``
+```
 
 ## License
 

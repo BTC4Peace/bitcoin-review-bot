@@ -44,6 +44,7 @@ _NTFY_KEYS = frozenset(
     {
         "url",
         "topic",
+        "topic_env",
         "token_env",
         "socket_timeout_s",
         "reconnect_initial_s",
@@ -103,7 +104,8 @@ class RepositoryConfig:
 @dataclass(frozen=True, slots=True)
 class NtfyConfig:
     url: str
-    topic: str
+    topic: str = ""
+    topic_env: str = "NTFY_TOPIC"
     token_env: str = "NTFY_TOKEN"
     socket_timeout_s: float = 90.0
     reconnect_initial_s: float = 2.0
@@ -344,6 +346,35 @@ def resolve_secret(
     return secret
 
 
+def _validate_ntfy_topic_value(topic: str, field_name: str = "ntfy.topic") -> str:
+    cleaned = _as_nonempty_str(topic, field_name)
+    if (
+        _TOPIC_INVALID_RE.search(cleaned)
+        or "\\" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        or cleaned in (".", "..")
+    ):
+        raise ConfigError(
+            f"{field_name} must be a valid single path segment without whitespace, "
+            f"control characters, '/', '\\', '?', or '#': {cleaned!r}"
+        )
+    return cleaned
+
+
+def resolve_ntfy_topic(
+    cfg: NtfyConfig,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve and validate the ntfy topic from config, environment, or Windows Credential Manager."""
+    if cfg.topic:
+        return _validate_ntfy_topic_value(cfg.topic, "ntfy.topic")
+    if cfg.topic_env:
+        resolved = resolve_secret(cfg.topic_env, environ=environ, required=True)
+        return _validate_ntfy_topic_value(resolved, f"ntfy topic ({cfg.topic_env})")
+    raise ConfigError("Missing required ntfy.topic_env (or ntfy.topic).")
+
+
 def load_config(path: Path) -> BotConfig:
     """Load and validate BotConfig from a TOML file."""
     config_path = Path(path)
@@ -444,24 +475,19 @@ def load_config(path: Path) -> BotConfig:
     # NtfyConfig
     if "url" not in ntfy_tbl:
         raise ConfigError("Missing required ntfy.url.")
-    if "topic" not in ntfy_tbl:
-        raise ConfigError("Missing required ntfy.topic.")
     ntfy_url = _validate_url(
         ntfy_tbl["url"],
         "ntfy.url",
         allowed_schemes=("http", "https"),
         allow_query_fragment=False,
     )
-    topic = _as_nonempty_str(ntfy_tbl["topic"], "ntfy.topic")
-    if (
-        _TOPIC_INVALID_RE.search(topic)
-        or "\\" in topic
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in topic)
-        or topic in (".", "..")
-    ):
-        raise ConfigError(
-            f"ntfy.topic must be a valid single path segment without whitespace, control characters, '/', '\\', '?', or '#': {topic!r}"
-        )
+    topic_env = _validate_env_name(ntfy_tbl.get("topic_env", "NTFY_TOPIC"), "ntfy.topic_env", allow_empty=True)
+    if "topic" in ntfy_tbl:
+        topic = _validate_ntfy_topic_value(ntfy_tbl["topic"], "ntfy.topic")
+    else:
+        topic = ""
+    if not topic and not topic_env:
+        raise ConfigError("Missing required ntfy.topic_env (or ntfy.topic).")
     token_env = _validate_env_name(ntfy_tbl.get("token_env", "NTFY_TOKEN"), "ntfy.token_env", allow_empty=True)
     socket_timeout_s = _as_positive_float(ntfy_tbl.get("socket_timeout_s", 90.0), "ntfy.socket_timeout_s")
     reconnect_initial_s = _as_positive_float(ntfy_tbl.get("reconnect_initial_s", 2.0), "ntfy.reconnect_initial_s")
@@ -474,6 +500,7 @@ def load_config(path: Path) -> BotConfig:
     ntfy = NtfyConfig(
         url=ntfy_url,
         topic=topic,
+        topic_env=topic_env,
         token_env=token_env,
         socket_timeout_s=socket_timeout_s,
         reconnect_initial_s=reconnect_initial_s,

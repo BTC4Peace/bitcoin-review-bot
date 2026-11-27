@@ -73,5 +73,6 @@ if ($InstallWatch) {
 Write-Host "Store secrets in Windows Credential Manager (recommended) as Generic Credentials:"
 Write-Host "  cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass:<PAT>"
 Write-Host "  cmdkey /generic:bitcoin-review-bot/DEEPSEEK_API_KEY /user:token /pass:<KEY>"
+Write-Host "  cmdkey /generic:bitcoin-review-bot/NTFY_TOPIC /user:token /pass:<TOPIC>"
 Write-Host "  (Optional) cmdkey /generic:bitcoin-review-bot/NTFY_TOKEN /user:token /pass:<TOKEN>"
-Write-Host "Or set GH_TOKEN, DEEPSEEK_API_KEY, and NTFY_TOKEN as environment variables (env vars override Credential Manager)."
+Write-Host "Or set GH_TOKEN, DEEPSEEK_API_KEY, NTFY_TOPIC, and NTFY_TOKEN as environment variables (env vars override Credential Manager)."

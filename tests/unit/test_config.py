@@ -11,7 +11,9 @@ from pathlib import Path
 from bitcoin_review_bot.config import (
     BotConfig,
     ConfigError,
+    NtfyConfig,
     load_config,
+    resolve_ntfy_topic,
     resolve_secret,
 )
 from bitcoin_review_bot.models import (
@@ -277,6 +279,40 @@ class ConfigTests(unittest.TestCase):
             resolve_secret("EMPTY_KEY", environ=env, required=True)
         with self.assertRaises(ConfigError):
             resolve_secret("sk-inline-secret", environ=env, required=False)
+
+    def test_ntfy_topic_env_config_and_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Omitting literal topic defaults to topic_env = "NTFY_TOPIC"
+            toml_env_only = _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"\n', "")
+            cfg = load_config(_write_toml(root, toml_env_only, "topic_env_default.toml"))
+            self.assertEqual(cfg.ntfy.topic, "")
+            self.assertEqual(cfg.ntfy.topic_env, "NTFY_TOPIC")
+
+            self.assertEqual(
+                resolve_ntfy_topic(cfg.ntfy, environ={"NTFY_TOPIC": "  secret-topic-42 \n"}),
+                "secret-topic-42",
+            )
+            with self.assertRaises(ConfigError):
+                resolve_ntfy_topic(cfg.ntfy, environ={})
+            with self.assertRaises(ConfigError):
+                resolve_ntfy_topic(cfg.ntfy, environ={"NTFY_TOPIC": "bad/topic"})
+            with self.assertRaises(ConfigError):
+                resolve_ntfy_topic(cfg.ntfy, environ={"NTFY_TOPIC": ".."})
+
+            # Both topic omitted and topic_env empty must fail validation
+            toml_no_topic = _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"', 'topic_env = ""')
+            with self.assertRaises(ConfigError):
+                load_config(_write_toml(root, toml_no_topic, "no_topic.toml"))
+
+            # Inline topic value in topic_env must be rejected
+            toml_bad_env = _BASE_VALID_TOML.replace('topic = "btc-review-wakeup"', 'topic_env = "btc-review-wakeup"')
+            with self.assertRaises(ConfigError):
+                load_config(_write_toml(root, toml_bad_env, "bad_topic_env.toml"))
+
+            # Explicit literal topic takes precedence when provided
+            literal_cfg = NtfyConfig(url="https://ntfy.example.com", topic="inline-topic", topic_env="NTFY_TOPIC")
+            self.assertEqual(resolve_ntfy_topic(literal_cfg, environ={}), "inline-topic")
 
     def test_models_contracts(self) -> None:
         u1 = TokenUsage(prompt=100, cache_hit=40, completion=20, reasoning=5, total=120, api_calls=1, tool_calls=2)

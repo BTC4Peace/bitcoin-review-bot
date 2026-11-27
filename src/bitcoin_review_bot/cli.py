@@ -37,7 +37,7 @@ def _collect_known_secrets(cfg: BotConfig, gh_token: str) -> list[str]:
     secrets: list[str] = []
     if gh_token:
         secrets.append(gh_token)
-    for env_name in [cfg.ntfy.token_env, *(b.api_key_env for b in cfg.backends.values())]:
+    for env_name in [cfg.ntfy.topic_env, cfg.ntfy.token_env, *(b.api_key_env for b in cfg.backends.values())]:
         if env_name:
             try:
                 val = resolve_secret(env_name, required=False)

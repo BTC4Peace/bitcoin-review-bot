@@ -25,6 +25,9 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.repository.queue_label, "needs-audit")
         self.assertEqual(cfg.repository.reviewed_label, "audited")
         self.assertEqual(cfg.repository.help_wanted_label, "help wanted")
+        self.assertEqual(cfg.ntfy.topic, "")
+        self.assertEqual(cfg.ntfy.topic_env, "NTFY_TOPIC")
+        self.assertEqual(cfg.ntfy.token_env, "NTFY_TOKEN")
         self.assertEqual(cfg.pipeline.audit_a, "deepseek_api")
         self.assertEqual(cfg.pipeline.audit_b, "agy_cli")
         self.assertEqual(cfg.pipeline.judge, "agy_cli")
@@ -48,6 +51,7 @@ class DeployAndConfigTests(unittest.TestCase):
         for needle in (
             "GH_TOKEN",
             "DEEPSEEK_API_KEY",
+            "NTFY_TOPIC",
             "NTFY_TOKEN",
             "agy",
             "watch",
@@ -114,7 +118,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("Unit=bitcoin-review-bot-poll.service", timer_txt)
 
         env_txt = env_example.read_text(encoding="utf-8")
-        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY", "NTFY_TOKEN"):
+        for key in ("GH_TOKEN", "DEEPSEEK_API_KEY", "NTFY_TOPIC", "NTFY_TOKEN"):
             self.assertIn(key, env_txt)
         for prefix in ("ghp_", "github_pat_", "sk-", "tk_"):
             self.assertNotIn(prefix, env_txt)
