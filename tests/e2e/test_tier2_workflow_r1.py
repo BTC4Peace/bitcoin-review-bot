@@ -78,7 +78,12 @@ class TestTier2WorkflowR1(unittest.TestCase):
             self.assertIn(expected, ymls)
         unexpected_review_ymls = [
             name for name in ymls
-            if name not in ("ci.yml", "cleanup-review-branches.yml", "review-upstream-merges.yml")
+            if name not in (
+                "ci.yml",
+                "cleanup-review-branches.yml",
+                "mirror-audited-pr.yml",
+                "review-upstream-merges.yml",
+            )
         ]
         self.assertEqual(unexpected_review_ymls, [], msg=f"Unexpected workflow files: {unexpected_review_ymls}")
 
