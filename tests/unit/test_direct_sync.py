@@ -319,9 +319,10 @@ class DirectSyncTests(unittest.TestCase):
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
-            c0 = _init_repo(clone_dir, {"src/bar.cpp": "int b = 1;\n"}, "Base")
+            c0 = _init_repo(clone_dir, {"src/bar.cpp": "int b = 1;\n", "src/baz.cpp": "int z = 1;\n"}, "Base")
             c1 = _commit(clone_dir, {"src/bar.cpp": "int b = 2;\n"}, "Merge bitcoin/bitcoin#37002: Bar")
-            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            c2 = _commit(clone_dir, {"src/baz.cpp": "int z = 2;\n"}, "Merge bitcoin/bitcoin#37003: Baz")
+            run_git(["update-ref", "refs/remotes/upstream/master", c2], cwd=clone_dir)
             run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
 
             cfg_path = _write_direct_cfg(
@@ -354,17 +355,20 @@ class DirectSyncTests(unittest.TestCase):
             stdout_buf = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=False),
-                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c2, c0)),
                 mock.patch(
                     "bitcoin_review_bot.direct_sync.GitHubClient._rest_request",
-                    return_value=(200, existing_prs_json),
+                    side_effect=[(200, existing_prs_json), (200, "[]")],
                 ),
                 mock.patch("sys.stdout", stdout_buf),
             ):
-                ok = run_direct_sync_cycle(cfg, dry_run=True)
+                # max_prs=1 should skip c1 (already mirrored) and still pick up c2!
+                ok = run_direct_sync_cycle(cfg, max_prs=1, dry_run=True)
 
             self.assertTrue(ok)
-            self.assertIn("PR already exists on bitcoin-v/bitcoin (https://github.com/bitcoin-v/bitcoin/pull/42); would skip.", stdout_buf.getvalue())
+            out = stdout_buf.getvalue()
+            self.assertIn("PR already exists on bitcoin-v/bitcoin (https://github.com/bitcoin-v/bitcoin/pull/42); would skip.", out)
+            self.assertIn(f"[dry-run] Would audit {c2[:12]}", out)
 
 
 if __name__ == "__main__":

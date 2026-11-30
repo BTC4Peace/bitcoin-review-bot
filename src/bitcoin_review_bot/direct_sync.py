@@ -561,9 +561,8 @@ def run_direct_sync_cycle(
         )
         return True
 
-    batch = commits[:limit]
     _log_info(
-        f"Found {len(commits)} new upstream merge(s) after {last_seen[:12]}; processing {len(batch)}.",
+        f"Found {len(commits)} new upstream merge(s) after {last_seen[:12]} (cap: {limit} new audit(s)/run).",
         all_secrets,
     )
 
@@ -583,9 +582,16 @@ def run_direct_sync_cycle(
     recent_target_prs = _load_recent_target_prs(rest_client, read_token, ds.target_repo)
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
+    processed_new = 0
 
     try:
-        for sha in batch:
+        for sha in commits:
+            if processed_new >= limit:
+                _log_info(
+                    f"Reached max_prs_per_run cap ({limit} new audit(s)); remaining merges will run next cycle.",
+                    all_secrets,
+                )
+                break
             short_sha = sha[:12]
             mirror_branch = f"{ds.branch_prefix}{short_sha}"
             base_sha = run_git(["rev-parse", f"{sha}^1"], cwd=cfg.repository.clone_dir).stdout.strip()
@@ -657,6 +663,7 @@ def run_direct_sync_cycle(
                     f"[dry-run] Would audit {short_sha} ({mode}) and open PR on {ds.target_repo}:{ds.target_base}: {pr_title}",
                     all_secrets,
                 )
+                processed_new += 1
                 continue
 
             # 3. Check out exact upstream merge commit for AI audit
@@ -718,6 +725,7 @@ def run_direct_sync_cycle(
 
             state["last_seen_sha"] = sha
             save_direct_sync_state(state_path, state)
+            processed_new += 1
             status_note = " (degraded fallback)" if result.degraded else ""
             _log_info(
                 f"Published audited PR for {short_sha} ({mode}){status_note}: {pr_url}",
