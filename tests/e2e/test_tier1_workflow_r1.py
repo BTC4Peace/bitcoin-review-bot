@@ -81,13 +81,12 @@ class TestTier1WorkflowR1(unittest.TestCase):
         self.assertEqual(matches, [], msg=f"Reviewer python files still in .github/: {matches}")
 
     # --- F2: Refactor review-upstream-merges.yml (5 tests) ---
-    def test_f2_workflow_yaml_parses_and_configures_schedule_and_dispatch(self) -> None:
+    def test_f2_workflow_yaml_parses_and_configures_dispatch_only(self) -> None:
         raw, wf = self._load_review_yml()
         on_block = wf.get("on", {})
         self.assertIsInstance(on_block, dict)
         self.assertIn("workflow_dispatch", on_block)
-        self.assertIn("schedule", on_block)
-        self.assertIn("*/30 * * * *", raw)
+        self.assertNotIn("schedule", on_block)
         self.assertIn("rewind_merges", on_block["workflow_dispatch"].get("inputs", {}))
 
     def test_f2_workflow_has_zero_ai_calls_or_secrets(self) -> None:

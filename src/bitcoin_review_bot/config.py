@@ -23,7 +23,7 @@ _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DOS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
 
-_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends"})
+_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends", "direct_sync"})
 _REPO_KEYS = frozenset(
     {
         "owner_repo",
@@ -66,6 +66,21 @@ _BACKEND_KEYS = frozenset(
         "cli_path",
         "extra_args",
         "sandbox",
+    }
+)
+_DIRECT_SYNC_KEYS = frozenset(
+    {
+        "upstream_url",
+        "upstream_branch",
+        "target_repo",
+        "target_base",
+        "target_url",
+        "fork_repo",
+        "branch_prefix",
+        "max_prs_per_run",
+        "app_client_id",
+        "app_private_key_path",
+        "openssl_path",
     }
 )
 
@@ -119,10 +134,26 @@ class BackendConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectSyncConfig:
+    target_repo: str
+    app_client_id: str
+    app_private_key_path: Path
+    fork_repo: str
+    upstream_url: str = "https://github.com/bitcoin/bitcoin.git"
+    upstream_branch: str = "master"
+    target_base: str = "master"
+    target_url: str = ""
+    branch_prefix: str = "mirror/pr-"
+    max_prs_per_run: int = 5
+    openssl_path: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class BotConfig:
     repository: RepositoryConfig
     pipeline: PipelineConfig
     backends: dict[str, BackendConfig]
+    direct_sync: DirectSyncConfig | None = None
 
 
 def _require_table(data: Mapping[str, Any], key: str, *, required: bool = True) -> dict[str, Any]:
@@ -527,10 +558,93 @@ def load_config(path: Path) -> BotConfig:
         max_comment_chars=max_comment_chars,
     )
 
+    direct_sync: DirectSyncConfig | None = None
+    if "direct_sync" in raw:
+        ds_tbl = _require_table(raw, "direct_sync", required=True)
+        _check_unknown_keys(ds_tbl, _DIRECT_SYNC_KEYS, "direct_sync")
+
+        if "target_repo" not in ds_tbl:
+            raise ConfigError("Missing required direct_sync.target_repo.")
+        target_repo = _as_nonempty_str(ds_tbl["target_repo"], "direct_sync.target_repo")
+        if not _OWNER_REPO_RE.fullmatch(target_repo):
+            raise ConfigError(f"direct_sync.target_repo must be 'owner/repo', got {target_repo!r}")
+        t_owner, t_name = target_repo.split("/", 1)
+        if t_owner in (".", "..") or t_name in (".", ".."):
+            raise ConfigError(f"direct_sync.target_repo must not use '.' or '..' segments, got {target_repo!r}")
+
+        fork_repo = _as_nonempty_str(ds_tbl.get("fork_repo", owner_repo), "direct_sync.fork_repo")
+        if not _OWNER_REPO_RE.fullmatch(fork_repo):
+            raise ConfigError(f"direct_sync.fork_repo must be 'owner/repo', got {fork_repo!r}")
+        f_owner, f_name = fork_repo.split("/", 1)
+        if f_owner in (".", "..") or f_name in (".", ".."):
+            raise ConfigError(f"direct_sync.fork_repo must not use '.' or '..' segments, got {fork_repo!r}")
+
+        if "app_client_id" not in ds_tbl:
+            raise ConfigError("Missing required direct_sync.app_client_id.")
+        app_client_id = _as_nonempty_str(ds_tbl["app_client_id"], "direct_sync.app_client_id")
+
+        if "app_private_key_path" not in ds_tbl:
+            raise ConfigError("Missing required direct_sync.app_private_key_path.")
+        app_private_key_path = _resolve_path(
+            ds_tbl["app_private_key_path"],
+            "direct_sync.app_private_key_path",
+            base_dir,
+        )
+        if app_private_key_path == clone_dir or app_private_key_path.is_relative_to(clone_dir):
+            raise ConfigError(
+                f"direct_sync.app_private_key_path ({app_private_key_path}) must be strictly outside "
+                f"repository.clone_dir ({clone_dir})."
+            )
+
+        upstream_url = _validate_clone_url(
+            ds_tbl.get("upstream_url", "https://github.com/bitcoin/bitcoin.git"),
+            "direct_sync.upstream_url",
+        ) or "https://github.com/bitcoin/bitcoin.git"
+
+        upstream_branch = _as_nonempty_str(ds_tbl.get("upstream_branch", "master"), "direct_sync.upstream_branch")
+        if upstream_branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in upstream_branch):
+            raise ConfigError(f"direct_sync.upstream_branch is invalid: {upstream_branch!r}")
+
+        target_base = _as_nonempty_str(ds_tbl.get("target_base", "master"), "direct_sync.target_base")
+        if target_base.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target_base):
+            raise ConfigError(f"direct_sync.target_base is invalid: {target_base!r}")
+
+        raw_target_url = (
+            _validate_clone_url(ds_tbl["target_url"], "direct_sync.target_url")
+            if "target_url" in ds_tbl
+            else ""
+        )
+        target_url = raw_target_url or f"https://github.com/{target_repo}.git"
+
+        branch_prefix = _as_nonempty_str(ds_tbl.get("branch_prefix", "mirror/pr-"), "direct_sync.branch_prefix")
+        if branch_prefix.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in branch_prefix):
+            raise ConfigError(f"direct_sync.branch_prefix is invalid: {branch_prefix!r}")
+
+        max_prs_per_run = _as_positive_int(
+            ds_tbl.get("max_prs_per_run", 5),
+            "direct_sync.max_prs_per_run",
+        )
+        openssl_path = _as_str(ds_tbl.get("openssl_path", ""), "direct_sync.openssl_path")
+
+        direct_sync = DirectSyncConfig(
+            target_repo=target_repo,
+            app_client_id=app_client_id,
+            app_private_key_path=app_private_key_path,
+            fork_repo=fork_repo,
+            upstream_url=upstream_url,
+            upstream_branch=upstream_branch,
+            target_base=target_base,
+            target_url=target_url,
+            branch_prefix=branch_prefix,
+            max_prs_per_run=max_prs_per_run,
+            openssl_path=openssl_path,
+        )
+
     return BotConfig(
         repository=repository,
         pipeline=pipeline,
         backends=backends,
+        direct_sync=direct_sync,
     )
 
 

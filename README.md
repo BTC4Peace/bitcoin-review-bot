@@ -111,6 +111,11 @@ bitcoin-review-bot --config config.toml review-pr 123
 # 4. Override any stage backend per run without editing config.toml
 bitcoin-review-bot --config config.toml review-pr 123 --judge deepseek_api
 bitcoin-review-bot --config config.toml review-pr 123 --audit-a deepseek_api --audit-b agy_cli --judge deepseek_api
+
+# 5. Direct upstream sync mode (tracks bitcoin/bitcoin:master locally, audits first,
+#    pushes mirror/pr-* to your fork via GH_TOKEN, opens audited PRs on target_repo via GitHub App)
+bitcoin-review-bot --config config.toml sync-upstream --dry-run
+bitcoin-review-bot --config config.toml sync-upstream --interval 300
 ```
 
 You can also run via `python -m bitcoin_review_bot --config config.toml <subcommand>`.

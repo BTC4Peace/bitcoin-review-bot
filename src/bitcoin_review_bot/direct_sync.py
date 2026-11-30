@@ -1,0 +1,663 @@
+"""Direct upstream Bitcoin Core sync -> local AI audit -> GitHub App PR publishing."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+from bitcoin_review_bot.backends.base import redact_secrets
+from bitcoin_review_bot.config import BotConfig, ConfigError, DirectSyncConfig, resolve_secret
+from bitcoin_review_bot.git_ops import isolated_git_env, run_git
+from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
+from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
+from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
+from bitcoin_review_bot.pipeline import run_review_pipeline
+
+_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_MERGE_PR_RE = re.compile(r"^Merge\s+(?:bitcoin/bitcoin)?#(\d+)(?:[^0-9]|$)")
+_NEEDS_BACKPORT_RE = re.compile(r"^needs[ -]+backport", re.IGNORECASE)
+_HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
+
+_DEFAULT_LABEL_STYLES: dict[str, tuple[str, str]] = {
+    "help wanted": ("008672", "AI audit flagged a bug, risk, or concrete follow-up fix"),
+    "audited": ("0e8a16", "Automated review completed"),
+}
+
+
+def _ts() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _log_info(msg: str, secrets: Sequence[str] = ()) -> None:
+    print(f"[{_ts()}] {redact_secrets(msg, secrets)}", file=sys.stdout, flush=True)
+
+
+def _log_err(msg: str, secrets: Sequence[str] = ()) -> None:
+    print(f"[{_ts()}] {redact_secrets(msg, secrets)}", file=sys.stderr, flush=True)
+
+
+def state_file_path(work_dir: Path) -> Path:
+    return Path(work_dir) / "direct_sync_state.json"
+
+
+def load_direct_sync_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"last_seen_sha": "", "updated_at": "", "conflicts": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to read direct sync state {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Invalid direct sync state file (expected JSON object): {path}")
+    last_sha = str(raw.get("last_seen_sha") or "").strip()
+    if last_sha and not _SHA40_RE.fullmatch(last_sha):
+        raise RuntimeError(f"Invalid last_seen_sha in {path}: {last_sha!r}")
+    conflicts = [str(c) for c in raw.get("conflicts", []) if isinstance(c, str)]
+    return {
+        "last_seen_sha": last_sha,
+        "updated_at": str(raw.get("updated_at") or ""),
+        "conflicts": conflicts,
+    }
+
+
+def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "last_seen_sha": str(state.get("last_seen_sha") or ""),
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "conflicts": list(state.get("conflicts") or []),
+    }
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _git_auth_env_for_url(repo_url: str, token: str) -> dict[str, str]:
+    env = isolated_git_env()
+    parsed = urlsplit(repo_url)
+    if parsed.scheme.lower() == "https" and parsed.netloc and token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = f"http.https://{parsed.netloc}/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+    return env
+
+
+def _ensure_sync_clone(cfg: BotConfig, ds: DirectSyncConfig) -> tuple[str, str]:
+    """Ensure clone_dir exists and fetch upstream/master + target/target_base.
+
+    Returns (upstream_tip_sha, target_base_sha).
+    """
+    clone_dir = cfg.repository.clone_dir
+    fork_url = cfg.repository.clone_url or f"https://github.com/{ds.fork_repo}.git"
+    if not (clone_dir / ".git").exists():
+        clone_dir.parent.mkdir(parents=True, exist_ok=True)
+        run_git(
+            ["clone", "--no-checkout", "--", fork_url, str(clone_dir)],
+            cwd=clone_dir.parent,
+            timeout_s=600.0,
+        )
+
+    run_git(
+        [
+            "fetch",
+            "--",
+            ds.upstream_url,
+            f"refs/heads/{ds.upstream_branch}:refs/remotes/upstream/{ds.upstream_branch}",
+        ],
+        cwd=clone_dir,
+        timeout_s=600.0,
+    )
+    run_git(
+        [
+            "fetch",
+            "--",
+            ds.target_url,
+            f"refs/heads/{ds.target_base}:refs/remotes/target/{ds.target_base}",
+        ],
+        cwd=clone_dir,
+        timeout_s=600.0,
+    )
+
+    upstream_sha = run_git(
+        ["rev-parse", f"refs/remotes/upstream/{ds.upstream_branch}"],
+        cwd=clone_dir,
+    ).stdout.strip()
+    target_base_sha = run_git(
+        ["rev-parse", f"refs/remotes/target/{ds.target_base}"],
+        cwd=clone_dir,
+    ).stdout.strip()
+    return upstream_sha, target_base_sha
+
+
+def _prepare_mirror_commit(
+    clone_dir: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    target_base_sha: str,
+) -> tuple[str, str, str, str]:
+    """Prepare the commit for target_base_sha.
+
+    Returns (status, commit_sha, tree_sha, commit_msg) where status is one of:
+    - "fast_path": target_base_sha == base_sha (preserve original commit & PGP signature)
+    - "cherry_picked": clean cherry-pick onto target_base_sha
+    - "empty": changes already present on target_base_sha
+    - "conflict": merge conflict against target_base_sha
+    """
+    if target_base_sha == base_sha:
+        return "fast_path", head_sha, "", ""
+
+    run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
+    run_git(["clean", "-fdx"], cwd=clone_dir)
+
+    parents_line = run_git(["rev-list", "--parents", "-n", "1", head_sha], cwd=clone_dir).stdout.strip()
+    parent_count = max(0, len(parents_line.split()) - 1)
+
+    cp_args = [
+        "-c",
+        "user.name=bitcoin-review-bot",
+        "-c",
+        "user.email=bitcoin-review-bot@users.noreply.github.com",
+        "cherry-pick",
+    ]
+    if parent_count >= 2:
+        cp_args.extend(["-m", "1"])
+    cp_args.append(head_sha)
+
+    cp = run_git(cp_args, cwd=clone_dir, check=False)
+    if cp.returncode != 0:
+        unmerged = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=clone_dir, check=False).stdout.strip()
+        run_git(["cherry-pick", "--abort"], cwd=clone_dir, check=False)
+        if not unmerged:
+            return "empty", "", "", ""
+        return "conflict", "", "", ""
+
+    commit_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+    tree_sha = run_git(["rev-parse", "HEAD^{tree}"], cwd=clone_dir).stdout.strip()
+    raw_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=clone_dir).stdout.rstrip("\r\n")
+    commit_msg = f"{raw_msg}\n\nCherry-picked-from: bitcoin/bitcoin@{head_sha}\n"
+    return "cherry_picked", commit_sha, tree_sha, commit_msg
+
+
+def _extract_upstream_pr_labels(
+    rest_client: GitHubClient,
+    fork_token: str,
+    sha: str,
+    title: str,
+) -> list[dict[str, str]]:
+    """Best-effort fetch of upstream bitcoin/bitcoin PR labels (excluding help wanted & Needs backport*)."""
+    upstream_pr = ""
+    match = _MERGE_PR_RE.match(title)
+    if match:
+        upstream_pr = match.group(1)
+    else:
+        try:
+            status, body = rest_client._rest_request(
+                "GET",
+                f"/repos/bitcoin/bitcoin/commits/{sha}/pulls",
+                fork_token,
+                retry=False,
+                accept_statuses=frozenset({404, 422}),
+            )
+            if status == 200:
+                pulls = json.loads(body)
+                if isinstance(pulls, list):
+                    for item in pulls:
+                        if isinstance(item, dict):
+                            base_repo = (item.get("base") or {}).get("repo") or {}
+                            if base_repo.get("full_name") == "bitcoin/bitcoin" and isinstance(item.get("number"), int):
+                                upstream_pr = str(item["number"])
+                                break
+        except (GitHubClientError, json.JSONDecodeError):
+            return []
+
+    if not upstream_pr:
+        return []
+
+    try:
+        status, body = rest_client._rest_request(
+            "GET",
+            f"/repos/bitcoin/bitcoin/issues/{upstream_pr}",
+            fork_token,
+            retry=False,
+            accept_statuses=frozenset({404}),
+        )
+        if status != 200:
+            return []
+        issue = json.loads(body)
+    except (GitHubClientError, json.JSONDecodeError):
+        return []
+
+    raw_labels = issue.get("labels") if isinstance(issue, dict) else None
+    if not isinstance(raw_labels, list):
+        return []
+
+    result: list[dict[str, str]] = []
+    for lbl in raw_labels:
+        if not isinstance(lbl, dict):
+            continue
+        name = str(lbl.get("name") or "").strip()
+        if not name:
+            continue
+        low = name.lower()
+        if low == "help wanted" or _NEEDS_BACKPORT_RE.match(low):
+            continue
+        raw_color = str(lbl.get("color") or "").strip()
+        color = raw_color if _HEX6_RE.fullmatch(raw_color) else "ededed"
+        desc = str(lbl.get("description") or "")[:100]
+        result.append({"name": name, "color": color, "description": desc})
+    return result
+
+
+def _ensure_label_rest(
+    rest_client: GitHubClient,
+    token: str,
+    repo: str,
+    label_obj: Mapping[str, str],
+) -> None:
+    name = str(label_obj.get("name") or "").strip()
+    if not name:
+        return
+    encoded = quote(name, safe="")
+    status, _ = rest_client._rest_request(
+        "GET",
+        f"/repos/{repo}/labels/{encoded}",
+        token,
+        retry=False,
+        accept_statuses=frozenset({404}),
+    )
+    if status == 200:
+        return
+    rest_client._rest_request(
+        "POST",
+        f"/repos/{repo}/labels",
+        token,
+        payload={
+            "name": name,
+            "color": str(label_obj.get("color") or "ededed"),
+            "description": str(label_obj.get("description") or "")[:100],
+        },
+        retry=False,
+        accept_statuses=frozenset({422}),
+    )
+
+
+def _publish_branch_and_pr(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    fork_token: str,
+    app_token: str,
+    rest_client: GitHubClient,
+    mode: str,
+    head_sha: str,
+    target_base_sha: str,
+    mirror_branch: str,
+    cherry_commit_sha: str,
+    cherry_tree_sha: str,
+    cherry_msg: str,
+    pr_title: str,
+    pr_body: str,
+    audit_markdown: str,
+    help_wanted: bool,
+    upstream_labels: Sequence[Mapping[str, str]],
+) -> str:
+    """Push mirror branch to fork (Verified commit), open PR on target_repo, post audit & labels."""
+    clone_dir = cfg.repository.clone_dir
+    fork_url = f"https://github.com/{ds.fork_repo}.git"
+    push_env = _git_auth_env_for_url(fork_url, fork_token)
+
+    if mode == "fast_path":
+        run_git(
+            ["push", "--force", "--", fork_url, f"{head_sha}:refs/heads/{mirror_branch}"],
+            cwd=clone_dir,
+            env=push_env,
+            timeout_s=180.0,
+        )
+    else:
+        run_git(
+            ["push", "--force", "--", fork_url, f"{cherry_commit_sha}:refs/heads/{mirror_branch}"],
+            cwd=clone_dir,
+            env=push_env,
+            timeout_s=180.0,
+        )
+        _, commit_resp = rest_client._rest_request(
+            "POST",
+            f"/repos/{ds.fork_repo}/git/commits",
+            fork_token,
+            payload={
+                "message": cherry_msg,
+                "tree": cherry_tree_sha,
+                "parents": [target_base_sha],
+            },
+            retry=True,
+        )
+        signed_data = json.loads(commit_resp)
+        signed_sha = str(signed_data.get("sha") or "")
+        if not _SHA40_RE.fullmatch(signed_sha):
+            raise GitHubClientError(f"Failed to create GitHub-signed commit (got {signed_sha!r}).")
+
+        encoded_ref = quote(f"heads/{mirror_branch}", safe="/")
+        rest_client._rest_request(
+            "PATCH",
+            f"/repos/{ds.fork_repo}/git/refs/{encoded_ref}",
+            fork_token,
+            payload={"sha": signed_sha, "force": True},
+            retry=True,
+        )
+
+    fork_owner = ds.fork_repo.split("/", 1)[0]
+    _, created_raw = rest_client._rest_request(
+        "POST",
+        f"/repos/{ds.target_repo}/pulls",
+        app_token,
+        payload={
+            "title": pr_title,
+            "head": f"{fork_owner}:{mirror_branch}",
+            "base": ds.target_base,
+            "body": pr_body,
+            "maintainer_can_modify": False,
+        },
+        retry=True,
+    )
+    created = json.loads(created_raw)
+    pr_num = int(created["number"])
+    pr_url = str(created.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+
+    final_body = audit_markdown
+    if len(final_body) > cfg.pipeline.max_comment_chars:
+        final_body = final_body[: cfg.pipeline.max_comment_chars]
+    rest_client._rest_request(
+        "POST",
+        f"/repos/{ds.target_repo}/issues/{pr_num}/comments",
+        app_token,
+        payload={"body": final_body},
+        retry=True,
+    )
+
+    labels_to_attach: list[dict[str, str]] = [dict(x) for x in upstream_labels]
+    seen_lower = {x["name"].lower() for x in labels_to_attach}
+    for extra in (
+        cfg.repository.reviewed_label,
+        *(
+            (cfg.repository.help_wanted_label,)
+            if help_wanted and cfg.repository.help_wanted_label.lower() not in seen_lower
+            else ()
+        ),
+    ):
+        if extra.lower() not in seen_lower:
+            color, desc = _DEFAULT_LABEL_STYLES.get(extra.lower(), ("ededed", ""))
+            labels_to_attach.append({"name": extra, "color": color, "description": desc})
+            seen_lower.add(extra.lower())
+
+    for lbl_obj in labels_to_attach:
+        try:
+            _ensure_label_rest(rest_client, app_token, ds.target_repo, lbl_obj)
+        except GitHubClientError:
+            pass
+
+    if labels_to_attach:
+        try:
+            rest_client._rest_request(
+                "POST",
+                f"/repos/{ds.target_repo}/issues/{pr_num}/labels",
+                app_token,
+                payload={"labels": [x["name"] for x in labels_to_attach]},
+                retry=True,
+            )
+        except GitHubClientError:
+            pass
+
+    return pr_url
+
+
+def run_direct_sync_cycle(
+    cfg: BotConfig,
+    *,
+    since_sha: str = "",
+    max_prs: int | None = None,
+    dry_run: bool = False,
+    secrets: Sequence[str] = (),
+    pipeline_runner: Callable[..., PipelineResult] = run_review_pipeline,
+) -> bool:
+    """Sync upstream bitcoin/bitcoin merges -> audit locally -> open PRs directly on target_repo."""
+    if cfg.direct_sync is None:
+        raise ConfigError("Missing [direct_sync] section in config.toml (required for sync-upstream).")
+    ds = cfg.direct_sync
+
+    fork_token = resolve_secret(cfg.repository.github_token_env, required=True)
+    all_secrets = list(secrets)
+    if fork_token and fork_token not in all_secrets:
+        all_secrets.append(fork_token)
+
+    limit = max_prs if max_prs is not None else ds.max_prs_per_run
+    if isinstance(limit, bool) or limit <= 0:
+        raise ConfigError(f"max_prs must be > 0 (got {limit!r}).")
+
+    state_path = state_file_path(cfg.repository.work_dir)
+    state = load_direct_sync_state(state_path)
+
+    _, target_base_sha = _ensure_sync_clone(cfg, ds)
+
+    if since_sha.strip():
+        cleaned_since = since_sha.strip()
+        if not _SHA40_RE.fullmatch(cleaned_since):
+            raise ConfigError(f"--since must be a full 40-char commit SHA (got {since_sha!r}).")
+        last_seen = cleaned_since
+    elif state["last_seen_sha"]:
+        last_seen = state["last_seen_sha"]
+    else:
+        last_seen = target_base_sha
+        state["last_seen_sha"] = last_seen
+        if not dry_run:
+            save_direct_sync_state(state_path, state)
+        _log_info(
+            f"Initialized local direct-sync tracker at {ds.target_repo}:{ds.target_base} ({last_seen[:12]}).",
+            all_secrets,
+        )
+
+    rev_out = run_git(
+        [
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            f"{last_seen}..refs/remotes/upstream/{ds.upstream_branch}",
+        ],
+        cwd=cfg.repository.clone_dir,
+    ).stdout
+    commits = [ln.strip() for ln in rev_out.splitlines() if ln.strip()]
+    if not commits:
+        _log_info(
+            f"Direct sync complete: no new upstream merges after {last_seen[:12]}.",
+            all_secrets,
+        )
+        return True
+
+    batch = commits[:limit]
+    _log_info(
+        f"Found {len(commits)} new upstream merge(s) after {last_seen[:12]}; processing {len(batch)}.",
+        all_secrets,
+    )
+
+    app_token = ""
+    if not dry_run:
+        app_token, _ = mint_installation_token(
+            ds.app_client_id,
+            ds.app_private_key_path,
+            ds.target_repo,
+            permissions={"pull_requests": "write", "issues": "write"},
+            openssl_path=ds.openssl_path,
+        )
+        all_secrets.append(app_token)
+
+    rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
+    fork_owner = ds.fork_repo.split("/", 1)[0]
+    all_ok = True
+
+    try:
+        for sha in batch:
+            short_sha = sha[:12]
+            mirror_branch = f"{ds.branch_prefix}{short_sha}"
+            base_sha = run_git(["rev-parse", f"{sha}^1"], cwd=cfg.repository.clone_dir).stdout.strip()
+            raw_title = run_git(["log", "-1", "--format=%s", sha], cwd=cfg.repository.clone_dir).stdout.rstrip("\r\n")
+            raw_body = run_git(["log", "-1", "--format=%b", sha], cwd=cfg.repository.clone_dir).stdout.rstrip("\r\n")
+
+            pr_title = f"[Review] {raw_title}"
+            if len(pr_title) > 256:
+                pr_title = pr_title[:253] + "..."
+            pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{raw_body}"
+            if len(pr_body) > 65000:
+                pr_body = pr_body[:64950] + "\n\n... [commit message truncated]"
+
+            # 1. Pre-flight idempotency check before spending AI tokens
+            if app_token:
+                encoded_head = quote(f"{fork_owner}:{mirror_branch}", safe=":")
+                _, existing_raw = rest_client._rest_request(
+                    "GET",
+                    f"/repos/{ds.target_repo}/pulls?state=all&head={encoded_head}&per_page=5",
+                    app_token,
+                    retry=False,
+                )
+                existing_list = json.loads(existing_raw)
+                if isinstance(existing_list, list) and existing_list:
+                    existing_url = existing_list[0].get("html_url", "")
+                    _log_info(
+                        f"Commit {short_sha}: PR already exists on {ds.target_repo} ({existing_url}); advancing tracker.",
+                        all_secrets,
+                    )
+                    state["last_seen_sha"] = sha
+                    save_direct_sync_state(state_path, state)
+                    continue
+
+            # 2. Pre-flight fast-path / cherry-pick check before spending AI tokens
+            mode, cherry_commit_sha, cherry_tree_sha, cherry_msg = _prepare_mirror_commit(
+                cfg.repository.clone_dir,
+                base_sha=base_sha,
+                head_sha=sha,
+                target_base_sha=target_base_sha,
+            )
+            if mode == "empty":
+                _log_info(
+                    f"Commit {short_sha}: already present on {ds.target_repo}:{ds.target_base}; skipping.",
+                    all_secrets,
+                )
+                if not dry_run:
+                    state["last_seen_sha"] = sha
+                    save_direct_sync_state(state_path, state)
+                continue
+            if mode == "conflict":
+                _log_err(
+                    f"Commit {short_sha}: cherry-pick conflict against {ds.target_repo}:{ds.target_base}; skipping (manual rebase needed).",
+                    all_secrets,
+                )
+                if not dry_run:
+                    if sha not in state["conflicts"]:
+                        state["conflicts"].append(sha)
+                    state["last_seen_sha"] = sha
+                    save_direct_sync_state(state_path, state)
+                continue
+
+            if dry_run:
+                _log_info(
+                    f"[dry-run] Would audit {short_sha} ({mode}) and open PR on {ds.target_repo}:{ds.target_base}: {pr_title}",
+                    all_secrets,
+                )
+                continue
+
+            # 3. Check out exact upstream merge commit for AI audit
+            run_git(["checkout", "--detach", "--force", sha], cwd=cfg.repository.clone_dir)
+            run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
+
+            _log_info(f"Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
+            synthetic_pr = PullRequestInfo(
+                number=0,
+                title=pr_title,
+                url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+                base_ref=f"upstream-base-{short_sha}",
+                head_ref=f"upstream-merge-{short_sha}",
+                base_sha=base_sha,
+                head_sha=sha,
+                is_cross_repository=False,
+            )
+            try:
+                result = pipeline_runner(cfg, synthetic_pr, sync_clone=False)
+            except Exception as exc:
+                _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
+                all_ok = False
+                break
+
+            if not result.ok or not result.final_markdown.strip():
+                _log_err(
+                    f"Audit pipeline failed for {short_sha}: {result.error or 'empty review output'}",
+                    all_secrets,
+                )
+                all_ok = False
+                break
+
+            # 4. Publish branch (fork PAT) + PR, comment, labels (GitHub App token)
+            upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+            try:
+                pr_url = _publish_branch_and_pr(
+                    cfg,
+                    ds,
+                    fork_token=fork_token,
+                    app_token=app_token,
+                    rest_client=rest_client,
+                    mode=mode,
+                    head_sha=sha,
+                    target_base_sha=target_base_sha,
+                    mirror_branch=mirror_branch,
+                    cherry_commit_sha=cherry_commit_sha,
+                    cherry_tree_sha=cherry_tree_sha,
+                    cherry_msg=cherry_msg,
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    audit_markdown=result.final_markdown,
+                    help_wanted=result.help_wanted,
+                    upstream_labels=upstream_labels,
+                )
+            except Exception as exc:
+                _log_err(f"Failed to publish PR for {short_sha} to {ds.target_repo}: {exc}", all_secrets)
+                all_ok = False
+                break
+
+            state["last_seen_sha"] = sha
+            save_direct_sync_state(state_path, state)
+            status_note = " (degraded fallback)" if result.degraded else ""
+            _log_info(
+                f"Published audited PR for {short_sha} ({mode}){status_note}: {pr_url}",
+                all_secrets,
+            )
+    finally:
+        if app_token:
+            revoke_installation_token(app_token)
+
+    return all_ok
+
+
+__all__ = [
+    "load_direct_sync_state",
+    "run_direct_sync_cycle",
+    "save_direct_sync_state",
+    "state_file_path",
+]

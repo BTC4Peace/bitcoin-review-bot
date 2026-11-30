@@ -3,7 +3,9 @@ param(
     [string]$PythonExe = "python",
     [string]$ConfigPath = "C:\bitcoin-review-bot\config.toml",
     [string]$WorkingDir = "C:\bitcoin-review-bot",
-    [int]$PollIntervalMinutes = 5
+    [int]$PollIntervalMinutes = 5,
+    [ValidateSet("poll-once", "sync-upstream")]
+    [string]$Subcommand = "poll-once"
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,7 +19,7 @@ $resolvedWorkDir = (Resolve-Path -LiteralPath $WorkingDir).Path
 
 $pollAction = New-ScheduledTaskAction `
     -Execute $PythonExe `
-    -Argument "-m bitcoin_review_bot --config `"$resolvedConfig`" poll-once" `
+    -Argument "-m bitcoin_review_bot --config `"$resolvedConfig`" $Subcommand" `
     -WorkingDirectory $resolvedWorkDir
 
 $pollTrigger = New-ScheduledTaskTrigger `

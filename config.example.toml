@@ -63,6 +63,24 @@ cli_path = "agy"
 extra_args = []
 sandbox = true
 
+# Optional: Direct upstream sync mode (`sync-upstream` subcommand).
+# Tracks bitcoin/bitcoin:master locally (state stored in work_dir/direct_sync_state.json),
+# audits new merges before opening PRs, pushes mirror/pr-* branches to your fork using GH_TOKEN,
+# and opens audited PRs + comments + labels directly on target_repo using a GitHub App (e.g. auditbob).
+# [direct_sync]
+# upstream_url = "https://github.com/bitcoin/bitcoin.git"
+# upstream_branch = "master"
+# target_repo = "bitcoin-v/bitcoin"
+# target_base = "master"
+# fork_repo = "your-owner/your-fork"
+# branch_prefix = "mirror/pr-"
+# max_prs_per_run = 5
+# app_client_id = "Iv23li..."
+# # Path to the GitHub App .pem private key (MUST be outside clone_dir; chmod 600 on Linux):
+# app_private_key_path = "./secrets/auditbob.pem"
+# # Optional explicit path to openssl binary (auto-detects PATH and Git for Windows):
+# # openssl_path = ""
+#
 # Optional additional named profiles (uncomment and reference from [pipeline] or CLI flags):
 # [backends.deepseek_chat]
 # kind = "deepseek_api"

@@ -1,0 +1,316 @@
+"""Unit tests for bitcoin_review_bot.github_app, direct_sync, and sync-upstream CLI."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_review_bot.cli import main
+from bitcoin_review_bot.config import ConfigError, load_config
+from bitcoin_review_bot.direct_sync import (
+    _prepare_mirror_commit,
+    load_direct_sync_state,
+    run_direct_sync_cycle,
+    save_direct_sync_state,
+    state_file_path,
+)
+from bitcoin_review_bot.git_ops import run_git
+from bitcoin_review_bot.github_app import (
+    GitHubAppAuthError,
+    mint_installation_token,
+    sign_rs256_jwt,
+)
+from bitcoin_review_bot.models import PipelineResult
+
+
+def _init_repo(repo_dir: Path, files: dict[str, str], msg: str) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    run_git(["init", "-b", "master"], cwd=repo_dir)
+    run_git(["config", "user.name", "Test"], cwd=repo_dir)
+    run_git(["config", "user.email", "test@example.com"], cwd=repo_dir)
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    run_git(["add", "."], cwd=repo_dir)
+    run_git(["commit", "-m", msg], cwd=repo_dir)
+    return run_git(["rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+
+def _commit(repo_dir: Path, files: dict[str, str], msg: str) -> str:
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    run_git(["add", "."], cwd=repo_dir)
+    run_git(["commit", "-m", msg], cwd=repo_dir)
+    return run_git(["rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+
+def _write_direct_cfg(
+    root: Path,
+    *,
+    upstream_url: str,
+    target_url: str,
+    fork_url: str,
+    pem_path: Path,
+) -> Path:
+    cfg_path = root / "config.toml"
+    cfg_path.write_text(
+        textwrap.dedent(
+            f"""
+            [repository]
+            owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+            clone_dir = "{(root / 'clone').as_posix()}"
+            work_dir = "{(root / 'work').as_posix()}"
+            clone_url = "{fork_url}"
+            github_token_env = "GH_TOKEN"
+
+            [pipeline]
+            audit_a = "deepseek_api"
+            audit_b = "agy_cli"
+            judge = "deepseek_api"
+
+            [backends.deepseek_api]
+            kind = "deepseek_api"
+            model = "deepseek-reasoner"
+            api_url = "https://api.deepseek.com/chat/completions"
+            api_key_env = "DEEPSEEK_API_KEY"
+
+            [backends.agy_cli]
+            kind = "agy_cli"
+            model = "gemini-4-neon-high"
+            cli_path = "agy"
+            sandbox = true
+
+            [direct_sync]
+            upstream_url = "{upstream_url}"
+            upstream_branch = "master"
+            target_repo = "bitcoin-v/bitcoin"
+            target_base = "master"
+            target_url = "{target_url}"
+            fork_repo = "BTC4Peace/bitcoin-agentic-workflow"
+            branch_prefix = "mirror/pr-"
+            max_prs_per_run = 5
+            app_client_id = "Iv23liTestClientId"
+            app_private_key_path = "{pem_path.as_posix()}"
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    return cfg_path
+
+
+class DirectSyncTests(unittest.TestCase):
+    def test_direct_sync_config_validates_and_blocks_pem_inside_clone_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem_ok = root / "secrets" / "auditbob.pem"
+            pem_ok.parent.mkdir(parents=True, exist_ok=True)
+            pem_ok.write_text("dummy", encoding="utf-8")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem_ok,
+            )
+            cfg = load_config(cfg_path)
+            self.assertIsNotNone(cfg.direct_sync)
+            assert cfg.direct_sync is not None
+            self.assertEqual(cfg.direct_sync.target_repo, "bitcoin-v/bitcoin")
+            self.assertEqual(cfg.direct_sync.fork_repo, "BTC4Peace/bitcoin-agentic-workflow")
+            self.assertEqual(cfg.direct_sync.app_client_id, "Iv23liTestClientId")
+            self.assertEqual(cfg.direct_sync.app_private_key_path, pem_ok.resolve())
+
+            # Placing .pem inside clone_dir MUST fail with ConfigError
+            pem_bad = root / "clone" / "auditbob.pem"
+            bad_cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem_bad,
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_cfg_path)
+
+    def test_sign_rs256_jwt_and_mint_installation_token(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pem = Path(td) / "auditbob.pem"
+            pem.write_text("-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8")
+
+            fake_proc = mock.Mock(returncode=0, stdout=b"raw-rsa-sig-bytes", stderr=b"")
+            with (
+                mock.patch("bitcoin_review_bot.github_app.find_openssl", return_value="openssl"),
+                mock.patch("bitcoin_review_bot.github_app.subprocess.run", return_value=fake_proc) as run_mock,
+            ):
+                jwt_tok = sign_rs256_jwt("Iv23liTest", pem, now=1_700_000_000, ttl_s=540)
+
+            parts = jwt_tok.split(".")
+            self.assertEqual(len(parts), 3)
+            hdr = json.loads(base64.urlsafe_b64decode(parts[0] + "=="))
+            pld = json.loads(base64.urlsafe_b64decode(parts[1] + "=="))
+            self.assertEqual(hdr, {"alg": "RS256", "typ": "JWT"})
+            self.assertEqual(pld["iss"], "Iv23liTest")
+            self.assertEqual(pld["iat"], 1_699_999_940)
+            self.assertEqual(pld["exp"], 1_700_000_540)
+            self.assertIn("-sign", run_mock.call_args.args[0])
+
+            # Mint installation token flow
+            responses = [
+                (200, json.dumps({"id": 98765})),
+                (201, json.dumps({"token": "ghs_minted_test_tok", "expires_at": "2026-12-01T00:00:00Z"})),
+            ]
+            with (
+                mock.patch("bitcoin_review_bot.github_app.sign_rs256_jwt", return_value="jwt.tok.sig"),
+                mock.patch("bitcoin_review_bot.github_app._github_app_request", side_effect=responses) as req_mock,
+            ):
+                tok, exp = mint_installation_token("Iv23liTest", pem, "bitcoin-v/bitcoin")
+            self.assertEqual(tok, "ghs_minted_test_tok")
+            self.assertEqual(exp, "2026-12-01T00:00:00Z")
+            self.assertIn("/repos/bitcoin-v/bitcoin/installation", req_mock.call_args_list[0].args[1])
+            self.assertIn("/app/installations/98765/access_tokens", req_mock.call_args_list[1].args[1])
+
+            with self.assertRaises(GitHubAppAuthError):
+                sign_rs256_jwt("Iv23liTest", Path(td) / "missing.pem")
+
+    def test_state_persistence_and_prepare_mirror_commit_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st_path = state_file_path(root / "work")
+            self.assertEqual(load_direct_sync_state(st_path)["last_seen_sha"], "")
+            sha40 = "a" * 40
+            save_direct_sync_state(st_path, {"last_seen_sha": sha40, "conflicts": ["b" * 40]})
+            loaded = load_direct_sync_state(st_path)
+            self.assertEqual(loaded["last_seen_sha"], sha40)
+            self.assertEqual(loaded["conflicts"], ["b" * 40])
+
+            # Build real git repo to exercise fast_path, cherry_picked, empty, and conflict
+            repo = root / "repo"
+            c0 = _init_repo(repo, {"a.txt": "line1\n", "b.txt": "b1\n"}, "Base")
+            c1 = _commit(repo, {"a.txt": "line1\nline2\n"}, "Change A")
+            c2 = _commit(repo, {"b.txt": "b1\nb2\n"}, "Change B")
+
+            # Fast path: target_base == base_sha
+            mode_fp, fp_sha, _, _ = _prepare_mirror_commit(repo, base_sha=c0, head_sha=c1, target_base_sha=c0)
+            self.assertEqual(mode_fp, "fast_path")
+            self.assertEqual(fp_sha, c1)
+
+            # Diverged clean cherry-pick: apply c2 (touches b.txt) onto c0 (skipping c1 on a.txt)
+            mode_cp, cp_sha, cp_tree, cp_msg = _prepare_mirror_commit(
+                repo, base_sha=c1, head_sha=c2, target_base_sha=c0
+            )
+            self.assertEqual(mode_cp, "cherry_picked")
+            self.assertEqual(len(cp_sha), 40)
+            self.assertEqual(len(cp_tree), 40)
+            self.assertIn(f"Cherry-picked-from: bitcoin/bitcoin@{c2}", cp_msg)
+
+            # Empty cherry-pick: c1 already in c2
+            mode_empty, _, _, _ = _prepare_mirror_commit(repo, base_sha=c0, head_sha=c1, target_base_sha=c2)
+            self.assertEqual(mode_empty, "empty")
+
+            # Conflict: c3 modifies a.txt differently from c1 on top of c0
+            run_git(["checkout", "--detach", c0], cwd=repo)
+            c_alt = _commit(repo, {"a.txt": "CONFLICTING\n"}, "Alt A")
+            mode_conf, _, _, _ = _prepare_mirror_commit(repo, base_sha=c0, head_sha=c1, target_base_sha=c_alt)
+            self.assertEqual(mode_conf, "conflict")
+
+    def test_run_direct_sync_cycle_end_to_end_and_cli_missing_section(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"src/foo.cpp": "int a = 1;\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/foo.cpp": "int a = 2;\n"}, "Merge bitcoin/bitcoin#37001: Update foo")
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+
+            published_calls: list[dict[str, object]] = []
+
+            def _fake_publish(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
+                published_calls.append(kwargs)
+                return "https://github.com/bitcoin-v/bitcoin/pull/99"
+
+            def _fake_pipeline(cfg_arg, pr_arg, *, sync_clone=True):  # noqa: ANN001
+                return PipelineResult(
+                    pr_number=pr_arg.number,
+                    final_markdown="## Post-Merge Audit\nLooks good.\nTriage: routine",
+                    help_wanted=False,
+                    ok=True,
+                )
+
+            env = {
+                "GH_TOKEN": "ghp_fork_test_tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.mint_installation_token",
+                    return_value=("ghs_app_tok_123", "2026-12-01T00:00:00Z"),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token") as revoke_mock,
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.GitHubClient._rest_request",
+                    return_value=(200, "[]"),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", side_effect=_fake_publish),
+                mock.patch("sys.stdout", stdout_buf),
+            ):
+                ok = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+
+            self.assertTrue(ok)
+            self.assertEqual(len(published_calls), 1)
+            self.assertEqual(published_calls[0]["mode"], "fast_path")
+            self.assertEqual(published_calls[0]["head_sha"], c1)
+            self.assertEqual(published_calls[0]["mirror_branch"], f"mirror/pr-{c1[:12]}")
+            revoke_mock.assert_called_once_with("ghs_app_tok_123")
+
+            # Local state advanced to c1
+            st = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertEqual(st["last_seen_sha"], c1)
+            self.assertNotIn("ghs_app_tok_123", stdout_buf.getvalue())
+            self.assertNotIn("ghp_fork_test_tok", stdout_buf.getvalue())
+
+            # CLI rejects sync-upstream with exit code 2 if [direct_sync] is absent
+            no_ds_cfg = root / "no_ds.toml"
+            no_ds_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").split("[direct_sync]")[0],
+                encoding="utf-8",
+            )
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc = main(["--config", str(no_ds_cfg), "sync-upstream"])
+            self.assertEqual(rc, 2)
+            self.assertIn("[direct_sync]", stderr_buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

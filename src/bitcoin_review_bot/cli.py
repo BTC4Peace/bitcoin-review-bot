@@ -21,6 +21,7 @@ from bitcoin_review_bot.config import (
     load_config,
     resolve_secret,
 )
+from bitcoin_review_bot.direct_sync import run_direct_sync_cycle
 from bitcoin_review_bot.github_client import (
     CrossRepositoryError,
     GitHubClientError,
@@ -288,6 +289,108 @@ def _cmd_review_pr(cfg: BotConfig, pr_number: int, *, secrets: Sequence[str]) ->
         lock.release()
 
 
+def _cmd_sync_upstream_once(
+    cfg: BotConfig,
+    *,
+    since_sha: str = "",
+    max_prs: int | None = None,
+    dry_run: bool = False,
+    secrets: Sequence[str],
+) -> int:
+    if cfg.direct_sync is None:
+        _log_stderr("Configuration error: missing [direct_sync] section in config.toml.", secrets)
+        return 2
+
+    cfg.repository.work_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cfg.repository.work_dir / "review.lock"
+    lock = FileLock(lock_path, blocking=False)
+    try:
+        lock.acquire()
+    except LockBusyError:
+        _log_stderr("Another review cycle holds review.lock; skipping sync-upstream.", secrets)
+        return 0
+
+    try:
+        all_ok = run_direct_sync_cycle(
+            cfg,
+            since_sha=since_sha,
+            max_prs=max_prs,
+            dry_run=dry_run,
+            secrets=secrets,
+        )
+        return 0 if all_ok else 1
+    except ConfigError as exc:
+        _log_stderr(f"Configuration error: {exc}", secrets)
+        return 2
+    except Exception as exc:
+        _log_stderr(f"sync-upstream failed: {exc}", secrets)
+        return 1
+    finally:
+        lock.release()
+
+
+def _cmd_sync_upstream_loop(
+    cfg: BotConfig,
+    interval_s: float,
+    *,
+    since_sha: str = "",
+    max_prs: int | None = None,
+    dry_run: bool = False,
+    secrets: Sequence[str],
+    stop_event: threading.Event | None = None,
+) -> int:
+    if cfg.direct_sync is None:
+        _log_stderr("Configuration error: missing [direct_sync] section in config.toml.", secrets)
+        return 2
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        _log_stderr(f"--interval must be a finite number > 0 (got {interval_s}).", secrets)
+        return 2
+
+    stop = stop_event if stop_event is not None else threading.Event()
+    installed_handlers: list[tuple[int, object]] = []
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: object) -> None:
+            stop.set()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev = signal.getsignal(sig)
+                    signal.signal(sig, _handle_signal)
+                    installed_handlers.append((sig, prev))
+                except (OSError, ValueError):
+                    pass
+
+    _log_info(
+        f"Starting continuous direct upstream sync -> {cfg.direct_sync.target_repo}:{cfg.direct_sync.target_base} "
+        f"every {interval_s:g}s (Ctrl+C to stop).",
+        secrets,
+    )
+    first_cycle = True
+    try:
+        while not stop.is_set():
+            _cmd_sync_upstream_once(
+                cfg,
+                since_sha=since_sha if first_cycle else "",
+                max_prs=max_prs,
+                dry_run=dry_run,
+                secrets=secrets,
+            )
+            first_cycle = False
+            if stop.wait(interval_s):
+                break
+        _log_info("Direct upstream sync stopped.", secrets)
+        return 0
+    finally:
+        stop.set()
+        for sig, prev in installed_handlers:
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
+
+
 def _add_role_override_args(parser: argparse.ArgumentParser, *, default: object) -> None:
     parser.add_argument(
         "--audit-a",
@@ -348,6 +451,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pull request number to review.",
     )
     _add_role_override_args(review_pr, default=argparse.SUPPRESS)
+    sync_up = subparsers.add_parser(
+        "sync-upstream",
+        help="Track bitcoin/bitcoin:master directly, audit new merges locally, and open audited PRs on target_repo via GitHub App.",
+    )
+    sync_up.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Optional polling interval in seconds; when set, runs continuously until interrupted.",
+    )
+    sync_up.add_argument(
+        "--since",
+        default="",
+        metavar="SHA",
+        help="Optional 40-char starting upstream commit SHA (overrides local tracker on first cycle).",
+    )
+    sync_up.add_argument(
+        "--max-prs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override direct_sync.max_prs_per_run for this run.",
+    )
+    sync_up.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect pending upstream merges and cherry-pick status without auditing or pushing.",
+    )
+    _add_role_override_args(sync_up, default=argparse.SUPPRESS)
     return parser
 
 
@@ -392,6 +525,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_poll_once(cfg, secrets=secrets)
     if args.command == "review-pr":
         return _cmd_review_pr(cfg, args.pr_number, secrets=secrets)
+    if args.command == "sync-upstream":
+        if args.interval is not None:
+            return _cmd_sync_upstream_loop(
+                cfg,
+                args.interval,
+                since_sha=args.since,
+                max_prs=args.max_prs,
+                dry_run=args.dry_run,
+                secrets=secrets,
+            )
+        return _cmd_sync_upstream_once(
+            cfg,
+            since_sha=args.since,
+            max_prs=args.max_prs,
+            dry_run=args.dry_run,
+            secrets=secrets,
+        )
 
     _log_stderr(f"Unknown command: {args.command}", secrets)
     return 2
