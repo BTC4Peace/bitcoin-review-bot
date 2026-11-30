@@ -431,6 +431,74 @@ def _publish_branch_and_pr(
     return pr_url
 
 
+def _load_recent_target_prs(
+    rest_client: GitHubClient,
+    read_token: str,
+    target_repo: str,
+) -> list[dict[str, Any]]:
+    """Fetch recent PRs (open and closed) on target_repo for branch-prefix-agnostic dedup."""
+    try:
+        status, raw = rest_client._rest_request(
+            "GET",
+            f"/repos/{target_repo}/pulls?state=all&sort=created&direction=desc&per_page=100",
+            read_token,
+            retry=False,
+        )
+        if status == 200:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)]
+    except (GitHubClientError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def _find_existing_target_pr(
+    rest_client: GitHubClient,
+    read_token: str,
+    target_repo: str,
+    *,
+    fork_owner: str,
+    mirror_branch: str,
+    sha: str,
+    recent_prs: Sequence[Mapping[str, Any]],
+) -> str:
+    """Return existing PR URL on target_repo matching branch, short SHA suffix, or commit URL."""
+    short_sha = sha[:12].lower()
+    commit_url = f"https://github.com/bitcoin/bitcoin/commit/{sha}".lower()
+    owner_low = fork_owner.lower()
+
+    for pr in recent_prs:
+        head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+        head_ref = str(head.get("ref") or "").strip()
+        head_user = head.get("user") if isinstance(head.get("user"), Mapping) else {}
+        head_login = str(head_user.get("login") or "").strip().lower()
+        if head_login == owner_low and head_ref:
+            ref_low = head_ref.lower()
+            if (
+                ref_low == mirror_branch.lower()
+                or ref_low.endswith(f"-{short_sha}")
+                or ref_low.endswith(f"/{short_sha}")
+            ):
+                return str(pr.get("html_url") or "")
+        body = str(pr.get("body") or "").lower()
+        if commit_url in body:
+            return str(pr.get("html_url") or "")
+
+    # Fallback exact head query in case the PR is older than the 100 most recent PRs.
+    encoded_head = quote(f"{fork_owner}:{mirror_branch}", safe=":")
+    _, existing_raw = rest_client._rest_request(
+        "GET",
+        f"/repos/{target_repo}/pulls?state=all&head={encoded_head}&per_page=5",
+        read_token,
+        retry=False,
+    )
+    existing_list = json.loads(existing_raw)
+    if isinstance(existing_list, list) and existing_list and isinstance(existing_list[0], dict):
+        return str(existing_list[0].get("html_url") or "")
+    return ""
+
+
 def run_direct_sync_cycle(
     cfg: BotConfig,
     *,
@@ -511,6 +579,8 @@ def run_direct_sync_cycle(
         all_secrets.append(app_token)
 
     rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
+    read_token = app_token or fork_token
+    recent_target_prs = _load_recent_target_prs(rest_client, read_token, ds.target_repo)
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
 
@@ -529,25 +599,30 @@ def run_direct_sync_cycle(
             if len(pr_body) > 65000:
                 pr_body = pr_body[:64950] + "\n\n... [commit message truncated]"
 
-            # 1. Pre-flight idempotency check before spending AI tokens
-            if app_token:
-                encoded_head = quote(f"{fork_owner}:{mirror_branch}", safe=":")
-                _, existing_raw = rest_client._rest_request(
-                    "GET",
-                    f"/repos/{ds.target_repo}/pulls?state=all&head={encoded_head}&per_page=5",
-                    app_token,
-                    retry=False,
-                )
-                existing_list = json.loads(existing_raw)
-                if isinstance(existing_list, list) and existing_list:
-                    existing_url = existing_list[0].get("html_url", "")
+            # 1. Pre-flight idempotency check (runs in dry-run too, branch-prefix-agnostic)
+            existing_url = _find_existing_target_pr(
+                rest_client,
+                read_token,
+                ds.target_repo,
+                fork_owner=fork_owner,
+                mirror_branch=mirror_branch,
+                sha=sha,
+                recent_prs=recent_target_prs,
+            )
+            if existing_url:
+                if dry_run:
+                    _log_info(
+                        f"[dry-run] Commit {short_sha}: PR already exists on {ds.target_repo} ({existing_url}); would skip.",
+                        all_secrets,
+                    )
+                else:
                     _log_info(
                         f"Commit {short_sha}: PR already exists on {ds.target_repo} ({existing_url}); advancing tracker.",
                         all_secrets,
                     )
                     state["last_seen_sha"] = sha
                     save_direct_sync_state(state_path, state)
-                    continue
+                continue
 
             # 2. Pre-flight fast-path / cherry-pick check before spending AI tokens
             mode, cherry_commit_sha, cherry_tree_sha, cherry_msg = _prepare_mirror_commit(

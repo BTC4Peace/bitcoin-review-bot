@@ -311,6 +311,61 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("[direct_sync]", stderr_buf.getvalue())
 
+    def test_dry_run_dedup_matches_across_changed_branch_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"src/bar.cpp": "int b = 1;\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/bar.cpp": "int b = 2;\n"}, "Merge bitcoin/bitcoin#37002: Bar")
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem,
+            )
+            # Change branch_prefix to something different from existing mirror/pr- PR on target_repo
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace('branch_prefix = "mirror/pr-"', 'branch_prefix = "audit/"'),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+
+            existing_prs_json = json.dumps(
+                [
+                    {
+                        "html_url": "https://github.com/bitcoin-v/bitcoin/pull/42",
+                        "head": {"ref": f"mirror/pr-{c1[:12]}", "user": {"login": "BTC4Peace"}},
+                        "body": f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c1}\n",
+                    }
+                ]
+            )
+            env = {
+                "GH_TOKEN": "ghp_fork_test_tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.GitHubClient._rest_request",
+                    return_value=(200, existing_prs_json),
+                ),
+                mock.patch("sys.stdout", stdout_buf),
+            ):
+                ok = run_direct_sync_cycle(cfg, dry_run=True)
+
+            self.assertTrue(ok)
+            self.assertIn("PR already exists on bitcoin-v/bitcoin (https://github.com/bitcoin-v/bitcoin/pull/42); would skip.", stdout_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
