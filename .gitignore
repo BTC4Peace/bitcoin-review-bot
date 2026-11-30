@@ -18,6 +18,9 @@ config.toml
 .env
 .env.*
 !deploy/systemd/env.example
+*.pem
+*.key
+secrets/
 data/
 *.log
 *.lock
