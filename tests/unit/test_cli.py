@@ -449,6 +449,44 @@ class CliTests(unittest.TestCase):
             self.assertIn("unsupported kind", stderr_buf2.getvalue().lower())
             mock_get_pr2.assert_not_called()
 
+    def test_poll_once_logs_timestamped_progress_for_empty_and_audited_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = _write_test_config(Path(td))
+            env = {
+                "GH_TOKEN": "ghp_cli_log_secret_9999",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stdout_empty = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[]),
+                mock.patch("sys.stdout", stdout_empty),
+            ):
+                rc0 = main(["--config", str(cfg_path), "poll-once"])
+            self.assertEqual(rc0, 0)
+            self.assertRegex(stdout_empty.getvalue(), r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] Poll complete: no pending")
+
+            stdout_pr = io.StringIO()
+            pr = _make_pr(77, labels=("needs-audit",))
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[pr]),
+                mock.patch(
+                    "bitcoin_review_bot.cli.run_review_pipeline",
+                    return_value=PipelineResult(pr_number=77, final_markdown="OK", help_wanted=True, ok=True),
+                ),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment"),
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels"),
+                mock.patch("sys.stdout", stdout_pr),
+            ):
+                rc1 = main(["--config", str(cfg_path), "poll-once"])
+            self.assertEqual(rc1, 0)
+            out = stdout_pr.getvalue()
+            self.assertIn("Found 1 pending", out)
+            self.assertIn("Reviewing PR #77", out)
+            self.assertIn("PR #77: posted review comment and updated labels (+audited, +help wanted, -needs-audit).", out)
+            self.assertNotIn("ghp_cli_log_secret_9999", out)
+
     def test_dunder_main_executes_cli(self) -> None:
         stdout_buf = io.StringIO()
         with (

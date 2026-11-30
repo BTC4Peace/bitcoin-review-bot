@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
@@ -24,6 +25,17 @@ from bitcoin_review_bot.prompt import (
     format_combined_stats_table,
     sanitize_markdown,
 )
+
+
+def _log_pipeline(message: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {redact_secrets(message)}", file=sys.stdout, flush=True)
+
+
+def _format_stage_summary(label: str, res: StageResult) -> str:
+    if res.ok:
+        return f"{label} OK ({res.model}, {res.elapsed_s:.1f}s)"
+    return f"{label} FAILED ({res.backend_name})"
 
 
 def _resolve_backend(
@@ -135,6 +147,9 @@ def run_review_pipeline(
         hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
     )
 
+    _log_pipeline(
+        f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + Audit B ({cfg.pipeline.audit_b})..."
+    )
     if cfg.pipeline.audit_a != cfg.pipeline.audit_b:
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_a = pool.submit(_run_stage_safe, backend_a, req_a)
@@ -144,6 +159,11 @@ def run_review_pipeline(
     else:
         audit_a = _run_stage_safe(backend_a, req_a)
         audit_b = _run_stage_safe(backend_b, req_b)
+
+    _log_pipeline(
+        f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
+        f"{_format_stage_summary('Audit B', audit_b)}"
+    )
 
     judge_res: StageResult | None = None
     banner = ""
@@ -173,7 +193,9 @@ def run_review_pipeline(
             soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
             hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
         )
+        _log_pipeline(f"PR #{pr.number}: running Judge ({cfg.pipeline.judge})...")
         judge_res = _run_stage_safe(backend_judge, req_judge)
+        _log_pipeline(f"PR #{pr.number}: {_format_stage_summary('Judge', judge_res)}")
 
         if judge_res.ok:
             chosen = judge_res

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import math
 import re
 import signal
@@ -35,8 +36,16 @@ from bitcoin_review_bot.pipeline import run_review_pipeline
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 
+def _timestamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _log_info(message: str, secrets: Sequence[str] = ()) -> None:
+    print(f"[{_timestamp()}] {redact_secrets(message, secrets)}", file=sys.stdout, flush=True)
+
+
 def _log_stderr(message: str, secrets: Sequence[str] = ()) -> None:
-    print(redact_secrets(message, secrets), file=sys.stderr)
+    print(f"[{_timestamp()}] {redact_secrets(message, secrets)}", file=sys.stderr, flush=True)
 
 
 def _collect_known_secrets(cfg: BotConfig, gh_token: str) -> list[str]:
@@ -78,6 +87,10 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
         )
         return False
 
+    _log_info(
+        f"Reviewing PR #{pr.number} ({cfg.repository.owner_repo}): {pr.title}",
+        secrets,
+    )
     try:
         result = run_review_pipeline(cfg, pr)
     except Exception as exc:
@@ -127,6 +140,12 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
         _log_stderr(f"Failed to update labels on PR #{pr.number}: {exc}", secrets)
         return False
 
+    label_parts = [*(f"+{lbl}" for lbl in add_labels), *(f"-{lbl}" for lbl in remove_labels)]
+    status_note = " (degraded fallback)" if result.degraded else ""
+    _log_info(
+        f"PR #{pr.number}: posted review comment and updated labels ({', '.join(label_parts)}){status_note}.",
+        secrets,
+    )
     return True
 
 
@@ -136,6 +155,16 @@ def _run_poll_cycle(cfg: BotConfig, *, secrets: Sequence[str]) -> bool:
         cfg.repository.owner_repo,
         cfg.repository.queue_label,
         token_env=cfg.repository.github_token_env,
+    )
+    if not prs:
+        _log_info(
+            f"Poll complete: no pending '{cfg.repository.queue_label}' PRs on {cfg.repository.owner_repo}.",
+            secrets,
+        )
+        return True
+    _log_info(
+        f"Found {len(prs)} pending '{cfg.repository.queue_label}' PR(s) on {cfg.repository.owner_repo}.",
+        secrets,
     )
     all_ok = True
     for pr in prs:
@@ -200,11 +229,16 @@ def _cmd_poll_loop(
                 except (OSError, ValueError):
                     pass
 
+    _log_info(
+        f"Starting continuous polling on {cfg.repository.owner_repo} every {interval_s:g}s (Ctrl+C to stop).",
+        secrets,
+    )
     try:
         while not stop.is_set():
             _cmd_poll_once(cfg, secrets=secrets)
             if stop.wait(interval_s):
                 break
+        _log_info("Polling stopped.", secrets)
         return 0
     finally:
         stop.set()
