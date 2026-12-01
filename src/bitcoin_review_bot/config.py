@@ -144,7 +144,7 @@ class DirectSyncConfig:
     target_base: str = "master"
     target_url: str = ""
     branch_prefix: str = "mirror/pr-"
-    max_prs_per_run: int = 5
+    max_prs_per_run: int = 3
     openssl_path: str = ""
 
 
@@ -621,7 +621,7 @@ def load_config(path: Path) -> BotConfig:
             raise ConfigError(f"direct_sync.branch_prefix is invalid: {branch_prefix!r}")
 
         max_prs_per_run = _as_positive_int(
-            ds_tbl.get("max_prs_per_run", 5),
+            ds_tbl.get("max_prs_per_run", 3),
             "direct_sync.max_prs_per_run",
         )
         openssl_path = _as_str(ds_tbl.get("openssl_path", ""), "direct_sync.openssl_path")

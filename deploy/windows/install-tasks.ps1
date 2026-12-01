@@ -4,6 +4,7 @@ param(
     [string]$ConfigPath = "C:\bitcoin-review-bot\config.toml",
     [string]$WorkingDir = "C:\bitcoin-review-bot",
     [int]$PollIntervalMinutes = 5,
+    [int]$ExecutionTimeLimitMinutes = 60,
     [ValidateSet("poll-once", "sync-upstream")]
     [string]$Subcommand = "poll-once"
 )
@@ -32,7 +33,7 @@ $pollSettings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+    -ExecutionTimeLimit (New-TimeSpan -Minutes $ExecutionTimeLimitMinutes)
 
 Register-ScheduledTask `
     -TaskName "BitcoinReviewBot-PollOnce" `

@@ -74,7 +74,7 @@ sandbox = true
 # target_base = "master"
 # fork_repo = "your-owner/your-fork"
 # branch_prefix = "mirror/pr-"
-# max_prs_per_run = 5
+# max_prs_per_run = 3
 # app_client_id = "Iv23li..."
 # # Path to the GitHub App .pem private key (MUST be outside clone_dir; chmod 600 on Linux):
 # app_private_key_path = "./secrets/auditbob.pem"
