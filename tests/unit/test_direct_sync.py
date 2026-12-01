@@ -16,6 +16,8 @@ from bitcoin_review_bot.cli import main
 from bitcoin_review_bot.config import ConfigError, load_config
 from bitcoin_review_bot.direct_sync import (
     _prepare_mirror_commit,
+    _sanitize_commit_message_refs,
+    _sanitize_upstream_pr_title,
     load_direct_sync_state,
     run_direct_sync_cycle,
     save_direct_sync_state,
@@ -370,6 +372,64 @@ class DirectSyncTests(unittest.TestCase):
             out = stdout_buf.getvalue()
             self.assertIn("PR already exists on bitcoin-v/bitcoin (https://github.com/bitcoin-v/bitcoin/pull/42); would skip.", out)
             self.assertIn(f"[dry-run] Would audit {c2[:12]}", out)
+
+    def test_sanitize_pr_title_and_cherry_picked_commit_messages(self) -> None:
+        self.assertEqual(
+            _sanitize_upstream_pr_title(
+                "Merge bitcoin/bitcoin#36961: ci: enable `readability-redundant-access-specifiers`"
+            ),
+            "Merge upstream PR 36961: ci: enable `readability-redundant-access-specifiers`",
+        )
+        self.assertEqual(
+            _sanitize_upstream_pr_title("Merge bitcoin/bitcoin#37000: Revert #36999 and bitcoin-core/gui#912"),
+            "Merge upstream PR 37000: Revert PR 36999 and bitcoin-core/gui PR 912",
+        )
+        self.assertEqual(
+            _sanitize_commit_message_refs(
+                "Follow-up to #36800 (see https://github.com/bitcoin/bitcoin/pull/36961)\n\n"
+                "Fixes #123 and bitcoin/bitcoin#36961 (#36962).\n"
+                "Note: item #1 stays untouched.\n"
+            ),
+            "Follow-up to PR 36800 (see upstream PR 36961)\n\n"
+            "Fixes PR 123 and upstream PR 36961 (PR 36962).\n"
+            "Note: item #1 stays untouched.\n",
+        )
+
+        # Verify Case 3 cherry-pick amends noisy commit messages while preserving original author
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            c0 = _init_repo(repo, {"a.txt": "a0\n", "c.txt": "c0\n"}, "Base")
+            c1 = _commit(repo, {"a.txt": "a1\n"}, "Skipped upstream commit")
+
+            run_git(["checkout", "-b", "noisy_pr", c1], cwd=repo)
+            (repo / "c.txt").write_text("c1\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                [
+                    "commit",
+                    "--author=Carol <carol@example.com>",
+                    "-m",
+                    "ci: follow-up to #36961\n\nFixes bitcoin/bitcoin#36961 and https://github.com/bitcoin/bitcoin/issues/36962",
+                ],
+                cwd=repo,
+            )
+            run_git(["checkout", "master"], cwd=repo)
+            run_git(["merge", "--no-ff", "noisy_pr", "-m", "Merge bitcoin/bitcoin#36999: Noisy"], cwd=repo)
+            merge_sha = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            mode, tip, _, _ = _prepare_mirror_commit(
+                repo, base_sha=c1, head_sha=merge_sha, target_base_sha=c0
+            )
+            self.assertEqual(mode, "cherry_picked")
+            author = run_git(["log", "-1", "--format=%an <%ae>", tip], cwd=repo).stdout.strip()
+            msg = run_git(["log", "-1", "--format=%B", tip], cwd=repo).stdout
+            self.assertEqual(author, "Carol <carol@example.com>")
+            self.assertNotIn("bitcoin/bitcoin#36961", msg)
+            self.assertNotIn("#36961", msg)
+            self.assertNotIn("https://github.com/bitcoin/bitcoin/", msg)
+            self.assertIn("PR 36961", msg)
+            self.assertIn("upstream PR 36962", msg)
+            self.assertIn("(cherry picked from commit ", msg)
 
     def test_preserves_original_commits_and_authors_on_merge_prs(self) -> None:
         with tempfile.TemporaryDirectory() as td:

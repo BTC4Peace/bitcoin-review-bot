@@ -26,6 +26,38 @@ _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _MERGE_PR_RE = re.compile(r"^Merge\s+(?:bitcoin/bitcoin)?#(\d+)(?:[^0-9]|$)")
 _NEEDS_BACKPORT_RE = re.compile(r"^needs[ -]+backport", re.IGNORECASE)
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
+_UPSTREAM_GH_PR_URL_RE = re.compile(
+    r"https?://github\.com/bitcoin/bitcoin/(?:pull|issues)/(\d+)(?:#[^\s)\]>]+)?",
+    re.IGNORECASE,
+)
+_BITCOIN_CROSS_REF_RE = re.compile(r"\bbitcoin/bitcoin#(\d+)\b", re.IGNORECASE)
+_OTHER_CROSS_REF_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+_BARE_TITLE_REF_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d+)\b")
+_KEYWORD_PR_REF_RE = re.compile(
+    r"(?i)\b(merge|fixes|fix|closes|close|resolves|resolve|reverts|revert|follow-up to|followup to|pr|issue)(\s+)#(\d+)\b"
+)
+_PAREN_PR_REF_RE = re.compile(r"\(\s*#(\d+)\s*\)")
+_LARGE_BARE_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d{4,})\b")
+
+
+def _sanitize_upstream_pr_title(raw_title: str) -> str:
+    """Neutralize GitHub PR/issue autolinks in PR titles to avoid upstream timeline noise."""
+    text = _UPSTREAM_GH_PR_URL_RE.sub(r"upstream PR \1", raw_title)
+    text = _BITCOIN_CROSS_REF_RE.sub(r"upstream PR \1", text)
+    text = _OTHER_CROSS_REF_RE.sub(r"\1 PR \2", text)
+    text = _BARE_TITLE_REF_RE.sub(r"PR \1", text)
+    return text
+
+
+def _sanitize_commit_message_refs(msg: str) -> str:
+    """Neutralize GitHub PR/issue references in cherry-picked commit messages."""
+    text = _UPSTREAM_GH_PR_URL_RE.sub(r"upstream PR \1", msg)
+    text = _BITCOIN_CROSS_REF_RE.sub(r"upstream PR \1", text)
+    text = _OTHER_CROSS_REF_RE.sub(r"\1 PR \2", text)
+    text = _KEYWORD_PR_REF_RE.sub(r"\1\2PR \3", text)
+    text = _PAREN_PR_REF_RE.sub(r"(PR \1)", text)
+    text = _LARGE_BARE_PR_REF_RE.sub(r"PR \1", text)
+    return text
 
 _DEFAULT_LABEL_STYLES: dict[str, tuple[str, str]] = {
     "help wanted": ("008672", "AI audit flagged a bug, risk, or concrete follow-up fix"),
@@ -262,6 +294,31 @@ def _prepare_mirror_commit(
                 continue
             run_git(["cherry-pick", "--abort"], cwd=clone_dir, check=False)
             return "conflict", "", "", ""
+
+        cur_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=clone_dir).stdout
+        clean_msg = _sanitize_commit_message_refs(cur_msg)
+        if clean_msg != cur_msg:
+            fd, msg_tmp = tempfile.mkstemp(prefix="btc_commit_msg_", suffix=".txt")
+            msg_path = Path(msg_tmp)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(clean_msg)
+                run_git(
+                    [
+                        "-c",
+                        "user.name=bitcoin-review-bot",
+                        "-c",
+                        "user.email=bitcoin-review-bot@users.noreply.github.com",
+                        "commit",
+                        "--amend",
+                        "--allow-empty",
+                        "-F",
+                        str(msg_path),
+                    ],
+                    cwd=clone_dir,
+                )
+            finally:
+                msg_path.unlink(missing_ok=True)
         applied_count += 1
 
     if applied_count == 0:
@@ -640,7 +697,8 @@ def run_direct_sync_cycle(
             raw_title = run_git(["log", "-1", "--format=%s", sha], cwd=cfg.repository.clone_dir).stdout.rstrip("\r\n")
             raw_body = run_git(["log", "-1", "--format=%b", sha], cwd=cfg.repository.clone_dir).stdout.rstrip("\r\n")
 
-            pr_title = f"[Review] {raw_title}"
+            safe_title = _sanitize_upstream_pr_title(raw_title)
+            pr_title = f"[Review] {safe_title}"
             if len(pr_title) > 256:
                 pr_title = pr_title[:253] + "..."
             pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{raw_body}"
