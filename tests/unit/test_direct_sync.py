@@ -206,13 +206,14 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(fp_sha, c1)
 
             # Diverged clean cherry-pick: apply c2 (touches b.txt) onto c0 (skipping c1 on a.txt)
-            mode_cp, cp_sha, cp_tree, cp_msg = _prepare_mirror_commit(
+            mode_cp, cp_sha, cp_tree, _ = _prepare_mirror_commit(
                 repo, base_sha=c1, head_sha=c2, target_base_sha=c0
             )
             self.assertEqual(mode_cp, "cherry_picked")
             self.assertEqual(len(cp_sha), 40)
             self.assertEqual(len(cp_tree), 40)
-            self.assertIn(f"Cherry-picked-from: bitcoin/bitcoin@{c2}", cp_msg)
+            cp_log = run_git(["log", "-1", "--format=%B", cp_sha], cwd=repo).stdout
+            self.assertIn(f"(cherry picked from commit {c2})", cp_log)
 
             # Empty cherry-pick: c1 already in c2
             mode_empty, _, _, _ = _prepare_mirror_commit(repo, base_sha=c0, head_sha=c1, target_base_sha=c2)
@@ -369,6 +370,85 @@ class DirectSyncTests(unittest.TestCase):
             out = stdout_buf.getvalue()
             self.assertIn("PR already exists on bitcoin-v/bitcoin (https://github.com/bitcoin-v/bitcoin/pull/42); would skip.", out)
             self.assertIn(f"[dry-run] Would audit {c2[:12]}", out)
+
+    def test_preserves_original_commits_and_authors_on_merge_prs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            c0 = _init_repo(repo, {"a.txt": "a0\n", "b.txt": "b0\n", "c.txt": "c0\n"}, "Base")
+
+            # Skipped upstream commit c1 on a.txt (target_base stays at c0)
+            c1 = _commit(repo, {"a.txt": "a1\n"}, "Skipped upstream PR")
+
+            # Case 2 (original_commits): PR branched from c0 with 2 commits by Alice and Bob, merged into c1
+            run_git(["checkout", "-b", "pr_from_c0", c0], cwd=repo)
+            (repo / "b.txt").write_text("b1\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                ["commit", "--author=Alice <alice@example.com>", "-m", "Alice commit 1"],
+                cwd=repo,
+            )
+            (repo / "b.txt").write_text("b2\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                ["commit", "--author=Bob <bob@example.com>", "-m", "Bob commit 2"],
+                cwd=repo,
+            )
+            pr_tip_c0 = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            run_git(["checkout", "master"], cwd=repo)
+            run_git(["merge", "--no-ff", "pr_from_c0", "-m", "Merge bitcoin/bitcoin#40001: From c0"], cwd=repo)
+            merge_c0 = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            mode2, tip2, _, _ = _prepare_mirror_commit(
+                repo, base_sha=c1, head_sha=merge_c0, target_base_sha=c0
+            )
+            self.assertEqual(mode2, "original_commits")
+            self.assertEqual(tip2, pr_tip_c0)
+            authors2 = run_git(
+                ["log", "--reverse", "--format=%an <%ae> | %s", f"{c0}..{tip2}"],
+                cwd=repo,
+            ).stdout.splitlines()
+            self.assertEqual(
+                authors2,
+                [
+                    "Alice <alice@example.com> | Alice commit 1",
+                    "Bob <bob@example.com> | Bob commit 2",
+                ],
+            )
+
+            # Case 3 (cherry_picked): PR branched from skipped c1 with 2 commits by Carol & Dave, merged into merge_c0
+            run_git(["checkout", "-b", "pr_from_c1", c1], cwd=repo)
+            (repo / "c.txt").write_text("c1\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                ["commit", "--author=Carol <carol@example.com>", "-m", "Carol commit 1"],
+                cwd=repo,
+            )
+            (repo / "c.txt").write_text("c2\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                ["commit", "--author=Dave <dave@example.com>", "-m", "Dave commit 2"],
+                cwd=repo,
+            )
+            run_git(["checkout", "master"], cwd=repo)
+            run_git(["merge", "--no-ff", "pr_from_c1", "-m", "Merge bitcoin/bitcoin#40002: From c1"], cwd=repo)
+            merge_c1 = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            mode3, tip3, _, _ = _prepare_mirror_commit(
+                repo, base_sha=merge_c0, head_sha=merge_c1, target_base_sha=c0
+            )
+            self.assertEqual(mode3, "cherry_picked")
+            authors3 = run_git(
+                ["log", "--reverse", "--format=%an <%ae> | %s", f"{c0}..{tip3}"],
+                cwd=repo,
+            ).stdout.splitlines()
+            self.assertEqual(
+                authors3,
+                [
+                    "Carol <carol@example.com> | Carol commit 1",
+                    "Dave <dave@example.com> | Dave commit 2",
+                ],
+            )
 
 
 if __name__ == "__main__":

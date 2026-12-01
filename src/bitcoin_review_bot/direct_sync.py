@@ -156,47 +156,120 @@ def _prepare_mirror_commit(
     head_sha: str,
     target_base_sha: str,
 ) -> tuple[str, str, str, str]:
-    """Prepare the commit for target_base_sha.
+    """Prepare the commit(s) for target_base_sha while preserving original commits and authors.
 
     Returns (status, commit_sha, tree_sha, commit_msg) where status is one of:
-    - "fast_path": target_base_sha == base_sha (preserve original commit & PGP signature)
-    - "cherry_picked": clean cherry-pick onto target_base_sha
+    - "fast_path": target_base_sha == base_sha (preserve original upstream merge commit & PGP signature)
+    - "original_commits": target_base_sha already contains the PR's merge-base and the original PR tip
+      merges cleanly onto target_base_sha with zero extra commits (preserves original SHAs, authors & signatures)
+    - "cherry_picked": individual upstream PR commits replayed onto target_base_sha preserving each
+      original commit's author, author date, and commit message
     - "empty": changes already present on target_base_sha
     - "conflict": merge conflict against target_base_sha
     """
     if target_base_sha == base_sha:
         return "fast_path", head_sha, "", ""
 
+    parents_line = run_git(["rev-list", "--parents", "-n", "1", head_sha], cwd=clone_dir).stdout.strip()
+    parents = parents_line.split()[1:]
+
+    # Case 2: If head_sha is a 2-parent merge commit, check whether its original PR branch tip (head_sha^2)
+    # introduces the exact same commit set on top of target_base_sha as on base_sha, and merges cleanly.
+    if len(parents) == 2:
+        pr_tip_sha = parents[1]
+        orig_set = set(
+            ln.strip()
+            for ln in run_git(["rev-list", f"{base_sha}..{pr_tip_sha}"], cwd=clone_dir).stdout.splitlines()
+            if ln.strip()
+        )
+        target_set = set(
+            ln.strip()
+            for ln in run_git(["rev-list", f"{target_base_sha}..{pr_tip_sha}"], cwd=clone_dir).stdout.splitlines()
+            if ln.strip()
+        )
+        if orig_set and orig_set == target_set:
+            # Verify the upstream merge commit didn't have manual conflict edits differing from a clean merge.
+            mt = run_git(["merge-tree", "--write-tree", base_sha, pr_tip_sha], cwd=clone_dir, check=False)
+            merge_tree_ok = (
+                mt.returncode == 0
+                and mt.stdout.splitlines()
+                and mt.stdout.splitlines()[0].strip()
+                == run_git(["rev-parse", f"{head_sha}^{{tree}}"], cwd=clone_dir).stdout.strip()
+            )
+            if merge_tree_ok:
+                run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
+                run_git(["clean", "-fdx"], cwd=clone_dir)
+                mg = run_git(
+                    [
+                        "-c",
+                        "user.name=bitcoin-review-bot",
+                        "-c",
+                        "user.email=bitcoin-review-bot@users.noreply.github.com",
+                        "merge",
+                        "--no-commit",
+                        "--no-ff",
+                        pr_tip_sha,
+                    ],
+                    cwd=clone_dir,
+                    check=False,
+                )
+                if mg.returncode == 0:
+                    has_diff = (
+                        run_git(["diff", "--cached", "--quiet"], cwd=clone_dir, check=False).returncode != 0
+                    )
+                    run_git(["merge", "--abort"], cwd=clone_dir, check=False)
+                    run_git(["reset", "--hard", "HEAD"], cwd=clone_dir, check=False)
+                    run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
+                    if not has_diff:
+                        return "empty", "", "", ""
+                    return "original_commits", pr_tip_sha, "", ""
+                run_git(["merge", "--abort"], cwd=clone_dir, check=False)
+                run_git(["reset", "--hard", "HEAD"], cwd=clone_dir, check=False)
+                run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
+
+    # Case 3: Replay each individual original commit onto target_base_sha, preserving original authors/dates/messages.
     run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
     run_git(["clean", "-fdx"], cwd=clone_dir)
 
-    parents_line = run_git(["rev-list", "--parents", "-n", "1", head_sha], cwd=clone_dir).stdout.strip()
-    parent_count = max(0, len(parents_line.split()) - 1)
+    raw_list = run_git(
+        ["rev-list", "--reverse", "--no-merges", f"{base_sha}..{head_sha}"],
+        cwd=clone_dir,
+    ).stdout
+    replay_shas = [ln.strip() for ln in raw_list.splitlines() if ln.strip()]
+    if not replay_shas:
+        replay_shas = [head_sha]
 
-    cp_args = [
-        "-c",
-        "user.name=bitcoin-review-bot",
-        "-c",
-        "user.email=bitcoin-review-bot@users.noreply.github.com",
-        "cherry-pick",
-    ]
-    if parent_count >= 2:
-        cp_args.extend(["-m", "1"])
-    cp_args.append(head_sha)
+    applied_count = 0
+    for orig_sha in replay_shas:
+        cp_args = [
+            "-c",
+            "user.name=bitcoin-review-bot",
+            "-c",
+            "user.email=bitcoin-review-bot@users.noreply.github.com",
+            "cherry-pick",
+            "-x",
+        ]
+        orig_parents = run_git(["rev-list", "--parents", "-n", "1", orig_sha], cwd=clone_dir).stdout.strip().split()[1:]
+        if len(orig_parents) >= 2:
+            cp_args.extend(["-m", "1"])
+        cp_args.append(orig_sha)
 
-    cp = run_git(cp_args, cwd=clone_dir, check=False)
-    if cp.returncode != 0:
-        unmerged = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=clone_dir, check=False).stdout.strip()
-        run_git(["cherry-pick", "--abort"], cwd=clone_dir, check=False)
-        if not unmerged:
-            return "empty", "", "", ""
-        return "conflict", "", "", ""
+        cp = run_git(cp_args, cwd=clone_dir, check=False)
+        if cp.returncode != 0:
+            unmerged = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=clone_dir, check=False).stdout.strip()
+            if not unmerged:
+                run_git(["cherry-pick", "--skip"], cwd=clone_dir, check=False)
+                continue
+            run_git(["cherry-pick", "--abort"], cwd=clone_dir, check=False)
+            return "conflict", "", "", ""
+        applied_count += 1
+
+    if applied_count == 0:
+        return "empty", "", "", ""
 
     commit_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
     tree_sha = run_git(["rev-parse", "HEAD^{tree}"], cwd=clone_dir).stdout.strip()
-    raw_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=clone_dir).stdout.rstrip("\r\n")
-    commit_msg = f"{raw_msg}\n\nCherry-picked-from: bitcoin/bitcoin@{head_sha}\n"
-    return "cherry_picked", commit_sha, tree_sha, commit_msg
+    return "cherry_picked", commit_sha, tree_sha, ""
 
 
 def _extract_upstream_pr_labels(
@@ -322,49 +395,18 @@ def _publish_branch_and_pr(
     help_wanted: bool,
     upstream_labels: Sequence[Mapping[str, str]],
 ) -> str:
-    """Push mirror branch to fork (Verified commit), open PR on target_repo, post audit & labels."""
+    """Push PR branch to fork preserving original commits & authors, open PR on target_repo, post audit & labels."""
     clone_dir = cfg.repository.clone_dir
     fork_url = f"https://github.com/{ds.fork_repo}.git"
     push_env = _git_auth_env_for_url(fork_url, fork_token)
 
-    if mode == "fast_path":
-        run_git(
-            ["push", "--force", "--", fork_url, f"{head_sha}:refs/heads/{mirror_branch}"],
-            cwd=clone_dir,
-            env=push_env,
-            timeout_s=180.0,
-        )
-    else:
-        run_git(
-            ["push", "--force", "--", fork_url, f"{cherry_commit_sha}:refs/heads/{mirror_branch}"],
-            cwd=clone_dir,
-            env=push_env,
-            timeout_s=180.0,
-        )
-        _, commit_resp = rest_client._rest_request(
-            "POST",
-            f"/repos/{ds.fork_repo}/git/commits",
-            fork_token,
-            payload={
-                "message": cherry_msg,
-                "tree": cherry_tree_sha,
-                "parents": [target_base_sha],
-            },
-            retry=True,
-        )
-        signed_data = json.loads(commit_resp)
-        signed_sha = str(signed_data.get("sha") or "")
-        if not _SHA40_RE.fullmatch(signed_sha):
-            raise GitHubClientError(f"Failed to create GitHub-signed commit (got {signed_sha!r}).")
-
-        encoded_ref = quote(f"heads/{mirror_branch}", safe="/")
-        rest_client._rest_request(
-            "PATCH",
-            f"/repos/{ds.fork_repo}/git/refs/{encoded_ref}",
-            fork_token,
-            payload={"sha": signed_sha, "force": True},
-            retry=True,
-        )
+    push_sha = head_sha if mode == "fast_path" else cherry_commit_sha
+    run_git(
+        ["push", "--force", "--", fork_url, f"{push_sha}:refs/heads/{mirror_branch}"],
+        cwd=clone_dir,
+        env=push_env,
+        timeout_s=180.0,
+    )
 
     fork_owner = ds.fork_repo.split("/", 1)[0]
     _, created_raw = rest_client._rest_request(
