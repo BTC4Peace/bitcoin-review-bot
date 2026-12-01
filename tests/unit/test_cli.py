@@ -487,6 +487,77 @@ class CliTests(unittest.TestCase):
             self.assertIn("PR #77: posted review comment and updated labels (+audited, +help wanted, -needs-audit).", out)
             self.assertNotIn("ghp_cli_log_secret_9999", out)
 
+    def test_sync_upstream_cli_flags_interval_since_max_prs_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + f"""
+[direct_sync]
+target_repo = "bitcoin-v/bitcoin"
+app_client_id = "Iv23liCliTest"
+app_private_key_path = "{pem.as_posix()}"
+""",
+                encoding="utf-8",
+            )
+            env = {
+                "GH_TOKEN": "ghp_cli_sync_test_1234",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+
+            # Reject invalid --interval values with exit code 2
+            for bad_interval in ("0", "-2", "nan", "inf"):
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch("sys.stderr", stderr_buf),
+                ):
+                    rc_bad = main(["--config", str(cfg_path), "sync-upstream", "--interval", bad_interval])
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("--interval", stderr_buf.getvalue())
+
+            # Forward --since, --max-prs, and --dry-run to run_direct_sync_cycle
+            captured: list[dict[str, object]] = []
+
+            def _fake_sync(cfg, *, since_sha="", max_prs=None, dry_run=False, secrets=()):  # noqa: ANN001
+                captured.append({"since_sha": since_sha, "max_prs": max_prs, "dry_run": dry_run})
+                return True
+
+            since40 = "a" * 40
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.run_direct_sync_cycle", side_effect=_fake_sync),
+            ):
+                rc_ok = main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "sync-upstream",
+                        "--since",
+                        since40,
+                        "--max-prs",
+                        "2",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(captured, [{"since_sha": since40, "max_prs": 2, "dry_run": True}])
+
+            # Reject bad --since SHA (via ConfigError -> exit code 2)
+            stderr_since = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=("a" * 40, "b" * 40)),
+                mock.patch("sys.stderr", stderr_since),
+            ):
+                rc_since = main(["--config", str(cfg_path), "sync-upstream", "--since", "not-a-sha"])
+            self.assertEqual(rc_since, 2)
+            self.assertIn("--since", stderr_since.getvalue())
+
     def test_dunder_main_executes_cli(self) -> None:
         stdout_buf = io.StringIO()
         with (

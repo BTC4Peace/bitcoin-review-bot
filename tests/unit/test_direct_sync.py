@@ -15,7 +15,9 @@ from unittest import mock
 from bitcoin_review_bot.cli import main
 from bitcoin_review_bot.config import ConfigError, load_config
 from bitcoin_review_bot.direct_sync import (
+    _extract_upstream_pr_labels,
     _prepare_mirror_commit,
+    _publish_branch_and_pr,
     _sanitize_commit_message_refs,
     _sanitize_upstream_pr_title,
     load_direct_sync_state,
@@ -29,6 +31,7 @@ from bitcoin_review_bot.github_app import (
     mint_installation_token,
     sign_rs256_jwt,
 )
+from bitcoin_review_bot.github_client import GitHubClient
 from bitcoin_review_bot.models import PipelineResult
 
 
@@ -509,6 +512,227 @@ class DirectSyncTests(unittest.TestCase):
                     "Dave <dave@example.com> | Dave commit 2",
                 ],
             )
+
+    def test_publish_branch_and_pr_auth_headers_comment_cap_and_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem,
+            )
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace(
+                    'judge = "deepseek_api"',
+                    'judge = "deepseek_api"\nmax_comment_chars = 50',
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+
+            git_calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def _fake_run_git(args, *, cwd, env=None, **kwargs):  # noqa: ANN001
+                git_calls.append((list(args), dict(env or {})))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            rest_calls: list[tuple[str, str, str, object]] = []
+
+            def _fake_rest(method, path, token, *, payload=None, **kwargs):  # noqa: ANN001
+                rest_calls.append((method, path, token, payload))
+                if method == "POST" and path == "/repos/bitcoin-v/bitcoin/pulls":
+                    return 201, json.dumps({"number": 77, "html_url": "https://github.com/bitcoin-v/bitcoin/pull/77"})
+                if method == "GET" and "/labels/" in path:
+                    return 404, "{}"
+                return 200, "{}"
+
+            rest_client = GitHubClient("bitcoin-v/bitcoin", token_env="GH_TOKEN")
+            head_sha = "a" * 40
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_fake_run_git),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
+            ):
+                pr_url = _publish_branch_and_pr(
+                    cfg,
+                    cfg.direct_sync,
+                    fork_token="ghp_secret_fork_tok",
+                    app_token="ghs_secret_app_tok",
+                    rest_client=rest_client,
+                    mode="fast_path",
+                    head_sha=head_sha,
+                    target_base_sha="b" * 40,
+                    mirror_branch=f"mirror/pr-{head_sha[:12]}",
+                    cherry_commit_sha="",
+                    cherry_tree_sha="",
+                    cherry_msg="",
+                    pr_title="[Review] Merge upstream PR 37010: Fix test",
+                    pr_body="Upstream commit body",
+                    audit_markdown="X" * 200,
+                    help_wanted=True,
+                    upstream_labels=[{"name": "Tests", "color": "123456", "description": "Test suite"}],
+                )
+
+            self.assertEqual(pr_url, "https://github.com/bitcoin-v/bitcoin/pull/77")
+            self.assertEqual(len(git_calls), 1)
+            push_args, push_env = git_calls[0]
+            # Token must NEVER appear in git argv/URL; must be passed via GIT_CONFIG extraheader
+            self.assertNotIn("ghp_secret_fork_tok", " ".join(push_args))
+            self.assertEqual(push_env.get("GIT_CONFIG_COUNT"), "1")
+            self.assertEqual(push_env.get("GIT_CONFIG_KEY_0"), "http.https://github.com/.extraheader")
+            expected_b64 = base64.b64encode(b"x-access-token:ghp_secret_fork_tok").decode("ascii")
+            self.assertEqual(push_env.get("GIT_CONFIG_VALUE_0"), f"AUTHORIZATION: basic {expected_b64}")
+
+            pr_call = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/bitcoin-v/bitcoin/pulls")
+            self.assertEqual(pr_call[2], "ghs_secret_app_tok")
+            self.assertEqual(pr_call[3]["maintainer_can_modify"], False)  # type: ignore[index]
+            self.assertEqual(pr_call[3]["head"], f"BTC4Peace:mirror/pr-{head_sha[:12]}")  # type: ignore[index]
+
+            comment_call = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/bitcoin-v/bitcoin/issues/77/comments")
+            self.assertEqual(comment_call[2], "ghs_secret_app_tok")
+            self.assertEqual(len(comment_call[3]["body"]), 50)  # type: ignore[index]
+
+            label_attach = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/bitcoin-v/bitcoin/issues/77/labels")
+            self.assertEqual(label_attach[2], "ghs_secret_app_tok")
+            self.assertEqual(label_attach[3]["labels"], ["Tests", "audited", "help wanted"])  # type: ignore[index]
+
+    def test_extract_upstream_pr_labels_parsing_fallback_and_filtering(self) -> None:
+        rest_client = GitHubClient("bitcoin-v/bitcoin", token_env="GH_TOKEN")
+        issue_payload = json.dumps(
+            {
+                "labels": [
+                    {"name": "Validation", "color": "0e8a16", "description": "Consensus"},
+                    {"name": "help wanted", "color": "008672", "description": "Help"},
+                    {"name": "Needs backport", "color": "d93f0b", "description": "Backport"},
+                    {"name": "Needs-backport (28.x)", "color": "d93f0b", "description": "Backport 28"},
+                    {"name": "Tests", "color": "badcolor!", "description": "x" * 150},
+                ]
+            }
+        )
+        # 1. Direct parse from Merge bitcoin/bitcoin#36961 title
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(200, issue_payload)) as m_rest:
+            labels = _extract_upstream_pr_labels(rest_client, "tok", "a" * 40, "Merge bitcoin/bitcoin#36961: ci")
+        self.assertEqual([x["name"] for x in labels], ["Validation", "Tests"])
+        self.assertEqual(labels[1]["color"], "ededed")
+        self.assertEqual(len(labels[1]["description"]), 100)
+        self.assertIn("/repos/bitcoin/bitcoin/issues/36961", m_rest.call_args.args[1])
+
+        # 2. Fallback via /commits/{sha}/pulls when title doesn't match Merge #N
+        pulls_resp = json.dumps(
+            [
+                {"number": 999, "base": {"repo": {"full_name": "other/fork"}}},
+                {"number": 37005, "base": {"repo": {"full_name": "bitcoin/bitcoin"}}},
+            ]
+        )
+        with mock.patch.object(
+            GitHubClient,
+            "_rest_request",
+            side_effect=[(200, pulls_resp), (200, issue_payload)],
+        ) as m_fb:
+            labels_fb = _extract_upstream_pr_labels(rest_client, "tok", "b" * 40, "Direct commit without PR #")
+        self.assertEqual([x["name"] for x in labels_fb], ["Validation", "Tests"])
+        self.assertIn("/repos/bitcoin/bitcoin/issues/37005", m_fb.call_args_list[1].args[1])
+
+        # 3. 404 returns empty list cleanly
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(404, "{}")):
+            self.assertEqual(_extract_upstream_pr_labels(rest_client, "tok", "c" * 40, "Merge #37006: Missing"), [])
+
+    def test_direct_sync_failure_preserves_tracker_and_conflict_records_without_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int a = 1;\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int a = 2;\n"}, "Merge bitcoin/bitcoin#37100: A=2")
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+
+            # 1. Pipeline failure must NOT advance last_seen_sha
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_fail = run_direct_sync_cycle(
+                    cfg,
+                    pipeline_runner=lambda *a, **k: PipelineResult(pr_number=0, ok=False, error="all failed"),
+                )
+            self.assertFalse(ok_fail)
+            self.assertEqual(load_direct_sync_state(state_file_path(cfg.repository.work_dir))["last_seen_sha"], c0)
+
+            # 2. Publish failure must NOT advance last_seen_sha
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._publish_branch_and_pr",
+                    side_effect=RuntimeError("push rejected"),
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_pub_fail = run_direct_sync_cycle(
+                    cfg,
+                    pipeline_runner=lambda *a, **k: PipelineResult(pr_number=0, final_markdown="OK", ok=True),
+                )
+            self.assertFalse(ok_pub_fail)
+            self.assertEqual(load_direct_sync_state(state_file_path(cfg.repository.work_dir))["last_seen_sha"], c0)
+
+            # 3. Conflict records SHA in conflicts, advances last_seen_sha, and spends 0 AI calls
+            run_git(["checkout", "--detach", c0], cwd=clone_dir)
+            c_conflict_base = _commit(clone_dir, {"src/a.cpp": "int a = 999;\n"}, "Diverged target base")
+            run_git(["update-ref", "refs/remotes/target/master", c_conflict_base], cwd=clone_dir)
+
+            ai_calls = 0
+
+            def _should_not_run(*a, **k):  # noqa: ANN001
+                nonlocal ai_calls
+                ai_calls += 1
+                return PipelineResult(pr_number=0, final_markdown="OK", ok=True)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c_conflict_base)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_conf = run_direct_sync_cycle(cfg, pipeline_runner=_should_not_run)
+
+            self.assertTrue(ok_conf)
+            self.assertEqual(ai_calls, 0)
+            st = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertEqual(st["last_seen_sha"], c1)
+            self.assertIn(c1, st["conflicts"])
 
 
 if __name__ == "__main__":

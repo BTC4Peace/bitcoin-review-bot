@@ -73,6 +73,8 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("bitcoin_review_bot", inst_text)
         self.assertIn("--config", inst_text)
         self.assertIn("poll-once", inst_text)
+        self.assertIn("sync-upstream", inst_text)
+        self.assertIn("$ExecutionTimeLimitMinutes = 60", inst_text)
 
         uninst_text = uninstall_ps1.read_text(encoding="utf-8")
         self.assertIn("Unregister-ScheduledTask", uninst_text)
