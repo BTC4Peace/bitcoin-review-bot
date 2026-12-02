@@ -15,11 +15,15 @@ from unittest import mock
 from bitcoin_review_bot.cli import main
 from bitcoin_review_bot.config import ConfigError, load_config
 from bitcoin_review_bot.direct_sync import (
+    _balance_details_tags,
     _extract_upstream_pr_labels,
+    _is_own_collapsible_review_comment,
+    _post_target_pr_review_and_labels,
     _prepare_mirror_commit,
     _publish_branch_and_pr,
     _sanitize_commit_message_refs,
     _sanitize_upstream_pr_title,
+    _wrap_superseded_review_body,
     load_direct_sync_state,
     run_direct_sync_cycle,
     save_direct_sync_state,
@@ -31,7 +35,7 @@ from bitcoin_review_bot.github_app import (
     mint_installation_token,
     sign_rs256_jwt,
 )
-from bitcoin_review_bot.github_client import GitHubClient
+from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.models import PipelineResult
 
 
@@ -1010,6 +1014,275 @@ class DirectSyncTests(unittest.TestCase):
             st_final = load_direct_sync_state(st_path)
             self.assertEqual(st_final["pr_reviews"]["11"], {"count": 2, "last_head_sha": sha_j2})
             self.assertEqual(st_final["daily_reviews"]["count"], 1)
+
+    def test_wrap_superseded_review_body_balancing_idempotency_and_length_cap(self) -> None:
+        # 1. Marked review embeds short commit SHA in summary and preserves nested stats <details>
+        marked = (
+            "<!-- auditbob-review pr=11 head=abcdef123456 -->\n"
+            "## 1. Summary\nLooks good.\n"
+            "<details>\n<summary>📊 Token Usage & Review Stats</summary>\nstats\n</details>"
+        )
+        wrapped = _wrap_superseded_review_body(marked)
+        self.assertTrue(wrapped.startswith("<!-- auditbob-superseded -->\n<details>\n"))
+        self.assertIn("commit <code>abcdef123456</code>", wrapped)
+        self.assertEqual(wrapped.count("<details>"), 2)
+        self.assertEqual(wrapped.count("</details>"), 2)
+        # Idempotent if already wrapped
+        self.assertEqual(_wrap_superseded_review_body(wrapped), wrapped)
+
+        # 2. Legacy review (no commit marker) gets generic summary
+        legacy = "## 1. Summary\nLegacy review\n<details><summary>📊 Token Usage & Review Stats</summary>x</details>"
+        wrapped_legacy = _wrap_superseded_review_body(legacy)
+        self.assertIn("<summary>Superseded automated review — click to expand</summary>", wrapped_legacy)
+        self.assertNotIn("<code>", wrapped_legacy)
+
+        # 3. Unmatched </details> outside fences is escaped; tags inside code fences are preserved
+        tricky = (
+            "Intro </details> stray\n"
+            "```html\n</details>\n<details>\n```\n"
+            "<details><summary>unclosed inner\n"
+            "```cpp\nint x = 1;"
+        )
+        balanced = _balance_details_tags(tricky)
+        self.assertIn("Intro &lt;/details> stray", balanced)
+        self.assertIn("```html\n</details>\n<details>\n```", balanced)
+        self.assertTrue(balanced.endswith("```\n</details>"))
+
+        # 4. Length cap strictly enforced even with near-limit bodies
+        huge = "<!-- auditbob-review pr=11 head=1234567890ab -->\n" + ("A" * 2000) + "\n<details><summary>s</summary>x"
+        capped = _wrap_superseded_review_body(huge, max_chars=600)
+        self.assertLessEqual(len(capped), 600)
+        self.assertTrue(capped.startswith("<!-- auditbob-superseded -->\n<details>\n"))
+        self.assertTrue(capped.endswith("\n\n</details>"))
+        self.assertIn("... [superseded review truncated]", capped)
+
+    def test_post_target_pr_review_collapses_only_own_prior_reviews_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            ds = cfg.direct_sync
+            rest_client = GitHubClient(ds.target_repo, token_env="GH_TOKEN")
+            bot_uid = 999001
+
+            # --- Case 1: First-time review (collapse_prior=False, prior_comment_id=None) -> 0 GET/PATCH calls ---
+            calls_1: list[tuple[str, str, Any]] = []
+
+            def _rest_first(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                calls_1.append((method, path, payload))
+                if method == "POST" and path.endswith("/comments"):
+                    return 201, json.dumps({"id": 500, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                return 200, "{}"
+
+            with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_first):
+                cid1 = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_number=11,
+                    audit_markdown="Review #1\nTriage: routine",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha="a" * 40,
+                    prior_comment_id=None,
+                    collapse_prior=False,
+                )
+            self.assertEqual(cid1, 500)
+            self.assertTrue(calls_1[0][2]["body"].startswith("<!-- auditbob-review pr=11 head=aaaaaaaaaaaa -->\n"))
+            self.assertFalse(any(m in ("GET", "PATCH") and "/comments" in p for m, p, _ in calls_1))
+
+            # --- Case 2: Legacy catch-up scan (prior_comment_id=None, collapse_prior=True) ---
+            # Must collapse own legacy + marked reviews, and NEVER touch human (even spoofed!),
+            # other bot, already-superseded, cross-PR, or newly posted comment.
+            legacy_comments = [
+                # Human comment spoofing BOTH markers -> MUST NOT TOUCH
+                {
+                    "id": 101,
+                    "user": {"id": 42, "login": "attacker", "type": "User"},
+                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "body": "<!-- auditbob-review pr=11 head=111111111111 -->\n<summary>📊 Token Usage & Review Stats</summary>",
+                },
+                # Different bot spoofing marker -> MUST NOT TOUCH
+                {
+                    "id": 102,
+                    "user": {"id": 888888, "login": "other[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "body": "<!-- auditbob-review pr=11 head=222222222222 -->\nOther bot",
+                },
+                # Own legacy review -> MUST COLLAPSE
+                {
+                    "id": 103,
+                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "body": "## 1. Summary\nOld review\n<details>\n<summary>📊 Token Usage & Review Stats</summary>\nstats\n</details>",
+                },
+                # Own already-superseded review -> MUST NOT RE-WRAP
+                {
+                    "id": 104,
+                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "body": "<!-- auditbob-superseded -->\n<details><summary>Superseded</summary>old</details>",
+                },
+                # Own marked review -> MUST COLLAPSE
+                {
+                    "id": 105,
+                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "body": "<!-- auditbob-review pr=11 head=bbbbbbbbbbbb -->\nReview #2",
+                },
+                # Newly posted review itself -> MUST NOT TOUCH
+                {
+                    "id": 501,
+                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "body": "<!-- auditbob-review pr=11 head=cccccccccccc -->\nReview #3",
+                },
+            ]
+            patched_2: dict[int, str] = {}
+
+            def _rest_legacy(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                if method == "POST" and path.endswith("/issues/11/comments"):
+                    return 201, json.dumps({"id": 501, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                if method == "GET" and "/issues/11/comments?per_page=100&page=1" in path:
+                    return 200, json.dumps(legacy_comments)
+                if method == "PATCH" and "/issues/comments/" in path:
+                    cid = int(path.rsplit("/", 1)[-1])
+                    patched_2[cid] = payload["body"]
+                    return 200, "{}"
+                return 200, "{}"
+
+            with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_legacy):
+                cid2 = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_number=11,
+                    audit_markdown="Review #3\nTriage: routine",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha="c" * 40,
+                    prior_comment_id=None,
+                    collapse_prior=True,
+                )
+            self.assertEqual(cid2, 501)
+            self.assertEqual(sorted(patched_2.keys()), [103, 105])
+            self.assertTrue(patched_2[103].startswith("<!-- auditbob-superseded -->\n<details>\n"))
+            self.assertIn("commit <code>bbbbbbbbbbbb</code>", patched_2[105])
+
+            # --- Case 3: Fast path with prior_comment_id (1 GET, no list scan) + cross-PR tampering immunity ---
+            # 3a. Valid prior_comment_id -> 1 GET + 1 PATCH
+            calls_3: list[tuple[str, str]] = []
+
+            def _rest_fast(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                calls_3.append((method, path))
+                if method == "POST" and path.endswith("/issues/11/comments"):
+                    return 201, json.dumps({"id": 502, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                if method == "GET" and path.endswith("/issues/comments/501"):
+                    return 200, json.dumps(
+                        {
+                            "id": 501,
+                            "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
+                            "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                            "body": "<!-- auditbob-review pr=11 head=cccccccccccc -->\nReview #3",
+                        }
+                    )
+                return 200, "{}"
+
+            with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_fast):
+                cid3 = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_number=11,
+                    audit_markdown="Review #4\nTriage: routine",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha="d" * 40,
+                    prior_comment_id=501,
+                    collapse_prior=True,
+                )
+            self.assertEqual(cid3, 502)
+            self.assertIn(("GET", "/repos/bitcoin-v/bitcoin/issues/comments/501"), calls_3)
+            self.assertIn(("PATCH", "/repos/bitcoin-v/bitcoin/issues/comments/501"), calls_3)
+            self.assertFalse(any("/issues/11/comments?per_page" in p for _, p in calls_3))
+
+            # 3b. Tampered prior_comment_id pointing to another PR (#99) -> MUST NOT PATCH
+            self.assertFalse(
+                _is_own_collapsible_review_comment(
+                    {
+                        "id": 777,
+                        "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
+                        "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/99",
+                        "body": "<!-- auditbob-review pr=99 head=eeeeeeeeeeee -->\nOther PR",
+                    },
+                    target_repo="bitcoin-v/bitcoin",
+                    pr_number=11,
+                    new_comment_id=502,
+                    bot_user_id=bot_uid,
+                )
+            )
+
+            # --- Case 4: Collapse error never breaks posting or loses new_comment_id ---
+            def _rest_collapse_boom(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                if method == "POST" and path.endswith("/issues/11/comments"):
+                    return 201, json.dumps({"id": 503, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                if method == "GET" and "/issues/comments/502" in path:
+                    raise GitHubClientError("GitHub HTTP 502: bad gateway")
+                return 200, "{}"
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_collapse_boom),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                cid4 = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_secret_tok",
+                    rest_client=rest_client,
+                    pr_number=11,
+                    audit_markdown="Review #5\nTriage: routine",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha="e" * 40,
+                    prior_comment_id=502,
+                    collapse_prior=True,
+                    secrets=["ghs_secret_tok"],
+                )
+            self.assertEqual(cid4, 503)
+            self.assertIn("failed to collapse superseded review", stderr_buf.getvalue())
+            self.assertNotIn("ghs_secret_tok", stderr_buf.getvalue())
+
+            # --- Case 5: State persistence preserves valid last_comment_id and drops invalid values ---
+            st_path = state_file_path(cfg.repository.work_dir)
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": "a" * 40,
+                    "pr_reviews": {
+                        "11": {"count": 2, "last_head_sha": "b" * 40, "last_comment_id": 503},
+                        "12": {"count": 1, "last_head_sha": "c" * 40, "last_comment_id": True},
+                        "13": {"count": 1, "last_head_sha": "d" * 40, "last_comment_id": -5},
+                    },
+                },
+            )
+            loaded = load_direct_sync_state(st_path)
+            self.assertEqual(loaded["pr_reviews"]["11"], {"count": 2, "last_head_sha": "b" * 40, "last_comment_id": 503})
+            self.assertEqual(loaded["pr_reviews"]["12"], {"count": 1, "last_head_sha": "c" * 40})
+            self.assertEqual(loaded["pr_reviews"]["13"], {"count": 1, "last_head_sha": "d" * 40})
 
 
 if __name__ == "__main__":

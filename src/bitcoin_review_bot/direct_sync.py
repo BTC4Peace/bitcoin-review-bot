@@ -39,6 +39,16 @@ _KEYWORD_PR_REF_RE = re.compile(
 )
 _PAREN_PR_REF_RE = re.compile(r"\(\s*#(\d+)\s*\)")
 _LARGE_BARE_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d{4,})\b")
+_REVIEW_MARKER_RE = re.compile(
+    r"<!--\s*auditbob-review\s+pr=(\d+)\s+head=([0-9a-fA-F]{7,40})\s*-->"
+)
+_SUPERSEDED_MARKER = "<!-- auditbob-superseded -->"
+_LEGACY_REVIEW_MARKER = "<summary>📊 Token Usage & Review Stats</summary>"
+_DETAILS_TAG_RE = re.compile(r"<(/?)details(?:\s[^>]*)?>", re.IGNORECASE)
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_MAX_SUPERSEDED_COLLAPSES_PER_CYCLE = 10
+_MAX_COMMENT_SCAN_PAGES = 2
+_GITHUB_HARD_COMMENT_CHARS = 65_000
 
 
 def _sanitize_upstream_pr_title(raw_title: str) -> str:
@@ -107,7 +117,11 @@ def _normalize_pr_reviews(raw_prs: Any) -> dict[str, dict[str, Any]]:
         last_head = str(val.get("last_head_sha") or "").strip()
         if last_head and not _SHA40_RE.fullmatch(last_head):
             last_head = ""
-        cleaned[key] = {"count": cnt, "last_head_sha": last_head}
+        entry: dict[str, Any] = {"count": cnt, "last_head_sha": last_head}
+        raw_cid = val.get("last_comment_id")
+        if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+            entry["last_comment_id"] = raw_cid
+        cleaned[key] = entry
     return cleaned
 
 
@@ -765,6 +779,249 @@ def _checkout_target_pr_for_review(
     return diff_base, resolved_head
 
 
+def _format_review_comment_marker(pr_number: int, head_sha: str) -> str:
+    short = head_sha.strip()[:12]
+    if pr_number > 0 and short and re.fullmatch(r"[0-9a-fA-F]{7,12}", short):
+        return f"<!-- auditbob-review pr={pr_number} head={short} -->\n"
+    return ""
+
+
+def _balance_details_tags(markdown: str) -> str:
+    """Escape unmatched </details> tags and close unclosed fences/<details> outside code blocks."""
+    out_lines: list[str] = []
+    depth = 0
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in markdown.splitlines(keepends=True):
+        m_fence = _FENCE_LINE_RE.match(line)
+        if m_fence:
+            marker = m_fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and line[m_fence.end() :].strip() == "":
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            out_lines.append(line)
+            continue
+
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal depth
+            raw_tag = match.group(0)
+            is_close = bool(match.group(1))
+            if is_close:
+                if depth > 0:
+                    depth -= 1
+                    return raw_tag
+                return "&lt;/details>"
+            if raw_tag.rstrip().endswith("/>"):
+                return raw_tag
+            depth += 1
+            return raw_tag
+
+        out_lines.append(_DETAILS_TAG_RE.sub(_repl, line))
+
+    result = "".join(out_lines)
+    if in_fence:
+        if result and not result.endswith("\n"):
+            result += "\n"
+        result += fence_char * fence_len
+    if depth > 0:
+        if result and not result.endswith("\n"):
+            result += "\n"
+        result += "\n".join("</details>" for _ in range(depth))
+    return result
+
+
+def _wrap_superseded_review_body(old_body: str, *, max_chars: int = _GITHUB_HARD_COMMENT_CHARS) -> str:
+    """Wrap an older auditbob review comment in a collapsible <details> block safely within max_chars."""
+    if old_body.lstrip().startswith("<!-- auditbob-superseded"):
+        return old_body
+    marker_match = _REVIEW_MARKER_RE.search(old_body)
+    if marker_match:
+        short_sha = marker_match.group(2)[:12]
+        summary = f"Superseded automated review (commit <code>{short_sha}</code>) — click to expand"
+    else:
+        summary = "Superseded automated review — click to expand"
+
+    header = f"{_SUPERSEDED_MARKER}\n<details>\n<summary>{summary}</summary>\n\n"
+    footer = "\n\n</details>"
+    trunc_note = "\n\n... [superseded review truncated]"
+    cap = min(max(int(max_chars), 500), _GITHUB_HARD_COMMENT_CHARS)
+
+    balanced_full = _balance_details_tags(old_body.strip())
+    candidate = f"{header}{balanced_full}{footer}"
+    if len(candidate) <= cap:
+        return candidate
+
+    body_src = old_body.strip()
+    overhead = len(header) + len(trunc_note) + len(footer)
+    budget = max(0, cap - overhead)
+    for _ in range(4):
+        sliced = body_src[:budget].rstrip()
+        balanced = _balance_details_tags(sliced)
+        wrapped = f"{header}{balanced}{trunc_note}{footer}"
+        if len(wrapped) <= cap or budget == 0:
+            return wrapped
+        excess = len(wrapped) - cap
+        budget = max(0, budget - excess - 16)
+    return f"{header}{trunc_note.lstrip()}{footer}"
+
+
+def _is_own_collapsible_review_comment(
+    comment: Mapping[str, Any],
+    *,
+    target_repo: str,
+    pr_number: int,
+    new_comment_id: int,
+    bot_user_id: int,
+) -> bool:
+    """Strictly verify a comment belongs to this PR, is authored by auditbob, and is an uncollapsed review."""
+    cid = comment.get("id")
+    if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid == new_comment_id:
+        return False
+
+    user = comment.get("user")
+    if not isinstance(user, Mapping):
+        return False
+    uid = user.get("id")
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid != bot_user_id:
+        return False
+    if str(user.get("type") or "").strip().lower() != "bot":
+        return False
+
+    issue_url = str(comment.get("issue_url") or "").strip()
+    expected_suffix = f"/repos/{target_repo.lower()}/issues/{pr_number}"
+    issue_path = urlsplit(issue_url).path.rstrip("/").lower()
+    if not issue_path.endswith(expected_suffix):
+        return False
+
+    body = comment.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return False
+    if body.lstrip().startswith("<!-- auditbob-superseded"):
+        return False
+    return bool(_REVIEW_MARKER_RE.search(body) or _LEGACY_REVIEW_MARKER in body)
+
+
+def _collapse_superseded_target_pr_reviews(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    app_token: str,
+    rest_client: GitHubClient,
+    pr_number: int,
+    new_comment_id: int,
+    bot_user_id: int,
+    prior_comment_id: int | None = None,
+    should_scan_legacy: bool = False,
+) -> int:
+    """Best-effort collapse older auditbob reviews on pr_number via REST PATCH."""
+    if (
+        isinstance(new_comment_id, bool)
+        or not isinstance(new_comment_id, int)
+        or new_comment_id <= 0
+        or isinstance(bot_user_id, bool)
+        or not isinstance(bot_user_id, int)
+        or bot_user_id <= 0
+    ):
+        return 0
+
+    candidates: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    if (
+        isinstance(prior_comment_id, int)
+        and not isinstance(prior_comment_id, bool)
+        and prior_comment_id > 0
+        and prior_comment_id != new_comment_id
+    ):
+        status, raw = rest_client._rest_request(
+            "GET",
+            f"/repos/{ds.target_repo}/issues/comments/{prior_comment_id}",
+            app_token,
+            retry=False,
+            accept_statuses=frozenset({404}),
+        )
+        if status == 200:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                cid = parsed.get("id")
+                if isinstance(cid, int) and not isinstance(cid, bool):
+                    seen_ids.add(cid)
+                candidates.append(parsed)
+
+    if should_scan_legacy:
+        for page in range(1, _MAX_COMMENT_SCAN_PAGES + 1):
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{ds.target_repo}/issues/{pr_number}/comments?per_page=100&page={page}",
+                app_token,
+                retry=False,
+            )
+            if status != 200:
+                break
+            try:
+                items = json.loads(raw)
+            except json.JSONDecodeError:
+                break
+            if not isinstance(items, list) or not items:
+                break
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                cid = item.get("id")
+                if isinstance(cid, int) and not isinstance(cid, bool):
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                candidates.append(item)
+            if len(items) < 100:
+                break
+
+    collapsed = 0
+    for comment in candidates:
+        if collapsed >= _MAX_SUPERSEDED_COLLAPSES_PER_CYCLE:
+            break
+        if not _is_own_collapsible_review_comment(
+            comment,
+            target_repo=ds.target_repo,
+            pr_number=pr_number,
+            new_comment_id=new_comment_id,
+            bot_user_id=bot_user_id,
+        ):
+            continue
+        old_id = int(comment["id"])
+        wrapped = _wrap_superseded_review_body(
+            str(comment["body"]),
+            max_chars=cfg.pipeline.max_comment_chars,
+        )
+        try:
+            rest_client._rest_request(
+                "PATCH",
+                f"/repos/{ds.target_repo}/issues/comments/{old_id}",
+                app_token,
+                payload={"body": wrapped},
+                retry=False,
+            )
+            collapsed += 1
+        except GitHubClientError:
+            continue
+
+    return collapsed
+
+
 def _post_target_pr_review_and_labels(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -775,17 +1032,42 @@ def _post_target_pr_review_and_labels(
     audit_markdown: str,
     help_wanted: bool,
     remove_queue_label: bool,
-) -> None:
-    final_body = audit_markdown
-    if len(final_body) > cfg.pipeline.max_comment_chars:
-        final_body = final_body[: cfg.pipeline.max_comment_chars]
-    rest_client._rest_request(
+    head_sha: str = "",
+    prior_comment_id: int | None = None,
+    collapse_prior: bool = False,
+    secrets: Sequence[str] = (),
+) -> int | None:
+    marker = _format_review_comment_marker(pr_number, head_sha)
+    max_body = max(0, cfg.pipeline.max_comment_chars - len(marker))
+    final_body = marker + audit_markdown[:max_body]
+    _, post_raw = rest_client._rest_request(
         "POST",
         f"/repos/{ds.target_repo}/issues/{pr_number}/comments",
         app_token,
         payload={"body": final_body},
         retry=True,
     )
+
+    new_comment_id: int | None = None
+    bot_user_id: int | None = None
+    try:
+        created = json.loads(post_raw) if post_raw else None
+    except json.JSONDecodeError:
+        created = None
+    if isinstance(created, Mapping):
+        cid = created.get("id")
+        if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+            new_comment_id = cid
+        user = created.get("user")
+        if isinstance(user, Mapping):
+            uid = user.get("id")
+            if (
+                isinstance(uid, int)
+                and not isinstance(uid, bool)
+                and uid > 0
+                and str(user.get("type") or "").strip().lower() == "bot"
+            ):
+                bot_user_id = uid
 
     add_names = [cfg.repository.reviewed_label]
     if help_wanted and cfg.repository.help_wanted_label.lower() != cfg.repository.reviewed_label.lower():
@@ -826,6 +1108,32 @@ def _post_target_pr_review_and_labels(
             )
         except GitHubClientError:
             pass
+
+    has_prior_id = (
+        isinstance(prior_comment_id, int)
+        and not isinstance(prior_comment_id, bool)
+        and prior_comment_id > 0
+    )
+    if new_comment_id is not None and bot_user_id is not None and (has_prior_id or collapse_prior):
+        try:
+            _collapse_superseded_target_pr_reviews(
+                cfg,
+                ds,
+                app_token=app_token,
+                rest_client=rest_client,
+                pr_number=pr_number,
+                new_comment_id=new_comment_id,
+                bot_user_id=bot_user_id,
+                prior_comment_id=prior_comment_id if has_prior_id else None,
+                should_scan_legacy=collapse_prior and not has_prior_id,
+            )
+        except Exception as exc:
+            _log_err(
+                f"Warning: failed to collapse superseded review(s) on {ds.target_repo}#{pr_number}: {exc}",
+                secrets,
+            )
+
+    return new_comment_id
 
 
 def run_direct_sync_cycle(
@@ -1155,11 +1463,14 @@ def run_direct_sync_cycle(
                 pr_body_str = pr_obj.get("body") if isinstance(pr_obj.get("body"), str) else ""
                 pr_html_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
                 raw_labels = pr_obj.get("labels") if isinstance(pr_obj.get("labels"), list) else []
-                has_needs_audit = any(
-                    isinstance(lbl, Mapping)
-                    and str(lbl.get("name") or "").strip().lower() == cfg.repository.queue_label.lower()
+                label_names_low = {
+                    str(lbl.get("name") or "").strip().lower()
                     for lbl in raw_labels
-                )
+                    if isinstance(lbl, Mapping) and str(lbl.get("name") or "").strip()
+                }
+                has_needs_audit = cfg.repository.queue_label.lower() in label_names_low
+                has_audited = cfg.repository.reviewed_label.lower() in label_names_low
+                prior_comment_id = pr_rec.get("last_comment_id") if isinstance(pr_rec, Mapping) else None
 
                 if dry_run:
                     _log_info(
@@ -1223,7 +1534,7 @@ def run_direct_sync_cycle(
 
                 tok = _get_app_token()
                 try:
-                    _post_target_pr_review_and_labels(
+                    posted_comment_id = _post_target_pr_review_and_labels(
                         cfg,
                         ds,
                         app_token=tok,
@@ -1232,13 +1543,28 @@ def run_direct_sync_cycle(
                         audit_markdown=result.final_markdown,
                         help_wanted=result.help_wanted,
                         remove_queue_label=has_needs_audit,
+                        head_sha=resolved_head,
+                        prior_comment_id=(
+                            prior_comment_id
+                            if isinstance(prior_comment_id, int) and not isinstance(prior_comment_id, bool)
+                            else None
+                        ),
+                        collapse_prior=(pr_count > 0 or has_audited),
+                        secrets=all_secrets,
                     )
                 except Exception as exc:
                     _log_err(f"Failed to post review on {ds.target_repo}#{pr_num}: {exc}", all_secrets)
                     all_ok = False
                     continue
 
-                pr_reviews[pr_key] = {"count": pr_count + 1, "last_head_sha": resolved_head}
+                pr_entry: dict[str, Any] = {"count": pr_count + 1, "last_head_sha": resolved_head}
+                if (
+                    isinstance(posted_comment_id, int)
+                    and not isinstance(posted_comment_id, bool)
+                    and posted_comment_id > 0
+                ):
+                    pr_entry["last_comment_id"] = posted_comment_id
+                pr_reviews[pr_key] = pr_entry
                 state["pr_reviews"] = pr_reviews
                 daily_count = _increment_daily_review_count(state)
                 save_direct_sync_state(state_path, state)
