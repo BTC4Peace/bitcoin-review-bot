@@ -921,7 +921,7 @@ class DirectSyncTests(unittest.TestCase):
                 mock.patch(
                     "bitcoin_review_bot.direct_sync._load_recent_target_prs",
                     return_value=target_prs,
-                ),
+                ) as mock_load_prs,
                 mock.patch(
                     "bitcoin_review_bot.direct_sync.GitHubClient._rest_request",
                     return_value=(200, "[]"),
@@ -944,6 +944,10 @@ class DirectSyncTests(unittest.TestCase):
                 ok = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
 
             self.assertTrue(ok)
+            # Target PR reads must use fork_token (user PAT), not the repo-scoped App token,
+            # so private org members resolve author_association="MEMBER"/"OWNER".
+            mock_load_prs.assert_called_once()
+            self.assertEqual(mock_load_prs.call_args.args[1], "ghp_fork_test_tok")
             # Exact priority order: P1 upstream (0) -> P2 trusted jonatack (#11) & org MEMBER (#13) -> P3 needs-audit (#15)
             self.assertEqual(
                 execution_order,

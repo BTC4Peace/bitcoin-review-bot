@@ -924,8 +924,18 @@ def run_direct_sync_cycle(
         return app_token
 
     rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
-    # Use GitHub App token when reading target PRs with org-member association checks so private org members are visible.
-    read_token = _get_app_token() if (ds.review_target_prs and ds.trusted_author_associations and not dry_run) else fork_token
+    # Read target PRs with fork_token (the user PAT) rather than the repo-scoped GitHub App token:
+    # - A repo-scoped App token without Org Members: Read-only masks private org members as
+    #   author_association="CONTRIBUTOR" instead of "MEMBER"/"OWNER".
+    # - Using fork_token keeps --dry-run and live runs consistent and avoids minting an App token
+    #   on idle cycles.
+    # Caveats (all fail silently if violated, returning CONTRIBUTOR/NONE with HTTP 200):
+    # - Private org membership only resolves if the PAT's user is a member of target_repo's org.
+    # - Fine-grained PAT cross-org author_association visibility is implicit and assumes a public
+    #   target_repo (a private target_repo requires a token scoped to it, or Org Members: Read-only
+    #   on the GitHub App).
+    # - Consumes the PAT user's REST API rate-limit bucket (1 GET per sync cycle).
+    read_token = fork_token
     recent_target_prs = _load_recent_target_prs(rest_client, read_token, ds.target_repo)
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
