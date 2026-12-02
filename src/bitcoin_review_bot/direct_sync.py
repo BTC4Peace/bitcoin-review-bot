@@ -21,6 +21,7 @@ from bitcoin_review_bot.github_app import mint_installation_token, revoke_instal
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
 from bitcoin_review_bot.pipeline import run_review_pipeline
+from bitcoin_review_bot.prompt import PRE_MERGE_SYNTHESIZER_PROMPT, PRE_MERGE_SYSTEM_PROMPT
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _MERGE_PR_RE = re.compile(r"^Merge\s+(?:bitcoin/bitcoin)?#(\d+)(?:[^0-9]|$)")
@@ -81,9 +82,44 @@ def state_file_path(work_dir: Path) -> Path:
     return Path(work_dir) / "direct_sync_state.json"
 
 
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _normalize_daily_reviews(raw_daily: Any, *, today: str | None = None) -> dict[str, Any]:
+    day = today or _utc_today()
+    if isinstance(raw_daily, Mapping) and str(raw_daily.get("date") or "") == day:
+        raw_cnt = raw_daily.get("count")
+        cnt = int(raw_cnt) if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0 else 0
+        return {"date": day, "count": cnt}
+    return {"date": day, "count": 0}
+
+
+def _normalize_pr_reviews(raw_prs: Any) -> dict[str, dict[str, Any]]:
+    cleaned: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_prs, Mapping):
+        return cleaned
+    for key, val in raw_prs.items():
+        if not isinstance(key, str) or not key.isdigit() or not isinstance(val, Mapping):
+            continue
+        raw_cnt = val.get("count")
+        cnt = int(raw_cnt) if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0 else 0
+        last_head = str(val.get("last_head_sha") or "").strip()
+        if last_head and not _SHA40_RE.fullmatch(last_head):
+            last_head = ""
+        cleaned[key] = {"count": cnt, "last_head_sha": last_head}
+    return cleaned
+
+
 def load_direct_sync_state(path: Path) -> dict[str, Any]:
     if not path.is_file():
-        return {"last_seen_sha": "", "updated_at": "", "conflicts": []}
+        return {
+            "last_seen_sha": "",
+            "updated_at": "",
+            "conflicts": [],
+            "daily_reviews": _normalize_daily_reviews(None),
+            "pr_reviews": {},
+        }
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -98,6 +134,8 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "last_seen_sha": last_sha,
         "updated_at": str(raw.get("updated_at") or ""),
         "conflicts": conflicts,
+        "daily_reviews": _normalize_daily_reviews(raw.get("daily_reviews")),
+        "pr_reviews": _normalize_pr_reviews(raw.get("pr_reviews")),
     }
 
 
@@ -107,6 +145,8 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "last_seen_sha": str(state.get("last_seen_sha") or ""),
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "conflicts": list(state.get("conflicts") or []),
+        "daily_reviews": _normalize_daily_reviews(state.get("daily_reviews")),
+        "pr_reviews": _normalize_pr_reviews(state.get("pr_reviews")),
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -598,6 +638,196 @@ def _find_existing_target_pr(
     return ""
 
 
+def _increment_daily_review_count(state: dict[str, Any]) -> int:
+    daily = _normalize_daily_reviews(state.get("daily_reviews"))
+    daily["count"] = int(daily["count"]) + 1
+    state["daily_reviews"] = daily
+    return int(daily["count"])
+
+
+def _select_target_pr_queue(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    recent_prs: Sequence[Mapping[str, Any]],
+    pr_reviews: Mapping[str, Mapping[str, Any]],
+) -> list[tuple[int, str, dict[str, Any]]]:
+    """Select eligible open target_repo PRs ordered by priority:
+    - Tier 2: trusted_authors (oldest PR first)
+    - Tier 3: maintainer-labeled queue_label (`needs-audit`) from non-trusted authors (oldest PR first)
+    """
+    trusted_set = {a.lower() for a in ds.trusted_authors}
+    trusted_assocs = {a.upper() for a in ds.trusted_author_associations}
+    queue_lbl = cfg.repository.queue_label.lower()
+    reviewed_lbl = cfg.repository.reviewed_label.lower()
+
+    candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+    for pr in recent_prs:
+        if str(pr.get("state") or "").lower() != "open":
+            continue
+        if pr.get("draft") is True:
+            continue
+        pr_num = pr.get("number")
+        if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
+            continue
+
+        user = pr.get("user") if isinstance(pr.get("user"), Mapping) else {}
+        author_login = str(user.get("login") or "").strip()
+        user_type = str(user.get("type") or "").strip()
+        is_bot = user_type.lower() == "bot" or author_login.lower().endswith("[bot]")
+
+        raw_labels = pr.get("labels") if isinstance(pr.get("labels"), list) else []
+        label_names_low = {
+            str(lbl.get("name") or "").strip().lower()
+            for lbl in raw_labels
+            if isinstance(lbl, Mapping) and str(lbl.get("name") or "").strip()
+        }
+        has_needs_audit = queue_lbl in label_names_low
+        has_audited = reviewed_lbl in label_names_low
+
+        if is_bot and not has_needs_audit:
+            continue
+
+        head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+        base = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+        head_sha = str(head.get("sha") or "").strip()
+        base_sha = str(base.get("sha") or "").strip()
+        base_ref = str(base.get("ref") or "").strip()
+        if not _SHA40_RE.fullmatch(head_sha) or not _SHA40_RE.fullmatch(base_sha):
+            continue
+        if not base_ref or base_ref.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in base_ref):
+            continue
+
+        author_assoc = str(pr.get("author_association") or "").strip().upper()
+        is_trusted_author = author_login.lower() in trusted_set
+        is_trusted_assoc = bool(author_assoc) and author_assoc in trusted_assocs
+        is_trusted = is_trusted_author or is_trusted_assoc
+        pr_rec = pr_reviews.get(str(pr_num))
+        last_head_sha = str(pr_rec.get("last_head_sha") or "") if isinstance(pr_rec, Mapping) else ""
+
+        if is_trusted:
+            if has_needs_audit:
+                eligible = True
+            elif pr_rec is not None:
+                # Re-review trusted PR automatically when author pushes new commits (bounded by max_reviews_per_pr).
+                eligible = last_head_sha.lower() != head_sha.lower()
+            else:
+                eligible = not has_audited
+            if eligible:
+                if has_needs_audit:
+                    reason = "trusted+needs-audit"
+                elif is_trusted_author:
+                    reason = "trusted-author"
+                else:
+                    reason = f"org-{author_assoc.lower()}"
+                candidates.append((2, pr_num, reason, dict(pr)))
+        elif has_needs_audit:
+            candidates.append((3, pr_num, "needs-audit", dict(pr)))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [(tier, reason, pr_dict) for tier, _, reason, pr_dict in candidates]
+
+
+def _checkout_target_pr_for_review(
+    clone_dir: Path,
+    *,
+    target_url: str,
+    pr_number: int,
+    base_ref: str,
+    base_sha: str,
+    head_sha: str,
+) -> tuple[str, str]:
+    """Fetch PR head via refs/pull/<N>/head from target_url and compute merge-base for accurate diff."""
+    run_git(
+        [
+            "fetch",
+            "--",
+            target_url,
+            f"+refs/pull/{pr_number}/head:refs/remotes/target/pr-{pr_number}",
+            f"+refs/heads/{base_ref}:refs/remotes/target/base-{base_ref}",
+        ],
+        cwd=clone_dir,
+        timeout_s=300.0,
+    )
+    resolved_head = run_git(["rev-parse", f"refs/remotes/target/pr-{pr_number}"], cwd=clone_dir).stdout.strip()
+    if not _SHA40_RE.fullmatch(resolved_head):
+        resolved_head = head_sha
+
+    resolved_base = base_sha
+    probe_base = run_git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=clone_dir, check=False)
+    if probe_base.returncode != 0:
+        resolved_base = run_git(["rev-parse", f"refs/remotes/target/base-{base_ref}"], cwd=clone_dir).stdout.strip()
+
+    mb = run_git(["merge-base", resolved_base, resolved_head], cwd=clone_dir, check=False)
+    diff_base = mb.stdout.strip() if mb.returncode == 0 and _SHA40_RE.fullmatch(mb.stdout.strip()) else resolved_base
+
+    run_git(["checkout", "--detach", "--force", resolved_head], cwd=clone_dir)
+    run_git(["clean", "-fdx"], cwd=clone_dir)
+    return diff_base, resolved_head
+
+
+def _post_target_pr_review_and_labels(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    app_token: str,
+    rest_client: GitHubClient,
+    pr_number: int,
+    audit_markdown: str,
+    help_wanted: bool,
+    remove_queue_label: bool,
+) -> None:
+    final_body = audit_markdown
+    if len(final_body) > cfg.pipeline.max_comment_chars:
+        final_body = final_body[: cfg.pipeline.max_comment_chars]
+    rest_client._rest_request(
+        "POST",
+        f"/repos/{ds.target_repo}/issues/{pr_number}/comments",
+        app_token,
+        payload={"body": final_body},
+        retry=True,
+    )
+
+    add_names = [cfg.repository.reviewed_label]
+    if help_wanted and cfg.repository.help_wanted_label.lower() != cfg.repository.reviewed_label.lower():
+        add_names.append(cfg.repository.help_wanted_label)
+
+    for lbl_name in add_names:
+        color, desc = _DEFAULT_LABEL_STYLES.get(lbl_name.lower(), ("ededed", ""))
+        try:
+            _ensure_label_rest(
+                rest_client,
+                app_token,
+                ds.target_repo,
+                {"name": lbl_name, "color": color, "description": desc},
+            )
+        except GitHubClientError:
+            pass
+
+    try:
+        rest_client._rest_request(
+            "POST",
+            f"/repos/{ds.target_repo}/issues/{pr_number}/labels",
+            app_token,
+            payload={"labels": add_names},
+            retry=True,
+        )
+    except GitHubClientError:
+        pass
+
+    if remove_queue_label and cfg.repository.queue_label.lower() not in {n.lower() for n in add_names}:
+        encoded_q = quote(cfg.repository.queue_label, safe="")
+        try:
+            rest_client._rest_request(
+                "DELETE",
+                f"/repos/{ds.target_repo}/issues/{pr_number}/labels/{encoded_q}",
+                app_token,
+                retry=False,
+                accept_statuses=frozenset({200, 204, 404}),
+            )
+        except GitHubClientError:
+            pass
+
+
 def run_direct_sync_cycle(
     cfg: BotConfig,
     *,
@@ -653,41 +883,67 @@ def run_direct_sync_cycle(
         cwd=cfg.repository.clone_dir,
     ).stdout
     commits = [ln.strip() for ln in rev_out.splitlines() if ln.strip()]
-    if not commits:
+
+    daily = _normalize_daily_reviews(state.get("daily_reviews"))
+    state["daily_reviews"] = daily
+    daily_count = int(daily["count"])
+    if daily_count >= ds.max_reviews_per_day:
+        _log_info(
+            f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+            f"skipping reviews until tomorrow.",
+            all_secrets,
+        )
+        return True
+
+    if commits:
+        _log_info(
+            f"Found {len(commits)} new upstream merge(s) after {last_seen[:12]} "
+            f"(cap: {limit} new audit(s)/run, daily: {daily_count}/{ds.max_reviews_per_day}).",
+            all_secrets,
+        )
+    elif not ds.review_target_prs:
         _log_info(
             f"Direct sync complete: no new upstream merges after {last_seen[:12]}.",
             all_secrets,
         )
         return True
 
-    _log_info(
-        f"Found {len(commits)} new upstream merge(s) after {last_seen[:12]} (cap: {limit} new audit(s)/run).",
-        all_secrets,
-    )
-
     app_token = ""
-    if not dry_run:
-        app_token, _ = mint_installation_token(
-            ds.app_client_id,
-            ds.app_private_key_path,
-            ds.target_repo,
-            permissions={"pull_requests": "write", "issues": "write"},
-            openssl_path=ds.openssl_path,
-        )
-        all_secrets.append(app_token)
+
+    def _get_app_token() -> str:
+        nonlocal app_token
+        if not app_token and not dry_run:
+            app_token, _ = mint_installation_token(
+                ds.app_client_id,
+                ds.app_private_key_path,
+                ds.target_repo,
+                permissions={"pull_requests": "write", "issues": "write"},
+                openssl_path=ds.openssl_path,
+            )
+            all_secrets.append(app_token)
+        return app_token
 
     rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
-    read_token = app_token or fork_token
+    # Use GitHub App token when reading target PRs with org-member association checks so private org members are visible.
+    read_token = _get_app_token() if (ds.review_target_prs and ds.trusted_author_associations and not dry_run) else fork_token
     recent_target_prs = _load_recent_target_prs(rest_client, read_token, ds.target_repo)
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
     processed_new = 0
 
     try:
+        # --- Priority 1: Upstream bitcoin/bitcoin merges ---
         for sha in commits:
             if processed_new >= limit:
                 _log_info(
-                    f"Reached max_prs_per_run cap ({limit} new audit(s)); remaining merges will run next cycle.",
+                    f"Reached max_prs_per_run cap ({limit} new audit(s)); remaining work will run next cycle.",
+                    all_secrets,
+                )
+                break
+            if daily_count >= ds.max_reviews_per_day:
+                _log_info(
+                    f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                    f"remaining work will resume tomorrow.",
                     all_secrets,
                 )
                 break
@@ -708,7 +964,7 @@ def run_direct_sync_cycle(
             # 1. Pre-flight idempotency check (runs in dry-run too, branch-prefix-agnostic)
             existing_url = _find_existing_target_pr(
                 rest_client,
-                read_token,
+                app_token or read_token,
                 ds.target_repo,
                 fork_owner=fork_owner,
                 mirror_branch=mirror_branch,
@@ -760,7 +1016,7 @@ def run_direct_sync_cycle(
 
             if dry_run:
                 _log_info(
-                    f"[dry-run] Would audit {short_sha} ({mode}) and open PR on {ds.target_repo}:{ds.target_base}: {pr_title}",
+                    f"[dry-run] Would audit {short_sha} ({mode}, P1 upstream) and open PR on {ds.target_repo}:{ds.target_base}: {pr_title}",
                     all_secrets,
                 )
                 processed_new += 1
@@ -770,7 +1026,7 @@ def run_direct_sync_cycle(
             run_git(["checkout", "--detach", "--force", sha], cwd=cfg.repository.clone_dir)
             run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
 
-            _log_info(f"Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
+            _log_info(f"[P1 upstream] Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
             synthetic_pr = PullRequestInfo(
                 number=0,
                 title=pr_title,
@@ -797,13 +1053,14 @@ def run_direct_sync_cycle(
                 break
 
             # 4. Publish branch (fork PAT) + PR, comment, labels (GitHub App token)
+            tok = _get_app_token()
             upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
             try:
                 pr_url = _publish_branch_and_pr(
                     cfg,
                     ds,
                     fork_token=fork_token,
-                    app_token=app_token,
+                    app_token=tok,
                     rest_client=rest_client,
                     mode=mode,
                     head_sha=sha,
@@ -824,13 +1081,162 @@ def run_direct_sync_cycle(
                 break
 
             state["last_seen_sha"] = sha
+            daily_count = _increment_daily_review_count(state)
             save_direct_sync_state(state_path, state)
             processed_new += 1
             status_note = " (degraded fallback)" if result.degraded else ""
             _log_info(
-                f"Published audited PR for {short_sha} ({mode}){status_note}: {pr_url}",
+                f"Published audited PR for {short_sha} ({mode}){status_note}: {pr_url} "
+                f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                 all_secrets,
             )
+
+        # --- Priority 2 (trusted_authors) & Priority 3 (needs-audit) open PRs on target_repo ---
+        if ds.review_target_prs and processed_new < limit and daily_count < ds.max_reviews_per_day:
+            pr_reviews = _normalize_pr_reviews(state.get("pr_reviews"))
+            state["pr_reviews"] = pr_reviews
+            target_queue = _select_target_pr_queue(cfg, ds, recent_target_prs, pr_reviews)
+            if not target_queue:
+                if not commits:
+                    _log_info(
+                        f"Direct sync complete: no new upstream merges and no eligible open PRs on {ds.target_repo}.",
+                        all_secrets,
+                    )
+            else:
+                _log_info(
+                    f"Found {len(target_queue)} eligible open PR(s) on {ds.target_repo} "
+                    f"(trusted_authors={list(ds.trusted_authors)}, queue_label={cfg.repository.queue_label!r}).",
+                    all_secrets,
+                )
+            for tier, reason, pr_obj in target_queue:
+                if processed_new >= limit:
+                    _log_info(
+                        f"Reached max_prs_per_run cap ({limit} new audit(s)); remaining target PRs will run next cycle.",
+                        all_secrets,
+                    )
+                    break
+                if daily_count >= ds.max_reviews_per_day:
+                    _log_info(
+                        f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                        f"remaining target PRs will resume tomorrow.",
+                        all_secrets,
+                    )
+                    break
+
+                pr_num = int(pr_obj["number"])
+                pr_key = str(pr_num)
+                pr_rec = pr_reviews.get(pr_key, {"count": 0, "last_head_sha": ""})
+                pr_count = int(pr_rec.get("count") or 0)
+                if pr_count >= ds.max_reviews_per_pr:
+                    _log_info(
+                        f"Target PR #{pr_num}: reached per-PR review cap ({pr_count}/{ds.max_reviews_per_pr}); skipping.",
+                        all_secrets,
+                    )
+                    continue
+
+                author_login = str((pr_obj.get("user") or {}).get("login") or "unknown")
+                head = pr_obj.get("head") or {}
+                base = pr_obj.get("base") or {}
+                head_sha = str(head.get("sha") or "").strip()
+                base_sha = str(base.get("sha") or "").strip()
+                head_ref = str(head.get("ref") or f"pr-{pr_num}").strip()
+                base_ref = str(base.get("ref") or ds.target_base).strip()
+                pr_title_str = str(pr_obj.get("title") or f"PR #{pr_num}")
+                pr_html_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+                raw_labels = pr_obj.get("labels") if isinstance(pr_obj.get("labels"), list) else []
+                has_needs_audit = any(
+                    isinstance(lbl, Mapping)
+                    and str(lbl.get("name") or "").strip().lower() == cfg.repository.queue_label.lower()
+                    for lbl in raw_labels
+                )
+
+                if dry_run:
+                    _log_info(
+                        f"[dry-run] [P{tier} {reason}] Would review {ds.target_repo}#{pr_num} "
+                        f"(author={author_login}, head={head_sha[:12]}, reviews={pr_count}/{ds.max_reviews_per_pr}): {pr_title_str}",
+                        all_secrets,
+                    )
+                    processed_new += 1
+                    continue
+
+                _log_info(
+                    f"[P{tier} {reason}] Reviewing {ds.target_repo}#{pr_num} "
+                    f"(author={author_login}, head={head_sha[:12]}, review {pr_count + 1}/{ds.max_reviews_per_pr}): {pr_title_str}",
+                    all_secrets,
+                )
+                try:
+                    diff_base, resolved_head = _checkout_target_pr_for_review(
+                        cfg.repository.clone_dir,
+                        target_url=ds.target_url,
+                        pr_number=pr_num,
+                        base_ref=base_ref,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                    )
+                except Exception as exc:
+                    _log_err(f"Failed to fetch/checkout {ds.target_repo}#{pr_num}: {exc}", all_secrets)
+                    all_ok = False
+                    continue
+
+                pr_info = PullRequestInfo(
+                    number=pr_num,
+                    title=pr_title_str,
+                    url=pr_html_url,
+                    base_ref=base_ref,
+                    head_ref=head_ref,
+                    base_sha=diff_base,
+                    head_sha=resolved_head,
+                    is_cross_repository=True,
+                )
+                try:
+                    result = pipeline_runner(
+                        cfg,
+                        pr_info,
+                        sync_clone=False,
+                        system_prompt=PRE_MERGE_SYSTEM_PROMPT,
+                        synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+                    )
+                except Exception as exc:
+                    _log_err(f"Review pipeline error for {ds.target_repo}#{pr_num}: {exc}", all_secrets)
+                    all_ok = False
+                    continue
+
+                if not result.ok or not result.final_markdown.strip():
+                    _log_err(
+                        f"Review pipeline failed for {ds.target_repo}#{pr_num}: {result.error or 'empty review output'}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    continue
+
+                tok = _get_app_token()
+                try:
+                    _post_target_pr_review_and_labels(
+                        cfg,
+                        ds,
+                        app_token=tok,
+                        rest_client=rest_client,
+                        pr_number=pr_num,
+                        audit_markdown=result.final_markdown,
+                        help_wanted=result.help_wanted,
+                        remove_queue_label=has_needs_audit,
+                    )
+                except Exception as exc:
+                    _log_err(f"Failed to post review on {ds.target_repo}#{pr_num}: {exc}", all_secrets)
+                    all_ok = False
+                    continue
+
+                pr_reviews[pr_key] = {"count": pr_count + 1, "last_head_sha": resolved_head}
+                state["pr_reviews"] = pr_reviews
+                daily_count = _increment_daily_review_count(state)
+                save_direct_sync_state(state_path, state)
+                processed_new += 1
+                status_note = " (degraded fallback)" if result.degraded else ""
+                _log_info(
+                    f"Posted review on {ds.target_repo}#{pr_num}{status_note} "
+                    f"[PR {pr_count + 1}/{ds.max_reviews_per_pr}, daily {daily_count}/{ds.max_reviews_per_day}]: {pr_html_url}",
+                    all_secrets,
+                )
     finally:
         if app_token:
             revoke_installation_token(app_token)

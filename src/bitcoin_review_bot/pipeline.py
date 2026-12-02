@@ -94,6 +94,8 @@ def run_review_pipeline(
     *,
     backend_overrides: Mapping[str, ReviewerBackend] | None = None,
     sync_clone: bool = True,
+    system_prompt: str = SYSTEM_PROMPT,
+    synthesizer_prompt: str = SYNTHESIZER_PROMPT,
 ) -> PipelineResult:
     """Run Audit A + Audit B -> Judge with round caps, timeouts, and graceful fallback."""
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
@@ -127,7 +129,7 @@ def run_review_pipeline(
     req_a = StageRequest(
         stage_name="Audit A",
         mode="audit",
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         user_content=audit_user,
         repo_root=cfg.repository.clone_dir,
         work_dir=cfg.repository.work_dir,
@@ -138,7 +140,7 @@ def run_review_pipeline(
     req_b = StageRequest(
         stage_name="Audit B",
         mode="audit",
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         user_content=audit_user,
         repo_root=cfg.repository.clone_dir,
         work_dir=cfg.repository.work_dir,
@@ -185,7 +187,7 @@ def run_review_pipeline(
         req_judge = StageRequest(
             stage_name="Judge",
             mode="synthesize",
-            system_prompt=SYNTHESIZER_PROMPT,
+            system_prompt=synthesizer_prompt,
             user_content=synth_user,
             repo_root=cfg.repository.clone_dir,
             work_dir=cfg.repository.work_dir,

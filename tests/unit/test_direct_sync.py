@@ -734,6 +734,272 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(st["last_seen_sha"], c1)
             self.assertIn(c1, st["conflicts"])
 
+    def test_target_pr_priority_trusted_authors_needs_audit_per_pr_cap_and_daily_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"doc/i2p.md": "v1\n"}, "Base")
+            c_up = _commit(clone_dir, {"doc/i2p.md": "v2\n"}, "Merge bitcoin/bitcoin#37050: Upstream")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_up], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                pem_path=pem,
+            )
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + '\nreview_target_prs = true\ntrusted_authors = ["jonatack"]\ntrusted_author_associations = ["OWNER", "MEMBER"]\nmax_reviews_per_day = 4\nmax_reviews_per_pr = 5\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            self.assertTrue(cfg.direct_sync.review_target_prs)
+            self.assertEqual(cfg.direct_sync.trusted_authors, ("jonatack",))
+            self.assertEqual(cfg.direct_sync.trusted_author_associations, ("OWNER", "MEMBER"))
+            self.assertEqual(cfg.direct_sync.max_reviews_per_day, 4)
+            self.assertEqual(cfg.direct_sync.max_reviews_per_pr, 5)
+
+            # Reject CONTRIBUTOR in trusted_author_associations (fork inherits ~1000 upstream committers)
+            bad_assoc_cfg = root / "bad_assoc.toml"
+            bad_assoc_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").replace('["OWNER", "MEMBER"]', '["OWNER", "CONTRIBUTOR"]'),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_assoc_cfg)
+
+            sha_j1 = "1" * 40
+            sha_j2 = "2" * 40
+            sha_ext = "3" * 40
+            sha_capped = "4" * 40
+            sha_spam = "5" * 40
+            sha_draft = "6" * 40
+            sha_bot = "7" * 40
+            sha_org = "8" * 40
+
+            target_prs = [
+                # Priority 3: non-trusted with needs-audit (PR #15)
+                {
+                    "number": 15,
+                    "state": "open",
+                    "draft": False,
+                    "title": "External PR with needs-audit",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/15",
+                    "user": {"login": "randomdev", "type": "User"},
+                    "labels": [{"name": "needs-audit"}],
+                    "head": {"ref": "feat", "sha": sha_ext, "user": {"login": "randomdev"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                # Priority 2: trusted author jonatack (PR #11, should run BEFORE PR #15!)
+                {
+                    "number": 11,
+                    "state": "open",
+                    "draft": False,
+                    "title": "doc: state min I2P router versions",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/11",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "i2p-docs", "sha": sha_j1, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                # Trusted author PR #12 that already hit per-PR cap (5/5) -> must be skipped!
+                {
+                    "number": 12,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Capped trusted PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/12",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [{"name": "needs-audit"}],
+                    "head": {"ref": "capped", "sha": sha_capped, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                # Priority 2: org MEMBER not listed in trusted_authors (PR #13 -> runs after #11, before #15!)
+                {
+                    "number": 13,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Org member PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/13",
+                    "user": {"login": "orgdev", "type": "User"},
+                    "author_association": "MEMBER",
+                    "labels": [],
+                    "head": {"ref": "org-fix", "sha": sha_org, "user": {"login": "orgdev"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                # Untrusted CONTRIBUTOR without needs-audit -> must be skipped!
+                {
+                    "number": 16,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Spam PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/16",
+                    "user": {"login": "spammer", "type": "User"},
+                    "author_association": "CONTRIBUTOR",
+                    "labels": [],
+                    "head": {"ref": "spam", "sha": sha_spam, "user": {"login": "spammer"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                # Draft from trusted author -> must be skipped!
+                {
+                    "number": 17,
+                    "state": "open",
+                    "draft": True,
+                    "title": "Draft PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/17",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "draft", "sha": sha_draft, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                # Bot PR without needs-audit -> must be skipped!
+                {
+                    "number": 18,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Bot PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/18",
+                    "user": {"login": "auditbob[bot]", "type": "Bot"},
+                    "labels": [{"name": "audited"}],
+                    "head": {"ref": "audit/pr-abcdef123456", "sha": sha_bot, "user": {"login": "BTC4Peace"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+            ]
+
+            st_path = state_file_path(cfg.repository.work_dir)
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": c0,
+                    "conflicts": [],
+                    "pr_reviews": {"12": {"count": 5, "last_head_sha": "0" * 40}},
+                },
+            )
+
+            execution_order: list[tuple[str, int, bool]] = []
+
+            def _fake_pipeline(cfg_arg, pr_arg, *, sync_clone=True, system_prompt="", synthesizer_prompt=""):  # noqa: ANN001
+                is_pre_merge = "pre-merge" in system_prompt.lower()
+                tag = "upstream" if pr_arg.number == 0 else f"pr#{pr_arg.number}"
+                execution_order.append((tag, pr_arg.number, is_pre_merge))
+                return PipelineResult(
+                    pr_number=pr_arg.number,
+                    final_markdown="Review body.\nTriage: routine",
+                    help_wanted=False,
+                    ok=True,
+                )
+
+            posted_target_prs: list[tuple[int, bool]] = []
+
+            def _fake_post_target(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
+                posted_target_prs.append((kwargs["pr_number"], kwargs["remove_queue_label"]))
+
+            env = {
+                "GH_TOKEN": "ghp_fork_test_tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._load_recent_target_prs",
+                    return_value=target_prs,
+                ),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.GitHubClient._rest_request",
+                    return_value=(200, "[]"),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._publish_branch_and_pr",
+                    return_value="https://github.com/bitcoin-v/bitcoin/pull/99",
+                ),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._checkout_target_pr_for_review",
+                    side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"]),
+                ),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels",
+                    side_effect=_fake_post_target,
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+
+            self.assertTrue(ok)
+            # Exact priority order: P1 upstream (0) -> P2 trusted jonatack (#11) & org MEMBER (#13) -> P3 needs-audit (#15)
+            self.assertEqual(
+                execution_order,
+                [
+                    ("upstream", 0, False),
+                    ("pr#11", 11, True),
+                    ("pr#13", 13, True),
+                    ("pr#15", 15, True),
+                ],
+            )
+            self.assertEqual(posted_target_prs, [(11, False), (13, False), (15, True)])
+
+            st_after = load_direct_sync_state(st_path)
+            self.assertEqual(st_after["daily_reviews"]["count"], 4)
+            self.assertEqual(st_after["pr_reviews"]["11"], {"count": 1, "last_head_sha": sha_j1})
+            self.assertEqual(st_after["pr_reviews"]["13"], {"count": 1, "last_head_sha": sha_org})
+            self.assertEqual(st_after["pr_reviews"]["15"], {"count": 1, "last_head_sha": sha_ext})
+
+            # Simulate GitHub removing needs-audit from PR #15 after its review above
+            target_prs[0]["labels"] = [{"name": "audited"}]
+            # Global daily cap (3/3) now blocks any further review on the same UTC day even if jonatack pushes sha_j2!
+            target_prs[1]["head"]["sha"] = sha_j2
+            execution_order.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_cap = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok_cap)
+            self.assertEqual(execution_order, [])
+
+            # Next UTC day resets daily count, so jonatack's new commit sha_j2 gets re-reviewed (2/5)!
+            st_after["daily_reviews"] = {"date": "2020-01-01", "count": 99}
+            save_direct_sync_state(st_path, st_after)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._checkout_target_pr_for_review",
+                    side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"]),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels"),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_next = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok_next)
+            self.assertEqual(execution_order, [("pr#11", 11, True)])
+            st_final = load_direct_sync_state(st_path)
+            self.assertEqual(st_final["pr_reviews"]["11"], {"count": 2, "last_head_sha": sha_j2})
+            self.assertEqual(st_final["daily_reviews"]["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

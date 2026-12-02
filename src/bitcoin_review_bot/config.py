@@ -81,8 +81,14 @@ _DIRECT_SYNC_KEYS = frozenset(
         "app_client_id",
         "app_private_key_path",
         "openssl_path",
+        "review_target_prs",
+        "trusted_authors",
+        "trusted_author_associations",
+        "max_reviews_per_day",
+        "max_reviews_per_pr",
     }
 )
+_ALLOWED_TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 
 class ConfigError(ValueError):
@@ -146,6 +152,11 @@ class DirectSyncConfig:
     branch_prefix: str = "mirror/pr-"
     max_prs_per_run: int = 3
     openssl_path: str = ""
+    review_target_prs: bool = False
+    trusted_authors: tuple[str, ...] = ()
+    trusted_author_associations: tuple[str, ...] = ()
+    max_reviews_per_day: int = 20
+    max_reviews_per_pr: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +636,52 @@ def load_config(path: Path) -> BotConfig:
             "direct_sync.max_prs_per_run",
         )
         openssl_path = _as_str(ds_tbl.get("openssl_path", ""), "direct_sync.openssl_path")
+        review_target_prs = _as_bool(
+            ds_tbl.get("review_target_prs", False),
+            "direct_sync.review_target_prs",
+        )
+        raw_trusted_authors = (
+            _as_str_tuple(
+                ds_tbl["trusted_authors"],
+                "direct_sync.trusted_authors",
+                nonempty_items=True,
+            )
+            if "trusted_authors" in ds_tbl
+            else ()
+        )
+        trusted_authors_list: list[str] = []
+        for author in raw_trusted_authors:
+            cleaned_author = author.strip()
+            if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned_author):
+                raise ConfigError(f"direct_sync.trusted_authors contains invalid username: {author!r}")
+            trusted_authors_list.append(cleaned_author)
+        raw_trusted_assocs = (
+            _as_str_tuple(
+                ds_tbl["trusted_author_associations"],
+                "direct_sync.trusted_author_associations",
+                nonempty_items=True,
+            )
+            if "trusted_author_associations" in ds_tbl
+            else ()
+        )
+        trusted_assocs_list: list[str] = []
+        for assoc in raw_trusted_assocs:
+            norm = assoc.strip().upper()
+            if norm not in _ALLOWED_TRUSTED_AUTHOR_ASSOCIATIONS:
+                raise ConfigError(
+                    f"direct_sync.trusted_author_associations contains unsupported value {assoc!r} "
+                    f"(allowed: {sorted(_ALLOWED_TRUSTED_AUTHOR_ASSOCIATIONS)})."
+                )
+            if norm not in trusted_assocs_list:
+                trusted_assocs_list.append(norm)
+        max_reviews_per_day = _as_positive_int(
+            ds_tbl.get("max_reviews_per_day", 20),
+            "direct_sync.max_reviews_per_day",
+        )
+        max_reviews_per_pr = _as_positive_int(
+            ds_tbl.get("max_reviews_per_pr", 5),
+            "direct_sync.max_reviews_per_pr",
+        )
 
         direct_sync = DirectSyncConfig(
             target_repo=target_repo,
@@ -638,6 +695,11 @@ def load_config(path: Path) -> BotConfig:
             branch_prefix=branch_prefix,
             max_prs_per_run=max_prs_per_run,
             openssl_path=openssl_path,
+            review_target_prs=review_target_prs,
+            trusted_authors=tuple(trusted_authors_list),
+            trusted_author_associations=tuple(trusted_assocs_list),
+            max_reviews_per_day=max_reviews_per_day,
+            max_reviews_per_pr=max_reviews_per_pr,
         )
 
     return BotConfig(

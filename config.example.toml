@@ -80,6 +80,13 @@ sandbox = true
 # app_private_key_path = "./secrets/auditbob.pem"
 # # Optional explicit path to openssl binary (auto-detects PATH and Git for Windows):
 # # openssl_path = ""
+# # Optional: also review open non-draft PRs on target_repo from trusted_authors or labeled needs-audit.
+# # Priority order: (1) upstream bitcoin/bitcoin merges -> (2) trusted_authors -> (3) needs-audit PRs.
+# # review_target_prs = true
+# # trusted_authors = ["jonatack"]
+# # trusted_author_associations = ["OWNER", "MEMBER"]
+# # max_reviews_per_day = 20
+# # max_reviews_per_pr = 5
 #
 # Optional additional named profiles (uncomment and reference from [pipeline] or CLI flags):
 # [backends.deepseek_chat]
