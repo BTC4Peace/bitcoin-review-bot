@@ -1493,6 +1493,244 @@ class DirectSyncTests(unittest.TestCase):
             st = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
             self.assertTrue(bool(st["last_branch_cleanup_date"]))
 
+    def test_empty_reviewed_label_disables_audited_and_recovers_after_state_wipe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"doc/i2p.md": "v1\n"}, "Base")
+            c1 = _commit(clone_dir, {"doc/i2p.md": "v2\n"}, "Merge bitcoin/bitcoin#37999: Update doc")
+            run_git(["update-ref", "refs/remotes/upstream/master", c0], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/audit.git",
+                pem_path=pem,
+            )
+            cfg_txt = cfg_path.read_text(encoding="utf-8").replace(
+                'queue_label = "needs-audit"',
+                'queue_label = "needs-audit"\nreviewed_label = ""',
+            )
+            if 'reviewed_label = ""' not in cfg_txt:
+                cfg_txt = cfg_txt.replace("[repository]\n", '[repository]\nreviewed_label = ""\n')
+            cfg_txt += '\nreview_target_prs = true\ntrusted_authors = ["jonatack"]\n'
+            cfg_path.write_text(cfg_txt, encoding="utf-8")
+
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            ds = cfg.direct_sync
+            self.assertEqual(cfg.repository.reviewed_label, "")
+            rest_client = GitHubClient(ds.target_repo, token_env="GH_TOKEN")
+
+            # 1. Upstream _publish_branch_and_pr with reviewed_label="" must NOT attach "audited"
+            pub_calls: list[tuple[str, str, Any]] = []
+
+            def _rest_pub(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                pub_calls.append((method, path, payload))
+                if method == "POST" and path.endswith("/pulls"):
+                    return 201, json.dumps({"number": 88, "html_url": "https://github.com/bitcoin-v/bitcoin/pull/88"})
+                if method == "GET" and "/labels/" in path:
+                    return 200, "{}"
+                return 200, "{}"
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git"),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_pub),
+            ):
+                _publish_branch_and_pr(
+                    cfg,
+                    ds,
+                    fork_token="ghp_fork",
+                    app_token="ghs_app",
+                    rest_client=rest_client,
+                    mode="fast_path",
+                    head_sha=c1,
+                    target_base_sha=c0,
+                    mirror_branch="audit/pr-" + c1[:12],
+                    cherry_commit_sha="",
+                    cherry_tree_sha="",
+                    cherry_msg="",
+                    pr_title="[Review] Test",
+                    pr_body="Body",
+                    audit_markdown="Review",
+                    help_wanted=False,
+                    upstream_labels=[{"name": "Docs", "color": "ededed", "description": ""}],
+                )
+            lbl_post = next(c for c in pub_calls if c[0] == "POST" and c[1].endswith("/issues/88/labels"))
+            self.assertEqual(lbl_post[2]["labels"], ["Docs"])
+
+            # 2. Target _post_target_pr_review_and_labels with reviewed_label="" skips POST /labels on routine PR,
+            #    still adds "help wanted" when help_wanted=True, and still removes "needs-audit".
+            routine_calls: list[tuple[str, str, Any]] = []
+
+            def _rest_target(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                routine_calls.append((method, path, payload))
+                if method == "POST" and path.endswith("/comments"):
+                    return 201, json.dumps({"id": 600, "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"}})
+                return 200, "{}"
+
+            with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_target):
+                _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_app",
+                    rest_client=rest_client,
+                    pr_number=11,
+                    audit_markdown="Routine review",
+                    help_wanted=False,
+                    remove_queue_label=True,
+                    head_sha="a" * 40,
+                )
+            self.assertFalse(any(m == "POST" and p.endswith("/labels") for m, p, _ in routine_calls))
+            self.assertTrue(any(m == "DELETE" and "/labels/needs-audit" in p for m, p, _ in routine_calls))
+
+            hw_calls: list[tuple[str, str, Any]] = []
+
+            def _rest_hw(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                hw_calls.append((method, path, payload))
+                if method == "POST" and path.endswith("/comments"):
+                    return 201, json.dumps({"id": 601, "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"}})
+                return 200, "{}"
+
+            with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_hw):
+                _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_app",
+                    rest_client=rest_client,
+                    pr_number=11,
+                    audit_markdown="Bug review",
+                    help_wanted=True,
+                    remove_queue_label=False,
+                    head_sha="a" * 40,
+                )
+            hw_post = next(c for c in hw_calls if c[0] == "POST" and c[1].endswith("/issues/11/labels"))
+            self.assertEqual(hw_post[2]["labels"], ["help wanted"])
+
+            # 3. State-wipe recovery via existing bot comment marker:
+            #    - PR #21 has bot comment matching current head -> skipped (0 AI calls) and backfilled into state
+            #    - PR #22 has HUMAN spoofing the marker -> NOT skipped (reviewed normally)
+            #    - PR #23 has bot comment for OLDER head -> re-reviewed for new head AND collapse_prior=True!
+            sha_21 = "1" * 40
+            sha_22 = "2" * 40
+            sha_23_old = "3" * 40
+            sha_23_new = "4" * 40
+            target_prs = [
+                {
+                    "number": 21,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Already reviewed PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/21",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "b21", "sha": sha_21, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                {
+                    "number": 22,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Human spoofed marker PR",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/22",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "b22", "sha": sha_22, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                {
+                    "number": 23,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Updated PR after state wipe",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/23",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "b23", "sha": sha_23_new, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+            ]
+            comments_by_pr = {
+                21: [
+                    {
+                        "id": 701,
+                        "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"},
+                        "body": f"<!-- auditbob-review pr=21 head={sha_21[:12]} -->\nAlready audited.",
+                    }
+                ],
+                22: [
+                    {
+                        "id": 702,
+                        "user": {"id": 42, "login": "human-spoof", "type": "User"},
+                        "body": f"<!-- auditbob-review pr=22 head={sha_22[:12]} -->\nSpoofed.",
+                    }
+                ],
+                23: [
+                    {
+                        "id": 703,
+                        "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"},
+                        "body": f"<!-- auditbob-review pr=23 head={sha_23_old[:12]} -->\nOld review.",
+                    }
+                ],
+            }
+
+            def _rest_comments(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                for num, items in comments_by_pr.items():
+                    if method == "GET" and f"/issues/{num}/comments" in path:
+                        return 200, json.dumps(items)
+                return 200, "[]"
+
+            reviewed_prs: list[int] = []
+            collapse_flags: dict[int, bool] = {}
+
+            def _fake_pipe(cfg_arg, pr_arg, **kwargs):  # noqa: ANN001
+                reviewed_prs.append(pr_arg.number)
+                return PipelineResult(pr_number=pr_arg.number, final_markdown="OK\nTriage: routine", ok=True)
+
+            def _fake_post(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
+                collapse_flags[kwargs["pr_number"]] = bool(kwargs.get("collapse_prior"))
+                return 800 + int(kwargs["pr_number"])
+
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_app", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_comments),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._checkout_target_pr_for_review",
+                    side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"]),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", side_effect=_fake_post),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipe)
+
+            self.assertTrue(ok)
+            self.assertEqual(reviewed_prs, [22, 23])
+            self.assertFalse(collapse_flags[22])
+            self.assertTrue(collapse_flags[23])
+            st_recovered = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertEqual(
+                st_recovered["pr_reviews"]["21"],
+                {"count": 1, "last_head_sha": sha_21, "last_comment_id": 701},
+            )
+            self.assertEqual(
+                st_recovered["pr_reviews"]["23"],
+                {"count": 1, "last_head_sha": sha_23_new, "last_comment_id": 823},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

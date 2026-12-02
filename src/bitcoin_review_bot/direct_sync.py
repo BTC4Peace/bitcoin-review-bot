@@ -561,7 +561,7 @@ def _publish_branch_and_pr(
             else ()
         ),
     ):
-        if extra.lower() not in seen_lower:
+        if extra and extra.lower() not in seen_lower:
             color, desc = _DEFAULT_LABEL_STYLES.get(extra.lower(), ("ededed", ""))
             labels_to_attach.append({"name": extra, "color": color, "description": desc})
             seen_lower.add(extra.lower())
@@ -699,7 +699,7 @@ def _select_target_pr_queue(
             if isinstance(lbl, Mapping) and str(lbl.get("name") or "").strip()
         }
         has_needs_audit = queue_lbl in label_names_low
-        has_audited = reviewed_lbl in label_names_low
+        has_audited = bool(reviewed_lbl) and reviewed_lbl in label_names_low
 
         if is_bot and not has_needs_audit:
             continue
@@ -1025,6 +1025,70 @@ def _collapse_superseded_target_pr_reviews(
     return collapsed
 
 
+def _inspect_existing_target_pr_review_comments(
+    rest_client: GitHubClient,
+    token: str,
+    target_repo: str,
+    pr_number: int,
+    head_sha: str,
+) -> tuple[bool, bool, int | None]:
+    """Check existing bot review comments on a target PR when local state has no record.
+
+    Returns (already_reviewed_at_head, has_any_prior_review, latest_matched_comment_id).
+    Only inspects Bot-authored comments so human commenters cannot spoof the marker.
+    """
+    short_head = head_sha.strip()[:12].lower()
+    already_at_head = False
+    has_any_prior = False
+    matched_cid: int | None = None
+
+    for page in range(1, _MAX_COMMENT_SCAN_PAGES + 1):
+        try:
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{target_repo}/issues/{pr_number}/comments?per_page=100&page={page}",
+                token,
+                retry=False,
+                accept_statuses=frozenset({404}),
+            )
+        except GitHubClientError:
+            return False, has_any_prior, matched_cid
+        if status != 200:
+            break
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            break
+        if not isinstance(items, list) or not items:
+            break
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            user = item.get("user")
+            if not isinstance(user, Mapping):
+                continue
+            if str(user.get("type") or "").strip().lower() != "bot":
+                continue
+            body = item.get("body")
+            if not isinstance(body, str) or not body.strip():
+                continue
+            marker_match = _REVIEW_MARKER_RE.search(body)
+            is_legacy = _LEGACY_REVIEW_MARKER in body
+            if not marker_match and not is_legacy:
+                continue
+            has_any_prior = True
+            if marker_match and int(marker_match.group(1)) == pr_number:
+                if marker_match.group(2)[:12].lower() == short_head:
+                    already_at_head = True
+                    cid = item.get("id")
+                    if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                        matched_cid = cid
+        if len(items) < 100:
+            break
+
+    return already_at_head, has_any_prior, matched_cid
+
+
 def _post_target_pr_review_and_labels(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -1072,8 +1136,10 @@ def _post_target_pr_review_and_labels(
             ):
                 bot_user_id = uid
 
-    add_names = [cfg.repository.reviewed_label]
-    if help_wanted and cfg.repository.help_wanted_label.lower() != cfg.repository.reviewed_label.lower():
+    add_names: list[str] = []
+    if cfg.repository.reviewed_label:
+        add_names.append(cfg.repository.reviewed_label)
+    if help_wanted and cfg.repository.help_wanted_label.lower() not in {n.lower() for n in add_names}:
         add_names.append(cfg.repository.help_wanted_label)
 
     for lbl_name in add_names:
@@ -1088,16 +1154,17 @@ def _post_target_pr_review_and_labels(
         except GitHubClientError:
             pass
 
-    try:
-        rest_client._rest_request(
-            "POST",
-            f"/repos/{ds.target_repo}/issues/{pr_number}/labels",
-            app_token,
-            payload={"labels": add_names},
-            retry=True,
-        )
-    except GitHubClientError:
-        pass
+    if add_names:
+        try:
+            rest_client._rest_request(
+                "POST",
+                f"/repos/{ds.target_repo}/issues/{pr_number}/labels",
+                app_token,
+                payload={"labels": add_names},
+                retry=True,
+            )
+        except GitHubClientError:
+            pass
 
     if remove_queue_label and cfg.repository.queue_label.lower() not in {n.lower() for n in add_names}:
         encoded_q = quote(cfg.repository.queue_label, safe="")
@@ -1735,8 +1802,35 @@ def run_direct_sync_cycle(
                     if isinstance(lbl, Mapping) and str(lbl.get("name") or "").strip()
                 }
                 has_needs_audit = cfg.repository.queue_label.lower() in label_names_low
-                has_audited = cfg.repository.reviewed_label.lower() in label_names_low
+                has_audited = bool(cfg.repository.reviewed_label) and (
+                    cfg.repository.reviewed_label.lower() in label_names_low
+                )
                 prior_comment_id = pr_rec.get("last_comment_id") if isinstance(pr_rec, Mapping) else None
+                has_prior_review_comment = False
+                if pr_key not in pr_reviews and not has_needs_audit and not cfg.repository.reviewed_label:
+                    already_at_head, has_prior_review_comment, matched_cid = (
+                        _inspect_existing_target_pr_review_comments(
+                            rest_client,
+                            read_token,
+                            ds.target_repo,
+                            pr_num,
+                            head_sha,
+                        )
+                    )
+                    if already_at_head:
+                        _log_info(
+                            f"Target PR #{pr_num}: already reviewed at {head_sha[:12]} "
+                            f"(recovered from existing review comment); skipping.",
+                            all_secrets,
+                        )
+                        if not dry_run:
+                            recovered_entry: dict[str, Any] = {"count": 1, "last_head_sha": head_sha}
+                            if matched_cid is not None:
+                                recovered_entry["last_comment_id"] = matched_cid
+                            pr_reviews[pr_key] = recovered_entry
+                            state["pr_reviews"] = pr_reviews
+                            save_direct_sync_state(state_path, state)
+                        continue
 
                 if dry_run:
                     _log_info(
@@ -1815,7 +1909,7 @@ def run_direct_sync_cycle(
                             if isinstance(prior_comment_id, int) and not isinstance(prior_comment_id, bool)
                             else None
                         ),
-                        collapse_prior=(pr_count > 0 or has_audited),
+                        collapse_prior=(pr_count > 0 or has_audited or has_prior_review_comment),
                         secrets=all_secrets,
                     )
                 except Exception as exc:

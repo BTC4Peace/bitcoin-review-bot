@@ -23,6 +23,7 @@ work_dir = "./data/work"
 # clone_url = "https://github.com/your-owner/your-repo.git"
 
 queue_label = "needs-audit"
+# Set reviewed_label = "" to disable applying a reviewed label after posting reviews.
 reviewed_label = "audited"
 help_wanted_label = "help wanted"
 diff_exclude_paths = [":!src/qt/locale/*.ts"]

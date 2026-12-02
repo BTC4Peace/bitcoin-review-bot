@@ -121,7 +121,7 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
         _log_stderr(f"Failed to post comment on PR #{pr.number}: {exc}", secrets)
         return False
 
-    add_labels = [cfg.repository.reviewed_label]
+    add_labels = [cfg.repository.reviewed_label] if cfg.repository.reviewed_label else []
     if result.help_wanted and cfg.repository.help_wanted_label not in add_labels:
         add_labels.append(cfg.repository.help_wanted_label)
     remove_labels = (
@@ -129,24 +129,28 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
         if cfg.repository.queue_label in pr.labels and cfg.repository.queue_label not in add_labels
         else []
     )
-    try:
-        update_pr_labels(
-            cfg.repository.owner_repo,
-            pr.number,
-            add=add_labels,
-            remove=remove_labels,
-            token_env=cfg.repository.github_token_env,
-        )
-    except Exception as exc:
-        _log_stderr(f"Failed to update labels on PR #{pr.number}: {exc}", secrets)
-        return False
+    if add_labels or remove_labels:
+        try:
+            update_pr_labels(
+                cfg.repository.owner_repo,
+                pr.number,
+                add=add_labels,
+                remove=remove_labels,
+                token_env=cfg.repository.github_token_env,
+            )
+        except Exception as exc:
+            _log_stderr(f"Failed to update labels on PR #{pr.number}: {exc}", secrets)
+            return False
 
     label_parts = [*(f"+{lbl}" for lbl in add_labels), *(f"-{lbl}" for lbl in remove_labels)]
     status_note = " (degraded fallback)" if result.degraded else ""
-    _log_info(
-        f"PR #{pr.number}: posted review comment and updated labels ({', '.join(label_parts)}){status_note}.",
-        secrets,
-    )
+    if label_parts:
+        _log_info(
+            f"PR #{pr.number}: posted review comment and updated labels ({', '.join(label_parts)}){status_note}.",
+            secrets,
+        )
+    else:
+        _log_info(f"PR #{pr.number}: posted review comment{status_note}.", secrets)
     return True
 
 
