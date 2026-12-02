@@ -1152,6 +1152,7 @@ def run_direct_sync_cycle(
                 head_ref = str(head.get("ref") or f"pr-{pr_num}").strip()
                 base_ref = str(base.get("ref") or ds.target_base).strip()
                 pr_title_str = str(pr_obj.get("title") or f"PR #{pr_num}")
+                pr_body_str = pr_obj.get("body") if isinstance(pr_obj.get("body"), str) else ""
                 pr_html_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
                 raw_labels = pr_obj.get("labels") if isinstance(pr_obj.get("labels"), list) else []
                 has_needs_audit = any(
@@ -1197,6 +1198,7 @@ def run_direct_sync_cycle(
                     base_sha=diff_base,
                     head_sha=resolved_head,
                     is_cross_repository=True,
+                    body=pr_body_str,
                 )
                 try:
                     result = pipeline_runner(

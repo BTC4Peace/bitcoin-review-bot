@@ -810,7 +810,7 @@ class DirectSyncTests(unittest.TestCase):
                     "labels": [],
                     "head": {"ref": "i2p-docs", "sha": sha_j1, "user": {"login": "jonatack"}},
                     "base": {"ref": "master", "sha": c0},
-                    "body": "",
+                    "body": "State min I2P router versions in doc/i2p.md.",
                 },
                 # Trusted author PR #12 that already hit per-PR cap (5/5) -> must be skipped!
                 {
@@ -837,7 +837,7 @@ class DirectSyncTests(unittest.TestCase):
                     "labels": [],
                     "head": {"ref": "org-fix", "sha": sha_org, "user": {"login": "orgdev"}},
                     "base": {"ref": "master", "sha": c0},
-                    "body": "",
+                    "body": None,
                 },
                 # Untrusted CONTRIBUTOR without needs-audit -> must be skipped!
                 {
@@ -892,11 +892,13 @@ class DirectSyncTests(unittest.TestCase):
             )
 
             execution_order: list[tuple[str, int, bool]] = []
+            seen_bodies: dict[int, str] = {}
 
             def _fake_pipeline(cfg_arg, pr_arg, *, sync_clone=True, system_prompt="", synthesizer_prompt=""):  # noqa: ANN001
                 is_pre_merge = "pre-merge" in system_prompt.lower()
                 tag = "upstream" if pr_arg.number == 0 else f"pr#{pr_arg.number}"
                 execution_order.append((tag, pr_arg.number, is_pre_merge))
+                seen_bodies[pr_arg.number] = pr_arg.body
                 return PipelineResult(
                     pr_number=pr_arg.number,
                     final_markdown="Review body.\nTriage: routine",
@@ -959,6 +961,11 @@ class DirectSyncTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(posted_target_prs, [(11, False), (13, False), (15, True)])
+            # Contributor PR descriptions are forwarded cleanly (None coerced to ""), upstream stays empty
+            self.assertEqual(seen_bodies[0], "")
+            self.assertEqual(seen_bodies[11], "State min I2P router versions in doc/i2p.md.")
+            self.assertEqual(seen_bodies[13], "")
+            self.assertEqual(seen_bodies[15], "")
 
             st_after = load_direct_sync_state(st_path)
             self.assertEqual(st_after["daily_reviews"]["count"], 4)

@@ -17,6 +17,11 @@ _ESCAPE_TAGS_RE = re.compile(
     r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b)\b)",
     re.IGNORECASE,
 )
+MAX_PR_BODY_BYTES = 16_000
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_UNCLOSED_HTML_COMMENT_RE = re.compile(r"<!--.*$", re.DOTALL)
+_EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
+_PR_BODY_TRUNCATED_SUFFIX = "\n... [PR description truncated]"
 _STRIPPED_GIT_ENV_KEYS = (
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
@@ -240,6 +245,29 @@ def ensure_detached_clone(
     return target_dir
 
 
+def sanitize_pr_body(pr_body: str, *, max_bytes: int = MAX_PR_BODY_BYTES) -> str:
+    """Strip hidden HTML comments and safely cap a GitHub PR description to max_bytes UTF-8 bytes."""
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0 (got {max_bytes}).")
+    if not pr_body or max_bytes == 0:
+        return ""
+    text = pr_body.replace("\r\n", "\n").replace("\r", "\n")
+    text = _HTML_COMMENT_RE.sub("", text)
+    text = _UNCLOSED_HTML_COMMENT_RE.sub("", text)
+    text = _EXCESS_NEWLINES_RE.sub("\n\n", text).strip()
+    if not text:
+        return ""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix_bytes = len(_PR_BODY_TRUNCATED_SUFFIX.encode("utf-8"))
+    if max_bytes <= suffix_bytes:
+        truncated_text, _, _ = _truncate_utf8_bytes(text, max_bytes)
+        return truncated_text
+    head_text, _, _ = _truncate_utf8_bytes(text, max_bytes - suffix_bytes)
+    return head_text.rstrip() + _PR_BODY_TRUNCATED_SUFFIX
+
+
 def build_diff_context(
     clone_dir: Path,
     base_sha: str,
@@ -247,6 +275,8 @@ def build_diff_context(
     *,
     max_diff_bytes: int = 200_000,
     exclude_paths: Sequence[str] = (":!src/qt/locale/*.ts",),
+    pr_body: str = "",
+    max_pr_body_bytes: int = MAX_PR_BODY_BYTES,
 ) -> DiffPayload:
     """Extract commit metadata and -W -> -U3 diff context for base_sha..merge_sha."""
     validated_base = _validate_sha(base_sha, "base_sha")
@@ -309,6 +339,7 @@ def build_diff_context(
         changed_files=changed_files,
         truncated=truncated,
         original_diff_bytes=original_diff_bytes,
+        pr_body=sanitize_pr_body(pr_body, max_bytes=max_pr_body_bytes),
     )
 
 
@@ -319,12 +350,18 @@ def escape_tags(text: str) -> str:
 
 def format_audit_user_content(payload: DiffPayload) -> str:
     """Render untrusted commit metadata, diff stat, and diff wrapped in XML boundaries."""
+    cleaned_pr_body = sanitize_pr_body(payload.pr_body)
+    normalized_commit_body = payload.body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    pr_desc_block = ""
+    if cleaned_pr_body and cleaned_pr_body != normalized_commit_body:
+        pr_desc_block = f"\nPR description:\n{escape_tags(cleaned_pr_body)}\n"
     return (
         "<commit_metadata>\n"
         f"Commit: {payload.merge_sha}\n"
         f"Title: {escape_tags(payload.title)}\n\n"
         "Commit message:\n"
         f"{escape_tags(payload.body)}\n"
+        f"{pr_desc_block}"
         "</commit_metadata>\n\n"
         "<diff_stat>\n"
         f"{escape_tags(payload.diff_stat)}\n"

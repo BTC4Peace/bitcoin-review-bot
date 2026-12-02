@@ -43,6 +43,7 @@ class DiffPayload:
     changed_files: tuple[str, ...] = ()
     truncated: bool = False
     original_diff_bytes: int = 0
+    pr_body: str = ""
 
     @property
     def touches_src(self) -> bool:
@@ -93,6 +94,7 @@ class PullRequestInfo:
     head_sha: str
     is_cross_repository: bool
     labels: tuple[str, ...] = ()
+    body: str = ""
 
 
 @dataclass(frozen=True, slots=True)
