@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -133,6 +133,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
             "conflicts": [],
             "daily_reviews": _normalize_daily_reviews(None),
             "pr_reviews": {},
+            "last_branch_cleanup_date": "",
         }
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -150,6 +151,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "conflicts": conflicts,
         "daily_reviews": _normalize_daily_reviews(raw.get("daily_reviews")),
         "pr_reviews": _normalize_pr_reviews(raw.get("pr_reviews")),
+        "last_branch_cleanup_date": str(raw.get("last_branch_cleanup_date") or "").strip(),
     }
 
 
@@ -161,6 +163,7 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "conflicts": list(state.get("conflicts") or []),
         "daily_reviews": _normalize_daily_reviews(state.get("daily_reviews")),
         "pr_reviews": _normalize_pr_reviews(state.get("pr_reviews")),
+        "last_branch_cleanup_date": str(state.get("last_branch_cleanup_date") or "").strip(),
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -1136,6 +1139,250 @@ def _post_target_pr_review_and_labels(
     return new_comment_id
 
 
+_MAX_OPEN_PR_PAGES = 50
+
+
+def _parse_github_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _list_open_fork_pr_refs(
+    rest_client: GitHubClient,
+    token: str,
+    repo: str,
+    *,
+    fork_repo: str,
+) -> set[str] | None:
+    """Return fork branch names backing open PRs on repo; fail closed (None) on API/pagination errors."""
+    active: set[str] = set()
+    fork_low = fork_repo.lower()
+    fork_owner_low = fork_low.split("/", 1)[0]
+    same_repo = repo.lower() == fork_low
+
+    for page in range(1, _MAX_OPEN_PR_PAGES + 1):
+        try:
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{repo}/pulls?state=open&per_page=100&page={page}",
+                token,
+                retry=False,
+            )
+        except GitHubClientError:
+            return None
+        if status != 200:
+            return None
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(items, list):
+            return None
+
+        for pr in items:
+            if not isinstance(pr, Mapping):
+                continue
+            head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+            head_ref = str(head.get("ref") or "").strip()
+            head_repo = head.get("repo") if isinstance(head.get("repo"), Mapping) else None
+            head_repo_full = str(head_repo.get("full_name") or "").strip().lower() if head_repo else ""
+            head_user = head.get("user") if isinstance(head.get("user"), Mapping) else {}
+            head_owner_low = str(head_user.get("login") or "").strip().lower()
+            if head_ref and (
+                head_repo_full == fork_low
+                or (not head_repo_full and head_owner_low == fork_owner_low)
+            ):
+                active.add(head_ref)
+            if same_repo:
+                base = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+                base_ref = str(base.get("ref") or "").strip()
+                if base_ref:
+                    active.add(base_ref)
+
+        if len(items) < 100:
+            return active
+
+    # Reached page cap while still seeing full pages: fail closed rather than risking an active branch.
+    return None
+
+
+def _cleanup_stale_fork_branches(
+    ds: DirectSyncConfig,
+    *,
+    fork_token: str,
+    rest_client: GitHubClient,
+    dry_run: bool = False,
+    secrets: Sequence[str] = (),
+    now_utc: datetime | None = None,
+) -> tuple[bool, int, int]:
+    """Delete closed/expired <branch_prefix><sha> branches on fork_repo only (never target_repo)."""
+    if ds.fork_repo.lower() == ds.target_repo.lower():
+        _log_err(
+            f"Refusing fork branch cleanup: fork_repo ({ds.fork_repo}) matches target_repo ({ds.target_repo}).",
+            secrets,
+        )
+        return False, 0, 0
+
+    target_open = _list_open_fork_pr_refs(rest_client, fork_token, ds.target_repo, fork_repo=ds.fork_repo)
+    if target_open is None:
+        _log_err(
+            f"Skipping fork branch cleanup on {ds.fork_repo}: failed to list open PRs on {ds.target_repo} (fail-closed).",
+            secrets,
+        )
+        return False, 0, 0
+    fork_open = _list_open_fork_pr_refs(rest_client, fork_token, ds.fork_repo, fork_repo=ds.fork_repo)
+    if fork_open is None:
+        _log_err(
+            f"Skipping fork branch cleanup on {ds.fork_repo}: failed to list open PRs on {ds.fork_repo} (fail-closed).",
+            secrets,
+        )
+        return False, 0, 0
+    active_refs = target_open | fork_open
+
+    encoded_prefix = quote(ds.branch_prefix, safe="/")
+    try:
+        status, raw = rest_client._rest_request(
+            "GET",
+            f"/repos/{ds.fork_repo}/git/matching-refs/heads/{encoded_prefix}",
+            fork_token,
+            retry=False,
+            accept_statuses=frozenset({404}),
+        )
+    except GitHubClientError as exc:
+        _log_err(f"Skipping fork branch cleanup on {ds.fork_repo}: failed to list refs ({exc}).", secrets)
+        return False, 0, 0
+
+    if status == 404:
+        return True, 0, 0
+    try:
+        refs = json.loads(raw)
+    except json.JSONDecodeError:
+        _log_err(f"Skipping fork branch cleanup on {ds.fork_repo}: invalid JSON from matching-refs.", secrets)
+        return False, 0, 0
+    if not isinstance(refs, list):
+        return False, 0, 0
+
+    branch_re = re.compile(rf"^{re.escape(ds.branch_prefix)}[0-9a-fA-F]{{7,40}}$")
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = now - timedelta(days=ds.branch_retention_days)
+
+    deleted = 0
+    kept = 0
+    had_delete_error = False
+
+    for ref_obj in refs:
+        if not isinstance(ref_obj, Mapping):
+            continue
+        full_ref = str(ref_obj.get("ref") or "").strip()
+        if not full_ref.startswith("refs/heads/"):
+            continue
+        branch = full_ref[len("refs/heads/") :]
+        if not branch_re.fullmatch(branch):
+            continue
+        if branch in active_refs:
+            kept += 1
+            continue
+
+        if ds.branch_retention_days > 0:
+            git_obj = ref_obj.get("object") if isinstance(ref_obj.get("object"), Mapping) else {}
+            sha = str(git_obj.get("sha") or "").strip()
+            obj_type = str(git_obj.get("type") or "").strip().lower()
+            if obj_type != "commit" or not _SHA40_RE.fullmatch(sha):
+                kept += 1
+                continue
+            try:
+                c_status, c_raw = rest_client._rest_request(
+                    "GET",
+                    f"/repos/{ds.fork_repo}/git/commits/{sha}",
+                    fork_token,
+                    retry=False,
+                    accept_statuses=frozenset({404}),
+                )
+            except GitHubClientError:
+                kept += 1
+                continue
+            if c_status != 200:
+                kept += 1
+                continue
+            try:
+                commit_obj = json.loads(c_raw)
+            except json.JSONDecodeError:
+                kept += 1
+                continue
+            committer = commit_obj.get("committer") if isinstance(commit_obj, Mapping) and isinstance(commit_obj.get("committer"), Mapping) else {}
+            commit_dt = _parse_github_iso_utc(committer.get("date"))
+            if commit_dt is None or commit_dt >= cutoff:
+                kept += 1
+                continue
+
+        if dry_run:
+            _log_info(f"[dry-run] Would delete stale fork branch on {ds.fork_repo}: {branch}", secrets)
+            deleted += 1
+            continue
+
+        encoded_branch = quote(branch, safe="/")
+        try:
+            rest_client._rest_request(
+                "DELETE",
+                f"/repos/{ds.fork_repo}/git/refs/heads/{encoded_branch}",
+                fork_token,
+                retry=False,
+                accept_statuses=frozenset({200, 204, 404}),
+            )
+            deleted += 1
+        except GitHubClientError as exc:
+            _log_err(f"Warning: failed to delete stale fork branch {ds.fork_repo}:{branch}: {exc}", secrets)
+            kept += 1
+            had_delete_error = True
+
+    prefix = "[dry-run] " if dry_run else ""
+    _log_info(
+        f"{prefix}Fork branch cleanup on {ds.fork_repo} (retention {ds.branch_retention_days}d): "
+        f"deleted {deleted}, kept {kept}.",
+        secrets,
+    )
+    return (not had_delete_error), deleted, kept
+
+
+def _maybe_run_fork_branch_cleanup(
+    ds: DirectSyncConfig,
+    *,
+    fork_token: str,
+    rest_client: GitHubClient,
+    state: dict[str, Any],
+    state_path: Path,
+    dry_run: bool,
+    secrets: Sequence[str],
+) -> None:
+    if not ds.cleanup_fork_branches:
+        return
+    today = _utc_today()
+    if not dry_run and str(state.get("last_branch_cleanup_date") or "") == today:
+        return
+    ok, _, _ = _cleanup_stale_fork_branches(
+        ds,
+        fork_token=fork_token,
+        rest_client=rest_client,
+        dry_run=dry_run,
+        secrets=secrets,
+    )
+    if ok and not dry_run:
+        state["last_branch_cleanup_date"] = today
+        save_direct_sync_state(state_path, state)
+
+
 def run_direct_sync_cycle(
     cfg: BotConfig,
     *,
@@ -1192,6 +1439,8 @@ def run_direct_sync_cycle(
     ).stdout
     commits = [ln.strip() for ln in rev_out.splitlines() if ln.strip()]
 
+    rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
+
     daily = _normalize_daily_reviews(state.get("daily_reviews"))
     state["daily_reviews"] = daily
     daily_count = int(daily["count"])
@@ -1200,6 +1449,15 @@ def run_direct_sync_cycle(
             f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
             f"skipping reviews until tomorrow.",
             all_secrets,
+        )
+        _maybe_run_fork_branch_cleanup(
+            ds,
+            fork_token=fork_token,
+            rest_client=rest_client,
+            state=state,
+            state_path=state_path,
+            dry_run=dry_run,
+            secrets=all_secrets,
         )
         return True
 
@@ -1213,6 +1471,15 @@ def run_direct_sync_cycle(
         _log_info(
             f"Direct sync complete: no new upstream merges after {last_seen[:12]}.",
             all_secrets,
+        )
+        _maybe_run_fork_branch_cleanup(
+            ds,
+            fork_token=fork_token,
+            rest_client=rest_client,
+            state=state,
+            state_path=state_path,
+            dry_run=dry_run,
+            secrets=all_secrets,
         )
         return True
 
@@ -1231,7 +1498,6 @@ def run_direct_sync_cycle(
             all_secrets.append(app_token)
         return app_token
 
-    rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
     # Read target PRs with fork_token (the user PAT) rather than the repo-scoped GitHub App token:
     # - A repo-scoped App token without Org Members: Read-only masks private org members as
     #   author_association="CONTRIBUTOR" instead of "MEMBER"/"OWNER".
@@ -1575,6 +1841,16 @@ def run_direct_sync_cycle(
                     f"[PR {pr_count + 1}/{ds.max_reviews_per_pr}, daily {daily_count}/{ds.max_reviews_per_day}]: {pr_html_url}",
                     all_secrets,
                 )
+
+        _maybe_run_fork_branch_cleanup(
+            ds,
+            fork_token=fork_token,
+            rest_client=rest_client,
+            state=state,
+            state_path=state_path,
+            dry_run=dry_run,
+            secrets=all_secrets,
+        )
     finally:
         if app_token:
             revoke_installation_token(app_token)

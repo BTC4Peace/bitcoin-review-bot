@@ -86,6 +86,8 @@ _DIRECT_SYNC_KEYS = frozenset(
         "trusted_author_associations",
         "max_reviews_per_day",
         "max_reviews_per_pr",
+        "cleanup_fork_branches",
+        "branch_retention_days",
     }
 )
 _ALLOWED_TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -157,6 +159,8 @@ class DirectSyncConfig:
     trusted_author_associations: tuple[str, ...] = ()
     max_reviews_per_day: int = 20
     max_reviews_per_pr: int = 5
+    cleanup_fork_branches: bool = False
+    branch_retention_days: int = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +211,14 @@ def _as_positive_int(val: Any, field_name: str) -> int:
         raise ConfigError(f"{field_name} must be an integer (not bool).")
     if val <= 0:
         raise ConfigError(f"{field_name} must be > 0 (got {val}).")
+    return val
+
+
+def _as_nonneg_int(val: Any, field_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ConfigError(f"{field_name} must be an integer (not bool).")
+    if val < 0:
+        raise ConfigError(f"{field_name} must be >= 0 (got {val}).")
     return val
 
 
@@ -682,6 +694,18 @@ def load_config(path: Path) -> BotConfig:
             ds_tbl.get("max_reviews_per_pr", 5),
             "direct_sync.max_reviews_per_pr",
         )
+        cleanup_fork_branches = _as_bool(
+            ds_tbl.get("cleanup_fork_branches", False),
+            "direct_sync.cleanup_fork_branches",
+        )
+        branch_retention_days = _as_nonneg_int(
+            ds_tbl.get("branch_retention_days", 30),
+            "direct_sync.branch_retention_days",
+        )
+        if cleanup_fork_branches and fork_repo.lower() == target_repo.lower():
+            raise ConfigError(
+                "direct_sync.cleanup_fork_branches requires fork_repo to be a separate fork from target_repo."
+            )
 
         direct_sync = DirectSyncConfig(
             target_repo=target_repo,
@@ -700,6 +724,8 @@ def load_config(path: Path) -> BotConfig:
             trusted_author_associations=tuple(trusted_assocs_list),
             max_reviews_per_day=max_reviews_per_day,
             max_reviews_per_pr=max_reviews_per_pr,
+            cleanup_fork_branches=cleanup_fork_branches,
+            branch_retention_days=branch_retention_days,
         )
 
     return BotConfig(

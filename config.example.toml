@@ -92,6 +92,10 @@ sandbox = true
 # # trusted_author_associations = ["OWNER", "MEMBER"]
 # # max_reviews_per_day = 20
 # # max_reviews_per_pr = 5
+# # Optional: once per UTC day, delete closed/merged `<branch_prefix><sha>` branches on fork_repo only
+# # (never touches target_repo) once older than branch_retention_days (0 = delete immediately once closed).
+# # cleanup_fork_branches = true
+# # branch_retention_days = 30
 #
 # Optional additional named profiles (uncomment and reference from [pipeline] or CLI flags):
 # [backends.deepseek_chat]

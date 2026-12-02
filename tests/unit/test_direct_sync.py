@@ -9,13 +9,15 @@ import os
 import tempfile
 import textwrap
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
 from bitcoin_review_bot.cli import main
-from bitcoin_review_bot.config import ConfigError, load_config
+from bitcoin_review_bot.config import ConfigError, DirectSyncConfig, load_config
 from bitcoin_review_bot.direct_sync import (
     _balance_details_tags,
+    _cleanup_stale_fork_branches,
     _extract_upstream_pr_labels,
     _is_own_collapsible_review_comment,
     _post_target_pr_review_and_labels,
@@ -1283,6 +1285,213 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(loaded["pr_reviews"]["11"], {"count": 2, "last_head_sha": "b" * 40, "last_comment_id": 503})
             self.assertEqual(loaded["pr_reviews"]["12"], {"count": 1, "last_head_sha": "c" * 40})
             self.assertEqual(loaded["pr_reviews"]["13"], {"count": 1, "last_head_sha": "d" * 40})
+
+    def test_fork_branch_cleanup_safety_retention_fail_closed_and_daily_cadence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"README.md": "base\n"}, "Base")
+            run_git(["update-ref", "refs/remotes/upstream/master", c0], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/audit.git",
+                pem_path=pem,
+            )
+            base_cfg_txt = cfg_path.read_text(encoding="utf-8").replace(
+                'fork_repo = "BTC4Peace/bitcoin-agentic-workflow"',
+                'fork_repo = "BTC4Peace/audit"',
+            ).replace(
+                'branch_prefix = "mirror/pr-"',
+                'branch_prefix = "audit/pr-"',
+            )
+            cfg_path.write_text(
+                base_cfg_txt + "\ncleanup_fork_branches = true\nbranch_retention_days = 30\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            ds = cfg.direct_sync
+            self.assertTrue(ds.cleanup_fork_branches)
+            self.assertEqual(ds.branch_retention_days, 30)
+            self.assertEqual(ds.fork_repo, "BTC4Peace/audit")
+
+            # Reject negative retention and reject cleanup when fork_repo == target_repo
+            bad_ret = root / "bad_ret.toml"
+            bad_ret.write_text(base_cfg_txt + "\ncleanup_fork_branches = true\nbranch_retention_days = -1\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(bad_ret)
+
+            bad_same = root / "bad_same.toml"
+            bad_same.write_text(
+                base_cfg_txt.replace('fork_repo = "BTC4Peace/audit"', 'fork_repo = "Bitcoin-V/bitcoin"')
+                + "\ncleanup_fork_branches = true\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_same)
+
+            # Runtime fork-only guard refuses if fork_repo == target_repo without making any API call
+            same_ds = DirectSyncConfig(
+                target_repo="bitcoin-v/bitcoin",
+                fork_repo="BITCOIN-V/bitcoin",
+                app_client_id="Iv23li",
+                app_private_key_path=pem,
+                branch_prefix="audit/pr-",
+                cleanup_fork_branches=True,
+                branch_retention_days=30,
+            )
+            rest_client = GitHubClient("bitcoin-v/bitcoin", token_env="GH_TOKEN")
+            with (
+                mock.patch.object(GitHubClient, "_rest_request") as mock_req,
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_same, del_same, kept_same = _cleanup_stale_fork_branches(
+                    same_ds,
+                    fork_token="ghp_tok",
+                    rest_client=rest_client,
+                )
+            self.assertFalse(ok_same)
+            self.assertEqual((del_same, kept_same), (0, 0))
+            mock_req.assert_not_called()
+
+            # Core behavior: keep active open-PR branch, keep recent closed branch, ignore non-matching,
+            # delete expired closed branch strictly on BTC4Peace/audit (never bitcoin-v/bitcoin).
+            sha_open = "1" * 40
+            sha_recent = "2" * 40
+            sha_expired = "3" * 40
+            now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+            deleted_paths: list[str] = []
+
+            def _fake_rest(method, path, token, **kwargs):  # noqa: ANN001
+                self.assertEqual(token, "ghp_fork_secret")
+                if method == "GET" and path.startswith("/repos/bitcoin-v/bitcoin/pulls?state=open"):
+                    return (
+                        200,
+                        json.dumps(
+                            [
+                                {
+                                    "number": 42,
+                                    "head": {
+                                        "ref": "audit/pr-111111111111",
+                                        "repo": {"full_name": "BTC4Peace/audit"},
+                                        "user": {"login": "BTC4Peace"},
+                                    },
+                                }
+                            ]
+                        ),
+                    )
+                if method == "GET" and path.startswith("/repos/BTC4Peace/audit/pulls?state=open"):
+                    return (200, "[]")
+                if method == "GET" and path == "/repos/BTC4Peace/audit/git/matching-refs/heads/audit/pr-":
+                    return (
+                        200,
+                        json.dumps(
+                            [
+                                {"ref": "refs/heads/audit/pr-111111111111", "object": {"type": "commit", "sha": sha_open}},
+                                {"ref": "refs/heads/audit/pr-222222222222", "object": {"type": "commit", "sha": sha_recent}},
+                                {"ref": "refs/heads/audit/pr-333333333333", "object": {"type": "commit", "sha": sha_expired}},
+                                {"ref": "refs/heads/audit/pr-manual-note", "object": {"type": "commit", "sha": sha_expired}},
+                                {"ref": "refs/heads/master", "object": {"type": "commit", "sha": sha_expired}},
+                            ]
+                        ),
+                    )
+                if method == "GET" and path == f"/repos/BTC4Peace/audit/git/commits/{sha_recent}":
+                    return (200, json.dumps({"committer": {"date": "2026-11-26T00:00:00Z"}}))
+                if method == "GET" and path == f"/repos/BTC4Peace/audit/git/commits/{sha_expired}":
+                    return (200, json.dumps({"committer": {"date": "2026-10-15T00:00:00Z"}}))
+                if method == "DELETE":
+                    self.assertTrue(path.startswith("/repos/BTC4Peace/audit/git/refs/heads/"))
+                    deleted_paths.append(path)
+                    return (204, "")
+                raise AssertionError(f"Unexpected REST call: {method} {path}")
+
+            # 1. Dry-run makes zero DELETE calls
+            with (
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_dry, del_dry, kept_dry = _cleanup_stale_fork_branches(
+                    ds,
+                    fork_token="ghp_fork_secret",
+                    rest_client=rest_client,
+                    dry_run=True,
+                    now_utc=now,
+                )
+            self.assertTrue(ok_dry)
+            self.assertEqual((del_dry, kept_dry), (1, 2))
+            self.assertEqual(deleted_paths, [])
+
+            # 2. Live cleanup deletes ONLY audit/pr-333333333333 on BTC4Peace/audit
+            with (
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_live, del_live, kept_live = _cleanup_stale_fork_branches(
+                    ds,
+                    fork_token="ghp_fork_secret",
+                    rest_client=rest_client,
+                    dry_run=False,
+                    now_utc=now,
+                )
+            self.assertTrue(ok_live)
+            self.assertEqual((del_live, kept_live), (1, 2))
+            self.assertEqual(deleted_paths, ["/repos/BTC4Peace/audit/git/refs/heads/audit/pr-333333333333"])
+
+            # 3. Fail-closed: if listing open PRs on target_repo fails, delete 0 branches
+            deleted_paths.clear()
+
+            def _fail_open_prs(method, path, token, **kwargs):  # noqa: ANN001
+                if path.startswith("/repos/bitcoin-v/bitcoin/pulls?state=open"):
+                    raise GitHubClientError("503 unavailable")
+                raise AssertionError(f"Should not call {method} {path} after open-PR failure")
+
+            with (
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fail_open_prs),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_fc, del_fc, kept_fc = _cleanup_stale_fork_branches(
+                    ds,
+                    fork_token="ghp_fork_secret",
+                    rest_client=rest_client,
+                    now_utc=now,
+                )
+            self.assertFalse(ok_fc)
+            self.assertEqual((del_fc, kept_fc), (0, 0))
+            self.assertEqual(deleted_paths, [])
+
+            # 4. Once-per-UTC-day cadence inside run_direct_sync_cycle (even on idle cycle with 0 new merges)
+            env = {
+                "GH_TOKEN": "ghp_fork_secret",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            cleanup_calls = 0
+
+            def _counted_cleanup(*args, **kwargs):  # noqa: ANN001
+                nonlocal cleanup_calls
+                cleanup_calls += 1
+                return True, 1, 2
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync._cleanup_stale_fork_branches", side_effect=_counted_cleanup),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                self.assertTrue(run_direct_sync_cycle(cfg))
+                self.assertTrue(run_direct_sync_cycle(cfg))
+
+            self.assertEqual(cleanup_calls, 1)
+            st = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertTrue(bool(st["last_branch_cleanup_date"]))
 
 
 if __name__ == "__main__":
