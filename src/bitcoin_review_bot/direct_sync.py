@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -86,6 +87,21 @@ def _log_info(msg: str, secrets: Sequence[str] = ()) -> None:
 
 def _log_err(msg: str, secrets: Sequence[str] = ()) -> None:
     print(f"[{_ts()}] {redact_secrets(msg, secrets)}", file=sys.stderr, flush=True)
+
+
+def _format_exc(exc: Exception) -> str:
+    """Include subprocess stderr/stdout details for CalledProcessError so git rejection messages stay visible."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        raw_detail = exc.stderr or exc.stdout or ""
+        if isinstance(raw_detail, bytes):
+            detail = raw_detail.decode("utf-8", errors="replace").strip()
+        else:
+            detail = str(raw_detail).strip()
+        if detail:
+            if len(detail) > 2000:
+                detail = detail[:1997] + "..."
+            return f"{exc} | {detail}"
+    return str(exc)
 
 
 def state_file_path(work_dir: Path) -> Path:
@@ -311,10 +327,24 @@ def _prepare_mirror_commit(
                     run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
                     if not has_diff:
                         return "empty", "", "", ""
-                    return "original_commits", pr_tip_sha, "", ""
-                run_git(["merge", "--abort"], cwd=clone_dir, check=False)
-                run_git(["reset", "--hard", "HEAD"], cwd=clone_dir, check=False)
-                run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
+                    pr_touches_workflows = bool(
+                        run_git(
+                            ["diff", "--name-only", f"{base_sha}..{head_sha}", "--", ".github/workflows"],
+                            cwd=clone_dir,
+                        ).stdout.strip()
+                    )
+                    tip_differs_workflows = bool(
+                        run_git(
+                            ["diff", "--name-only", target_base_sha, pr_tip_sha, "--", ".github/workflows"],
+                            cwd=clone_dir,
+                        ).stdout.strip()
+                    )
+                    if not (tip_differs_workflows and not pr_touches_workflows):
+                        return "original_commits", pr_tip_sha, "", ""
+                else:
+                    run_git(["merge", "--abort"], cwd=clone_dir, check=False)
+                    run_git(["reset", "--hard", "HEAD"], cwd=clone_dir, check=False)
+                    run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
 
     # Case 3: Replay each individual original commit onto target_base_sha, preserving original authors/dates/messages.
     run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
@@ -1727,7 +1757,7 @@ def run_direct_sync_cycle(
                     upstream_labels=upstream_labels,
                 )
             except Exception as exc:
-                _log_err(f"Failed to publish PR for {short_sha} to {ds.target_repo}: {exc}", all_secrets)
+                _log_err(f"Failed to publish PR for {short_sha} to {ds.target_repo}: {_format_exc(exc)}", all_secrets)
                 all_ok = False
                 break
 
@@ -1856,7 +1886,7 @@ def run_direct_sync_cycle(
                         head_sha=head_sha,
                     )
                 except Exception as exc:
-                    _log_err(f"Failed to fetch/checkout {ds.target_repo}#{pr_num}: {exc}", all_secrets)
+                    _log_err(f"Failed to fetch/checkout {ds.target_repo}#{pr_num}: {_format_exc(exc)}", all_secrets)
                     all_ok = False
                     continue
 

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -19,6 +20,7 @@ from bitcoin_review_bot.direct_sync import (
     _balance_details_tags,
     _cleanup_stale_fork_branches,
     _extract_upstream_pr_labels,
+    _format_exc,
     _is_own_collapsible_review_comment,
     _post_target_pr_review_and_labels,
     _prepare_mirror_commit,
@@ -1730,6 +1732,141 @@ class DirectSyncTests(unittest.TestCase):
                 st_recovered["pr_reviews"]["23"],
                 {"count": 1, "last_head_sha": sha_23_new, "last_comment_id": 823},
             )
+
+    def test_format_exc_and_stale_workflow_original_commits_fallback(self) -> None:
+        # 1. _format_exc surfaces CalledProcessError stderr/stdout and caps overly long output
+        cpe_str = subprocess.CalledProcessError(
+            1,
+            ["git", "push"],
+            output="",
+            stderr="! [remote rejected] refusing to allow PAT to update .github/workflows/ci.yml\n",
+        )
+        formatted = _format_exc(cpe_str)
+        self.assertIn("returned non-zero exit status 1", formatted)
+        self.assertIn("refusing to allow PAT to update .github/workflows/ci.yml", formatted)
+
+        cpe_bytes = subprocess.CalledProcessError(1, ["git", "push"], output=b"out detail", stderr=b"")
+        self.assertIn("out detail", _format_exc(cpe_bytes))
+
+        cpe_huge = subprocess.CalledProcessError(1, ["git", "push"], stderr="X" * 3000)
+        self.assertTrue(_format_exc(cpe_huge).endswith("..."))
+        self.assertEqual(_format_exc(RuntimeError("plain")), "plain")
+
+        # 2. _prepare_mirror_commit falls through from original_commits to cherry_picked when
+        #    pr_tip_sha carries a stale .github/workflows/ file that the PR itself did not change.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            c_old_base = _init_repo(
+                repo,
+                {".github/workflows/ci.yml": "version: 1\n", "src/a.cpp": "int a = 1;\n"},
+                "Old base with ci.yml v1",
+            )
+            # Update ci.yml on master (simulating target_base_sha + upstream base_sha)
+            c_wf_update = _commit(
+                repo,
+                {".github/workflows/ci.yml": "version: 2\n"},
+                "ci: update workflow to v2",
+            )
+            c_target = _commit(repo, {"src/target_only.cpp": "int t = 1;\n"}, "Target base extra commit")
+            # Upstream base also has ci.yml v2 (different commit from c_target so target_base != base_sha)
+            run_git(["checkout", "--detach", c_wf_update], cwd=repo)
+            c_up_base = _commit(repo, {"src/up_only.cpp": "int u = 1;\n"}, "Upstream base extra commit")
+
+            # Contributor PR branched from c_old_base (stale ci.yml v1), editing only src/a.cpp
+            run_git(["checkout", "--detach", c_old_base], cwd=repo)
+            c_pr_tip = _commit(repo, {"src/a.cpp": "int a = 2;\n"}, "net: update a")
+
+            # Upstream merge of c_pr_tip into c_up_base (inherits ci.yml v2; PR diff touches only src/a.cpp)
+            run_git(["checkout", "--detach", c_up_base], cwd=repo)
+            run_git(
+                ["merge", "--no-ff", "-m", "Merge bitcoin/bitcoin#36734: net: update a", c_pr_tip],
+                cwd=repo,
+            )
+            c_merge = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            mode, out_sha, _, _ = _prepare_mirror_commit(
+                repo,
+                base_sha=c_up_base,
+                head_sha=c_merge,
+                target_base_sha=c_target,
+            )
+            self.assertEqual(mode, "cherry_picked")
+            self.assertNotEqual(out_sha, c_pr_tip)
+            # Replayed commit must keep target_base's ci.yml v2 (zero workflow diff against target_base)
+            wf_diff = run_git(
+                ["diff", "--name-only", c_target, out_sha, "--", ".github/workflows"],
+                cwd=repo,
+            ).stdout.strip()
+            self.assertEqual(wf_diff, "")
+            self.assertEqual(
+                run_git(["show", f"{out_sha}:src/a.cpp"], cwd=repo).stdout,
+                "int a = 2;\n",
+            )
+
+            # 3. Genuine workflow PR (PR itself edits .github/workflows/ci.yml) still uses original_commits
+            run_git(["checkout", "--detach", c_wf_update], cwd=repo)
+            c_wf_pr_tip = _commit(repo, {".github/workflows/ci.yml": "version: 3\n"}, "ci: bump to v3")
+            run_git(["checkout", "--detach", c_up_base], cwd=repo)
+            run_git(
+                ["merge", "--no-ff", "-m", "Merge bitcoin/bitcoin#37999: ci: bump to v3", c_wf_pr_tip],
+                cwd=repo,
+            )
+            c_wf_merge = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            wf_mode, wf_sha, _, _ = _prepare_mirror_commit(
+                repo,
+                base_sha=c_up_base,
+                head_sha=c_wf_merge,
+                target_base_sha=c_target,
+            )
+            self.assertEqual(wf_mode, "original_commits")
+            self.assertEqual(wf_sha, c_wf_pr_tip)
+
+            # 4. run_direct_sync_cycle logs redacted stderr on git push CalledProcessError
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/x.cpp": "int x = 1;\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/x.cpp": "int x = 2;\n"}, "Merge bitcoin/bitcoin#37200: x=2")
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/audit.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            stderr_buf = io.StringIO()
+            push_err = subprocess.CalledProcessError(
+                1,
+                ["git", "push"],
+                stderr="remote: refusing workflow update (leak=ghp_super_secret_tok)",
+            )
+            env = {"GH_TOKEN": "ghp_super_secret_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", side_effect=push_err),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                ok = run_direct_sync_cycle(
+                    cfg,
+                    pipeline_runner=lambda *a, **k: PipelineResult(pr_number=0, final_markdown="OK", ok=True),
+                )
+            self.assertFalse(ok)
+            err_text = stderr_buf.getvalue()
+            self.assertIn("remote: refusing workflow update", err_text)
+            self.assertNotIn("ghp_super_secret_tok", err_text)
 
 
 if __name__ == "__main__":
