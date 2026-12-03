@@ -22,13 +22,19 @@ from bitcoin_review_bot.direct_sync import (
     _extract_upstream_pr_labels,
     _format_exc,
     _is_own_collapsible_review_comment,
+    _load_pending_audit,
+    _pending_target_pr_cache_path,
+    _pending_upstream_cache_path,
     _post_target_pr_review_and_labels,
     _prepare_mirror_commit,
+    _prune_expired_pending_audits,
     _publish_branch_and_pr,
     _sanitize_commit_message_refs,
     _sanitize_upstream_pr_title,
+    _save_pending_audit,
     _wrap_superseded_review_body,
     load_direct_sync_state,
+    pending_audits_dir,
     run_direct_sync_cycle,
     save_direct_sync_state,
     state_file_path,
@@ -1867,6 +1873,340 @@ class DirectSyncTests(unittest.TestCase):
             err_text = stderr_buf.getvalue()
             self.assertIn("remote: refusing workflow update", err_text)
             self.assertNotIn("ghp_super_secret_tok", err_text)
+
+    def test_pending_audit_cache_reuses_upstream_audit_even_at_daily_cap_and_recovers_partial_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int a = 1;\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int a = 2;\n"}, "Merge bitcoin/bitcoin#37300: a=2")
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/audit.git",
+                pem_path=pem,
+            )
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8") + "\nmax_reviews_per_day = 1\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+
+            ai_calls = 0
+
+            def _counting_pipeline(*a, **k):  # noqa: ANN001
+                nonlocal ai_calls
+                ai_calls += 1
+                return PipelineResult(
+                    pr_number=0,
+                    final_markdown="## Cached Upstream Audit\nVerified.\nTriage: help-wanted",
+                    help_wanted=True,
+                    ok=True,
+                )
+
+            # Cycle 1: AI runs once, daily_count hits 1/1, publish fails -> audit cached locally
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._publish_branch_and_pr",
+                    side_effect=RuntimeError("transient 502"),
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok1 = run_direct_sync_cycle(cfg, pipeline_runner=_counting_pipeline)
+
+            self.assertFalse(ok1)
+            self.assertEqual(ai_calls, 1)
+            st1 = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertEqual(st1["last_seen_sha"], c0)
+            self.assertEqual(st1["daily_reviews"]["count"], 1)
+            cache_file = _pending_upstream_cache_path(cfg.repository.work_dir, c1)
+            self.assertTrue(cache_file.is_file())
+
+            # Cycle 2: even at daily_count == max_reviews_per_day (1/1), cached retry runs with 0 AI calls!
+            pub_kwargs: list[dict[str, object]] = []
+
+            def _ok_pub(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
+                pub_kwargs.append(kwargs)
+                return "https://github.com/bitcoin-v/bitcoin/pull/88"
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", side_effect=_ok_pub),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok2 = run_direct_sync_cycle(cfg, pipeline_runner=_counting_pipeline)
+
+            self.assertTrue(ok2)
+            self.assertEqual(ai_calls, 1)
+            self.assertEqual(len(pub_kwargs), 1)
+            self.assertEqual(pub_kwargs[0]["audit_markdown"], "## Cached Upstream Audit\nVerified.\nTriage: help-wanted")
+            self.assertTrue(pub_kwargs[0]["help_wanted"])
+            self.assertFalse(cache_file.exists())
+            st2 = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertEqual(st2["last_seen_sha"], c1)
+            self.assertEqual(st2["daily_reviews"]["count"], 1)
+
+            # --- Partial publish recovery: POST /pulls succeeds (#77), POST /comments fails -> Cycle 2 resumes! ---
+            c2 = _commit(clone_dir, {"src/a.cpp": "int a = 3;\n"}, "Merge bitcoin/bitcoin#37301: a=3")
+            run_git(["update-ref", "refs/remotes/upstream/master", c2], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c1], cwd=clone_dir)
+            st2["daily_reviews"] = {"date": "2020-01-01", "count": 0}
+            save_direct_sync_state(state_file_path(cfg.repository.work_dir), st2)
+
+            ai_calls_partial = 0
+
+            def _partial_pipeline(*a, **k):  # noqa: ANN001
+                nonlocal ai_calls_partial
+                ai_calls_partial += 1
+                return PipelineResult(pr_number=0, final_markdown="Partial Recovery Audit", help_wanted=False, ok=True)
+
+            comment_fail_once = {"failed": False}
+            rest_log: list[tuple[str, str]] = []
+            push_calls = 0
+            real_run_git = run_git
+
+            def _fake_git(args, **kwargs):  # noqa: ANN001
+                nonlocal push_calls
+                if args and args[0] == "push":
+                    push_calls += 1
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, **kwargs)
+
+            def _partial_rest(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                rest_log.append((method, path))
+                if method == "GET" and "/pulls?state=all" in path:
+                    if comment_fail_once["failed"]:
+                        # PR #77 is now visible in GitHub! Must resume comment instead of skipping!
+                        return 200, json.dumps(
+                            [
+                                {
+                                    "number": 77,
+                                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/77",
+                                    "head": {"ref": f"mirror/pr-{c2[:12]}", "user": {"login": "BTC4Peace"}},
+                                    "body": f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c2}",
+                                }
+                            ]
+                        )
+                    return 200, "[]"
+                if method == "POST" and path == "/repos/bitcoin-v/bitcoin/pulls":
+                    return 201, json.dumps({"number": 77, "html_url": "https://github.com/bitcoin-v/bitcoin/pull/77"})
+                if method == "POST" and path == "/repos/bitcoin-v/bitcoin/issues/77/comments":
+                    if not comment_fail_once["failed"]:
+                        comment_fail_once["failed"] = True
+                        raise GitHubClientError("GitHub HTTP 502: bad gateway")
+                    return 201, json.dumps({"id": 9001})
+                return 200, "{}"
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c2, c1)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_fake_git),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_partial_rest),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_p1 = run_direct_sync_cycle(cfg, pipeline_runner=_partial_pipeline)
+                ok_p2 = run_direct_sync_cycle(cfg, pipeline_runner=_partial_pipeline)
+
+            self.assertFalse(ok_p1)
+            self.assertTrue(ok_p2)
+            self.assertEqual(ai_calls_partial, 1)
+            self.assertEqual(push_calls, 1)
+            self.assertEqual(rest_log.count(("POST", "/repos/bitcoin-v/bitcoin/pulls")), 1)
+            self.assertEqual(rest_log.count(("POST", "/repos/bitcoin-v/bitcoin/issues/77/comments")), 2)
+            self.assertFalse(_pending_upstream_cache_path(cfg.repository.work_dir, c2).exists())
+            self.assertEqual(load_direct_sync_state(state_file_path(cfg.repository.work_dir))["last_seen_sha"], c2)
+
+    def test_pending_audit_cache_reuses_target_pr_review_and_prunes_expired_corrupt_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "auditbob.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"doc/i2p.md": "v1\n"}, "Base")
+            run_git(["update-ref", "refs/remotes/upstream/master", c0], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/bitcoin-v/bitcoin.git",
+                fork_url="https://github.com/BTC4Peace/audit.git",
+                pem_path=pem,
+            )
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + '\nreview_target_prs = true\ntrusted_authors = ["jonatack"]\nmax_reviews_per_day = 1\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            head_sha = "f" * 40
+            target_prs = [
+                {
+                    "number": 11,
+                    "state": "open",
+                    "draft": False,
+                    "title": "doc: update i2p",
+                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/11",
+                    "user": {"login": "jonatack", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "i2p", "sha": head_sha, "user": {"login": "jonatack"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "Rationale",
+                }
+            ]
+
+            ai_calls = 0
+            checkout_calls = 0
+
+            def _fake_checkout(*a, **k):  # noqa: ANN001
+                nonlocal checkout_calls
+                checkout_calls += 1
+                return k["base_sha"], k["head_sha"]
+
+            def _fake_pipeline(*a, **k):  # noqa: ANN001
+                nonlocal ai_calls
+                ai_calls += 1
+                return PipelineResult(pr_number=11, final_markdown="Cached Target Review\nTriage: routine", ok=True)
+
+            # Cycle 1: AI runs once, post fails -> cached under pr_11_<head_sha>.json, daily_count=1/1
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", side_effect=_fake_checkout),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels",
+                    side_effect=GitHubClientError("502"),
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok1 = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+
+            self.assertFalse(ok1)
+            self.assertEqual(ai_calls, 1)
+            self.assertEqual(checkout_calls, 1)
+            pr_cache = _pending_target_pr_cache_path(cfg.repository.work_dir, 11, head_sha)
+            self.assertTrue(pr_cache.is_file())
+            self.assertEqual(load_direct_sync_state(state_file_path(cfg.repository.work_dir))["daily_reviews"]["count"], 1)
+
+            # Cycle 2: even at daily_count == 1/1, cached target PR posts with 0 new AI calls & 0 checkout calls!
+            posted_md: list[str] = []
+
+            def _ok_post(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
+                posted_md.append(kwargs["audit_markdown"])
+                return 7777
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", side_effect=_fake_checkout),
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", side_effect=_ok_post),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok2 = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+
+            self.assertTrue(ok2)
+            self.assertEqual(ai_calls, 1)
+            self.assertEqual(checkout_calls, 1)
+            self.assertEqual(posted_md, ["Cached Target Review\nTriage: routine"])
+            self.assertFalse(pr_cache.exists())
+            st_after = load_direct_sync_state(state_file_path(cfg.repository.work_dir))
+            self.assertEqual(st_after["daily_reviews"]["count"], 1)
+            self.assertEqual(
+                st_after["pr_reviews"]["11"],
+                {"count": 1, "last_head_sha": head_sha, "last_comment_id": 7777},
+            )
+
+            # Expiry & corruption pruning
+            now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+            old_path = _pending_upstream_cache_path(cfg.repository.work_dir, "1" * 40)
+            fresh_path = _pending_upstream_cache_path(cfg.repository.work_dir, "2" * 40)
+            corrupt_path = pending_audits_dir(cfg.repository.work_dir) / "corrupt.json"
+            _save_pending_audit(
+                old_path,
+                {
+                    "target_repo": "bitcoin-v/bitcoin",
+                    "pr_number": 0,
+                    "base_sha": c0,
+                    "head_sha": "1" * 40,
+                    "final_markdown": "Old",
+                    "help_wanted": False,
+                    "degraded": False,
+                    "created_at": "2026-11-20T00:00:00Z",
+                },
+            )
+            _save_pending_audit(
+                fresh_path,
+                {
+                    "target_repo": "bitcoin-v/bitcoin",
+                    "pr_number": 0,
+                    "base_sha": c0,
+                    "head_sha": "2" * 40,
+                    "final_markdown": "Fresh",
+                    "help_wanted": False,
+                    "degraded": False,
+                    "created_at": "2026-12-03T10:00:00Z",
+                },
+            )
+            corrupt_path.write_text("{not json", encoding="utf-8")
+
+            removed = _prune_expired_pending_audits(cfg.repository.work_dir, now_utc=now)
+            self.assertEqual(removed, 2)
+            self.assertFalse(old_path.exists())
+            self.assertFalse(corrupt_path.exists())
+            self.assertTrue(fresh_path.is_file())
+            # Mismatched repo returns None without crashing
+            self.assertIsNone(
+                _load_pending_audit(
+                    fresh_path,
+                    expected_target_repo="other/repo",
+                    expected_head_sha="2" * 40,
+                    now_utc=now,
+                )
+            )
+            self.assertIsNotNone(
+                _load_pending_audit(
+                    fresh_path,
+                    expected_target_repo="bitcoin-v/bitcoin",
+                    expected_head_sha="2" * 40,
+                    expected_base_sha=c0,
+                    now_utc=now,
+                )
+            )
 
 
 if __name__ == "__main__":

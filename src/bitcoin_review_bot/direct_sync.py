@@ -50,6 +50,9 @@ _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _MAX_SUPERSEDED_COLLAPSES_PER_CYCLE = 10
 _MAX_COMMENT_SCAN_PAGES = 2
 _GITHUB_HARD_COMMENT_CHARS = 65_000
+_PENDING_AUDITS_DIRNAME = "pending_audits"
+_PENDING_AUDIT_TTL_DAYS = 7
+_MAX_PENDING_AUDIT_BYTES = 512 * 1024
 
 
 def _sanitize_upstream_pr_title(raw_title: str) -> str:
@@ -106,6 +109,183 @@ def _format_exc(exc: Exception) -> str:
 
 def state_file_path(work_dir: Path) -> Path:
     return Path(work_dir) / "direct_sync_state.json"
+
+
+def pending_audits_dir(work_dir: Path) -> Path:
+    return Path(work_dir) / _PENDING_AUDITS_DIRNAME
+
+
+def _pending_upstream_cache_path(work_dir: Path, head_sha: str) -> Path:
+    cleaned = head_sha.strip().lower()
+    if not _SHA40_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid upstream head_sha for pending audit cache: {head_sha!r}")
+    return pending_audits_dir(work_dir) / f"upstream_{cleaned}.json"
+
+
+def _pending_target_pr_cache_path(work_dir: Path, pr_number: int, head_sha: str) -> Path:
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        raise ValueError(f"Invalid pr_number for pending audit cache: {pr_number!r}")
+    cleaned = head_sha.strip().lower()
+    if not _SHA40_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid PR head_sha for pending audit cache: {head_sha!r}")
+    return pending_audits_dir(work_dir) / f"pr_{pr_number}_{cleaned}.json"
+
+
+def _delete_pending_audit(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _delete_stale_target_pr_caches(work_dir: Path, pr_number: int) -> None:
+    cache_dir = pending_audits_dir(work_dir)
+    if not cache_dir.is_dir():
+        return
+    prefix = f"pr_{pr_number}_"
+    try:
+        for child in cache_dir.iterdir():
+            if child.name.startswith(prefix) and child.name.endswith(".json"):
+                _delete_pending_audit(child)
+    except OSError:
+        pass
+
+
+def _save_pending_audit(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".pending_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(dict(record), fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _load_pending_audit(
+    path: Path,
+    *,
+    expected_target_repo: str,
+    expected_head_sha: str,
+    expected_base_sha: str = "",
+    expected_pr_number: int = 0,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Load and strictly validate a cached pending audit; delete and return None if corrupt or expired."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.stat().st_size > _MAX_PENDING_AUDIT_BYTES:
+            _delete_pending_audit(path)
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        _delete_pending_audit(path)
+        return None
+
+    if not isinstance(raw, Mapping):
+        _delete_pending_audit(path)
+        return None
+
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    created_dt = _parse_github_iso_utc(raw.get("created_at"))
+    if created_dt is None or (now - created_dt) > timedelta(days=_PENDING_AUDIT_TTL_DAYS):
+        _delete_pending_audit(path)
+        return None
+
+    target_repo = str(raw.get("target_repo") or "").strip()
+    head_sha = str(raw.get("head_sha") or "").strip()
+    base_sha = str(raw.get("base_sha") or "").strip()
+    pr_number = raw.get("pr_number")
+    final_markdown = raw.get("final_markdown")
+    help_wanted = raw.get("help_wanted")
+    degraded = raw.get("degraded")
+
+    if (
+        target_repo.lower() != expected_target_repo.strip().lower()
+        or head_sha.lower() != expected_head_sha.strip().lower()
+        or (expected_base_sha and base_sha.lower() != expected_base_sha.strip().lower())
+        or isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number != expected_pr_number
+        or not isinstance(final_markdown, str)
+        or not final_markdown.strip()
+        or not isinstance(help_wanted, bool)
+        or not isinstance(degraded, bool)
+    ):
+        return None
+
+    raw_created_pr = raw.get("created_pr_number")
+    created_pr_number: int | None = None
+    if isinstance(raw_created_pr, int) and not isinstance(raw_created_pr, bool) and raw_created_pr > 0:
+        created_pr_number = raw_created_pr
+    created_pr_url = str(raw.get("created_pr_url") or "").strip()
+
+    return {
+        "target_repo": target_repo,
+        "pr_number": pr_number,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "final_markdown": final_markdown,
+        "help_wanted": help_wanted,
+        "degraded": degraded,
+        "created_at": str(raw.get("created_at") or "").strip(),
+        "created_pr_number": created_pr_number,
+        "created_pr_url": created_pr_url,
+    }
+
+
+def _has_pending_audits(work_dir: Path) -> bool:
+    cache_dir = pending_audits_dir(work_dir)
+    if not cache_dir.is_dir():
+        return False
+    try:
+        return any(
+            child.name.endswith(".json") and not child.is_symlink() and child.is_file()
+            for child in cache_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _prune_expired_pending_audits(work_dir: Path, *, now_utc: datetime | None = None) -> int:
+    """Remove expired or corrupt pending audit files older than _PENDING_AUDIT_TTL_DAYS."""
+    cache_dir = pending_audits_dir(work_dir)
+    if not cache_dir.is_dir():
+        return 0
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = now - timedelta(days=_PENDING_AUDIT_TTL_DAYS)
+    removed = 0
+    try:
+        entries = list(cache_dir.iterdir())
+    except OSError:
+        return 0
+    for child in entries:
+        if not child.name.endswith(".json"):
+            continue
+        try:
+            if child.is_symlink() or not child.is_file():
+                continue
+            if child.stat().st_size > _MAX_PENDING_AUDIT_BYTES:
+                _delete_pending_audit(child)
+                removed += 1
+                continue
+            raw = json.loads(child.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            _delete_pending_audit(child)
+            removed += 1
+            continue
+        created_dt = _parse_github_iso_utc(raw.get("created_at")) if isinstance(raw, Mapping) else None
+        if created_dt is None or created_dt < cutoff:
+            _delete_pending_audit(child)
+            removed += 1
+    return removed
 
 
 def _utc_today() -> str:
@@ -519,57 +699,18 @@ def _ensure_label_rest(
     )
 
 
-def _publish_branch_and_pr(
+def _post_upstream_pr_comment_and_labels(
     cfg: BotConfig,
     ds: DirectSyncConfig,
     *,
-    fork_token: str,
     app_token: str,
     rest_client: GitHubClient,
-    mode: str,
-    head_sha: str,
-    target_base_sha: str,
-    mirror_branch: str,
-    cherry_commit_sha: str,
-    cherry_tree_sha: str,
-    cherry_msg: str,
-    pr_title: str,
-    pr_body: str,
+    pr_num: int,
     audit_markdown: str,
     help_wanted: bool,
     upstream_labels: Sequence[Mapping[str, str]],
-) -> str:
-    """Push PR branch to fork preserving original commits & authors, open PR on target_repo, post audit & labels."""
-    clone_dir = cfg.repository.clone_dir
-    fork_url = f"https://github.com/{ds.fork_repo}.git"
-    push_env = _git_auth_env_for_url(fork_url, fork_token)
-
-    push_sha = head_sha if mode == "fast_path" else cherry_commit_sha
-    run_git(
-        ["push", "--force", "--", fork_url, f"{push_sha}:refs/heads/{mirror_branch}"],
-        cwd=clone_dir,
-        env=push_env,
-        timeout_s=180.0,
-    )
-
-    fork_owner = ds.fork_repo.split("/", 1)[0]
-    _, created_raw = rest_client._rest_request(
-        "POST",
-        f"/repos/{ds.target_repo}/pulls",
-        app_token,
-        payload={
-            "title": pr_title,
-            "head": f"{fork_owner}:{mirror_branch}",
-            "base": ds.target_base,
-            "body": pr_body,
-            "maintainer_can_modify": False,
-        },
-        retry=True,
-    )
-    created = json.loads(created_raw)
-    pr_num = int(created["number"])
-    pr_url = str(created.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
-
+) -> None:
+    """Post the audit comment and attach upstream + review labels to an already-created PR."""
     final_body = audit_markdown
     if len(final_body) > cfg.pipeline.max_comment_chars:
         final_body = final_body[: cfg.pipeline.max_comment_chars]
@@ -614,6 +755,77 @@ def _publish_branch_and_pr(
         except GitHubClientError:
             pass
 
+
+def _publish_branch_and_pr(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    fork_token: str,
+    app_token: str,
+    rest_client: GitHubClient,
+    mode: str,
+    head_sha: str,
+    target_base_sha: str,
+    mirror_branch: str,
+    cherry_commit_sha: str,
+    cherry_tree_sha: str,
+    cherry_msg: str,
+    pr_title: str,
+    pr_body: str,
+    audit_markdown: str,
+    help_wanted: bool,
+    upstream_labels: Sequence[Mapping[str, str]],
+    existing_pr_number: int | None = None,
+    existing_pr_url: str = "",
+    on_pr_created: Callable[[int, str], None] | None = None,
+) -> str:
+    """Push PR branch to fork preserving original commits & authors, open PR on target_repo, post audit & labels."""
+    if isinstance(existing_pr_number, int) and not isinstance(existing_pr_number, bool) and existing_pr_number > 0:
+        pr_num = existing_pr_number
+        pr_url = existing_pr_url or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
+    else:
+        clone_dir = cfg.repository.clone_dir
+        fork_url = f"https://github.com/{ds.fork_repo}.git"
+        push_env = _git_auth_env_for_url(fork_url, fork_token)
+
+        push_sha = head_sha if mode == "fast_path" else cherry_commit_sha
+        run_git(
+            ["push", "--force", "--", fork_url, f"{push_sha}:refs/heads/{mirror_branch}"],
+            cwd=clone_dir,
+            env=push_env,
+            timeout_s=180.0,
+        )
+
+        fork_owner = ds.fork_repo.split("/", 1)[0]
+        _, created_raw = rest_client._rest_request(
+            "POST",
+            f"/repos/{ds.target_repo}/pulls",
+            app_token,
+            payload={
+                "title": pr_title,
+                "head": f"{fork_owner}:{mirror_branch}",
+                "base": ds.target_base,
+                "body": pr_body,
+                "maintainer_can_modify": False,
+            },
+            retry=True,
+        )
+        created = json.loads(created_raw)
+        pr_num = int(created["number"])
+        pr_url = str(created.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+        if on_pr_created is not None:
+            on_pr_created(pr_num, pr_url)
+
+    _post_upstream_pr_comment_and_labels(
+        cfg,
+        ds,
+        app_token=app_token,
+        rest_client=rest_client,
+        pr_num=pr_num,
+        audit_markdown=audit_markdown,
+        help_wanted=help_wanted,
+        upstream_labels=upstream_labels,
+    )
     return pr_url
 
 
@@ -1538,10 +1750,14 @@ def run_direct_sync_cycle(
 
     rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
 
+    if not dry_run:
+        _prune_expired_pending_audits(cfg.repository.work_dir)
+
     daily = _normalize_daily_reviews(state.get("daily_reviews"))
     state["daily_reviews"] = daily
     daily_count = int(daily["count"])
-    if daily_count >= ds.max_reviews_per_day:
+    has_pending = (not dry_run) and _has_pending_audits(cfg.repository.work_dir)
+    if daily_count >= ds.max_reviews_per_day and not has_pending:
         _log_info(
             f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
             f"skipping reviews until tomorrow.",
@@ -1621,13 +1837,6 @@ def run_direct_sync_cycle(
                     all_secrets,
                 )
                 break
-            if daily_count >= ds.max_reviews_per_day:
-                _log_info(
-                    f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
-                    f"remaining work will resume tomorrow.",
-                    all_secrets,
-                )
-                break
             short_sha = sha[:12]
             mirror_branch = f"{ds.branch_prefix}{short_sha}"
             base_sha = run_git(["rev-parse", f"{sha}^1"], cwd=cfg.repository.clone_dir).stdout.strip()
@@ -1642,7 +1851,74 @@ def run_direct_sync_cycle(
             if len(pr_body) > 65000:
                 pr_body = pr_body[:64950] + "\n\n... [commit message truncated]"
 
-            # 1. Pre-flight idempotency check (runs in dry-run too, branch-prefix-agnostic)
+            cache_path = _pending_upstream_cache_path(cfg.repository.work_dir, sha)
+            cached = (
+                None
+                if dry_run
+                else _load_pending_audit(
+                    cache_path,
+                    expected_target_repo=ds.target_repo,
+                    expected_head_sha=sha,
+                    expected_base_sha=base_sha,
+                    expected_pr_number=0,
+                )
+            )
+
+            # 1a. Resume partial publish if PR was already created on an earlier attempt and only comment/labels failed
+            if cached is not None and cached.get("created_pr_number"):
+                created_pr_num = int(cached["created_pr_number"])
+                created_pr_url = str(cached.get("created_pr_url") or "")
+                _log_info(
+                    f"[P1 upstream] Resuming partial publish for {short_sha} on existing PR #{created_pr_num} "
+                    f"(cached audit, 0 AI tokens).",
+                    all_secrets,
+                )
+                tok = _get_app_token()
+                upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+                try:
+                    pr_url = _publish_branch_and_pr(
+                        cfg,
+                        ds,
+                        fork_token=fork_token,
+                        app_token=tok,
+                        rest_client=rest_client,
+                        mode="resume",
+                        head_sha=sha,
+                        target_base_sha=target_base_sha,
+                        mirror_branch=mirror_branch,
+                        cherry_commit_sha="",
+                        cherry_tree_sha="",
+                        cherry_msg="",
+                        pr_title=pr_title,
+                        pr_body=pr_body,
+                        audit_markdown=str(cached["final_markdown"]),
+                        help_wanted=bool(cached["help_wanted"]),
+                        upstream_labels=upstream_labels,
+                        existing_pr_number=created_pr_num,
+                        existing_pr_url=created_pr_url,
+                    )
+                except Exception as exc:
+                    _log_err(
+                        f"Failed to publish PR for {short_sha} to {ds.target_repo} "
+                        f"(audit remains cached locally for retry): {_format_exc(exc)}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    break
+
+                _delete_pending_audit(cache_path)
+                state["last_seen_sha"] = sha
+                save_direct_sync_state(state_path, state)
+                processed_new += 1
+                status_note = " (degraded fallback)" if cached["degraded"] else ""
+                _log_info(
+                    f"Published audited PR for {short_sha} (cached retry){status_note}: {pr_url} "
+                    f"[daily {daily_count}/{ds.max_reviews_per_day}]",
+                    all_secrets,
+                )
+                continue
+
+            # 1b. Pre-flight idempotency check (runs in dry-run too, branch-prefix-agnostic)
             existing_url = _find_existing_target_pr(
                 rest_client,
                 app_token or read_token,
@@ -1663,11 +1939,12 @@ def run_direct_sync_cycle(
                         f"Commit {short_sha}: PR already exists on {ds.target_repo} ({existing_url}); advancing tracker.",
                         all_secrets,
                     )
+                    _delete_pending_audit(cache_path)
                     state["last_seen_sha"] = sha
                     save_direct_sync_state(state_path, state)
                 continue
 
-            # 2. Pre-flight fast-path / cherry-pick check before spending AI tokens
+            # 2. Pre-flight fast-path / cherry-pick check before spending AI tokens (always fresh against target_base_sha)
             mode, cherry_commit_sha, cherry_tree_sha, cherry_msg = _prepare_mirror_commit(
                 cfg.repository.clone_dir,
                 base_sha=base_sha,
@@ -1680,6 +1957,7 @@ def run_direct_sync_cycle(
                     all_secrets,
                 )
                 if not dry_run:
+                    _delete_pending_audit(cache_path)
                     state["last_seen_sha"] = sha
                     save_direct_sync_state(state_path, state)
                 continue
@@ -1689,6 +1967,7 @@ def run_direct_sync_cycle(
                     all_secrets,
                 )
                 if not dry_run:
+                    _delete_pending_audit(cache_path)
                     if sha not in state["conflicts"]:
                         state["conflicts"].append(sha)
                     state["last_seen_sha"] = sha
@@ -1696,6 +1975,13 @@ def run_direct_sync_cycle(
                 continue
 
             if dry_run:
+                if daily_count >= ds.max_reviews_per_day:
+                    _log_info(
+                        f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                        f"remaining work will resume tomorrow.",
+                        all_secrets,
+                    )
+                    break
                 _log_info(
                     f"[dry-run] Would audit {short_sha} ({mode}, P1 upstream) and open PR on {ds.target_repo}:{ds.target_base}: {pr_title}",
                     all_secrets,
@@ -1703,39 +1989,84 @@ def run_direct_sync_cycle(
                 processed_new += 1
                 continue
 
-            # 3. Check out exact upstream merge commit for AI audit
-            run_git(["checkout", "--detach", "--force", sha], cwd=cfg.repository.clone_dir)
-            run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
-
-            _log_info(f"[P1 upstream] Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
-            synthetic_pr = PullRequestInfo(
-                number=0,
-                title=pr_title,
-                url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
-                base_ref=f"upstream-base-{short_sha}",
-                head_ref=f"upstream-merge-{short_sha}",
-                base_sha=base_sha,
-                head_sha=sha,
-                is_cross_repository=False,
-            )
-            try:
-                result = pipeline_runner(cfg, synthetic_pr, sync_clone=False)
-            except Exception as exc:
-                _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
-                all_ok = False
-                break
-
-            if not result.ok or not result.final_markdown.strip():
-                _log_err(
-                    f"Audit pipeline failed for {short_sha}: {result.error or 'empty review output'}",
+            # 3. Reuse cached pending audit if available, otherwise run fresh AI audit and cache before publishing
+            if cached is not None:
+                audit_markdown = str(cached["final_markdown"])
+                help_wanted = bool(cached["help_wanted"])
+                degraded = bool(cached["degraded"])
+                cached_record = dict(cached)
+                from_cache = True
+                _log_info(
+                    f"[P1 upstream] Reusing cached audit for {short_sha} ({mode}); retrying publish (0 AI tokens).",
                     all_secrets,
                 )
-                all_ok = False
-                break
+            else:
+                if daily_count >= ds.max_reviews_per_day:
+                    _log_info(
+                        f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                        f"remaining work will resume tomorrow.",
+                        all_secrets,
+                    )
+                    break
+
+                run_git(["checkout", "--detach", "--force", sha], cwd=cfg.repository.clone_dir)
+                run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
+
+                _log_info(f"[P1 upstream] Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
+                synthetic_pr = PullRequestInfo(
+                    number=0,
+                    title=pr_title,
+                    url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+                    base_ref=f"upstream-base-{short_sha}",
+                    head_ref=f"upstream-merge-{short_sha}",
+                    base_sha=base_sha,
+                    head_sha=sha,
+                    is_cross_repository=False,
+                )
+                try:
+                    result = pipeline_runner(cfg, synthetic_pr, sync_clone=False)
+                except Exception as exc:
+                    _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
+                    all_ok = False
+                    break
+
+                if not result.ok or not result.final_markdown.strip():
+                    _log_err(
+                        f"Audit pipeline failed for {short_sha}: {result.error or 'empty review output'}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    break
+
+                audit_markdown = result.final_markdown
+                help_wanted = bool(result.help_wanted)
+                degraded = bool(result.degraded)
+                from_cache = False
+                cached_record = {
+                    "target_repo": ds.target_repo,
+                    "pr_number": 0,
+                    "base_sha": base_sha,
+                    "head_sha": sha,
+                    "final_markdown": audit_markdown,
+                    "help_wanted": help_wanted,
+                    "degraded": degraded,
+                    "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "created_pr_number": None,
+                    "created_pr_url": "",
+                }
+                _save_pending_audit(cache_path, cached_record)
+                daily_count = _increment_daily_review_count(state)
+                save_direct_sync_state(state_path, state)
 
             # 4. Publish branch (fork PAT) + PR, comment, labels (GitHub App token)
             tok = _get_app_token()
             upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+
+            def _record_created_pr(created_num: int, created_url: str) -> None:
+                cached_record["created_pr_number"] = created_num
+                cached_record["created_pr_url"] = created_url
+                _save_pending_audit(cache_path, cached_record)
+
             try:
                 pr_url = _publish_branch_and_pr(
                     cfg,
@@ -1752,28 +2083,37 @@ def run_direct_sync_cycle(
                     cherry_msg=cherry_msg,
                     pr_title=pr_title,
                     pr_body=pr_body,
-                    audit_markdown=result.final_markdown,
-                    help_wanted=result.help_wanted,
+                    audit_markdown=audit_markdown,
+                    help_wanted=help_wanted,
                     upstream_labels=upstream_labels,
+                    on_pr_created=_record_created_pr,
                 )
             except Exception as exc:
-                _log_err(f"Failed to publish PR for {short_sha} to {ds.target_repo}: {_format_exc(exc)}", all_secrets)
+                _log_err(
+                    f"Failed to publish PR for {short_sha} to {ds.target_repo} "
+                    f"(audit cached locally for retry): {_format_exc(exc)}",
+                    all_secrets,
+                )
                 all_ok = False
                 break
 
+            _delete_pending_audit(cache_path)
             state["last_seen_sha"] = sha
-            daily_count = _increment_daily_review_count(state)
             save_direct_sync_state(state_path, state)
             processed_new += 1
-            status_note = " (degraded fallback)" if result.degraded else ""
+            status_note = " (degraded fallback)" if degraded else ""
+            cache_note = ", cached retry" if from_cache else ""
             _log_info(
-                f"Published audited PR for {short_sha} ({mode}){status_note}: {pr_url} "
+                f"Published audited PR for {short_sha} ({mode}{cache_note}){status_note}: {pr_url} "
                 f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                 all_secrets,
             )
 
         # --- Priority 2 (trusted_authors) & Priority 3 (needs-audit) open PRs on target_repo ---
-        if ds.review_target_prs and processed_new < limit and daily_count < ds.max_reviews_per_day:
+        can_check_target_prs = daily_count < ds.max_reviews_per_day or (
+            (not dry_run) and _has_pending_audits(cfg.repository.work_dir)
+        )
+        if ds.review_target_prs and processed_new < limit and can_check_target_prs:
             pr_reviews = _normalize_pr_reviews(state.get("pr_reviews"))
             state["pr_reviews"] = pr_reviews
             target_queue = _select_target_pr_queue(cfg, ds, recent_target_prs, pr_reviews)
@@ -1789,17 +2129,11 @@ def run_direct_sync_cycle(
                     f"(trusted_authors={list(ds.trusted_authors)}, queue_label={cfg.repository.queue_label!r}).",
                     all_secrets,
                 )
+            logged_daily_cap_target = False
             for tier, reason, pr_obj in target_queue:
                 if processed_new >= limit:
                     _log_info(
                         f"Reached max_prs_per_run cap ({limit} new audit(s)); remaining target PRs will run next cycle.",
-                        all_secrets,
-                    )
-                    break
-                if daily_count >= ds.max_reviews_per_day:
-                    _log_info(
-                        f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
-                        f"remaining target PRs will resume tomorrow.",
                         all_secrets,
                     )
                     break
@@ -1854,6 +2188,7 @@ def run_direct_sync_cycle(
                             all_secrets,
                         )
                         if not dry_run:
+                            _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
                             recovered_entry: dict[str, Any] = {"count": 1, "last_head_sha": head_sha}
                             if matched_cid is not None:
                                 recovered_entry["last_comment_id"] = matched_cid
@@ -1863,6 +2198,13 @@ def run_direct_sync_cycle(
                         continue
 
                 if dry_run:
+                    if daily_count >= ds.max_reviews_per_day:
+                        _log_info(
+                            f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                            f"remaining target PRs will resume tomorrow.",
+                            all_secrets,
+                        )
+                        break
                     _log_info(
                         f"[dry-run] [P{tier} {reason}] Would review {ds.target_repo}#{pr_num} "
                         f"(author={author_login}, head={head_sha[:12]}, reviews={pr_count}/{ds.max_reviews_per_pr}): {pr_title_str}",
@@ -1871,56 +2213,111 @@ def run_direct_sync_cycle(
                     processed_new += 1
                     continue
 
-                _log_info(
-                    f"[P{tier} {reason}] Reviewing {ds.target_repo}#{pr_num} "
-                    f"(author={author_login}, head={head_sha[:12]}, review {pr_count + 1}/{ds.max_reviews_per_pr}): {pr_title_str}",
-                    all_secrets,
+                pr_cache_path = _pending_target_pr_cache_path(cfg.repository.work_dir, pr_num, head_sha)
+                cached_pr = _load_pending_audit(
+                    pr_cache_path,
+                    expected_target_repo=ds.target_repo,
+                    expected_head_sha=head_sha,
+                    expected_pr_number=pr_num,
                 )
-                try:
-                    diff_base, resolved_head = _checkout_target_pr_for_review(
-                        cfg.repository.clone_dir,
-                        target_url=ds.target_url,
-                        pr_number=pr_num,
-                        base_ref=base_ref,
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                    )
-                except Exception as exc:
-                    _log_err(f"Failed to fetch/checkout {ds.target_repo}#{pr_num}: {_format_exc(exc)}", all_secrets)
-                    all_ok = False
-                    continue
 
-                pr_info = PullRequestInfo(
-                    number=pr_num,
-                    title=pr_title_str,
-                    url=pr_html_url,
-                    base_ref=base_ref,
-                    head_ref=head_ref,
-                    base_sha=diff_base,
-                    head_sha=resolved_head,
-                    is_cross_repository=True,
-                    body=pr_body_str,
-                )
-                try:
-                    result = pipeline_runner(
-                        cfg,
-                        pr_info,
-                        sync_clone=False,
-                        system_prompt=PRE_MERGE_SYSTEM_PROMPT,
-                        synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
-                    )
-                except Exception as exc:
-                    _log_err(f"Review pipeline error for {ds.target_repo}#{pr_num}: {exc}", all_secrets)
-                    all_ok = False
-                    continue
-
-                if not result.ok or not result.final_markdown.strip():
-                    _log_err(
-                        f"Review pipeline failed for {ds.target_repo}#{pr_num}: {result.error or 'empty review output'}",
+                if cached_pr is not None:
+                    resolved_head = head_sha
+                    audit_markdown = str(cached_pr["final_markdown"])
+                    help_wanted = bool(cached_pr["help_wanted"])
+                    degraded = bool(cached_pr["degraded"])
+                    from_cache = True
+                    _log_info(
+                        f"[P{tier} {reason}] Reusing cached review for {ds.target_repo}#{pr_num} "
+                        f"(head={head_sha[:12]}); retrying post (0 AI tokens).",
                         all_secrets,
                     )
-                    all_ok = False
-                    continue
+                else:
+                    if daily_count >= ds.max_reviews_per_day:
+                        if not logged_daily_cap_target:
+                            _log_info(
+                                f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                                f"remaining target PRs will resume tomorrow.",
+                                all_secrets,
+                            )
+                            logged_daily_cap_target = True
+                        if not _has_pending_audits(cfg.repository.work_dir):
+                            break
+                        continue
+
+                    _log_info(
+                        f"[P{tier} {reason}] Reviewing {ds.target_repo}#{pr_num} "
+                        f"(author={author_login}, head={head_sha[:12]}, review {pr_count + 1}/{ds.max_reviews_per_pr}): {pr_title_str}",
+                        all_secrets,
+                    )
+                    try:
+                        diff_base, resolved_head = _checkout_target_pr_for_review(
+                            cfg.repository.clone_dir,
+                            target_url=ds.target_url,
+                            pr_number=pr_num,
+                            base_ref=base_ref,
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                        )
+                    except Exception as exc:
+                        _log_err(f"Failed to fetch/checkout {ds.target_repo}#{pr_num}: {_format_exc(exc)}", all_secrets)
+                        all_ok = False
+                        continue
+
+                    pr_info = PullRequestInfo(
+                        number=pr_num,
+                        title=pr_title_str,
+                        url=pr_html_url,
+                        base_ref=base_ref,
+                        head_ref=head_ref,
+                        base_sha=diff_base,
+                        head_sha=resolved_head,
+                        is_cross_repository=True,
+                        body=pr_body_str,
+                    )
+                    try:
+                        result = pipeline_runner(
+                            cfg,
+                            pr_info,
+                            sync_clone=False,
+                            system_prompt=PRE_MERGE_SYSTEM_PROMPT,
+                            synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+                        )
+                    except Exception as exc:
+                        _log_err(f"Review pipeline error for {ds.target_repo}#{pr_num}: {exc}", all_secrets)
+                        all_ok = False
+                        continue
+
+                    if not result.ok or not result.final_markdown.strip():
+                        _log_err(
+                            f"Review pipeline failed for {ds.target_repo}#{pr_num}: {result.error or 'empty review output'}",
+                            all_secrets,
+                        )
+                        all_ok = False
+                        continue
+
+                    audit_markdown = result.final_markdown
+                    help_wanted = bool(result.help_wanted)
+                    degraded = bool(result.degraded)
+                    from_cache = False
+                    pr_cache_path = _pending_target_pr_cache_path(cfg.repository.work_dir, pr_num, resolved_head)
+                    _save_pending_audit(
+                        pr_cache_path,
+                        {
+                            "target_repo": ds.target_repo,
+                            "pr_number": pr_num,
+                            "base_sha": diff_base,
+                            "head_sha": resolved_head,
+                            "final_markdown": audit_markdown,
+                            "help_wanted": help_wanted,
+                            "degraded": degraded,
+                            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "created_pr_number": None,
+                            "created_pr_url": "",
+                        },
+                    )
+                    daily_count = _increment_daily_review_count(state)
+                    save_direct_sync_state(state_path, state)
 
                 tok = _get_app_token()
                 try:
@@ -1930,8 +2327,8 @@ def run_direct_sync_cycle(
                         app_token=tok,
                         rest_client=rest_client,
                         pr_number=pr_num,
-                        audit_markdown=result.final_markdown,
-                        help_wanted=result.help_wanted,
+                        audit_markdown=audit_markdown,
+                        help_wanted=help_wanted,
                         remove_queue_label=has_needs_audit,
                         head_sha=resolved_head,
                         prior_comment_id=(
@@ -1943,10 +2340,15 @@ def run_direct_sync_cycle(
                         secrets=all_secrets,
                     )
                 except Exception as exc:
-                    _log_err(f"Failed to post review on {ds.target_repo}#{pr_num}: {exc}", all_secrets)
+                    _log_err(
+                        f"Failed to post review on {ds.target_repo}#{pr_num} "
+                        f"(review cached locally for retry): {_format_exc(exc)}",
+                        all_secrets,
+                    )
                     all_ok = False
                     continue
 
+                _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
                 pr_entry: dict[str, Any] = {"count": pr_count + 1, "last_head_sha": resolved_head}
                 if (
                     isinstance(posted_comment_id, int)
@@ -1956,12 +2358,12 @@ def run_direct_sync_cycle(
                     pr_entry["last_comment_id"] = posted_comment_id
                 pr_reviews[pr_key] = pr_entry
                 state["pr_reviews"] = pr_reviews
-                daily_count = _increment_daily_review_count(state)
                 save_direct_sync_state(state_path, state)
                 processed_new += 1
-                status_note = " (degraded fallback)" if result.degraded else ""
+                status_note = " (degraded fallback)" if degraded else ""
+                cache_note = " (cached retry)" if from_cache else ""
                 _log_info(
-                    f"Posted review on {ds.target_repo}#{pr_num}{status_note} "
+                    f"Posted review on {ds.target_repo}#{pr_num}{cache_note}{status_note} "
                     f"[PR {pr_count + 1}/{ds.max_reviews_per_pr}, daily {daily_count}/{ds.max_reviews_per_day}]: {pr_html_url}",
                     all_secrets,
                 )
@@ -1984,6 +2386,7 @@ def run_direct_sync_cycle(
 
 __all__ = [
     "load_direct_sync_state",
+    "pending_audits_dir",
     "run_direct_sync_cycle",
     "save_direct_sync_state",
     "state_file_path",
