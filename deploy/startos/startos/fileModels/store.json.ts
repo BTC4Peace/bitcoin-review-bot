@@ -1,0 +1,47 @@
+import { FileHelper, z } from '@start9labs/start-sdk'
+import { sdk } from '../sdk'
+
+export const storeSchema = z.looseObject({
+  // Secrets (stored on unmounted 'startos' volume)
+  ghToken: z.string().catch(''),
+  deepseekApiKey: z.string().catch(''),
+  geminiApiKey: z.string().catch(''),
+  githubAppPem: z.string().catch(''),
+  appClientId: z.string().catch(''),
+
+  // Pipeline & model configuration
+  auditA: z.enum(['deepseek_api', 'agy_cli']).catch('deepseek_api'),
+  auditB: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
+  judge: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
+  deepseekModel: z.string().catch('deepseek-v4-pro'),
+  agyModel: z.string().catch('gemini-4-neon-high'),
+  auditSoftTimeoutS: z.number().catch(495),
+  auditHardTimeoutS: z.number().catch(630),
+  judgeSoftTimeoutS: z.number().catch(240),
+  judgeHardTimeoutS: z.number().catch(300),
+
+  // Direct sync & repository configuration (must be configured in StartOS UI)
+  upstreamUrl: z.string().catch('https://github.com/bitcoin/bitcoin.git'),
+  upstreamBranch: z.string().catch('master'),
+  targetRepo: z.string().catch(''),
+  targetBase: z.string().catch('master'),
+  forkRepo: z.string().catch(''),
+  branchPrefix: z.string().catch('mirror/pr-'),
+  reviewedLabel: z.string().catch(''),
+  trustedAuthors: z.string().catch(''),
+  trustedAuthorAssociations: z.string().catch('OWNER,MEMBER'),
+  reviewTargetPrs: z.boolean().catch(true),
+  maxPrsPerRun: z.number().catch(3),
+  maxReviewsPerDay: z.number().catch(20),
+  maxReviewsPerPr: z.number().catch(5),
+  cleanupForkBranches: z.boolean().catch(true),
+  branchRetentionDays: z.number().catch(30),
+  pollIntervalSeconds: z.number().catch(300),
+})
+
+export type BotStore = z.infer<typeof storeSchema>
+
+export const storeJson = FileHelper.json(
+  { base: sdk.volumes.startos, subpath: 'store.json' },
+  storeSchema,
+)

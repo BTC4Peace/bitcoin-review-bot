@@ -1,0 +1,122 @@
+import { BotStore } from './fileModels/store.json'
+
+function tomlString(val: string): string {
+  return JSON.stringify(val)
+}
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+}
+
+export function hasRequiredCredentials(
+  store: BotStore | null | undefined,
+): boolean {
+  return Boolean(
+    store &&
+      store.ghToken.trim() &&
+      store.deepseekApiKey.trim() &&
+      store.appClientId.trim() &&
+      store.githubAppPem.trim(),
+  )
+}
+
+export function hasRequiredRepoConfig(
+  store: BotStore | null | undefined,
+): boolean {
+  return Boolean(store && store.targetRepo.trim() && store.forkRepo.trim())
+}
+
+export function renderBotConfigToml(store: BotStore): string {
+  const targetRepo = store.targetRepo.trim()
+  const forkRepo = store.forkRepo.trim()
+  if (!targetRepo || !forkRepo) {
+    throw new Error(
+      'targetRepo and forkRepo must be configured before starting.',
+    )
+  }
+
+  const trustedAuthors = parseCsvList(store.trustedAuthors)
+  const trustedAuthorsToml = `[${trustedAuthors.map(tomlString).join(', ')}]`
+  const trustedAssociations = parseCsvList(store.trustedAuthorAssociations)
+  const trustedAssociationsToml = `[${trustedAssociations.map(tomlString).join(', ')}]`
+
+  return [
+    '[repository]',
+    `owner_repo = ${tomlString(forkRepo)}`,
+    'clone_dir = "/data/clone"',
+    'work_dir = "/data/work"',
+    'queue_label = "needs-audit"',
+    `reviewed_label = ${tomlString(store.reviewedLabel.trim())}`,
+    'help_wanted_label = "help wanted"',
+    'diff_exclude_paths = [":!src/qt/locale/*.ts"]',
+    'max_diff_bytes = 200000',
+    'max_draft_bytes = 60000',
+    'github_token_env = "GH_TOKEN"',
+    '',
+    '[pipeline]',
+    `audit_a = ${tomlString(store.auditA)}`,
+    `audit_b = ${tomlString(store.auditB)}`,
+    `judge = ${tomlString(store.judge)}`,
+    'fallback_on_failure = true',
+    'max_rounds_src = 16',
+    'max_rounds_other = 10',
+    'synth_max_rounds_src = 10',
+    'synth_max_rounds_other = 8',
+    `audit_soft_timeout_s = ${Number(store.auditSoftTimeoutS).toFixed(1)}`,
+    `audit_hard_timeout_s = ${Number(store.auditHardTimeoutS).toFixed(1)}`,
+    `judge_soft_timeout_s = ${Number(store.judgeSoftTimeoutS).toFixed(1)}`,
+    `judge_hard_timeout_s = ${Number(store.judgeHardTimeoutS).toFixed(1)}`,
+    'max_comment_chars = 65000',
+    '',
+    '[backends.deepseek_api]',
+    'kind = "deepseek_api"',
+    `model = ${tomlString(store.deepseekModel.trim() || 'deepseek-v4-pro')}`,
+    'api_url = "https://api.deepseek.com/chat/completions"',
+    'api_key_env = "DEEPSEEK_API_KEY"',
+    '',
+    '[backends.agy_cli]',
+    'kind = "agy_cli"',
+    `model = ${tomlString(store.agyModel.trim() || 'gemini-4-neon-high')}`,
+    'cli_path = "/usr/local/bin/agy"',
+    'extra_args = []',
+    'sandbox = true',
+    '',
+    '[direct_sync]',
+    `upstream_url = ${tomlString(store.upstreamUrl.trim() || 'https://github.com/bitcoin/bitcoin.git')}`,
+    `upstream_branch = ${tomlString(store.upstreamBranch.trim() || 'master')}`,
+    `target_repo = ${tomlString(targetRepo)}`,
+    `target_base = ${tomlString(store.targetBase.trim() || 'master')}`,
+    `fork_repo = ${tomlString(forkRepo)}`,
+    `branch_prefix = ${tomlString(store.branchPrefix.trim() || 'mirror/pr-')}`,
+    `max_prs_per_run = ${Math.max(1, Math.trunc(store.maxPrsPerRun))}`,
+    `app_client_id = ${tomlString(store.appClientId.trim())}`,
+    'app_private_key_path = "/data/secrets/github-app.pem"',
+    'openssl_path = "openssl"',
+    `review_target_prs = ${store.reviewTargetPrs ? 'true' : 'false'}`,
+    `trusted_authors = ${trustedAuthorsToml}`,
+    `trusted_author_associations = ${trustedAssociationsToml}`,
+    `max_reviews_per_day = ${Math.max(1, Math.trunc(store.maxReviewsPerDay))}`,
+    `max_reviews_per_pr = ${Math.max(1, Math.trunc(store.maxReviewsPerPr))}`,
+    `cleanup_fork_branches = ${store.cleanupForkBranches ? 'true' : 'false'}`,
+    `branch_retention_days = ${Math.max(0, Math.trunc(store.branchRetentionDays))}`,
+    '',
+  ].join('\n')
+}
+
+export function buildDaemonEnv(store: BotStore): Record<string, string> {
+  const env: Record<string, string> = {
+    HOME: '/data/home',
+    GH_TOKEN: store.ghToken,
+    DEEPSEEK_API_KEY: store.deepseekApiKey,
+    GITHUB_APP_PEM: store.githubAppPem,
+    BOT_CONFIG_TOML: renderBotConfigToml(store),
+    POLL_INTERVAL: String(Math.max(30, Math.trunc(store.pollIntervalSeconds))),
+  }
+  if (store.geminiApiKey.trim()) {
+    env.GEMINI_API_KEY = store.geminiApiKey.trim()
+  }
+  return env
+}

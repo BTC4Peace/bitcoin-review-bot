@@ -35,3 +35,10 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# StartOS packaging build artifacts
+deploy/startos/node_modules/
+deploy/startos/javascript/
+deploy/startos/app/
+deploy/startos/.startos/
+deploy/startos/*.s9pk

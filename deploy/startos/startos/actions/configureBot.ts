@@ -1,0 +1,287 @@
+import { sdk } from '../sdk'
+import { storeJson } from '../fileModels/store.json'
+import { i18n } from '../i18n'
+
+const { InputSpec, Value } = sdk
+
+const BACKEND_CHOICES = {
+  deepseek_api: i18n('DeepSeek API'),
+  agy_cli: i18n('Antigravity CLI (agy)'),
+} as const
+
+const REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/
+
+const inputSpec = InputSpec.of({
+  targetRepo: Value.text({
+    name: i18n('Target Repository'),
+    description: i18n(
+      'GitHub repository where audited PRs and reviews are posted (owner/repo).',
+    ),
+    required: true,
+    default: null,
+    masked: false,
+    placeholder: 'owner/repo',
+  }),
+  targetBase: Value.text({
+    name: i18n('Target Base Branch'),
+    required: true,
+    default: 'master',
+    masked: false,
+  }),
+  forkRepo: Value.text({
+    name: i18n('Fork Repository'),
+    description: i18n(
+      'Your fork repository where mirror branches are pushed (owner/repo).',
+    ),
+    required: true,
+    default: null,
+    masked: false,
+    placeholder: 'your-owner/your-fork',
+  }),
+  upstreamUrl: Value.text({
+    name: i18n('Upstream Git URL'),
+    required: true,
+    default: 'https://github.com/bitcoin/bitcoin.git',
+    masked: false,
+  }),
+  upstreamBranch: Value.text({
+    name: i18n('Upstream Branch'),
+    required: true,
+    default: 'master',
+    masked: false,
+  }),
+  branchPrefix: Value.text({
+    name: i18n('Branch Prefix'),
+    required: true,
+    default: 'mirror/pr-',
+    masked: false,
+  }),
+  reviewedLabel: Value.text({
+    name: i18n('Reviewed Label (blank to disable)'),
+    required: false,
+    default: '',
+    masked: false,
+  }),
+  reviewTargetPrs: Value.toggle({
+    name: i18n('Review Open Target PRs'),
+    default: true,
+  }),
+  trustedAuthors: Value.text({
+    name: i18n('Trusted Authors (comma-separated)'),
+    description: i18n(
+      'Optional GitHub usernames whose open PRs are always audited.',
+    ),
+    required: false,
+    default: '',
+    masked: false,
+    placeholder: 'alice, bob',
+  }),
+  trustedAuthorAssociations: Value.text({
+    name: i18n('Trusted Author Associations (comma-separated)'),
+    required: false,
+    default: 'OWNER,MEMBER',
+    masked: false,
+    placeholder: 'OWNER,MEMBER',
+  }),
+  auditA: Value.select({
+    name: i18n('Audit A Backend'),
+    default: 'deepseek_api',
+    values: BACKEND_CHOICES,
+  }),
+  auditB: Value.select({
+    name: i18n('Audit B Backend'),
+    default: 'agy_cli',
+    values: BACKEND_CHOICES,
+  }),
+  judge: Value.select({
+    name: i18n('Judge Backend'),
+    default: 'agy_cli',
+    values: BACKEND_CHOICES,
+  }),
+  deepseekModel: Value.text({
+    name: i18n('DeepSeek Model'),
+    required: true,
+    default: 'deepseek-v4-pro',
+    masked: false,
+  }),
+  agyModel: Value.text({
+    name: i18n('Antigravity (agy) Model'),
+    required: true,
+    default: 'gemini-4-neon-high',
+    masked: false,
+  }),
+  auditSoftTimeoutS: Value.number({
+    name: i18n('Audit Soft Timeout (seconds)'),
+    required: true,
+    default: 495,
+    integer: true,
+    min: 60,
+    max: 3600,
+  }),
+  auditHardTimeoutS: Value.number({
+    name: i18n('Audit Hard Timeout (seconds)'),
+    required: true,
+    default: 630,
+    integer: true,
+    min: 60,
+    max: 3600,
+  }),
+  judgeSoftTimeoutS: Value.number({
+    name: i18n('Judge Soft Timeout (seconds)'),
+    required: true,
+    default: 240,
+    integer: true,
+    min: 60,
+    max: 3600,
+  }),
+  judgeHardTimeoutS: Value.number({
+    name: i18n('Judge Hard Timeout (seconds)'),
+    required: true,
+    default: 300,
+    integer: true,
+    min: 60,
+    max: 3600,
+  }),
+  maxPrsPerRun: Value.number({
+    name: i18n('Max New PRs Per Run'),
+    required: true,
+    default: 3,
+    integer: true,
+    min: 1,
+    max: 50,
+  }),
+  maxReviewsPerDay: Value.number({
+    name: i18n('Max Reviews Per Day'),
+    required: true,
+    default: 20,
+    integer: true,
+    min: 1,
+    max: 200,
+  }),
+  maxReviewsPerPr: Value.number({
+    name: i18n('Max Reviews Per PR'),
+    required: true,
+    default: 5,
+    integer: true,
+    min: 1,
+    max: 50,
+  }),
+  cleanupForkBranches: Value.toggle({
+    name: i18n('Cleanup Stale Fork Branches'),
+    default: true,
+  }),
+  branchRetentionDays: Value.number({
+    name: i18n('Fork Branch Retention Days'),
+    required: true,
+    default: 30,
+    integer: true,
+    min: 0,
+    max: 3650,
+  }),
+  pollIntervalSeconds: Value.number({
+    name: i18n('Poll Interval (seconds)'),
+    required: true,
+    default: 300,
+    integer: true,
+    min: 60,
+    max: 86400,
+  }),
+})
+
+export const configureBot = sdk.Action.withInput(
+  'configure-bot',
+
+  async () => ({
+    name: i18n('Configure Pipeline & Sync'),
+    description: i18n(
+      'Set target and fork repositories, trusted authors, AI backend roles, model names, timeouts, and rate limits.',
+    ),
+    warning: null,
+    allowedStatuses: 'any',
+    group: null,
+    visibility: 'enabled',
+  }),
+
+  inputSpec,
+
+  async () => {
+    const s = await storeJson.read().once()
+    if (!s) return null
+    return {
+      ...(s.targetRepo ? { targetRepo: s.targetRepo } : {}),
+      targetBase: s.targetBase,
+      ...(s.forkRepo ? { forkRepo: s.forkRepo } : {}),
+      upstreamUrl: s.upstreamUrl,
+      upstreamBranch: s.upstreamBranch,
+      branchPrefix: s.branchPrefix,
+      reviewedLabel: s.reviewedLabel,
+      reviewTargetPrs: s.reviewTargetPrs,
+      trustedAuthors: s.trustedAuthors,
+      trustedAuthorAssociations: s.trustedAuthorAssociations,
+      auditA: s.auditA,
+      auditB: s.auditB,
+      judge: s.judge,
+      deepseekModel: s.deepseekModel,
+      agyModel: s.agyModel,
+      auditSoftTimeoutS: s.auditSoftTimeoutS,
+      auditHardTimeoutS: s.auditHardTimeoutS,
+      judgeSoftTimeoutS: s.judgeSoftTimeoutS,
+      judgeHardTimeoutS: s.judgeHardTimeoutS,
+      maxPrsPerRun: s.maxPrsPerRun,
+      maxReviewsPerDay: s.maxReviewsPerDay,
+      maxReviewsPerPr: s.maxReviewsPerPr,
+      cleanupForkBranches: s.cleanupForkBranches,
+      branchRetentionDays: s.branchRetentionDays,
+      pollIntervalSeconds: s.pollIntervalSeconds,
+    }
+  },
+
+  async ({ effects, input }) => {
+    const targetRepo = input.targetRepo.trim()
+    const forkRepo = input.forkRepo.trim()
+    if (!REPO_PATTERN.test(targetRepo) || !REPO_PATTERN.test(forkRepo)) {
+      throw new Error(
+        i18n(
+          'Target Repository and Fork Repository must be in owner/repo format.',
+        ),
+      )
+    }
+
+    await storeJson.merge(effects, {
+      targetRepo,
+      targetBase: input.targetBase.trim(),
+      forkRepo,
+      upstreamUrl: input.upstreamUrl.trim(),
+      upstreamBranch: input.upstreamBranch.trim(),
+      branchPrefix: input.branchPrefix.trim(),
+      reviewedLabel: (input.reviewedLabel ?? '').trim(),
+      reviewTargetPrs: input.reviewTargetPrs,
+      trustedAuthors: (input.trustedAuthors ?? '').trim(),
+      trustedAuthorAssociations: (
+        input.trustedAuthorAssociations ?? ''
+      ).trim(),
+      auditA: input.auditA,
+      auditB: input.auditB,
+      judge: input.judge,
+      deepseekModel: input.deepseekModel.trim(),
+      agyModel: input.agyModel.trim(),
+      auditSoftTimeoutS: input.auditSoftTimeoutS,
+      auditHardTimeoutS: input.auditHardTimeoutS,
+      judgeSoftTimeoutS: input.judgeSoftTimeoutS,
+      judgeHardTimeoutS: input.judgeHardTimeoutS,
+      maxPrsPerRun: input.maxPrsPerRun,
+      maxReviewsPerDay: input.maxReviewsPerDay,
+      maxReviewsPerPr: input.maxReviewsPerPr,
+      cleanupForkBranches: input.cleanupForkBranches,
+      branchRetentionDays: input.branchRetentionDays,
+      pollIntervalSeconds: input.pollIntervalSeconds,
+    })
+
+    return {
+      version: '1',
+      title: i18n('Configuration Updated'),
+      message: i18n('Pipeline and direct-sync configuration saved.'),
+      result: null,
+    }
+  },
+)
