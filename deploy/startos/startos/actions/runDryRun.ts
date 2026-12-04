@@ -7,6 +7,14 @@ import {
 } from '../configBuilder'
 import { i18n } from '../i18n'
 
+const DRY_RUN_TIMEOUT_MS = 3_600_000
+
+function toText(value: string | Buffer | null | undefined): string {
+  if (typeof value === 'string') return value
+  if (Buffer.isBuffer(value)) return value.toString('utf8')
+  return ''
+}
+
 export const runDryRun = sdk.Action.withoutInput(
   'run-dry-run',
 
@@ -52,6 +60,7 @@ export const runDryRun = sdk.Action.withoutInput(
           [
             '/usr/local/bin/entrypoint.sh',
             'python3',
+            '-u',
             '-m',
             'bitcoin_review_bot',
             '--config',
@@ -59,14 +68,26 @@ export const runDryRun = sdk.Action.withoutInput(
             'sync-upstream',
             '--dry-run',
           ],
-          { env: buildDaemonEnv(store) },
+          {
+            env: {
+              ...buildDaemonEnv(store),
+              PYTHONUNBUFFERED: '1',
+            },
+            timeout: DRY_RUN_TIMEOUT_MS,
+          },
         )
-        const stdout = typeof res.stdout === 'string' ? res.stdout : ''
-        const stderr = typeof res.stderr === 'string' ? res.stderr : ''
-        output = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n\n')
-        if (!output) {
-          output = `Exit code: ${res.exitCode}`
+        const stdout = toText(res.stdout).trim()
+        const stderr = toText(res.stderr).trim()
+        const parts = [stdout, stderr].filter(Boolean)
+        if (res.exitCode !== 0) {
+          const statusBits = [`Exit code: ${res.exitCode}`]
+          if (res.exitSignal) statusBits.push(`signal: ${res.exitSignal}`)
+          if (res.timedOutAfter !== null) {
+            statusBits.push(`timed out after ${res.timedOutAfter}ms`)
+          }
+          parts.push(statusBits.join(', '))
         }
+        output = parts.join('\n\n') || `Exit code: ${res.exitCode}`
       },
     )
 

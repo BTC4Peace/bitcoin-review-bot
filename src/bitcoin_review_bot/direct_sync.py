@@ -400,7 +400,7 @@ def _ensure_sync_clone(cfg: BotConfig, ds: DirectSyncConfig) -> tuple[str, str]:
         run_git(
             ["clone", "--no-checkout", "--", fork_url, str(clone_dir)],
             cwd=clone_dir.parent,
-            timeout_s=600.0,
+            timeout_s=3600.0,
         )
 
     run_git(
@@ -411,7 +411,7 @@ def _ensure_sync_clone(cfg: BotConfig, ds: DirectSyncConfig) -> tuple[str, str]:
             f"refs/heads/{ds.upstream_branch}:refs/remotes/upstream/{ds.upstream_branch}",
         ],
         cwd=clone_dir,
-        timeout_s=600.0,
+        timeout_s=3600.0,
     )
     run_git(
         [
@@ -421,7 +421,7 @@ def _ensure_sync_clone(cfg: BotConfig, ds: DirectSyncConfig) -> tuple[str, str]:
             f"refs/heads/{ds.target_base}:refs/remotes/target/{ds.target_base}",
         ],
         cwd=clone_dir,
-        timeout_s=600.0,
+        timeout_s=3600.0,
     )
 
     upstream_sha = run_git(

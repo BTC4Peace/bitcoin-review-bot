@@ -2,8 +2,14 @@
 set -euo pipefail
 
 export HOME="${HOME:-/data/home}"
-mkdir -p /data/clone /data/work /data/secrets "$HOME"
+export PYTHONUNBUFFERED=1
+mkdir -p /data/work /data/secrets "$HOME"
 chmod 700 /data/secrets
+
+# Recover cleanly if a previous initial git clone was interrupted before .git finished initializing
+if [ -e /data/clone ] && ! git -C /data/clone rev-parse --git-dir >/dev/null 2>&1; then
+    rm -rf /data/clone
+fi
 
 if [ -n "${GITHUB_APP_PEM:-}" ]; then
     (
@@ -31,7 +37,7 @@ if [ "$#" -gt 0 ]; then
     exec "$@"
 fi
 
-exec python3 -m bitcoin_review_bot \
+exec python3 -u -m bitcoin_review_bot \
     --config /data/config.toml \
     sync-upstream \
     --interval "${POLL_INTERVAL:-300}"
