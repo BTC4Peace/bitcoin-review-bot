@@ -79,6 +79,8 @@ const dict = {
   'Completed sync-upstream --dry-run.': 67,
   'Configure Credentials before running a dry-run check.': 68,
   'Configure Pipeline & Sync before running a dry-run check.': 69,
+  'Fallback on Single-Model Failure': 70,
+  'When OFF, abort and retry on the next poll cycle if either auditor or the judge fails instead of posting a degraded single-model review.': 71,
 } as const
 
 /**

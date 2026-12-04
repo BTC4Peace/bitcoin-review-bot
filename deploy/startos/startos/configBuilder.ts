@@ -60,7 +60,7 @@ export function renderBotConfigToml(store: BotStore): string {
     `audit_a = ${tomlString(store.auditA)}`,
     `audit_b = ${tomlString(store.auditB)}`,
     `judge = ${tomlString(store.judge)}`,
-    'fallback_on_failure = true',
+    `fallback_on_failure = ${store.fallbackOnFailure ? 'true' : 'false'}`,
     'max_rounds_src = 16',
     'max_rounds_other = 10',
     'synth_max_rounds_src = 10',

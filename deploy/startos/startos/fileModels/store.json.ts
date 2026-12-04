@@ -13,6 +13,7 @@ export const storeSchema = z.looseObject({
   auditA: z.enum(['deepseek_api', 'agy_cli']).catch('deepseek_api'),
   auditB: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
   judge: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
+  fallbackOnFailure: z.boolean().catch(false),
   deepseekModel: z.string().catch('deepseek-v4-pro'),
   agyModel: z.string().catch('gemini-4-neon-high'),
   auditSoftTimeoutS: z.number().catch(495),

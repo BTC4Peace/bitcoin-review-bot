@@ -98,6 +98,13 @@ const inputSpec = InputSpec.of({
     default: 'agy_cli',
     values: BACKEND_CHOICES,
   }),
+  fallbackOnFailure: Value.toggle({
+    name: i18n('Fallback on Single-Model Failure'),
+    description: i18n(
+      'When OFF, abort and retry on the next poll cycle if either auditor or the judge fails instead of posting a degraded single-model review.',
+    ),
+    default: false,
+  }),
   deepseekModel: Value.text({
     name: i18n('DeepSeek Model'),
     required: true,
@@ -221,6 +228,7 @@ export const configureBot = sdk.Action.withInput(
       auditA: s.auditA,
       auditB: s.auditB,
       judge: s.judge,
+      fallbackOnFailure: s.fallbackOnFailure,
       deepseekModel: s.deepseekModel,
       agyModel: s.agyModel,
       auditSoftTimeoutS: s.auditSoftTimeoutS,
@@ -263,6 +271,7 @@ export const configureBot = sdk.Action.withInput(
       auditA: input.auditA,
       auditB: input.auditB,
       judge: input.judge,
+      fallbackOnFailure: input.fallbackOnFailure,
       deepseekModel: input.deepseekModel.trim(),
       agyModel: input.agyModel.trim(),
       auditSoftTimeoutS: input.auditSoftTimeoutS,
