@@ -81,6 +81,13 @@ const dict = {
   'Configure Pipeline & Sync before running a dry-run check.': 69,
   'Fallback on Single-Model Failure': 70,
   'When OFF, abort and retry on the next poll cycle if either auditor or the judge fails instead of posting a degraded single-model review.': 71,
+
+  // exportSyncState
+  'Export Sync State': 72,
+  'View, copy, or download /data/work/direct_sync_state.json for backup or migrating to another machine.': 73,
+  'No sync state file found at /data/work/direct_sync_state.json yet.': 74,
+  'Sync State Export': 75,
+  'Contents of /data/work/direct_sync_state.json.': 76,
 } as const
 
 /**

@@ -13,7 +13,7 @@ Automated dual-model Bitcoin Core code audit bot (`sync-upstream`) running as an
 2. Open **Actions -> Configure Pipeline & Sync** and set:
    - `Target Repository` (`owner/repo`) and `Fork Repository` (`your-owner/your-fork`)
    - `Branch Prefix`, optional `Trusted Authors`, AI backend roles, models, timeouts, and rate limits.
-3. *(Optional, for migrating from another machine with zero duplicate PRs)* Stop your existing bot, then open **Actions -> Import Sync State** and paste your existing `direct_sync_state.json` (raw or base64-encoded).
+3. *(Optional, for migrating from another machine with zero duplicate PRs)* Stop your existing bot, then open **Actions -> Import Sync State** and paste your existing `direct_sync_state.json` (raw or base64-encoded). You can export it back anytime (even while running) via **Actions -> Export Sync State**.
 4. If using Antigravity (`agy_cli`) with a Google subscription instead of `GEMINI_API_KEY`, authenticate once over local SSH:
    ```bash
    start-cli package attach bitcoin-review-bot
