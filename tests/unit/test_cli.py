@@ -491,14 +491,14 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg_path = _write_test_config(root)
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8")
                 + f"""
 [direct_sync]
-target_repo = "bitcoin-v/bitcoin"
+target_repo = "example-org/example-repo"
 app_client_id = "Iv23liCliTest"
 app_private_key_path = "{pem.as_posix()}"
 """,

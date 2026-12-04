@@ -86,7 +86,7 @@ def _write_direct_cfg(
         textwrap.dedent(
             f"""
             [repository]
-            owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+            owner_repo = "example-user/example-workflow"
             clone_dir = "{(root / 'clone').as_posix()}"
             work_dir = "{(root / 'work').as_posix()}"
             clone_url = "{fork_url}"
@@ -112,10 +112,10 @@ def _write_direct_cfg(
             [direct_sync]
             upstream_url = "{upstream_url}"
             upstream_branch = "master"
-            target_repo = "bitcoin-v/bitcoin"
+            target_repo = "example-org/example-repo"
             target_base = "master"
             target_url = "{target_url}"
-            fork_repo = "BTC4Peace/bitcoin-agentic-workflow"
+            fork_repo = "example-user/example-workflow"
             branch_prefix = "mirror/pr-"
             max_prs_per_run = 5
             app_client_id = "Iv23liTestClientId"
@@ -131,32 +131,32 @@ class DirectSyncTests(unittest.TestCase):
     def test_direct_sync_config_validates_and_blocks_pem_inside_clone_dir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pem_ok = root / "secrets" / "auditbob.pem"
+            pem_ok = root / "secrets" / "github-app.pem"
             pem_ok.parent.mkdir(parents=True, exist_ok=True)
             pem_ok.write_text("dummy", encoding="utf-8")
 
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem_ok,
             )
             cfg = load_config(cfg_path)
             self.assertIsNotNone(cfg.direct_sync)
             assert cfg.direct_sync is not None
-            self.assertEqual(cfg.direct_sync.target_repo, "bitcoin-v/bitcoin")
-            self.assertEqual(cfg.direct_sync.fork_repo, "BTC4Peace/bitcoin-agentic-workflow")
+            self.assertEqual(cfg.direct_sync.target_repo, "example-org/example-repo")
+            self.assertEqual(cfg.direct_sync.fork_repo, "example-user/example-workflow")
             self.assertEqual(cfg.direct_sync.app_client_id, "Iv23liTestClientId")
             self.assertEqual(cfg.direct_sync.app_private_key_path, pem_ok.resolve())
 
             # Placing .pem inside clone_dir MUST fail with ConfigError
-            pem_bad = root / "clone" / "auditbob.pem"
+            pem_bad = root / "clone" / "github-app.pem"
             bad_cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem_bad,
             )
             with self.assertRaises(ConfigError):
@@ -164,7 +164,7 @@ class DirectSyncTests(unittest.TestCase):
 
     def test_sign_rs256_jwt_and_mint_installation_token(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            pem = Path(td) / "auditbob.pem"
+            pem = Path(td) / "github-app.pem"
             pem.write_text("-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8")
 
             fake_proc = mock.Mock(returncode=0, stdout=b"raw-rsa-sig-bytes", stderr=b"")
@@ -193,10 +193,10 @@ class DirectSyncTests(unittest.TestCase):
                 mock.patch("bitcoin_review_bot.github_app.sign_rs256_jwt", return_value="jwt.tok.sig"),
                 mock.patch("bitcoin_review_bot.github_app._github_app_request", side_effect=responses) as req_mock,
             ):
-                tok, exp = mint_installation_token("Iv23liTest", pem, "bitcoin-v/bitcoin")
+                tok, exp = mint_installation_token("Iv23liTest", pem, "example-org/example-repo")
             self.assertEqual(tok, "ghs_minted_test_tok")
             self.assertEqual(exp, "2026-12-01T00:00:00Z")
-            self.assertIn("/repos/bitcoin-v/bitcoin/installation", req_mock.call_args_list[0].args[1])
+            self.assertIn("/repos/example-org/example-repo/installation", req_mock.call_args_list[0].args[1])
             self.assertIn("/app/installations/98765/access_tokens", req_mock.call_args_list[1].args[1])
 
             with self.assertRaises(GitHubAppAuthError):
@@ -248,7 +248,7 @@ class DirectSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             clone_dir = root / "clone"
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -260,8 +260,8 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem,
             )
             cfg = load_config(cfg_path)
@@ -270,7 +270,7 @@ class DirectSyncTests(unittest.TestCase):
 
             def _fake_publish(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
                 published_calls.append(kwargs)
-                return "https://github.com/bitcoin-v/bitcoin/pull/99"
+                return "https://github.com/example-org/example-repo/pull/99"
 
             def _fake_pipeline(cfg_arg, pr_arg, *, sync_clone=True):  # noqa: ANN001
                 return PipelineResult(
@@ -335,7 +335,7 @@ class DirectSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             clone_dir = root / "clone"
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -348,8 +348,8 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem,
             )
             # Change branch_prefix to something different from existing mirror/pr- PR on target_repo
@@ -362,8 +362,8 @@ class DirectSyncTests(unittest.TestCase):
             existing_prs_json = json.dumps(
                 [
                     {
-                        "html_url": "https://github.com/bitcoin-v/bitcoin/pull/42",
-                        "head": {"ref": f"mirror/pr-{c1[:12]}", "user": {"login": "BTC4Peace"}},
+                        "html_url": "https://github.com/example-org/example-repo/pull/42",
+                        "head": {"ref": f"mirror/pr-{c1[:12]}", "user": {"login": "example-user"}},
                         "body": f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c1}\n",
                     }
                 ]
@@ -387,7 +387,7 @@ class DirectSyncTests(unittest.TestCase):
 
             self.assertTrue(ok)
             out = stdout_buf.getvalue()
-            self.assertIn("PR already exists on bitcoin-v/bitcoin (https://github.com/bitcoin-v/bitcoin/pull/42); would skip.", out)
+            self.assertIn("PR already exists on example-org/example-repo (https://github.com/example-org/example-repo/pull/42); would skip.", out)
             self.assertIn(f"[dry-run] Would audit {c2[:12]}", out)
 
     def test_sanitize_pr_title_and_cherry_picked_commit_messages(self) -> None:
@@ -530,15 +530,15 @@ class DirectSyncTests(unittest.TestCase):
     def test_publish_branch_and_pr_auth_headers_comment_cap_and_labels(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem,
             )
             cfg_path.write_text(
@@ -561,13 +561,13 @@ class DirectSyncTests(unittest.TestCase):
 
             def _fake_rest(method, path, token, *, payload=None, **kwargs):  # noqa: ANN001
                 rest_calls.append((method, path, token, payload))
-                if method == "POST" and path == "/repos/bitcoin-v/bitcoin/pulls":
-                    return 201, json.dumps({"number": 77, "html_url": "https://github.com/bitcoin-v/bitcoin/pull/77"})
+                if method == "POST" and path == "/repos/example-org/example-repo/pulls":
+                    return 201, json.dumps({"number": 77, "html_url": "https://github.com/example-org/example-repo/pull/77"})
                 if method == "GET" and "/labels/" in path:
                     return 404, "{}"
                 return 200, "{}"
 
-            rest_client = GitHubClient("bitcoin-v/bitcoin", token_env="GH_TOKEN")
+            rest_client = GitHubClient("example-org/example-repo", token_env="GH_TOKEN")
             head_sha = "a" * 40
             with (
                 mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_fake_run_git),
@@ -593,7 +593,7 @@ class DirectSyncTests(unittest.TestCase):
                     upstream_labels=[{"name": "Tests", "color": "123456", "description": "Test suite"}],
                 )
 
-            self.assertEqual(pr_url, "https://github.com/bitcoin-v/bitcoin/pull/77")
+            self.assertEqual(pr_url, "https://github.com/example-org/example-repo/pull/77")
             self.assertEqual(len(git_calls), 1)
             push_args, push_env = git_calls[0]
             # Token must NEVER appear in git argv/URL; must be passed via GIT_CONFIG extraheader
@@ -603,21 +603,21 @@ class DirectSyncTests(unittest.TestCase):
             expected_b64 = base64.b64encode(b"x-access-token:ghp_secret_fork_tok").decode("ascii")
             self.assertEqual(push_env.get("GIT_CONFIG_VALUE_0"), f"AUTHORIZATION: basic {expected_b64}")
 
-            pr_call = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/bitcoin-v/bitcoin/pulls")
+            pr_call = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/example-org/example-repo/pulls")
             self.assertEqual(pr_call[2], "ghs_secret_app_tok")
             self.assertEqual(pr_call[3]["maintainer_can_modify"], False)  # type: ignore[index]
-            self.assertEqual(pr_call[3]["head"], f"BTC4Peace:mirror/pr-{head_sha[:12]}")  # type: ignore[index]
+            self.assertEqual(pr_call[3]["head"], f"example-user:mirror/pr-{head_sha[:12]}")  # type: ignore[index]
 
-            comment_call = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/bitcoin-v/bitcoin/issues/77/comments")
+            comment_call = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/example-org/example-repo/issues/77/comments")
             self.assertEqual(comment_call[2], "ghs_secret_app_tok")
             self.assertEqual(len(comment_call[3]["body"]), 50)  # type: ignore[index]
 
-            label_attach = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/bitcoin-v/bitcoin/issues/77/labels")
+            label_attach = next(c for c in rest_calls if c[0] == "POST" and c[1] == "/repos/example-org/example-repo/issues/77/labels")
             self.assertEqual(label_attach[2], "ghs_secret_app_tok")
             self.assertEqual(label_attach[3]["labels"], ["Tests", "audited", "help wanted"])  # type: ignore[index]
 
     def test_extract_upstream_pr_labels_parsing_fallback_and_filtering(self) -> None:
-        rest_client = GitHubClient("bitcoin-v/bitcoin", token_env="GH_TOKEN")
+        rest_client = GitHubClient("example-org/example-repo", token_env="GH_TOKEN")
         issue_payload = json.dumps(
             {
                 "labels": [
@@ -661,7 +661,7 @@ class DirectSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             clone_dir = root / "clone"
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -673,8 +673,8 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem,
             )
             cfg = load_config(cfg_path)
@@ -752,7 +752,7 @@ class DirectSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             clone_dir = root / "clone"
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -764,19 +764,19 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem,
             )
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8")
-                + '\nreview_target_prs = true\ntrusted_authors = ["jonatack"]\ntrusted_author_associations = ["OWNER", "MEMBER"]\nmax_reviews_per_day = 4\nmax_reviews_per_pr = 5\n',
+                + '\nreview_target_prs = true\ntrusted_authors = ["trusted_dev"]\ntrusted_author_associations = ["OWNER", "MEMBER"]\nmax_reviews_per_day = 4\nmax_reviews_per_pr = 5\n',
                 encoding="utf-8",
             )
             cfg = load_config(cfg_path)
             assert cfg.direct_sync is not None
             self.assertTrue(cfg.direct_sync.review_target_prs)
-            self.assertEqual(cfg.direct_sync.trusted_authors, ("jonatack",))
+            self.assertEqual(cfg.direct_sync.trusted_authors, ("trusted_dev",))
             self.assertEqual(cfg.direct_sync.trusted_author_associations, ("OWNER", "MEMBER"))
             self.assertEqual(cfg.direct_sync.max_reviews_per_day, 4)
             self.assertEqual(cfg.direct_sync.max_reviews_per_pr, 5)
@@ -806,23 +806,23 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "External PR with needs-audit",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/15",
+                    "html_url": "https://github.com/example-org/example-repo/pull/15",
                     "user": {"login": "randomdev", "type": "User"},
                     "labels": [{"name": "needs-audit"}],
                     "head": {"ref": "feat", "sha": sha_ext, "user": {"login": "randomdev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
-                # Priority 2: trusted author jonatack (PR #11, should run BEFORE PR #15!)
+                # Priority 2: trusted author trusted_dev (PR #11, should run BEFORE PR #15!)
                 {
                     "number": 11,
                     "state": "open",
                     "draft": False,
                     "title": "doc: state min I2P router versions",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/11",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/11",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [],
-                    "head": {"ref": "i2p-docs", "sha": sha_j1, "user": {"login": "jonatack"}},
+                    "head": {"ref": "i2p-docs", "sha": sha_j1, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "State min I2P router versions in doc/i2p.md.",
                 },
@@ -832,10 +832,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Capped trusted PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/12",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/12",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [{"name": "needs-audit"}],
-                    "head": {"ref": "capped", "sha": sha_capped, "user": {"login": "jonatack"}},
+                    "head": {"ref": "capped", "sha": sha_capped, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
@@ -845,7 +845,7 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Org member PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/13",
+                    "html_url": "https://github.com/example-org/example-repo/pull/13",
                     "user": {"login": "orgdev", "type": "User"},
                     "author_association": "MEMBER",
                     "labels": [],
@@ -859,7 +859,7 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Spam PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/16",
+                    "html_url": "https://github.com/example-org/example-repo/pull/16",
                     "user": {"login": "spammer", "type": "User"},
                     "author_association": "CONTRIBUTOR",
                     "labels": [],
@@ -873,10 +873,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": True,
                     "title": "Draft PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/17",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/17",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [],
-                    "head": {"ref": "draft", "sha": sha_draft, "user": {"login": "jonatack"}},
+                    "head": {"ref": "draft", "sha": sha_draft, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
@@ -886,10 +886,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Bot PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/18",
-                    "user": {"login": "auditbob[bot]", "type": "Bot"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/18",
+                    "user": {"login": "review-bot[bot]", "type": "Bot"},
                     "labels": [{"name": "audited"}],
-                    "head": {"ref": "audit/pr-abcdef123456", "sha": sha_bot, "user": {"login": "BTC4Peace"}},
+                    "head": {"ref": "sync/pr-abcdef123456", "sha": sha_bot, "user": {"login": "example-user"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
@@ -945,7 +945,7 @@ class DirectSyncTests(unittest.TestCase):
                 mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
                 mock.patch(
                     "bitcoin_review_bot.direct_sync._publish_branch_and_pr",
-                    return_value="https://github.com/bitcoin-v/bitcoin/pull/99",
+                    return_value="https://github.com/example-org/example-repo/pull/99",
                 ),
                 mock.patch(
                     "bitcoin_review_bot.direct_sync._checkout_target_pr_for_review",
@@ -964,7 +964,7 @@ class DirectSyncTests(unittest.TestCase):
             # so private org members resolve author_association="MEMBER"/"OWNER".
             mock_load_prs.assert_called_once()
             self.assertEqual(mock_load_prs.call_args.args[1], "ghp_fork_test_tok")
-            # Exact priority order: P1 upstream (0) -> P2 trusted jonatack (#11) & org MEMBER (#13) -> P3 needs-audit (#15)
+            # Exact priority order: P1 upstream (0) -> P2 trusted trusted_dev (#11) & org MEMBER (#13) -> P3 needs-audit (#15)
             self.assertEqual(
                 execution_order,
                 [
@@ -989,7 +989,7 @@ class DirectSyncTests(unittest.TestCase):
 
             # Simulate GitHub removing needs-audit from PR #15 after its review above
             target_prs[0]["labels"] = [{"name": "audited"}]
-            # Global daily cap (3/3) now blocks any further review on the same UTC day even if jonatack pushes sha_j2!
+            # Global daily cap (3/3) now blocks any further review on the same UTC day even if trusted_dev pushes sha_j2!
             target_prs[1]["head"]["sha"] = sha_j2
             execution_order.clear()
             with (
@@ -1002,7 +1002,7 @@ class DirectSyncTests(unittest.TestCase):
             self.assertTrue(ok_cap)
             self.assertEqual(execution_order, [])
 
-            # Next UTC day resets daily count, so jonatack's new commit sha_j2 gets re-reviewed (2/5)!
+            # Next UTC day resets daily count, so trusted_dev's new commit sha_j2 gets re-reviewed (2/5)!
             st_after["daily_reviews"] = {"date": "2020-01-01", "count": 99}
             save_direct_sync_state(st_path, st_after)
             with (
@@ -1028,17 +1028,21 @@ class DirectSyncTests(unittest.TestCase):
     def test_wrap_superseded_review_body_balancing_idempotency_and_length_cap(self) -> None:
         # 1. Marked review embeds short commit SHA in summary and preserves nested stats <details>
         marked = (
-            "<!-- auditbob-review pr=11 head=abcdef123456 -->\n"
+            "<!-- review-bot-review pr=11 head=abcdef123456 -->\n"
             "## 1. Summary\nLooks good.\n"
             "<details>\n<summary>📊 Token Usage & Review Stats</summary>\nstats\n</details>"
         )
         wrapped = _wrap_superseded_review_body(marked)
-        self.assertTrue(wrapped.startswith("<!-- auditbob-superseded -->\n<details>\n"))
+        self.assertTrue(wrapped.startswith("<!-- review-bot-superseded -->\n<details>\n"))
         self.assertIn("commit <code>abcdef123456</code>", wrapped)
         self.assertEqual(wrapped.count("<details>"), 2)
         self.assertEqual(wrapped.count("</details>"), 2)
-        # Idempotent if already wrapped
+        # Idempotent if already wrapped (including legacy prefix markers)
         self.assertEqual(_wrap_superseded_review_body(wrapped), wrapped)
+        legacy_superseded = "<!-- oldbot-superseded -->\n<details><summary>Old</summary>x</details>"
+        self.assertEqual(_wrap_superseded_review_body(legacy_superseded), legacy_superseded)
+        legacy_marked = "<!-- oldbot-review pr=11 head=fedcba654321 -->\nOld body"
+        self.assertIn("commit <code>fedcba654321</code>", _wrap_superseded_review_body(legacy_marked))
 
         # 2. Legacy review (no commit marker) gets generic summary
         legacy = "## 1. Summary\nLegacy review\n<details><summary>📊 Token Usage & Review Stats</summary>x</details>"
@@ -1059,24 +1063,24 @@ class DirectSyncTests(unittest.TestCase):
         self.assertTrue(balanced.endswith("```\n</details>"))
 
         # 4. Length cap strictly enforced even with near-limit bodies
-        huge = "<!-- auditbob-review pr=11 head=1234567890ab -->\n" + ("A" * 2000) + "\n<details><summary>s</summary>x"
+        huge = "<!-- review-bot-review pr=11 head=1234567890ab -->\n" + ("A" * 2000) + "\n<details><summary>s</summary>x"
         capped = _wrap_superseded_review_body(huge, max_chars=600)
         self.assertLessEqual(len(capped), 600)
-        self.assertTrue(capped.startswith("<!-- auditbob-superseded -->\n<details>\n"))
+        self.assertTrue(capped.startswith("<!-- review-bot-superseded -->\n<details>\n"))
         self.assertTrue(capped.endswith("\n\n</details>"))
         self.assertIn("... [superseded review truncated]", capped)
 
     def test_post_target_pr_review_collapses_only_own_prior_reviews_safely(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
                 pem_path=pem,
             )
             cfg = load_config(cfg_path)
@@ -1091,7 +1095,7 @@ class DirectSyncTests(unittest.TestCase):
             def _rest_first(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 calls_1.append((method, path, payload))
                 if method == "POST" and path.endswith("/comments"):
-                    return 201, json.dumps({"id": 500, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 201, json.dumps({"id": 500, "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"}})
                 return 200, "{}"
 
             with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_first):
@@ -1109,7 +1113,7 @@ class DirectSyncTests(unittest.TestCase):
                     collapse_prior=False,
                 )
             self.assertEqual(cid1, 500)
-            self.assertTrue(calls_1[0][2]["body"].startswith("<!-- auditbob-review pr=11 head=aaaaaaaaaaaa -->\n"))
+            self.assertTrue(calls_1[0][2]["body"].startswith("<!-- review-bot-review pr=11 head=aaaaaaaaaaaa -->\n"))
             self.assertFalse(any(m in ("GET", "PATCH") and "/comments" in p for m, p, _ in calls_1))
 
             # --- Case 2: Legacy catch-up scan (prior_comment_id=None, collapse_prior=True) ---
@@ -1120,50 +1124,50 @@ class DirectSyncTests(unittest.TestCase):
                 {
                     "id": 101,
                     "user": {"id": 42, "login": "attacker", "type": "User"},
-                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
-                    "body": "<!-- auditbob-review pr=11 head=111111111111 -->\n<summary>📊 Token Usage & Review Stats</summary>",
+                    "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
+                    "body": "<!-- review-bot-review pr=11 head=111111111111 -->\n<summary>📊 Token Usage & Review Stats</summary>",
                 },
                 # Different bot spoofing marker -> MUST NOT TOUCH
                 {
                     "id": 102,
                     "user": {"id": 888888, "login": "other[bot]", "type": "Bot"},
-                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
-                    "body": "<!-- auditbob-review pr=11 head=222222222222 -->\nOther bot",
+                    "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
+                    "body": "<!-- review-bot-review pr=11 head=222222222222 -->\nOther bot",
                 },
                 # Own legacy review -> MUST COLLAPSE
                 {
                     "id": 103,
-                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
-                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
+                    "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
                     "body": "## 1. Summary\nOld review\n<details>\n<summary>📊 Token Usage & Review Stats</summary>\nstats\n</details>",
                 },
                 # Own already-superseded review -> MUST NOT RE-WRAP
                 {
                     "id": 104,
-                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
-                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
-                    "body": "<!-- auditbob-superseded -->\n<details><summary>Superseded</summary>old</details>",
+                    "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
+                    "body": "<!-- review-bot-superseded -->\n<details><summary>Superseded</summary>old</details>",
                 },
                 # Own marked review -> MUST COLLAPSE
                 {
                     "id": 105,
-                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
-                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
-                    "body": "<!-- auditbob-review pr=11 head=bbbbbbbbbbbb -->\nReview #2",
+                    "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
+                    "body": "<!-- review-bot-review pr=11 head=bbbbbbbbbbbb -->\nReview #2",
                 },
                 # Newly posted review itself -> MUST NOT TOUCH
                 {
                     "id": 501,
-                    "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
-                    "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
-                    "body": "<!-- auditbob-review pr=11 head=cccccccccccc -->\nReview #3",
+                    "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"},
+                    "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
+                    "body": "<!-- review-bot-review pr=11 head=cccccccccccc -->\nReview #3",
                 },
             ]
             patched_2: dict[int, str] = {}
 
             def _rest_legacy(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 if method == "POST" and path.endswith("/issues/11/comments"):
-                    return 201, json.dumps({"id": 501, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 201, json.dumps({"id": 501, "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"}})
                 if method == "GET" and "/issues/11/comments?per_page=100&page=1" in path:
                     return 200, json.dumps(legacy_comments)
                 if method == "PATCH" and "/issues/comments/" in path:
@@ -1188,7 +1192,7 @@ class DirectSyncTests(unittest.TestCase):
                 )
             self.assertEqual(cid2, 501)
             self.assertEqual(sorted(patched_2.keys()), [103, 105])
-            self.assertTrue(patched_2[103].startswith("<!-- auditbob-superseded -->\n<details>\n"))
+            self.assertTrue(patched_2[103].startswith("<!-- review-bot-superseded -->\n<details>\n"))
             self.assertIn("commit <code>bbbbbbbbbbbb</code>", patched_2[105])
 
             # --- Case 3: Fast path with prior_comment_id (1 GET, no list scan) + cross-PR tampering immunity ---
@@ -1198,14 +1202,14 @@ class DirectSyncTests(unittest.TestCase):
             def _rest_fast(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 calls_3.append((method, path))
                 if method == "POST" and path.endswith("/issues/11/comments"):
-                    return 201, json.dumps({"id": 502, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 201, json.dumps({"id": 502, "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"}})
                 if method == "GET" and path.endswith("/issues/comments/501"):
                     return 200, json.dumps(
                         {
                             "id": 501,
-                            "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
-                            "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/11",
-                            "body": "<!-- auditbob-review pr=11 head=cccccccccccc -->\nReview #3",
+                            "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"},
+                            "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/11",
+                            "body": "<!-- review-bot-review pr=11 head=cccccccccccc -->\nReview #3",
                         }
                     )
                 return 200, "{}"
@@ -1225,8 +1229,8 @@ class DirectSyncTests(unittest.TestCase):
                     collapse_prior=True,
                 )
             self.assertEqual(cid3, 502)
-            self.assertIn(("GET", "/repos/bitcoin-v/bitcoin/issues/comments/501"), calls_3)
-            self.assertIn(("PATCH", "/repos/bitcoin-v/bitcoin/issues/comments/501"), calls_3)
+            self.assertIn(("GET", "/repos/example-org/example-repo/issues/comments/501"), calls_3)
+            self.assertIn(("PATCH", "/repos/example-org/example-repo/issues/comments/501"), calls_3)
             self.assertFalse(any("/issues/11/comments?per_page" in p for _, p in calls_3))
 
             # 3b. Tampered prior_comment_id pointing to another PR (#99) -> MUST NOT PATCH
@@ -1234,11 +1238,11 @@ class DirectSyncTests(unittest.TestCase):
                 _is_own_collapsible_review_comment(
                     {
                         "id": 777,
-                        "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"},
-                        "issue_url": "https://api.github.com/repos/bitcoin-v/bitcoin/issues/99",
-                        "body": "<!-- auditbob-review pr=99 head=eeeeeeeeeeee -->\nOther PR",
+                        "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"},
+                        "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/99",
+                        "body": "<!-- review-bot-review pr=99 head=eeeeeeeeeeee -->\nOther PR",
                     },
-                    target_repo="bitcoin-v/bitcoin",
+                    target_repo="example-org/example-repo",
                     pr_number=11,
                     new_comment_id=502,
                     bot_user_id=bot_uid,
@@ -1248,7 +1252,7 @@ class DirectSyncTests(unittest.TestCase):
             # --- Case 4: Collapse error never breaks posting or loses new_comment_id ---
             def _rest_collapse_boom(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 if method == "POST" and path.endswith("/issues/11/comments"):
-                    return 201, json.dumps({"id": 503, "user": {"id": bot_uid, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 201, json.dumps({"id": 503, "user": {"id": bot_uid, "login": "review-bot[bot]", "type": "Bot"}})
                 if method == "GET" and "/issues/comments/502" in path:
                     raise GitHubClientError("GitHub HTTP 502: bad gateway")
                 return 200, "{}"
@@ -1298,7 +1302,7 @@ class DirectSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             clone_dir = root / "clone"
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -1309,16 +1313,16 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/audit.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-fork.git",
                 pem_path=pem,
             )
             base_cfg_txt = cfg_path.read_text(encoding="utf-8").replace(
-                'fork_repo = "BTC4Peace/bitcoin-agentic-workflow"',
-                'fork_repo = "BTC4Peace/audit"',
+                'fork_repo = "example-user/example-workflow"',
+                'fork_repo = "example-user/example-fork"',
             ).replace(
                 'branch_prefix = "mirror/pr-"',
-                'branch_prefix = "audit/pr-"',
+                'branch_prefix = "sync/pr-"',
             )
             cfg_path.write_text(
                 base_cfg_txt + "\ncleanup_fork_branches = true\nbranch_retention_days = 30\n",
@@ -1329,7 +1333,7 @@ class DirectSyncTests(unittest.TestCase):
             ds = cfg.direct_sync
             self.assertTrue(ds.cleanup_fork_branches)
             self.assertEqual(ds.branch_retention_days, 30)
-            self.assertEqual(ds.fork_repo, "BTC4Peace/audit")
+            self.assertEqual(ds.fork_repo, "example-user/example-fork")
 
             # Reject negative retention and reject cleanup when fork_repo == target_repo
             bad_ret = root / "bad_ret.toml"
@@ -1339,7 +1343,7 @@ class DirectSyncTests(unittest.TestCase):
 
             bad_same = root / "bad_same.toml"
             bad_same.write_text(
-                base_cfg_txt.replace('fork_repo = "BTC4Peace/audit"', 'fork_repo = "Bitcoin-V/bitcoin"')
+                base_cfg_txt.replace('fork_repo = "example-user/example-fork"', 'fork_repo = "Example-Org/example-repo"')
                 + "\ncleanup_fork_branches = true\n",
                 encoding="utf-8",
             )
@@ -1348,15 +1352,15 @@ class DirectSyncTests(unittest.TestCase):
 
             # Runtime fork-only guard refuses if fork_repo == target_repo without making any API call
             same_ds = DirectSyncConfig(
-                target_repo="bitcoin-v/bitcoin",
-                fork_repo="BITCOIN-V/bitcoin",
+                target_repo="example-org/example-repo",
+                fork_repo="EXAMPLE-ORG/example-repo",
                 app_client_id="Iv23li",
                 app_private_key_path=pem,
-                branch_prefix="audit/pr-",
+                branch_prefix="sync/pr-",
                 cleanup_fork_branches=True,
                 branch_retention_days=30,
             )
-            rest_client = GitHubClient("bitcoin-v/bitcoin", token_env="GH_TOKEN")
+            rest_client = GitHubClient("example-org/example-repo", token_env="GH_TOKEN")
             with (
                 mock.patch.object(GitHubClient, "_rest_request") as mock_req,
                 mock.patch("sys.stderr", io.StringIO()),
@@ -1371,7 +1375,7 @@ class DirectSyncTests(unittest.TestCase):
             mock_req.assert_not_called()
 
             # Core behavior: keep active open-PR branch, keep recent closed branch, ignore non-matching,
-            # delete expired closed branch strictly on BTC4Peace/audit (never bitcoin-v/bitcoin).
+            # delete expired closed branch strictly on example-user/example-fork (never example-org/example-repo).
             sha_open = "1" * 40
             sha_recent = "2" * 40
             sha_expired = "3" * 40
@@ -1381,7 +1385,7 @@ class DirectSyncTests(unittest.TestCase):
 
             def _fake_rest(method, path, token, **kwargs):  # noqa: ANN001
                 self.assertEqual(token, "ghp_fork_secret")
-                if method == "GET" and path.startswith("/repos/bitcoin-v/bitcoin/pulls?state=open"):
+                if method == "GET" and path.startswith("/repos/example-org/example-repo/pulls?state=open"):
                     return (
                         200,
                         json.dumps(
@@ -1389,35 +1393,35 @@ class DirectSyncTests(unittest.TestCase):
                                 {
                                     "number": 42,
                                     "head": {
-                                        "ref": "audit/pr-111111111111",
-                                        "repo": {"full_name": "BTC4Peace/audit"},
-                                        "user": {"login": "BTC4Peace"},
+                                        "ref": "sync/pr-111111111111",
+                                        "repo": {"full_name": "example-user/example-fork"},
+                                        "user": {"login": "example-user"},
                                     },
                                 }
                             ]
                         ),
                     )
-                if method == "GET" and path.startswith("/repos/BTC4Peace/audit/pulls?state=open"):
+                if method == "GET" and path.startswith("/repos/example-user/example-fork/pulls?state=open"):
                     return (200, "[]")
-                if method == "GET" and path == "/repos/BTC4Peace/audit/git/matching-refs/heads/audit/pr-":
+                if method == "GET" and path == "/repos/example-user/example-fork/git/matching-refs/heads/sync/pr-":
                     return (
                         200,
                         json.dumps(
                             [
-                                {"ref": "refs/heads/audit/pr-111111111111", "object": {"type": "commit", "sha": sha_open}},
-                                {"ref": "refs/heads/audit/pr-222222222222", "object": {"type": "commit", "sha": sha_recent}},
-                                {"ref": "refs/heads/audit/pr-333333333333", "object": {"type": "commit", "sha": sha_expired}},
-                                {"ref": "refs/heads/audit/pr-manual-note", "object": {"type": "commit", "sha": sha_expired}},
+                                {"ref": "refs/heads/sync/pr-111111111111", "object": {"type": "commit", "sha": sha_open}},
+                                {"ref": "refs/heads/sync/pr-222222222222", "object": {"type": "commit", "sha": sha_recent}},
+                                {"ref": "refs/heads/sync/pr-333333333333", "object": {"type": "commit", "sha": sha_expired}},
+                                {"ref": "refs/heads/sync/pr-manual-note", "object": {"type": "commit", "sha": sha_expired}},
                                 {"ref": "refs/heads/master", "object": {"type": "commit", "sha": sha_expired}},
                             ]
                         ),
                     )
-                if method == "GET" and path == f"/repos/BTC4Peace/audit/git/commits/{sha_recent}":
+                if method == "GET" and path == f"/repos/example-user/example-fork/git/commits/{sha_recent}":
                     return (200, json.dumps({"committer": {"date": "2026-11-26T00:00:00Z"}}))
-                if method == "GET" and path == f"/repos/BTC4Peace/audit/git/commits/{sha_expired}":
+                if method == "GET" and path == f"/repos/example-user/example-fork/git/commits/{sha_expired}":
                     return (200, json.dumps({"committer": {"date": "2026-10-15T00:00:00Z"}}))
                 if method == "DELETE":
-                    self.assertTrue(path.startswith("/repos/BTC4Peace/audit/git/refs/heads/"))
+                    self.assertTrue(path.startswith("/repos/example-user/example-fork/git/refs/heads/"))
                     deleted_paths.append(path)
                     return (204, "")
                 raise AssertionError(f"Unexpected REST call: {method} {path}")
@@ -1438,7 +1442,7 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual((del_dry, kept_dry), (1, 2))
             self.assertEqual(deleted_paths, [])
 
-            # 2. Live cleanup deletes ONLY audit/pr-333333333333 on BTC4Peace/audit
+            # 2. Live cleanup deletes ONLY sync/pr-333333333333 on example-user/example-fork
             with (
                 mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
                 mock.patch("sys.stdout", io.StringIO()),
@@ -1452,13 +1456,13 @@ class DirectSyncTests(unittest.TestCase):
                 )
             self.assertTrue(ok_live)
             self.assertEqual((del_live, kept_live), (1, 2))
-            self.assertEqual(deleted_paths, ["/repos/BTC4Peace/audit/git/refs/heads/audit/pr-333333333333"])
+            self.assertEqual(deleted_paths, ["/repos/example-user/example-fork/git/refs/heads/sync/pr-333333333333"])
 
             # 3. Fail-closed: if listing open PRs on target_repo fails, delete 0 branches
             deleted_paths.clear()
 
             def _fail_open_prs(method, path, token, **kwargs):  # noqa: ANN001
-                if path.startswith("/repos/bitcoin-v/bitcoin/pulls?state=open"):
+                if path.startswith("/repos/example-org/example-repo/pulls?state=open"):
                     raise GitHubClientError("503 unavailable")
                 raise AssertionError(f"Should not call {method} {path} after open-PR failure")
 
@@ -1505,7 +1509,7 @@ class DirectSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             clone_dir = root / "clone"
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -1517,8 +1521,8 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/audit.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-fork.git",
                 pem_path=pem,
             )
             cfg_txt = cfg_path.read_text(encoding="utf-8").replace(
@@ -1527,7 +1531,7 @@ class DirectSyncTests(unittest.TestCase):
             )
             if 'reviewed_label = ""' not in cfg_txt:
                 cfg_txt = cfg_txt.replace("[repository]\n", '[repository]\nreviewed_label = ""\n')
-            cfg_txt += '\nreview_target_prs = true\ntrusted_authors = ["jonatack"]\n'
+            cfg_txt += '\nreview_target_prs = true\ntrusted_authors = ["trusted_dev"]\n'
             cfg_path.write_text(cfg_txt, encoding="utf-8")
 
             cfg = load_config(cfg_path)
@@ -1542,7 +1546,7 @@ class DirectSyncTests(unittest.TestCase):
             def _rest_pub(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 pub_calls.append((method, path, payload))
                 if method == "POST" and path.endswith("/pulls"):
-                    return 201, json.dumps({"number": 88, "html_url": "https://github.com/bitcoin-v/bitcoin/pull/88"})
+                    return 201, json.dumps({"number": 88, "html_url": "https://github.com/example-org/example-repo/pull/88"})
                 if method == "GET" and "/labels/" in path:
                     return 200, "{}"
                 return 200, "{}"
@@ -1560,7 +1564,7 @@ class DirectSyncTests(unittest.TestCase):
                     mode="fast_path",
                     head_sha=c1,
                     target_base_sha=c0,
-                    mirror_branch="audit/pr-" + c1[:12],
+                    mirror_branch="sync/pr-" + c1[:12],
                     cherry_commit_sha="",
                     cherry_tree_sha="",
                     cherry_msg="",
@@ -1580,7 +1584,7 @@ class DirectSyncTests(unittest.TestCase):
             def _rest_target(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 routine_calls.append((method, path, payload))
                 if method == "POST" and path.endswith("/comments"):
-                    return 201, json.dumps({"id": 600, "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 201, json.dumps({"id": 600, "user": {"id": 999, "login": "review-bot[bot]", "type": "Bot"}})
                 return 200, "{}"
 
             with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_target):
@@ -1603,7 +1607,7 @@ class DirectSyncTests(unittest.TestCase):
             def _rest_hw(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 hw_calls.append((method, path, payload))
                 if method == "POST" and path.endswith("/comments"):
-                    return 201, json.dumps({"id": 601, "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 201, json.dumps({"id": 601, "user": {"id": 999, "login": "review-bot[bot]", "type": "Bot"}})
                 return 200, "{}"
 
             with mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_hw):
@@ -1635,10 +1639,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Already reviewed PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/21",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/21",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [],
-                    "head": {"ref": "b21", "sha": sha_21, "user": {"login": "jonatack"}},
+                    "head": {"ref": "b21", "sha": sha_21, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
@@ -1647,10 +1651,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Human spoofed marker PR",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/22",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/22",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [],
-                    "head": {"ref": "b22", "sha": sha_22, "user": {"login": "jonatack"}},
+                    "head": {"ref": "b22", "sha": sha_22, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
@@ -1659,10 +1663,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "Updated PR after state wipe",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/23",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/23",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [],
-                    "head": {"ref": "b23", "sha": sha_23_new, "user": {"login": "jonatack"}},
+                    "head": {"ref": "b23", "sha": sha_23_new, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "",
                 },
@@ -1671,22 +1675,22 @@ class DirectSyncTests(unittest.TestCase):
                 21: [
                     {
                         "id": 701,
-                        "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"},
-                        "body": f"<!-- auditbob-review pr=21 head={sha_21[:12]} -->\nAlready audited.",
+                        "user": {"id": 999, "login": "review-bot[bot]", "type": "Bot"},
+                        "body": f"<!-- review-bot-review pr=21 head={sha_21[:12]} -->\nAlready audited.",
                     }
                 ],
                 22: [
                     {
                         "id": 702,
                         "user": {"id": 42, "login": "human-spoof", "type": "User"},
-                        "body": f"<!-- auditbob-review pr=22 head={sha_22[:12]} -->\nSpoofed.",
+                        "body": f"<!-- review-bot-review pr=22 head={sha_22[:12]} -->\nSpoofed.",
                     }
                 ],
                 23: [
                     {
                         "id": 703,
-                        "user": {"id": 999, "login": "auditbob[bot]", "type": "Bot"},
-                        "body": f"<!-- auditbob-review pr=23 head={sha_23_old[:12]} -->\nOld review.",
+                        "user": {"id": 999, "login": "review-bot[bot]", "type": "Bot"},
+                        "body": f"<!-- review-bot-review pr=23 head={sha_23_old[:12]} -->\nOld review.",
                     }
                 ],
             }
@@ -1830,7 +1834,7 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(wf_sha, c_wf_pr_tip)
 
             # 4. run_direct_sync_cycle logs redacted stderr on git push CalledProcessError
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
             clone_dir = root / "clone"
@@ -1842,8 +1846,8 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/audit.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-fork.git",
                 pem_path=pem,
             )
             cfg = load_config(cfg_path)
@@ -1877,7 +1881,7 @@ class DirectSyncTests(unittest.TestCase):
     def test_pending_audit_cache_reuses_upstream_audit_even_at_daily_cap_and_recovers_partial_publish(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -1890,8 +1894,8 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/audit.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-fork.git",
                 pem_path=pem,
             )
             cfg_path.write_text(
@@ -1943,7 +1947,7 @@ class DirectSyncTests(unittest.TestCase):
 
             def _ok_pub(cfg_arg, ds_arg, **kwargs):  # noqa: ANN001
                 pub_kwargs.append(kwargs)
-                return "https://github.com/bitcoin-v/bitcoin/pull/88"
+                return "https://github.com/example-org/example-repo/pull/88"
 
             with (
                 mock.patch.dict(os.environ, env, clear=False),
@@ -2002,16 +2006,16 @@ class DirectSyncTests(unittest.TestCase):
                             [
                                 {
                                     "number": 77,
-                                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/77",
-                                    "head": {"ref": f"mirror/pr-{c2[:12]}", "user": {"login": "BTC4Peace"}},
+                                    "html_url": "https://github.com/example-org/example-repo/pull/77",
+                                    "head": {"ref": f"mirror/pr-{c2[:12]}", "user": {"login": "example-user"}},
                                     "body": f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c2}",
                                 }
                             ]
                         )
                     return 200, "[]"
-                if method == "POST" and path == "/repos/bitcoin-v/bitcoin/pulls":
-                    return 201, json.dumps({"number": 77, "html_url": "https://github.com/bitcoin-v/bitcoin/pull/77"})
-                if method == "POST" and path == "/repos/bitcoin-v/bitcoin/issues/77/comments":
+                if method == "POST" and path == "/repos/example-org/example-repo/pulls":
+                    return 201, json.dumps({"number": 77, "html_url": "https://github.com/example-org/example-repo/pull/77"})
+                if method == "POST" and path == "/repos/example-org/example-repo/issues/77/comments":
                     if not comment_fail_once["failed"]:
                         comment_fail_once["failed"] = True
                         raise GitHubClientError("GitHub HTTP 502: bad gateway")
@@ -2036,15 +2040,15 @@ class DirectSyncTests(unittest.TestCase):
             self.assertTrue(ok_p2)
             self.assertEqual(ai_calls_partial, 1)
             self.assertEqual(push_calls, 1)
-            self.assertEqual(rest_log.count(("POST", "/repos/bitcoin-v/bitcoin/pulls")), 1)
-            self.assertEqual(rest_log.count(("POST", "/repos/bitcoin-v/bitcoin/issues/77/comments")), 2)
+            self.assertEqual(rest_log.count(("POST", "/repos/example-org/example-repo/pulls")), 1)
+            self.assertEqual(rest_log.count(("POST", "/repos/example-org/example-repo/issues/77/comments")), 2)
             self.assertFalse(_pending_upstream_cache_path(cfg.repository.work_dir, c2).exists())
             self.assertEqual(load_direct_sync_state(state_file_path(cfg.repository.work_dir))["last_seen_sha"], c2)
 
     def test_pending_audit_cache_reuses_target_pr_review_and_prunes_expired_corrupt_entries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            pem = root / "secrets" / "auditbob.pem"
+            pem = root / "secrets" / "github-app.pem"
             pem.parent.mkdir(parents=True, exist_ok=True)
             pem.write_text("dummy", encoding="utf-8")
 
@@ -2056,13 +2060,13 @@ class DirectSyncTests(unittest.TestCase):
             cfg_path = _write_direct_cfg(
                 root,
                 upstream_url="https://github.com/bitcoin/bitcoin.git",
-                target_url="https://github.com/bitcoin-v/bitcoin.git",
-                fork_url="https://github.com/BTC4Peace/audit.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-fork.git",
                 pem_path=pem,
             )
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8")
-                + '\nreview_target_prs = true\ntrusted_authors = ["jonatack"]\nmax_reviews_per_day = 1\n',
+                + '\nreview_target_prs = true\ntrusted_authors = ["trusted_dev"]\nmax_reviews_per_day = 1\n',
                 encoding="utf-8",
             )
             cfg = load_config(cfg_path)
@@ -2074,10 +2078,10 @@ class DirectSyncTests(unittest.TestCase):
                     "state": "open",
                     "draft": False,
                     "title": "doc: update i2p",
-                    "html_url": "https://github.com/bitcoin-v/bitcoin/pull/11",
-                    "user": {"login": "jonatack", "type": "User"},
+                    "html_url": "https://github.com/example-org/example-repo/pull/11",
+                    "user": {"login": "trusted_dev", "type": "User"},
                     "labels": [],
-                    "head": {"ref": "i2p", "sha": head_sha, "user": {"login": "jonatack"}},
+                    "head": {"ref": "i2p", "sha": head_sha, "user": {"login": "trusted_dev"}},
                     "base": {"ref": "master", "sha": c0},
                     "body": "Rationale",
                 }
@@ -2159,7 +2163,7 @@ class DirectSyncTests(unittest.TestCase):
             _save_pending_audit(
                 old_path,
                 {
-                    "target_repo": "bitcoin-v/bitcoin",
+                    "target_repo": "example-org/example-repo",
                     "pr_number": 0,
                     "base_sha": c0,
                     "head_sha": "1" * 40,
@@ -2172,7 +2176,7 @@ class DirectSyncTests(unittest.TestCase):
             _save_pending_audit(
                 fresh_path,
                 {
-                    "target_repo": "bitcoin-v/bitcoin",
+                    "target_repo": "example-org/example-repo",
                     "pr_number": 0,
                     "base_sha": c0,
                     "head_sha": "2" * 40,
@@ -2201,7 +2205,7 @@ class DirectSyncTests(unittest.TestCase):
             self.assertIsNotNone(
                 _load_pending_audit(
                     fresh_path,
-                    expected_target_repo="bitcoin-v/bitcoin",
+                    expected_target_repo="example-org/example-repo",
                     expected_head_sha="2" * 40,
                     expected_base_sha=c0,
                     now_utc=now,

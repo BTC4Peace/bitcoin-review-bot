@@ -67,18 +67,18 @@ sandbox = true
 # Optional: Direct upstream sync mode (`sync-upstream` subcommand).
 # Tracks bitcoin/bitcoin:master locally (state stored in work_dir/direct_sync_state.json),
 # audits new merges before opening PRs, pushes mirror/pr-* branches to your fork using GH_TOKEN,
-# and opens audited PRs + comments + labels directly on target_repo using a GitHub App (e.g. auditbob).
+# and opens audited PRs + comments + labels directly on target_repo using a GitHub App.
 # [direct_sync]
 # upstream_url = "https://github.com/bitcoin/bitcoin.git"
 # upstream_branch = "master"
-# target_repo = "bitcoin-v/bitcoin"
+# target_repo = "your-org/your-target-repo"
 # target_base = "master"
 # fork_repo = "your-owner/your-fork"
 # branch_prefix = "mirror/pr-"
 # max_prs_per_run = 3
 # app_client_id = "Iv23li..."
 # # Path to the GitHub App .pem private key (MUST be outside clone_dir; chmod 600 on Linux):
-# app_private_key_path = "./secrets/auditbob.pem"
+# app_private_key_path = "./secrets/github-app.pem"
 # # Optional explicit path to openssl binary (auto-detects PATH and Git for Windows):
 # # openssl_path = ""
 # # Optional: also review open non-draft PRs on target_repo from trusted authors/org members or labeled needs-audit.
@@ -89,7 +89,7 @@ sandbox = true
 # # silently degrade to CONTRIBUTOR/NONE. Keep critical reviewers in trusted_authors as a fallback, or
 # # set org memberships to Public / grant the GitHub App Organization Members: Read-only.
 # # review_target_prs = true
-# # trusted_authors = ["jonatack"]
+# # trusted_authors = ["trusted-dev"]
 # # trusted_author_associations = ["OWNER", "MEMBER"]
 # # max_reviews_per_day = 20
 # # max_reviews_per_pr = 5

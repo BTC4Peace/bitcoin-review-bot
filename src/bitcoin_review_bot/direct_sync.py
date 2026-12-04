@@ -41,9 +41,10 @@ _KEYWORD_PR_REF_RE = re.compile(
 _PAREN_PR_REF_RE = re.compile(r"\(\s*#(\d+)\s*\)")
 _LARGE_BARE_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d{4,})\b")
 _REVIEW_MARKER_RE = re.compile(
-    r"<!--\s*auditbob-review\s+pr=(\d+)\s+head=([0-9a-fA-F]{7,40})\s*-->"
+    r"<!--\s*[a-z0-9_-]+-review\s+pr=(\d+)\s+head=([0-9a-fA-F]{7,40})\s*-->"
 )
-_SUPERSEDED_MARKER = "<!-- auditbob-superseded -->"
+_SUPERSEDED_MARKER = "<!-- review-bot-superseded -->"
+_SUPERSEDED_MARKER_RE = re.compile(r"^\s*<!--\s*[a-z0-9_-]+-superseded\b")
 _LEGACY_REVIEW_MARKER = "<summary>📊 Token Usage & Review Stats</summary>"
 _DETAILS_TAG_RE = re.compile(r"<(/?)details(?:\s[^>]*)?>", re.IGNORECASE)
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -1027,7 +1028,7 @@ def _checkout_target_pr_for_review(
 def _format_review_comment_marker(pr_number: int, head_sha: str) -> str:
     short = head_sha.strip()[:12]
     if pr_number > 0 and short and re.fullmatch(r"[0-9a-fA-F]{7,12}", short):
-        return f"<!-- auditbob-review pr={pr_number} head={short} -->\n"
+        return f"<!-- review-bot-review pr={pr_number} head={short} -->\n"
     return ""
 
 
@@ -1087,8 +1088,8 @@ def _balance_details_tags(markdown: str) -> str:
 
 
 def _wrap_superseded_review_body(old_body: str, *, max_chars: int = _GITHUB_HARD_COMMENT_CHARS) -> str:
-    """Wrap an older auditbob review comment in a collapsible <details> block safely within max_chars."""
-    if old_body.lstrip().startswith("<!-- auditbob-superseded"):
+    """Wrap an older bot review comment in a collapsible <details> block safely within max_chars."""
+    if _SUPERSEDED_MARKER_RE.match(old_body):
         return old_body
     marker_match = _REVIEW_MARKER_RE.search(old_body)
     if marker_match:
@@ -1129,7 +1130,7 @@ def _is_own_collapsible_review_comment(
     new_comment_id: int,
     bot_user_id: int,
 ) -> bool:
-    """Strictly verify a comment belongs to this PR, is authored by auditbob, and is an uncollapsed review."""
+    """Strictly verify a comment belongs to this PR, is authored by the GitHub App bot, and is an uncollapsed review."""
     cid = comment.get("id")
     if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid == new_comment_id:
         return False
@@ -1152,7 +1153,7 @@ def _is_own_collapsible_review_comment(
     body = comment.get("body")
     if not isinstance(body, str) or not body.strip():
         return False
-    if body.lstrip().startswith("<!-- auditbob-superseded"):
+    if _SUPERSEDED_MARKER_RE.match(body):
         return False
     return bool(_REVIEW_MARKER_RE.search(body) or _LEGACY_REVIEW_MARKER in body)
 
@@ -1169,7 +1170,7 @@ def _collapse_superseded_target_pr_reviews(
     prior_comment_id: int | None = None,
     should_scan_legacy: bool = False,
 ) -> int:
-    """Best-effort collapse older auditbob reviews on pr_number via REST PATCH."""
+    """Best-effort collapse older bot reviews on pr_number via REST PATCH."""
     if (
         isinstance(new_comment_id, bool)
         or not isinstance(new_comment_id, int)

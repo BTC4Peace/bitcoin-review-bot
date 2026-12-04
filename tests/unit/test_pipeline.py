@@ -394,7 +394,7 @@ class PipelineTests(unittest.TestCase):
             pr = PullRequestInfo(
                 number=11,
                 title="doc: state min I2P versions",
-                url="https://github.com/bitcoin-v/bitcoin/pull/11",
+                url="https://github.com/example-org/example-repo/pull/11",
                 base_ref="master",
                 head_ref="i2p-docs",
                 base_sha=base_sha,
