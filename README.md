@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency Python **Bitcoin AI code review** for Linux, Windows, and StartOS 0.4+.
 
-Checks out changes in a hardened detached git clone, runs a **blind dual-model audit + independent verification judge** with read-only repository tools, and publishes sanitized reviews back to GitHub.
+Checks out changes in a hardened detached git clone, runs a **blind dual-model audit + independent verification judge** with read-only repository tools, and publishes sanitized reviews back.
 
 ### Modes
 - **`sync-upstream` (recommended):** Tracks upstream `bitcoin/bitcoin` locally, audits new merges and open contributor PRs on your target repo, pushes mirror branches to your fork via `GH_TOKEN`, and opens/updates reviews via a GitHub App.
@@ -25,17 +25,17 @@ flowchart LR
 
 Every stage (`audit_a`, `audit_b`, `judge`) is **modular**: assign any `[backends.<name>]` profile in `config.toml` (`deepseek_api` / `openai_compat` or `agy_cli`) or override per run with `--audit-a`, `--audit-b`, and `--judge`.
 
-1. **Audit A** — Blind first-pass audit in an isolated `python -I` worker with path-jailed read-only tools (`read_file`, `grep_code`, `list_dir`).
-2. **Audit B** — Independent blind audit running `agy` in read-only `stream-json` + `--sandbox` mode with explicit deny rules for shell commands, writes, web, and MCP.
-3. **Verification Judge** — Independently verifies every claimed finding from Audit A and Audit B against the repository before emitting the final review. When `fallback_on_failure = false`, any stage failure aborts cleanly without posting a degraded single-model review; when `true`, it degrades gracefully with a warning banner.
-4. **Publishing & Housekeeping** — Strips unsafe HTML/Markdown embeds and local filesystem paths, enforces GitHub's `65,000`-char limit, caches completed audits locally on publish failure, collapses superseded bot reviews on target PRs, updates optional labels (`reviewed_label`, `help wanted`), and cleans up stale fork branches daily.
+1. **Audit A** — Blind pass in an isolated `python -I` worker with path-jailed read-only tools (`read_file`, `grep_code`, `list_dir`).
+2. **Audit B** — Blind pass running `agy` in read-only `stream-json` + `--sandbox` mode with explicit deny rules for shell commands, writes, web, and MCP.
+3. **Verification Judge** — Independently verifies claims from Audit A and Audit B against the repository before emitting the final review. When `fallback_on_failure = false`, any stage failure aborts cleanly without posting a degraded single-model review; when `true`, it degrades gracefully with a warning banner.
+4. **Publishing & Housekeeping** — Strips unsafe HTML/Markdown embeds and local filesystem paths, enforces GitHub's `65,000`-char limit, caches completed audits locally on publish failure, collapses superseded bot reviews on target PRs, and cleans up stale fork branches daily.
 
 ## Requirements
 
-- **Python 3.11+** standard library only (`dependencies = []` — zero third-party runtime packages).
-- **`git`** on `PATH`.
-- **`openssl`** on `PATH` (required for GitHub App JWT signing in `sync-upstream`).
-- **`gh` (GitHub CLI)** optional — automatically falls back to stdlib HTTPS REST (`urllib.request`).
+- **Python 3.11+** (`dependencies = []`)
+- **`git`** on `PATH`
+- **`openssl`** on `PATH` (required for GitHub App JWT signing in `sync-upstream`)
+- **`gh` (GitHub CLI)** optional — automatically falls back to stdlib HTTPS REST (`urllib.request`)
 
 ## Installation
 
@@ -51,14 +51,14 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 
 ## Credentials & Configuration
 
-| Secret / Setting | Purpose |
+| Secret | Purpose |
 | --- | --- |
 | `GH_TOKEN` | GitHub PAT for pushing mirror branches to your fork (or polling/commenting in `poll-once`). Stripped from all AI subprocesses. |
 | `DEEPSEEK_API_KEY` | Official DeepSeek API key for `deepseek_api`. |
 | GitHub App Client ID + `.pem` | Required for `sync-upstream` to open audited PRs, post reviews, and manage labels on `target_repo` (`chmod 600` on Linux). |
 | `GEMINI_API_KEY` *(optional)* | Non-interactive API key auth for `agy_cli` (omit to use Google account OAuth). |
 
-- **Windows:** Store tokens encrypted at rest in Windows Credential Manager via `cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass` (and same for `DEEPSEEK_API_KEY`). Set `BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1` in isolated test runs.
+- **Windows:** Store tokens encrypted in Windows Credential Manager via `cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass` (and same for `DEEPSEEK_API_KEY`). Set `BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1` in isolated test runs.
 - **Linux:** Store secrets in a `0600` environment file (see [deploy/systemd/env.example](deploy/systemd/env.example)).
 - **StartOS:** Entered directly via **Actions → Configure Credentials** in encrypted StartOS storage.
 
