@@ -133,8 +133,8 @@ PYTHONPATH=src python -m unittest discover -s tests/e2e -v
 ## Credits & Acknowledgements
 
 - **Bruno Garcia (`brunoerg`)** for upstream Bitcoin Core static AST analysis and historical bug RAG tooling used by `bitcoin-audit-worker`:
-  - [`brunoerg/bcore-mutation-plan`](https://github.com/brunoerg/bcore-mutation-plan) (pinned at commit `1dffae0184cc6188ba6f247effd507579ad4ab5a`, MIT per `pyproject.toml`) — `tree-sitter-cpp` AST/call-graph analysis and candidate test mapping.
-  - [`brunoerg/bcore-mutation-rag`](https://github.com/brunoerg/bcore-mutation-rag) (pinned at commit `d6a6facfa2915adad115bd0cfa84814f9c8701ed`, no explicit license file declared upstream) — Bitcoin Core historical bug dataset (`data/bugs.jsonl`) and FAISS retrieval pipeline.
+  - [`brunoerg/bcore-mutation-plan`](https://github.com/brunoerg/bcore-mutation-plan) — `tree-sitter-cpp` AST/call-graph analysis and candidate test mapping.
+  - [`brunoerg/bcore-mutation-rag`](https://github.com/brunoerg/bcore-mutation-rag) — Bitcoin Core historical bug dataset (`data/bugs.jsonl`) and FAISS retrieval pipeline.
   - See [deploy/startos-worker/THIRD_PARTY_NOTICES.md](deploy/startos-worker/THIRD_PARTY_NOTICES.md) for full companion third-party dependency notices.
 - **Upstream Open-Source Foundations**:
   - **Tree-sitter** & **`tree-sitter-cpp`** — incremental C++ parsing.
