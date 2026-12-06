@@ -6,7 +6,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
 
-from bitcoin_review_bot.models import StageRequest, StageResult
+from bitcoin_review_bot.models import PreflightResult, StageRequest, StageResult
 
 STRIPPED_SECRET_ENV_KEYS: tuple[str, ...] = (
     "GH_TOKEN",
@@ -84,8 +84,17 @@ class ReviewerBackend(ABC):
     def run_stage(self, request: StageRequest) -> StageResult:
         """Execute a single audit or synthesis stage and return a StageResult."""
 
+    def check_credits(self, *, force: bool = False) -> PreflightResult:
+        """Verify account credits/quota before running an audit (zero-token preflight)."""
+        return PreflightResult(
+            backend_name=self.name,
+            ok=True,
+            summary="no credit check configured",
+        )
+
 
 __all__ = [
+    "PreflightResult",
     "ReviewerBackend",
     "STRIPPED_SECRET_ENV_KEYS",
     "StageRequest",

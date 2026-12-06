@@ -48,10 +48,11 @@ def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
     return default_wait
 
 
-def post_json(
+def _request_json(
+    method: str,
     url: str,
     headers: Mapping[str, str],
-    payload: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
     *,
     provider_label: str = "API",
     timeout: float = HTTP_TIMEOUT_SECONDS,
@@ -60,7 +61,7 @@ def post_json(
     ssl_context: ssl.SSLContext | None = None,
     deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
-    """POST a JSON payload to an HTTPS endpoint without following redirects."""
+    """Send an HTTPS JSON request (GET or POST) without following redirects."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError(f"Refusing empty endpoint URL for {provider_label}.")
     try:
@@ -79,7 +80,7 @@ def post_json(
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ValueError(f"max_attempts must be an integer >= 1 (got {max_attempts!r}).")
 
-    data = json.dumps(payload).encode("utf-8")
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
     ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
     opener = urllib.request.build_opener(
         _NoRedirectHandler(),
@@ -99,7 +100,7 @@ def post_json(
         req = urllib.request.Request(
             url,
             data=data,
-            method="POST",
+            method=method,
             headers=dict(headers),
         )
         try:
@@ -168,3 +169,56 @@ def post_json(
             raise RuntimeError(last_err) from exc
 
     raise RuntimeError(last_err or f"{provider_label} request failed.")
+
+
+def post_json(
+    url: str,
+    headers: Mapping[str, str],
+    payload: Mapping[str, Any],
+    *,
+    provider_label: str = "API",
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+    max_response_bytes: int = MAX_API_RESPONSE_BYTES,
+    max_attempts: int = 3,
+    ssl_context: ssl.SSLContext | None = None,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """POST a JSON payload to an HTTPS endpoint without following redirects."""
+    return _request_json(
+        "POST",
+        url,
+        headers,
+        payload,
+        provider_label=provider_label,
+        timeout=timeout,
+        max_response_bytes=max_response_bytes,
+        max_attempts=max_attempts,
+        ssl_context=ssl_context,
+        deadline_monotonic=deadline_monotonic,
+    )
+
+
+def get_json(
+    url: str,
+    headers: Mapping[str, str],
+    *,
+    provider_label: str = "API",
+    timeout: float = 15.0,
+    max_response_bytes: int = MAX_API_RESPONSE_BYTES,
+    max_attempts: int = 2,
+    ssl_context: ssl.SSLContext | None = None,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """GET a JSON object from an HTTPS endpoint without following redirects."""
+    return _request_json(
+        "GET",
+        url,
+        headers,
+        None,
+        provider_label=provider_label,
+        timeout=timeout,
+        max_response_bytes=max_response_bytes,
+        max_attempts=max_attempts,
+        ssl_context=ssl_context,
+        deadline_monotonic=deadline_monotonic,
+    )

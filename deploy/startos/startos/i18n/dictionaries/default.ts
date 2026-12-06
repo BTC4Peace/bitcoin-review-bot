@@ -88,6 +88,23 @@ const dict = {
   'No sync state file found at /data/work/direct_sync_state.json yet.': 74,
   'Sync State Export': 75,
   'Contents of /data/work/direct_sync_state.json.': 76,
+
+  // credit/quota floors & checkCredits
+  'DeepSeek Minimum Balance (USD)': 77,
+  'Pause audits when DeepSeek balance falls below this USD floor (0 = check availability only).': 78,
+  'Antigravity Min 5h Quota Remaining (%)': 79,
+  'Pause audits when the 5-hour quota drops below this percentage (0 = check exhaustion only).': 80,
+  'Antigravity Min Weekly Quota Remaining (%)': 81,
+  'Pause audits when the weekly quota drops below this percentage (0 = check exhaustion only).': 82,
+  'Allow Antigravity Paid AI Credits (useG1Credits)': 83,
+  'Keep OFF to prevent the bot from spending paid personal AI credits if subscription quota runs out.': 84,
+  'Check AI Credits & Quotas': 85,
+  'Query live DeepSeek balance and Antigravity (agy) 5-hour / weekly quotas for all configured LLMs without spending any tokens.': 86,
+  'Configure Credentials before checking AI credits and quotas.': 87,
+  'Configure Pipeline & Sync before checking AI credits and quotas.': 88,
+  'AI Credits & Quotas': 89,
+  'All required LLM backends passed credit and quota checks.': 90,
+  'One or more LLM backends are below floor or unavailable (audits paused).': 91,
 } as const
 
 /**

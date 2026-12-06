@@ -66,6 +66,11 @@ _BACKEND_KEYS = frozenset(
         "cli_path",
         "extra_args",
         "sandbox",
+        "check_credits",
+        "min_balance",
+        "min_quota_5h",
+        "min_quota_weekly",
+        "use_g1_credits",
     }
 )
 _DIRECT_SYNC_KEYS = frozenset(
@@ -139,6 +144,11 @@ class BackendConfig:
     cli_path: str = ""
     extra_args: tuple[str, ...] = ()
     sandbox: bool = True
+    check_credits: bool = False
+    min_balance: float = 0.0
+    min_quota_5h: float = 0.0
+    min_quota_weekly: float = 0.0
+    use_g1_credits: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +238,22 @@ def _as_positive_float(val: Any, field_name: str) -> float:
     num = float(val)
     if not math.isfinite(num) or num <= 0:
         raise ConfigError(f"{field_name} must be a finite number > 0 (got {val}).")
+    return num
+
+
+def _as_nonneg_float(val: Any, field_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ConfigError(f"{field_name} must be a number (not bool).")
+    num = float(val)
+    if not math.isfinite(num) or num < 0:
+        raise ConfigError(f"{field_name} must be a finite number >= 0 (got {val}).")
+    return num
+
+
+def _as_unit_fraction(val: Any, field_name: str) -> float:
+    num = _as_nonneg_float(val, field_name)
+    if num > 1.0:
+        raise ConfigError(f"{field_name} must be between 0.0 and 1.0 (got {val}).")
     return num
 
 
@@ -505,6 +531,27 @@ def load_config(path: Path) -> BotConfig:
             else ()
         )
         sandbox = _as_bool(bval.get("sandbox", True), f"backends.{bname}.sandbox")
+        min_balance = _as_nonneg_float(
+            bval.get("min_balance", 0.0),
+            f"backends.{bname}.min_balance",
+        )
+        min_quota_5h = _as_unit_fraction(
+            bval.get("min_quota_5h", 0.0),
+            f"backends.{bname}.min_quota_5h",
+        )
+        min_quota_weekly = _as_unit_fraction(
+            bval.get("min_quota_weekly", 0.0),
+            f"backends.{bname}.min_quota_weekly",
+        )
+        has_floor = min_balance > 0.0 or min_quota_5h > 0.0 or min_quota_weekly > 0.0
+        check_credits = _as_bool(
+            bval.get("check_credits", has_floor),
+            f"backends.{bname}.check_credits",
+        )
+        use_g1_credits = _as_bool(
+            bval.get("use_g1_credits", False),
+            f"backends.{bname}.use_g1_credits",
+        )
         backends[bname] = BackendConfig(
             name=bname,
             kind=kind,
@@ -514,6 +561,11 @@ def load_config(path: Path) -> BotConfig:
             cli_path=cli_path,
             extra_args=extra_args,
             sandbox=sandbox,
+            check_credits=check_credits,
+            min_balance=min_balance,
+            min_quota_5h=min_quota_5h,
+            min_quota_weekly=min_quota_weekly,
+            use_g1_credits=use_g1_credits,
         )
 
     # PipelineConfig

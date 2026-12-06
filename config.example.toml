@@ -53,9 +53,12 @@ max_comment_chars = 65000
 
 [backends.deepseek_api]
 kind = "deepseek_api"
-model = "deepseek-reasoner"
+model = "deepseek-v4-pro"
 api_url = "https://api.deepseek.com/chat/completions"
 api_key_env = "DEEPSEEK_API_KEY"
+# Optional zero-token pre-audit balance guard (GET /user/balance):
+check_credits = true
+min_balance = 0.50
 
 [backends.agy_cli]
 kind = "agy_cli"
@@ -63,6 +66,11 @@ model = "gemini-4-neon-high"
 cli_path = "agy"
 extra_args = []
 sandbox = true
+# Optional zero-token pre-audit quota guard (`agy usage --json`) and paid-credit safeguard:
+check_credits = true
+min_quota_5h = 0.30
+min_quota_weekly = 0.10
+use_g1_credits = false
 
 # Optional: Direct upstream sync mode (`sync-upstream` subcommand).
 # Tracks bitcoin/bitcoin:master locally (state stored in work_dir/direct_sync_state.json),

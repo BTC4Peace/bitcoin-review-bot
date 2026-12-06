@@ -98,6 +98,18 @@ class PullRequestInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class PreflightResult:
+    """Outcome of a zero-token credit/quota preflight check for one backend."""
+
+    backend_name: str
+    ok: bool
+    summary: str = ""
+    reason: str = ""
+    retry_after_utc: str = ""
+    details: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class PipelineResult:
     """Final aggregated outcome of the dual-audit + judge pipeline."""
 
@@ -112,3 +124,4 @@ class PipelineResult:
     degraded: bool = False
     ok: bool = True
     error: str = ""
+    preflight_failed: bool = False

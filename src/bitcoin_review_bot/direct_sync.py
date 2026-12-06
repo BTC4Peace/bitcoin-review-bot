@@ -21,7 +21,7 @@ from bitcoin_review_bot.git_ops import isolated_git_env, run_git
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
-from bitcoin_review_bot.pipeline import run_review_pipeline
+from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipeline
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
@@ -1833,6 +1833,20 @@ def run_direct_sync_cycle(
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
     processed_new = 0
+    preflight_blocked = False
+
+    if dry_run:
+        active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
+        if any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):
+            pf_ok, pf_results = run_preflight_checks(cfg, force=False)
+            summary = "; ".join(
+                f"{r.backend_name}={'OK' if r.ok else 'FAIL'} ({r.summary or r.reason})"
+                for r in pf_results
+            )
+            _log_info(
+                f"[dry-run] AI credits/quotas ({'READY' if pf_ok else 'PAUSED'}): {summary}",
+                all_secrets,
+            )
 
     try:
         # --- Priority 1: Upstream bitcoin/bitcoin merges ---
@@ -2047,6 +2061,8 @@ def run_direct_sync_cycle(
                         f"Audit pipeline failed for {short_sha}: {result.error or 'empty review output'}",
                         all_secrets,
                     )
+                    if result.preflight_failed:
+                        preflight_blocked = True
                     all_ok = False
                     break
 
@@ -2245,6 +2261,10 @@ def run_direct_sync_cycle(
                         all_secrets,
                     )
                 else:
+                    if preflight_blocked:
+                        if not _has_pending_audits(cfg.repository.work_dir):
+                            break
+                        continue
                     if daily_count >= ds.max_reviews_per_day:
                         if not logged_daily_cap_target:
                             _log_info(
@@ -2306,6 +2326,10 @@ def run_direct_sync_cycle(
                             all_secrets,
                         )
                         all_ok = False
+                        if result.preflight_failed:
+                            preflight_blocked = True
+                            if not _has_pending_audits(cfg.repository.work_dir):
+                                break
                         continue
 
                     audit_markdown = result.final_markdown

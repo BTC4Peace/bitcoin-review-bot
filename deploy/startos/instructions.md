@@ -19,5 +19,5 @@ Automated dual-model Bitcoin Core code audit bot (`sync-upstream`) running as an
    start-cli package attach bitcoin-review-bot
    HOME=/data/home agy
    ```
-5. Run **Actions -> Run Dry-Run Check** to verify git sync and GitHub connectivity, then **Start** the service.
+5. Run **Actions -> Check AI Credits & Quotas** to inspect live DeepSeek USD balance and Antigravity 5-hour/weekly quotas, then **Actions -> Run Dry-Run Check** to verify git sync and GitHub connectivity, then **Start** the service.
 6. View live audit progress anytime under **Logs** (accessible remotely over Tor Browser).

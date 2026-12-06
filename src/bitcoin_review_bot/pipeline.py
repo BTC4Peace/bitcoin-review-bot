@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
@@ -16,7 +16,7 @@ from bitcoin_review_bot.git_ops import (
     format_audit_user_content,
     format_synthesizer_user_content,
 )
-from bitcoin_review_bot.models import PipelineResult, PullRequestInfo, TokenUsage
+from bitcoin_review_bot.models import PipelineResult, PreflightResult, PullRequestInfo, TokenUsage
 from bitcoin_review_bot.prompt import (
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
@@ -88,6 +88,93 @@ def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageRes
     return res
 
 
+def _check_credits_safe(backend: ReviewerBackend, *, force: bool = False) -> PreflightResult:
+    try:
+        return backend.check_credits(force=force)
+    except Exception as exc:
+        err = redact_secrets(str(exc))
+        return PreflightResult(
+            backend_name=backend.name,
+            ok=False,
+            summary="preflight error",
+            reason=f"{backend.name} preflight exception: {err}",
+        )
+
+
+def run_preflight_checks(
+    cfg: BotConfig,
+    *,
+    backend_overrides: Mapping[str, ReviewerBackend] | None = None,
+    force: bool = False,
+    include_all_configured: bool = False,
+) -> tuple[bool, list[PreflightResult]]:
+    """Run zero-token credit/quota checks for active (or all) configured backends."""
+    ordered_names: list[str] = []
+    for name in (cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge):
+        if name not in ordered_names:
+            ordered_names.append(name)
+    if include_all_configured:
+        for name in sorted(cfg.backends.keys()):
+            if name not in ordered_names:
+                ordered_names.append(name)
+
+    results: list[PreflightResult] = []
+    res_map: dict[str, PreflightResult] = {}
+    for name in ordered_names:
+        backend = _resolve_backend(name, cfg, backend_overrides)
+        res = _check_credits_safe(backend, force=force)
+        results.append(res)
+        res_map[name] = res
+
+    active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
+    if not cfg.pipeline.fallback_on_failure:
+        overall_ok = all(res_map[n].ok for n in active_names)
+    else:
+        overall_ok = res_map[cfg.pipeline.audit_a].ok or res_map[cfg.pipeline.audit_b].ok
+
+    return overall_ok, results
+
+
+def format_credit_report(
+    cfg: BotConfig,
+    results: Sequence[PreflightResult],
+    overall_ok: bool,
+) -> str:
+    """Format a human-readable credit/quota report for CLI and StartOS UI output."""
+    role_map: dict[str, list[str]] = {}
+    for role_label, bname in (
+        ("Audit A", cfg.pipeline.audit_a),
+        ("Audit B", cfg.pipeline.audit_b),
+        ("Judge", cfg.pipeline.judge),
+    ):
+        role_map.setdefault(bname, []).append(role_label)
+
+    lines: list[str] = [
+        f"Overall Status: {'READY' if overall_ok else 'PAUSED (below credit/quota floor or unavailable)'}",
+        f"Fallback on failure: {'enabled' if cfg.pipeline.fallback_on_failure else 'disabled (strict)'}",
+        "",
+    ]
+    for res in results:
+        bcfg = cfg.backends.get(res.backend_name)
+        roles = ", ".join(role_map.get(res.backend_name, ["unused"]))
+        model_label = (bcfg.model if bcfg and bcfg.model else "default")
+        kind_label = (bcfg.kind if bcfg else "custom")
+        status_tag = "OK" if res.ok else "FAIL"
+        lines.append(f"[{status_tag}] {res.backend_name} ({kind_label}, model={model_label}) — roles: {roles}")
+        if res.summary:
+            lines.append(f"  Summary: {res.summary}")
+        if res.details:
+            for dline in res.details.splitlines():
+                lines.append(f"  {dline}")
+        if res.reason:
+            lines.append(f"  Reason: {res.reason}")
+        if res.retry_after_utc:
+            lines.append(f"  Resets: {res.retry_after_utc}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def run_review_pipeline(
     cfg: BotConfig,
     pr: PullRequestInfo,
@@ -96,11 +183,34 @@ def run_review_pipeline(
     sync_clone: bool = True,
     system_prompt: str = SYSTEM_PROMPT,
     synthesizer_prompt: str = SYNTHESIZER_PROMPT,
+    skip_preflight: bool = False,
 ) -> PipelineResult:
     """Run Audit A + Audit B -> Judge with round caps, timeouts, and graceful fallback."""
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
     backend_b = _resolve_backend(cfg.pipeline.audit_b, cfg, backend_overrides)
     backend_judge = _resolve_backend(cfg.pipeline.judge, cfg, backend_overrides)
+
+    if not skip_preflight:
+        preflight_ok, preflight_results = run_preflight_checks(
+            cfg,
+            backend_overrides=backend_overrides,
+            force=False,
+        )
+        if not preflight_ok:
+            reasons = [
+                f"{r.backend_name}: {r.reason or r.summary or 'credit/quota check failed'}"
+                for r in preflight_results
+                if not r.ok
+            ]
+            msg = "Pre-audit credit/quota check failed: " + "; ".join(reasons)
+            _log_pipeline(f"PR #{pr.number}: {msg}")
+            return PipelineResult(
+                pr_number=pr.number,
+                degraded=True,
+                ok=False,
+                error=msg,
+                preflight_failed=True,
+            )
 
     if sync_clone:
         ensure_detached_clone(

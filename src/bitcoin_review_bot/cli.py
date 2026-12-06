@@ -32,7 +32,11 @@ from bitcoin_review_bot.github_client import (
 )
 from bitcoin_review_bot.lock import FileLock, LockBusyError
 from bitcoin_review_bot.models import PullRequestInfo
-from bitcoin_review_bot.pipeline import run_review_pipeline
+from bitcoin_review_bot.pipeline import (
+    format_credit_report,
+    run_preflight_checks,
+    run_review_pipeline,
+)
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
@@ -485,6 +489,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect pending upstream merges and cherry-pick status without auditing or pushing.",
     )
     _add_role_override_args(sync_up, default=argparse.SUPPRESS)
+    check_credits = subparsers.add_parser(
+        "check-credits",
+        help="Print live AI credit/quota status for configured LLM backends (zero tokens spent).",
+    )
+    check_credits.add_argument(
+        "--all",
+        dest="include_all",
+        action="store_true",
+        help="Check all backends declared in [backends.*], not only active pipeline roles.",
+    )
+    _add_role_override_args(check_credits, default=argparse.SUPPRESS)
     return parser
 
 
@@ -516,6 +531,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             judge=args.judge,
         )
         _validate_active_backend_kinds(cfg)
+    except ConfigError as exc:
+        _log_stderr(f"Configuration error: {exc}")
+        return 2
+
+    if args.command == "check-credits":
+        secrets = _collect_known_secrets(cfg, "")
+        overall_ok, results = run_preflight_checks(
+            cfg,
+            force=True,
+            include_all_configured=bool(args.include_all),
+        )
+        report = redact_secrets(format_credit_report(cfg, results, overall_ok), secrets)
+        print(report, end="", file=sys.stdout, flush=True)
+        return 0 if overall_ok else 1
+
+    try:
         gh_token = resolve_secret(cfg.repository.github_token_env, required=True)
     except ConfigError as exc:
         _log_stderr(f"Configuration error: {exc}")

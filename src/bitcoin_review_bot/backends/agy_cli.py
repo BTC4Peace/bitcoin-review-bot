@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -17,6 +18,7 @@ if os.name == "nt":
     import ctypes.wintypes as _wintypes
 
 from bitcoin_review_bot.backends.base import (
+    PreflightResult,
     ReviewerBackend,
     StageRequest,
     StageResult,
@@ -34,6 +36,7 @@ _READONLY_AGY_SETTINGS: dict[str, Any] = {
     "agentMode": "",
     "allowNonWorkspaceAccess": False,
     "disableSlashCommands": True,
+    "useG1Credits": False,
     "permissions": {
         "allow": [],
         "deny": [
@@ -369,6 +372,44 @@ def _terminate_process_tree(
                     pass
 
 
+def _select_agy_quota_groups(groups: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
+    """Map an agy model slug (e.g. gemini-4-neon-high, claude-opus-5.5) to its quota group(s)."""
+    if not groups:
+        return []
+    m = model.strip().lower()
+    is_gemini = ("gemini" in m) or ("orchestrator" in m)
+    is_3p = any(tok in m for tok in ("claude", "gpt", "opus", "sonnet", "haiku", "fable", "astra"))
+
+    matched: list[dict[str, Any]] = []
+    for grp in groups:
+        gname = str(grp.get("name") or "").lower()
+        gdesc = str(grp.get("description") or "").lower()
+        buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+        bucket_ids = [str(b.get("id") or "").lower() for b in buckets if isinstance(b, dict)]
+
+        if is_gemini and ("gemini" in gname or any(bid.startswith("gemini-") for bid in bucket_ids)):
+            matched.append(grp)
+        elif is_3p and (
+            "claude" in gname
+            or "gpt" in gname
+            or any(bid.startswith("3p-") for bid in bucket_ids)
+        ):
+            matched.append(grp)
+        elif m and (m in gdesc or m.replace("-", " ") in gdesc):
+            matched.append(grp)
+
+    if matched:
+        return matched
+    return groups
+
+
+def _format_reset_time(reset_time: str) -> str:
+    rt = reset_time.strip()
+    if not rt or rt.startswith("1970-01-01"):
+        return ""
+    return rt
+
+
 class AgyCliBackend(ReviewerBackend):
     """Executes read-only Antigravity CLI (`agy`) audits from a clean empty working directory."""
 
@@ -379,6 +420,207 @@ class AgyCliBackend(ReviewerBackend):
     def _resolve_cli_path(self) -> str:
         raw_cli = self.cfg.cli_path.strip() or "agy"
         return shutil.which(raw_cli) or raw_cli
+
+    def check_credits(self, *, force: bool = False) -> PreflightResult:
+        """Run `agy usage --json` (zero tokens) and enforce 5h/weekly quota floors."""
+        if not force and not self.cfg.check_credits:
+            return PreflightResult(
+                backend_name=self.name,
+                ok=True,
+                summary="preflight disabled",
+            )
+
+        cli_exe = self._resolve_cli_path()
+        model_slug = self.cfg.model.strip() or DEFAULT_AGY_MODEL
+        child_env = build_clean_subprocess_env(
+            allowlist_keys=AGY_ENV_ALLOWLIST,
+            strip_git_config=True,
+        )
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        with tempfile.TemporaryDirectory(prefix="agy_usage_") as cwd_dir:
+            win_job = _WindowsJobObject() if os.name == "nt" else None
+            job_assigned = False
+            try:
+                try:
+                    proc = subprocess.Popen(
+                        [cli_exe, "usage", "--json"],
+                        cwd=cwd_dir,
+                        env=child_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        encoding="utf-8",
+                        errors="replace",
+                        **popen_kwargs,
+                    )
+                except OSError as exc:
+                    return PreflightResult(
+                        backend_name=self.name,
+                        ok=False,
+                        summary="CLI launch error",
+                        reason=redact_secrets(f"Failed to launch agy CLI for usage check: {exc}"),
+                    )
+                if win_job is not None:
+                    job_assigned = win_job.assign(proc)
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=30.0)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
+                    return PreflightResult(
+                        backend_name=self.name,
+                        ok=False,
+                        summary="usage check timed out",
+                        reason="agy usage --json timed out after 30s.",
+                    )
+            finally:
+                if win_job is not None:
+                    win_job.close()
+
+        if proc.returncode != 0:
+            err_detail = stderr_text.strip() or stdout_text.strip() or f"exit code {proc.returncode}"
+            return PreflightResult(
+                backend_name=self.name,
+                ok=False,
+                summary="usage check failed",
+                reason=redact_secrets(f"agy usage --json failed (rc={proc.returncode}): {err_detail}"),
+            )
+
+        raw_stdout = stdout_text.strip()
+        try:
+            data = json.loads(raw_stdout)
+            if not isinstance(data, dict):
+                raise ValueError("expected JSON object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            return PreflightResult(
+                backend_name=self.name,
+                ok=False,
+                summary="invalid usage JSON",
+                reason=redact_secrets(f"agy usage --json returned malformed JSON: {exc}"),
+            )
+
+        status_val = str(data.get("status") or "").strip().lower()
+        error_field = data.get("error")
+        if (status_val and status_val not in ("success", "ok")) or error_field:
+            err_msg = str(error_field or f"status={data.get('status')}")
+            return PreflightResult(
+                backend_name=self.name,
+                ok=False,
+                summary="usage error",
+                reason=redact_secrets(f"agy usage error: {err_msg}"),
+            )
+
+        cmd_blk = data.get("command") if isinstance(data.get("command"), dict) else {}
+        cmd_data = cmd_blk.get("data") if isinstance(cmd_blk.get("data"), dict) else {}
+        raw_groups = cmd_data.get("groups")
+        groups = [g for g in raw_groups if isinstance(g, dict)] if isinstance(raw_groups, list) else []
+
+        if not groups:
+            fallback_resp = str(data.get("response") or "").strip()
+            return PreflightResult(
+                backend_name=self.name,
+                ok=True,
+                summary="no subscription quota groups reported",
+                details=fallback_resp or f"useG1Credits={str(self.cfg.use_g1_credits).lower()}",
+            )
+
+        matched_groups = _select_agy_quota_groups(groups, model_slug)
+        matched_names = {str(g.get("name") or "") for g in matched_groups}
+
+        detail_lines: list[str] = []
+        summary_bits: list[str] = []
+        failures: list[str] = []
+        retry_after = ""
+
+        for grp in groups:
+            gname = str(grp.get("name") or "Unknown").strip()
+            is_active = gname in matched_names
+            buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+            bucket_strs: list[str] = []
+
+            for bucket in buckets:
+                if not isinstance(bucket, dict):
+                    continue
+                bid = str(bucket.get("id") or "").strip()
+                window = str(bucket.get("window") or "").strip().lower()
+                if not window:
+                    if bid.endswith("-5h"):
+                        window = "5h"
+                    elif bid.endswith("-weekly"):
+                        window = "weekly"
+                try:
+                    rem = float(bucket.get("remaining_fraction"))  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(rem):
+                    continue
+                rt = _format_reset_time(str(bucket.get("reset_time") or ""))
+                pct_str = f"{rem * 100:.1f}%"
+
+                floor = 0.0
+                if window == "5h":
+                    floor = self.cfg.min_quota_5h
+                elif window == "weekly":
+                    floor = self.cfg.min_quota_weekly
+
+                bit = f"{window or bid}: {pct_str}"
+                if is_active and floor > 0.0:
+                    bit += f" (min {floor * 100:.0f}%)"
+                if rt:
+                    bit += f" [resets {rt}]"
+                bucket_strs.append(bit)
+
+                if is_active:
+                    short_bit = f"{window or bid} {rem * 100:.0f}%"
+                    if floor > 0.0:
+                        short_bit += f" (min {floor * 100:.0f}%)"
+                    summary_bits.append(short_bit)
+
+                    if rem <= 0.0:
+                        msg = f"{gname} {window or bid} quota exhausted (0%)"
+                        if rt:
+                            msg += f", resets {rt}"
+                        failures.append(msg)
+                        if rt and not retry_after:
+                            retry_after = rt
+                    elif floor > 0.0 and rem < floor:
+                        msg = (
+                            f"{gname} {window or bid} remaining {pct_str} is below configured "
+                            f"floor {floor * 100:.0f}%"
+                        )
+                        if rt:
+                            msg += f" (resets {rt})"
+                        failures.append(msg)
+                        if rt and not retry_after:
+                            retry_after = rt
+
+            prefix = "* " if is_active else "  "
+            detail_lines.append(f"{prefix}{gname}: " + (", ".join(bucket_strs) or "no buckets"))
+
+        detail_lines.append(f"  useG1Credits: {str(self.cfg.use_g1_credits).lower()}")
+        active_label = ", ".join(sorted(matched_names)) or "agy"
+        summary = f"{active_label}: {', '.join(summary_bits)}" if summary_bits else active_label
+
+        if failures:
+            return PreflightResult(
+                backend_name=self.name,
+                ok=False,
+                summary=summary,
+                reason="; ".join(failures),
+                retry_after_utc=retry_after,
+                details="\n".join(detail_lines),
+            )
+
+        return PreflightResult(
+            backend_name=self.name,
+            ok=True,
+            summary=summary,
+            details="\n".join(detail_lines),
+        )
 
     def build_command(self, request: StageRequest, *, settings_path: Path | None = None) -> list[str]:
         cli_exe = self._resolve_cli_path()
@@ -426,7 +668,9 @@ class AgyCliBackend(ReviewerBackend):
             tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_prompt_") as prompt_dir,
         ):
             settings_path = Path(prompt_dir) / "settings.json"
-            settings_path.write_text(json.dumps(_READONLY_AGY_SETTINGS), encoding="utf-8")
+            settings_payload = dict(_READONLY_AGY_SETTINGS)
+            settings_payload["useG1Credits"] = bool(self.cfg.use_g1_credits)
+            settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
             cmd = self.build_command(request, settings_path=settings_path)
 
             prompt_path = Path(prompt_dir) / "prompt.jsonl"

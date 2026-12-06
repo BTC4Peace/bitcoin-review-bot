@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.0:2',
+  version: '0.1.0:3',
   releaseNotes: {
     en_US:
-      'Neutralize cross-repo GitHub issue/PR/discussion URLs, owner/repo#N refs, and @mentions in mirrored PR bodies and AI review comments to eliminate upstream timeline noise, plus add BITCOIN_REVIEW_BOT_DISABLE_GH opt-out.',
+      'Add zero-token pre-audit credit/quota guards (DeepSeek USD balance floor, Antigravity 5h/weekly quota floors, useG1Credits=false) and a live Check AI Credits & Quotas UI action.',
   },
   migrations: {
     up: async () => {},
