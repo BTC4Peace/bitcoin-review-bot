@@ -9,7 +9,8 @@ import re
 import signal
 import sys
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from bitcoin_review_bot.backends import SUPPORTED_BACKEND_KINDS
@@ -39,6 +40,24 @@ from bitcoin_review_bot.pipeline import (
 )
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_WAIT_SLICE_SECONDS: float = 0.25
+
+
+def _wait_interruptible(
+    stop: threading.Event,
+    interval_s: float,
+    is_signaled: Callable[[], bool],
+) -> bool:
+    """Sleep up to interval_s, waking promptly on stop_event or a lock-free signal flag."""
+    deadline = time.monotonic() + interval_s
+    while True:
+        if is_signaled() or stop.is_set():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if stop.wait(min(remaining, _WAIT_SLICE_SECONDS)):
+            return True
 
 
 def _timestamp() -> str:
@@ -223,10 +242,12 @@ def _cmd_poll_loop(
         return 2
 
     stop = stop_event if stop_event is not None else threading.Event()
+    signaled = False
     installed_handlers: list[tuple[int, object]] = []
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:
-            stop.set()
+            nonlocal signaled
+            signaled = True
 
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
@@ -243,9 +264,9 @@ def _cmd_poll_loop(
         secrets,
     )
     try:
-        while not stop.is_set():
+        while not signaled and not stop.is_set():
             _cmd_poll_once(cfg, secrets=secrets)
-            if stop.wait(interval_s):
+            if _wait_interruptible(stop, interval_s, lambda: signaled):
                 break
         _log_info("Polling stopped.", secrets)
         return 0
@@ -355,10 +376,12 @@ def _cmd_sync_upstream_loop(
         return 2
 
     stop = stop_event if stop_event is not None else threading.Event()
+    signaled = False
     installed_handlers: list[tuple[int, object]] = []
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:
-            stop.set()
+            nonlocal signaled
+            signaled = True
 
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
@@ -377,7 +400,7 @@ def _cmd_sync_upstream_loop(
     )
     first_cycle = True
     try:
-        while not stop.is_set():
+        while not signaled and not stop.is_set():
             _cmd_sync_upstream_once(
                 cfg,
                 since_sha=since_sha if first_cycle else "",
@@ -386,7 +409,7 @@ def _cmd_sync_upstream_loop(
                 secrets=secrets,
             )
             first_cycle = False
-            if stop.wait(interval_s):
+            if _wait_interruptible(stop, interval_s, lambda: signaled):
                 break
         _log_info("Direct upstream sync stopped.", secrets)
         return 0
