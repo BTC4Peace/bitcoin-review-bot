@@ -12,19 +12,20 @@ Checks out changes in a hardened detached git clone, runs a **blind dual-model a
 
 ```mermaid
 flowchart LR
-    SRC["Upstream Git / Open PRs\n(sync-upstream or poll-once)"] --> BOT["bitcoin-review-bot\n(stdlib-only + secrets)"]
-    BOT -->|1. checkout + non-blocking CI| GIT["Isolated Detached Git Clone"]
-    BOT -->|2. static + RAG (fail-closed)| WRK["bitcoin-audit-worker\n(secret-less AST + FAISS RAG)"]
-    WRK -->|"static_analysis + historical_bugs"| PIPE
+    SRC["Upstream Git / Open PRs<br/>(sync-upstream or poll-once)"] --> BOT["bitcoin-review-bot<br/>(stdlib-only + secrets)"]
+    BOT -->|"1. checkout + non-blocking CI"| GIT["Isolated Detached Git Clone"]
+    BOT -->|"2. static + RAG (fail-closed)"| WRK["bitcoin-audit-worker<br/>(secret-less AST + FAISS RAG)"]
     subgraph PIPE["Parallel Blind Audits (per-backend lock)"]
         A["Audit A (DeepSeek API)"]
         B["Audit B (agy CLI)"]
-        T["Test Auditor (agy CLI)\nwhen test/ touched"]
+        T["Test Auditor (agy CLI)<br/>when test/ touched"]
     end
-    A --> JUDGE["3. Verification Judge\n(cross-checks claims vs repo)"]
+    GIT -->|"diff + ci_status"| PIPE
+    WRK -->|"static_analysis + historical_bugs"| PIPE
+    A --> JUDGE["3. Verification Judge<br/>(cross-checks claims vs repo)"]
     B --> JUDGE
     T --> JUDGE
-    JUDGE -->|4. sanitized review + triage| GH["GitHub PR\n(comments + labels)"]
+    JUDGE -->|"4. sanitized review + triage"| GH["GitHub PR<br/>(comments + labels)"]
 ```
 
 ### Pipeline Stages
