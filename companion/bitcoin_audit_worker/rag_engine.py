@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import os
 import shutil
 import threading
@@ -17,11 +18,14 @@ from typing import Any
 
 from bitcoin_audit_worker.static_analyzer import get_field, is_production_cpp_path
 
+logger = logging.getLogger("bitcoin_audit_worker.rag")
+
 DEFAULT_EMBEDDER = "BAAI/bge-base-en-v1.5"
 DEFAULT_TRIAGE_MIN_CONFIDENCE = 0.8
 MAX_QUERIED_FUNCTIONS = 16
 MAX_DIFF_EXCERPT_CHARS = 1200
 DEFAULT_BUGS_JSONL = Path("/opt/audit-worker/data/bugs.jsonl")
+WORKER_MANIFEST_FILE = "worker_manifest.json"
 
 
 class RagNotReadyError(RuntimeError):
@@ -208,12 +212,19 @@ def _call_is_indexable(
 
 
 def _instantiate_bug_index(bug_index_cls: Any, index_dir: Path, embedder: Any) -> Any:
+    if hasattr(bug_index_cls, "create") and callable(getattr(bug_index_cls, "create")):
+        return bug_index_cls.create(embedder)
+
     try:
         sig = inspect.signature(bug_index_cls)
         params = sig.parameters
     except (TypeError, ValueError):
         params = {}
 
+    if "embedder_name" in params and "dim" in params:
+        emb_name = getattr(embedder, "name", getattr(embedder, "model_name", "unknown"))
+        emb_dim = int(getattr(embedder, "dim", 0))
+        return bug_index_cls(embedder_name=emb_name, dim=emb_dim)
     if "index_dir" in params:
         return bug_index_cls(index_dir=index_dir)
     if "path" in params:
@@ -359,7 +370,7 @@ class RagEngine:
                 self._error = str(exc)
             return self.status()
 
-        manifest_path = self.index_dir / "manifest.json"
+        manifest_path = self.index_dir / WORKER_MANIFEST_FILE
         if manifest_path.is_file():
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -388,10 +399,14 @@ class RagEngine:
                         self._built_at = str(manifest.get("built_at", ""))
                         self._error = ""
                         self._state = "ready"
+                    logger.info(
+                        "Loaded cached RAG index (%d records, embedder=%s)",
+                        self._records,
+                        self.embedder_name,
+                    )
                     return self.status()
             except Exception:
-                # Fall through to clean rebuild if cached index cannot be loaded.
-                pass
+                logger.warning("Cached RAG index could not be loaded; rebuilding.", exc_info=True)
 
         return self.rebuild(async_=async_)
 
@@ -443,7 +458,7 @@ class RagEngine:
                 "triage_min_confidence": self.triage_min_confidence,
                 "built_at": built_at,
             }
-            (staging_dir / "manifest.json").write_text(
+            (staging_dir / WORKER_MANIFEST_FILE).write_text(
                 json.dumps(manifest, indent=2) + "\n",
                 encoding="utf-8",
             )
@@ -462,7 +477,14 @@ class RagEngine:
                 self._built_at = built_at
                 self._error = ""
                 self._state = "ready"
+            logger.info(
+                "RAG index ready (%d/%d records indexed, embedder=%s)",
+                len(filtered),
+                len(raw_records),
+                self.embedder_name,
+            )
         except Exception as exc:
+            logger.exception("RAG index build failed: %s", exc)
             with self._state_lock:
                 self._error = str(exc)
                 self._state = "error"

@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.0:0',
+  version: '0.1.0:1',
   releaseNotes: {
     en_US:
-      'Initial StartOS release of Bitcoin Audit Worker with tree-sitter C++ static AST analysis, test mapping, and offline BAAI/bge-base-en-v1.5 FAISS historical bug RAG.',
+      'Fix upstream mutant_rag BugIndex initialization and manifest.json isolation, fix nested MutationContext extraction for bcore-mutation-plan, and surface RAG error details in health checks.',
   },
   migrations: {
     up: async () => {},

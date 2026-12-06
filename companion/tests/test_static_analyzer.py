@@ -206,5 +206,198 @@ class TestStaticAnalyzer(unittest.TestCase):
                 sys.modules["mutation_planner.analysis"] = prev_analysis
 
 
+    def test_upstream_nested_mutation_context_schema(self) -> None:
+        """Regression: extract nested production_files, LineRange, Enum, evidence, and PRMetadata."""
+        from enum import Enum
+
+        class FileClass(str, Enum):
+            production_cpp = "production_cpp"
+            test_source = "test_source"
+
+        class TestCategory(str, Enum):
+            unit = "unit"
+            functional = "functional"
+            fuzz = "fuzz"
+
+        class Relationship(str, Enum):
+            direct_symbol_reference = "direct_symbol_reference"
+
+        @dataclass
+        class LineRange:
+            start: int
+            end: int
+
+        @dataclass
+        class ContextLimits:
+            max_call_depth: int = 8
+            max_candidates_per_file: int = 40
+
+        @dataclass
+        class PlannerConfig:
+            limits: ContextLimits
+
+        @dataclass
+        class PRMetadata:
+            number: int | None = None
+            title: str | None = None
+            description: str | None = None
+
+        @dataclass
+        class ChangedFile:
+            path: str
+            classification: FileClass
+
+        @dataclass
+        class ChangedFunction:
+            name: str
+            short_name: str
+            enclosing_scope: list[str]
+            kind: str
+            start_line: int
+            end_line: int
+            changed_lines: list[LineRange]
+            rpc_name: str | None
+            snippet: str
+
+        @dataclass
+        class SourceFileContext:
+            path: str
+            classification: FileClass
+            functions: list[ChangedFunction]
+            unattributed_changed_lines: list[LineRange]
+            affected_classes: list[str]
+            changed_string_literals: list[str]
+
+        @dataclass
+        class Evidence:
+            id: str
+            description: str
+
+        @dataclass
+        class Candidate:
+            source_file: str
+            test_id: str
+            category: TestCategory
+            relationships: list[Relationship]
+            strength: str
+            score: float
+            evidence: list[str]
+
+        @dataclass
+        class MutationContext:
+            changed_files: list[ChangedFile]
+            production_files: list[SourceFileContext]
+            evidence: list[Evidence]
+            candidates: list[Candidate]
+            analysis_complete: bool = True
+            analysis_limitations: list[str] = None  # type: ignore[assignment]
+            warnings: list[str] = None  # type: ignore[assignment]
+
+        captured: dict[str, object] = {}
+
+        def fake_build_context(repo, base, head, pr, cfg):
+            captured["pr"] = pr
+            captured["cfg"] = cfg
+            return MutationContext(
+                changed_files=[
+                    ChangedFile("src/txmempool.cpp", FileClass.production_cpp),
+                    ChangedFile("test/functional/mempool_limit.py", FileClass.test_source),
+                ],
+                production_files=[
+                    SourceFileContext(
+                        path="src/txmempool.cpp",
+                        classification=FileClass.production_cpp,
+                        functions=[
+                            ChangedFunction(
+                                name="CTxMemPool::TrimToSize",
+                                short_name="TrimToSize",
+                                enclosing_scope=["CTxMemPool"],
+                                kind="method",
+                                start_line=100,
+                                end_line=140,
+                                changed_lines=[LineRange(110, 112)],
+                                rpc_name=None,
+                                snippet="void CTxMemPool::TrimToSize() {}",
+                            )
+                        ],
+                        unattributed_changed_lines=[LineRange(12, 13)],
+                        affected_classes=["CTxMemPool"],
+                        changed_string_literals=["mempool full"],
+                    )
+                ],
+                evidence=[Evidence("ev-1", "mempool_tests references TrimToSize")],
+                candidates=[
+                    Candidate(
+                        source_file="src/txmempool.cpp",
+                        test_id="mempool_tests",
+                        category=TestCategory.unit,
+                        relationships=[Relationship.direct_symbol_reference],
+                        strength="direct",
+                        score=0.95,
+                        evidence=["ev-1"],
+                    )
+                ],
+                analysis_complete=True,
+                analysis_limitations=[],
+                warnings=[],
+            )
+
+        fake_pkg = types.ModuleType("mutation_planner")
+        fake_analysis = types.ModuleType("mutation_planner.analysis")
+        fake_config = types.ModuleType("mutation_planner.config")
+        fake_schemas = types.ModuleType("mutation_planner.schemas")
+        fake_analysis.build_context = fake_build_context  # type: ignore[attr-defined]
+        fake_config.PlannerConfig = PlannerConfig  # type: ignore[attr-defined]
+        fake_config.ContextLimits = ContextLimits  # type: ignore[attr-defined]
+        fake_schemas.PRMetadata = PRMetadata  # type: ignore[attr-defined]
+
+        saved = {
+            k: sys.modules.get(k)
+            for k in (
+                "mutation_planner",
+                "mutation_planner.analysis",
+                "mutation_planner.config",
+                "mutation_planner.schemas",
+            )
+        }
+        sys.modules["mutation_planner"] = fake_pkg
+        sys.modules["mutation_planner.analysis"] = fake_analysis
+        sys.modules["mutation_planner.config"] = fake_config
+        sys.modules["mutation_planner.schemas"] = fake_schemas
+        try:
+            res = StaticAnalyzer().analyze(
+                "/tmp/repo",
+                "1" * 40,
+                "2" * 40,
+                pr_meta={"number": 42, "title": "Fix TrimToSize"},
+            )
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+        self.assertIsInstance(captured["pr"], PRMetadata)
+        self.assertEqual(captured["pr"].number, 42)
+        self.assertIsInstance(captured["cfg"], PlannerConfig)
+        self.assertEqual(captured["cfg"].limits.max_call_depth, 8)
+        self.assertEqual(res["file_counts_by_class"], {"production_cpp": 1, "test_source": 1})
+        self.assertTrue(res["has_prod_cpp_changes"])
+        self.assertEqual(res["changed_prod_functions_count"], 1)
+        self.assertEqual(res["changed_functions"][0]["file"], "src/txmempool.cpp")
+        self.assertEqual(res["changed_functions"][0]["enclosing_scope"], "CTxMemPool")
+        self.assertEqual(res["changed_functions"][0]["changed_lines"], [110, 111, 112])
+        self.assertEqual(res["affected_classes"], ["CTxMemPool"])
+        self.assertEqual(res["changed_string_literals"], ["mempool full"])
+        self.assertEqual(res["candidate_tests"]["unit"][0]["test_id"], "mempool_tests")
+        self.assertEqual(
+            res["candidate_tests"]["unit"][0]["relationships"],
+            ["direct_symbol_reference"],
+        )
+        self.assertIn("TrimToSize", res["candidate_tests"]["unit"][0]["evidence"])
+        self.assertEqual(res["unattributed_changes"][0]["lines"], [12, 13])
+
+
 if __name__ == "__main__":
     unittest.main()

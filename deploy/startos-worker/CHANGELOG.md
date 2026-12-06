@@ -3,6 +3,12 @@
 All notable changes to the `bitcoin-audit-worker` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<worker_version>:<pkg_rev>`).
 
+## 0.1.0:1
+
+- Fixed `mutant_rag.index.BugIndex` initialization to call `BugIndex.create(embedder)` (passing both `embedder_name` and `dim`) and moved worker metadata to `worker_manifest.json` so `mutant_rag`'s `manifest.json` is never overwritten.
+- Fixed `bcore-mutation-plan` `MutationContext` extraction to pass `PRMetadata` / `PlannerConfig(limits=ContextLimits(...))` and read nested `production_files`, `LineRange`, `Enum`, and `evidence` fields.
+- Logged RAG build exceptions and surfaced `rag.error` details in the StartOS `worker-api` health check.
+
 ## 0.1.0:0
 
 - Initial StartOS 0.4.2+ `.s9pk` package for the secret-less `bitcoin-audit-worker` companion service (`0.1.0`).

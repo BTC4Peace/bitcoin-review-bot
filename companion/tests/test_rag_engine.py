@@ -189,7 +189,7 @@ class TestRagEngine(unittest.TestCase):
             status = engine.status()
             self.assertEqual(status["state"], "ready")
             self.assertEqual(status["records"], 3)
-            self.assertTrue((index_dir / "manifest.json").is_file())
+            self.assertTrue((index_dir / "worker_manifest.json").is_file())
             self.assertTrue((index_dir / "index.json").is_file())
 
             # Warm reload from disk when manifest matches dataset_sha256.
@@ -249,6 +249,105 @@ class TestRagEngine(unittest.TestCase):
             self.assertEqual(rebuilt["state"], "ready")
             leftovers = [p.name for p in root.iterdir() if p.name.startswith(".rag_index.")]
             self.assertEqual(leftovers, [])
+
+    def test_upstream_bug_index_create_and_manifest_isolation(self) -> None:
+        """Regression: real mutant_rag.BugIndex requires (embedder_name, dim) and owns manifest.json."""
+        mod = types.ModuleType("mutant_rag")
+        mod.CONFIRMED = "confirmed_bug"
+
+        class HashingEmbedder:
+            name = "hashing-64"
+            dim = 64
+
+        class UpstreamBugIndex:
+            def __init__(self, embedder_name: str, dim: int) -> None:
+                self.embedder_name = embedder_name
+                self.dim = dim
+                self.records: list[dict] = []
+
+            @classmethod
+            def create(cls, embedder) -> "UpstreamBugIndex":
+                return cls(embedder.name, embedder.dim)
+
+            def upsert(self, records, embedder) -> None:
+                if embedder.name != self.embedder_name or embedder.dim != self.dim:
+                    raise RuntimeError("embedder mismatch")
+                self.records = list(records)
+
+            def save(self, directory: Path) -> None:
+                d = Path(directory)
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "embedder": self.embedder_name,
+                            "dim": self.dim,
+                            "text_format_version": 2,
+                            "count": len(self.records),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (d / "metadata.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in self.records) + "\n",
+                    encoding="utf-8",
+                )
+
+            @classmethod
+            def load(cls, directory: Path) -> "UpstreamBugIndex":
+                d = Path(directory)
+                m = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+                if m.get("text_format_version") != 2:
+                    raise RuntimeError(f"bad text_format_version: {m.get('text_format_version')}")
+                inst = cls(m["embedder"], m["dim"])
+                inst.records = [
+                    json.loads(line)
+                    for line in (d / "metadata.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                return inst
+
+        mod.HashingEmbedder = HashingEmbedder
+        mod.BugIndex = UpstreamBugIndex
+        mod.load_records = lambda p: [
+            json.loads(line) for line in Path(p).read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        mod.is_indexable = lambda rec, allowed, triage_min_confidence=0.8: True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            index_dir = root / "rag_index"
+
+            engine = RagEngine(
+                index_dir,
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=mod,
+            )
+            status = engine.start(async_=False)
+            self.assertEqual(status["state"], "ready", msg=status.get("error"))
+            self.assertEqual(status["records"], 4)
+            # Both manifests coexist without clobbering each other.
+            upstream_manifest = json.loads((index_dir / "manifest.json").read_text(encoding="utf-8"))
+            worker_manifest = json.loads((index_dir / "worker_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(upstream_manifest["text_format_version"], 2)
+            self.assertEqual(upstream_manifest["dim"], 64)
+            self.assertEqual(worker_manifest["records"], 4)
+
+            # Warm reload uses worker_manifest.json + UpstreamBugIndex.load().
+            engine2 = RagEngine(
+                index_dir,
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=mod,
+            )
+            warm = engine2.start(async_=False)
+            self.assertEqual(warm["state"], "ready")
+            self.assertEqual(warm["records"], 4)
 
     def test_missing_bugs_jsonl_sets_error_state(self) -> None:
         fake_mod = _make_fake_mutant_rag()

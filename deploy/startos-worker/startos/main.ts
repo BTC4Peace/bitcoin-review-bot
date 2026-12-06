@@ -76,6 +76,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
             'if data.get("ready"):',
             '    sys.exit(0)',
             'if data.get("status") == "error":',
+            '    err = (data.get("rag") or {}).get("error") or ""',
+            '    if err:',
+            '        print(err[:240])',
             '    sys.exit(3)',
             'sys.exit(1)',
           ].join('\n'),
@@ -88,9 +91,17 @@ export const main = sdk.setupMain(async ({ effects }) => {
           }
         }
         if (check.exitCode === 3) {
+          const detail =
+            typeof check.stdout === 'string'
+              ? check.stdout.trim()
+              : Buffer.isBuffer(check.stdout)
+                ? check.stdout.toString('utf8').trim()
+                : ''
           return {
             result: 'failure',
-            message: i18n('Worker RAG index error'),
+            message: detail
+              ? `${i18n('Worker RAG index error')}: ${detail}`
+              : i18n('Worker RAG index error'),
           }
         }
         if (check.exitCode === 1) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable, Mapping, Sequence
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,14 @@ def _is_prod_function_item(raw_fn: Any, file_path: str) -> bool:
     return is_production_cpp_path(file_path)
 
 
+def _enum_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, Enum):
+        return str(value.value)
+    return str(value)
+
+
 def _to_str_list(value: Any, *, limit: int | None = None) -> list[str]:
     if not value:
         return []
@@ -81,7 +90,7 @@ def _to_str_list(value: Any, *, limit: int | None = None) -> list[str]:
         except TypeError:
             return []
     for item in items:
-        text = str(item)
+        text = _enum_str(item)
         if text:
             out.append(text)
             if limit is not None and len(out) >= limit:
@@ -89,7 +98,7 @@ def _to_str_list(value: Any, *, limit: int | None = None) -> list[str]:
     return out
 
 
-def _to_int_list(value: Any) -> list[int]:
+def _to_int_list(value: Any, *, max_lines: int = 200) -> list[int]:
     if not value:
         return []
     out: list[int] = []
@@ -100,37 +109,64 @@ def _to_int_list(value: Any) -> list[int]:
     for item in seq:
         if isinstance(item, bool):
             continue
+        start = get_field(item, "start", default=None)
+        end = get_field(item, "end", default=None)
+        if start is not None and end is not None and not isinstance(start, bool) and not isinstance(end, bool):
+            try:
+                s_i, e_i = int(start), int(end)
+            except (TypeError, ValueError):
+                continue
+            for line_no in range(s_i, min(e_i, s_i + max_lines) + 1):
+                out.append(line_no)
+                if len(out) >= max_lines:
+                    return out
+            continue
         try:
             out.append(int(item))
+            if len(out) >= max_lines:
+                return out
         except (TypeError, ValueError):
             continue
     return out
 
 
-def _resolve_planner_callables() -> tuple[Callable[..., Any], Any]:
-    """Import build_context and PlannerConfig defensively from mutation_planner."""
+def _resolve_planner_callables() -> tuple[Callable[..., Any], Any, Any, Any]:
+    """Import build_context, PlannerConfig, ContextLimits, and PRMetadata defensively."""
     analysis_mod = importlib.import_module("mutation_planner.analysis")
     build_context = getattr(analysis_mod, "build_context")
 
     planner_config_cls = getattr(analysis_mod, "PlannerConfig", None)
-    if planner_config_cls is None:
-        for mod_name in ("mutation_planner.config", "mutation_planner"):
-            try:
-                mod = importlib.import_module(mod_name)
-                planner_config_cls = getattr(mod, "PlannerConfig", None)
-                if planner_config_cls is not None:
-                    break
-            except ImportError:
-                continue
-    return build_context, planner_config_cls
+    context_limits_cls = getattr(analysis_mod, "ContextLimits", None)
+    pr_metadata_cls = getattr(analysis_mod, "PRMetadata", None)
+    for mod_name in ("mutation_planner.config", "mutation_planner.schemas", "mutation_planner"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if planner_config_cls is None:
+            planner_config_cls = getattr(mod, "PlannerConfig", None)
+        if context_limits_cls is None:
+            context_limits_cls = getattr(mod, "ContextLimits", None)
+        if pr_metadata_cls is None:
+            pr_metadata_cls = getattr(mod, "PRMetadata", None)
+    return build_context, planner_config_cls, context_limits_cls, pr_metadata_cls
 
 
-def _build_planner_config(planner_config_cls: Any) -> Any:
+def _build_planner_config(planner_config_cls: Any, context_limits_cls: Any = None) -> Any:
     if planner_config_cls is None:
         return {
             "max_call_depth": MAX_CALL_DEPTH,
             "max_candidates_per_file": MAX_CANDIDATES_PER_FILE,
         }
+    if context_limits_cls is not None:
+        try:
+            limits = context_limits_cls(
+                max_call_depth=MAX_CALL_DEPTH,
+                max_candidates_per_file=MAX_CANDIDATES_PER_FILE,
+            )
+            return planner_config_cls(limits=limits)
+        except TypeError:
+            pass
     try:
         return planner_config_cls(
             max_call_depth=MAX_CALL_DEPTH,
@@ -138,15 +174,31 @@ def _build_planner_config(planner_config_cls: Any) -> Any:
         )
     except TypeError:
         cfg = planner_config_cls()
+        limits_obj = getattr(cfg, "limits", None)
+        target = limits_obj if limits_obj is not None else cfg
         for attr, val in (
             ("max_call_depth", MAX_CALL_DEPTH),
             ("max_candidates_per_file", MAX_CANDIDATES_PER_FILE),
         ):
             try:
-                setattr(cfg, attr, val)
+                setattr(target, attr, val)
             except Exception:
                 pass
         return cfg
+
+
+def _build_pr_metadata(pr_metadata_cls: Any, pr_meta: Mapping[str, Any] | None) -> Any:
+    meta = dict(pr_meta) if pr_meta is not None else {}
+    if pr_metadata_cls is None:
+        return meta
+    try:
+        return pr_metadata_cls(
+            number=meta.get("number"),
+            title=meta.get("title"),
+            description=meta.get("description"),
+        )
+    except TypeError:
+        return meta
 
 
 def _extract_changed_functions(raw_functions: Any) -> tuple[list[dict[str, Any]], int]:
@@ -166,10 +218,12 @@ def _extract_changed_functions(raw_functions: Any) -> tuple[list[dict[str, Any]]
         short_name = str(get_field(fn, "short_name", default="") or "")
         if not short_name and name:
             short_name = name.split("::")[-1]
-        enclosing_scope = str(
-            get_field(fn, "enclosing_scope", "scope", "class_name", default="") or ""
-        )
-        kind = str(get_field(fn, "kind", default="function_definition") or "function_definition")
+        raw_scope = get_field(fn, "enclosing_scope", "scope", "class_name", default="")
+        if isinstance(raw_scope, Sequence) and not isinstance(raw_scope, (str, bytes)):
+            enclosing_scope = "::".join(str(part) for part in raw_scope if part)
+        else:
+            enclosing_scope = str(raw_scope or "")
+        kind = _enum_str(get_field(fn, "kind", default="function_definition"), "function_definition")
         start_line = int(get_field(fn, "start_line", default=0) or 0)
         end_line = int(get_field(fn, "end_line", default=0) or 0)
         changed_lines = _to_int_list(get_field(fn, "changed_lines", default=[]))
@@ -201,16 +255,31 @@ def _extract_changed_functions(raw_functions: Any) -> tuple[list[dict[str, Any]]
     return capped, prod_count
 
 
-def _normalize_candidate_item(item: Any) -> dict[str, Any]:
+def _normalize_candidate_item(
+    item: Any,
+    *,
+    evidence_by_id: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     test_id = str(get_field(item, "test_id", "id", "name", "target", default="") or "")
-    strength = str(get_field(item, "strength", default="weak") or "weak").lower()
+    strength = _enum_str(get_field(item, "strength", default="weak"), "weak").lower()
     raw_score = get_field(item, "score", default=0.0)
     try:
         score = float(raw_score)
     except (TypeError, ValueError):
         score = 0.0
     relationships = _to_str_list(get_field(item, "relationships", "relations", default=[]))
-    evidence = str(get_field(item, "evidence", "reason", "description", default="") or "")
+    raw_evidence = get_field(item, "evidence", "reason", "description", default="")
+    if isinstance(raw_evidence, Sequence) and not isinstance(raw_evidence, (str, bytes)):
+        ev_parts: list[str] = []
+        for ev_item in raw_evidence:
+            ev_key = str(ev_item)
+            if evidence_by_id and ev_key in evidence_by_id:
+                ev_parts.append(evidence_by_id[ev_key])
+            elif ev_key:
+                ev_parts.append(ev_key)
+        evidence = "; ".join(ev_parts)
+    else:
+        evidence = str(raw_evidence or "")
     if len(evidence) > 400:
         evidence = evidence[:400]
     source_file = str(get_field(item, "source_file", "file", default="") or "")
@@ -224,7 +293,11 @@ def _normalize_candidate_item(item: Any) -> dict[str, Any]:
     }
 
 
-def _extract_candidate_tests(raw_candidates: Any) -> dict[str, list[dict[str, Any]]]:
+def _extract_candidate_tests(
+    raw_candidates: Any,
+    *,
+    evidence_by_id: Mapping[str, str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     buckets: dict[str, list[dict[str, Any]]] = {
         "unit": [],
         "functional": [],
@@ -243,13 +316,16 @@ def _extract_candidate_tests(raw_candidates: Any) -> dict[str, list[dict[str, An
             except TypeError:
                 seq = []
             for item in seq:
-                buckets[cat].append(_normalize_candidate_item(item))
+                buckets[cat].append(_normalize_candidate_item(item, evidence_by_id=evidence_by_id))
     elif isinstance(raw_candidates, Sequence) and not isinstance(raw_candidates, (str, bytes)):
         for item in raw_candidates:
-            cat = str(get_field(item, "category", "suite", "kind", "type", default="unit") or "unit").lower()
+            cat = _enum_str(
+                get_field(item, "category", "suite", "kind", "type", default="unit"),
+                "unit",
+            ).lower()
             if cat not in buckets:
                 cat = "unit"
-            buckets[cat].append(_normalize_candidate_item(item))
+            buckets[cat].append(_normalize_candidate_item(item, evidence_by_id=evidence_by_id))
 
     result: dict[str, list[dict[str, Any]]] = {}
     for cat, items in buckets.items():
@@ -327,18 +403,70 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
     )
     warnings = _to_str_list(get_field(ctx, "warnings", default=[]), limit=25)
 
-    raw_counts = get_field(ctx, "file_counts_by_class", default={}) or {}
+    raw_counts = get_field(ctx, "file_counts_by_class", default=None)
     file_counts_by_class: dict[str, int] = {}
-    if isinstance(raw_counts, Mapping):
+    if isinstance(raw_counts, Mapping) and raw_counts:
         for k, v in raw_counts.items():
             try:
-                file_counts_by_class[str(k)] = int(v)
+                file_counts_by_class[_enum_str(k)] = int(v)
             except (TypeError, ValueError):
                 continue
+    else:
+        raw_changed_files = get_field(ctx, "changed_files", default=[]) or []
+        try:
+            changed_files_seq = list(raw_changed_files)
+        except TypeError:
+            changed_files_seq = []
+        for cf in changed_files_seq:
+            cls_name = _enum_str(get_field(cf, "classification", "file_class", default="other"), "other")
+            if cls_name:
+                file_counts_by_class[cls_name] = file_counts_by_class.get(cls_name, 0) + 1
 
-    changed_functions, computed_prod_count = _extract_changed_functions(
-        get_field(ctx, "changed_functions", "functions", default=[])
-    )
+    raw_functions = get_field(ctx, "changed_functions", "functions", default=None)
+    raw_prod_files = get_field(ctx, "production_files", default=None)
+    nested_affected_classes: list[str] = []
+    nested_string_literals: list[str] = []
+    nested_unattributed: list[dict[str, Any]] = []
+
+    if not raw_functions and raw_prod_files:
+        collected_fns: list[dict[str, Any]] = []
+        try:
+            prod_files_seq = list(raw_prod_files)
+        except TypeError:
+            prod_files_seq = []
+        for pf in prod_files_seq:
+            pf_path = str(get_field(pf, "path", "file", "file_path", default="") or "")
+            pf_class = _enum_str(get_field(pf, "classification", default="production_cpp"), "production_cpp")
+            pf_fns = get_field(pf, "functions", default=[]) or []
+            for fn in pf_fns:
+                collected_fns.append(
+                    {
+                        "file": pf_path,
+                        "file_class": pf_class,
+                        "is_production": pf_class in {"production_cpp", "production_header"},
+                        "name": get_field(fn, "name", "qualified_name", default=""),
+                        "short_name": get_field(fn, "short_name", default=""),
+                        "enclosing_scope": get_field(fn, "enclosing_scope", default=[]),
+                        "kind": get_field(fn, "kind", default="function"),
+                        "start_line": get_field(fn, "start_line", default=0),
+                        "end_line": get_field(fn, "end_line", default=0),
+                        "changed_lines": get_field(fn, "changed_lines", default=[]),
+                        "rpc_name": get_field(fn, "rpc_name", default=""),
+                        "snippet": get_field(fn, "snippet", default=""),
+                    }
+                )
+            for cls_item in _to_str_list(get_field(pf, "affected_classes", default=[])):
+                if cls_item not in nested_affected_classes:
+                    nested_affected_classes.append(cls_item)
+            for lit in _to_str_list(get_field(pf, "changed_string_literals", default=[])):
+                if lit not in nested_string_literals:
+                    nested_string_literals.append(lit)
+            unattr_lines = _to_int_list(get_field(pf, "unattributed_changed_lines", default=[]))
+            if unattr_lines:
+                nested_unattributed.append({"file": pf_path, "lines": unattr_lines, "count": len(unattr_lines)})
+        raw_functions = collected_fns
+
+    changed_functions, computed_prod_count = _extract_changed_functions(raw_functions or [])
 
     explicit_prod_count = get_field(ctx, "changed_prod_functions_count", default=None)
     if explicit_prod_count is not None and not isinstance(explicit_prod_count, bool):
@@ -362,6 +490,8 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
     raw_affected = get_field(ctx, "affected_classes", default=None)
     if raw_affected is not None:
         affected_classes = _to_str_list(raw_affected, limit=50)
+    elif nested_affected_classes:
+        affected_classes = nested_affected_classes[:50]
     else:
         seen_classes: list[str] = []
         for fn in changed_functions:
@@ -370,15 +500,27 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
                 seen_classes.append(scope)
         affected_classes = seen_classes[:50]
 
-    changed_string_literals = _to_str_list(
-        get_field(ctx, "changed_string_literals", "string_literals", default=[]),
-        limit=MAX_STRING_LITERALS,
+    raw_literals = get_field(ctx, "changed_string_literals", "string_literals", default=None)
+    changed_string_literals = (
+        _to_str_list(raw_literals, limit=MAX_STRING_LITERALS)
+        if raw_literals is not None
+        else nested_string_literals[:MAX_STRING_LITERALS]
     )
+
+    evidence_by_id: dict[str, str] = {}
+    for ev in get_field(ctx, "evidence", default=[]) or []:
+        ev_id = str(get_field(ev, "id", default="") or "")
+        ev_desc = str(get_field(ev, "description", default="") or "")
+        if ev_id and ev_desc:
+            evidence_by_id[ev_id] = ev_desc
+
     candidate_tests = _extract_candidate_tests(
-        get_field(ctx, "candidate_tests", "candidates", default={})
+        get_field(ctx, "candidate_tests", "candidates", default={}),
+        evidence_by_id=evidence_by_id,
     )
+    raw_unattributed = get_field(ctx, "unattributed_changes", default=None)
     unattributed_changes = _extract_unattributed_changes(
-        get_field(ctx, "unattributed_changes", default=[])
+        raw_unattributed if raw_unattributed is not None else nested_unattributed
     )
 
     return {
@@ -420,11 +562,18 @@ class StaticAnalyzer:
         if self._build_context_fn is not None:
             build_context = self._build_context_fn
             planner_config_cls = self._planner_config_cls
+            context_limits_cls = None
+            pr_metadata_cls = None
         else:
-            build_context, resolved_cfg_cls = _resolve_planner_callables()
+            (
+                build_context,
+                resolved_cfg_cls,
+                context_limits_cls,
+                pr_metadata_cls,
+            ) = _resolve_planner_callables()
             planner_config_cls = self._planner_config_cls or resolved_cfg_cls
 
-        planner_cfg = _build_planner_config(planner_config_cls)
-        meta = dict(pr_meta) if pr_meta is not None else {}
+        planner_cfg = _build_planner_config(planner_config_cls, context_limits_cls)
+        meta = _build_pr_metadata(pr_metadata_cls, pr_meta)
         ctx = build_context(Path(repo_path), base_sha, head_sha, meta, planner_cfg)
         return extract_static_payload(ctx)
