@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.0:1',
+  version: '0.1.0:2',
   releaseNotes: {
     en_US:
-      'Add Export Sync State action (one-click copy/download of direct_sync_state.json while running), default fallback_on_failure to OFF with UI toggle, increase dry-run and initial clone timeout to 1 hour, and enable unbuffered real-time logs.',
+      'Neutralize cross-repo GitHub issue/PR/discussion URLs, owner/repo#N refs, and @mentions in mirrored PR bodies and AI review comments to eliminate upstream timeline noise, plus add BITCOIN_REVIEW_BOT_DISABLE_GH opt-out.',
   },
   migrations: {
     up: async () => {},

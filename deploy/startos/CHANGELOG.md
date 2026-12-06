@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.1.0:2
+
+- Neutralized cross-repo GitHub issue/PR/discussion URLs, `owner/repo#N` references, and `@mentions` in mirrored PR bodies and AI review comments (preserving code blocks, inline code spans, and `Upstream commit:` dedup links) to prevent upstream timeline `cross-referenced` noise and unwanted pings.
+- Added `BITCOIN_REVIEW_BOT_DISABLE_GH=1` opt-out to force the stdlib HTTPS REST fallback even when `gh` is installed.
+
 ## 0.1.0:1
 
 - Added **Actions -> Export Sync State** (read-only mount, works while running, one-click copy or download of `direct_sync_state.json`).
