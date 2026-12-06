@@ -255,6 +255,7 @@ class TestTier5Adversarial(unittest.TestCase):
                     "ProgramFiles": "",
                     "ProgramFiles(x86)": "",
                     "LOCALAPPDATA": "",
+                    "BITCOIN_REVIEW_BOT_DISABLE_GH": "1",
                 },
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)

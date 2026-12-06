@@ -32,6 +32,7 @@ _MAX_REST_RESPONSE_BYTES = 4 * 1024 * 1024
 _PR_JSON_FIELDS = "number,title,url,baseRefName,headRefName,baseRefOid,headRefOid,isCrossRepository,labels"
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 _NON_RETRYABLE_STATUSES = frozenset({400, 401, 403, 404, 422})
+DISABLE_GH_ENV = "BITCOIN_REVIEW_BOT_DISABLE_GH"
 
 _GH_SUBPROCESS_ALLOWLIST: tuple[str, ...] = (
     "PATH",
@@ -262,6 +263,8 @@ class GitHubClient:
             raise GitHubClientError(str(exc)) from exc
 
     def _discover_gh_binary(self) -> str | None:
+        if os.environ.get(DISABLE_GH_ENV, "").strip().lower() in ("1", "true", "yes"):
+            return None
         if self.gh_path:
             resolved = shutil.which(self.gh_path) or (self.gh_path if Path(self.gh_path).is_file() else None)
             return resolved

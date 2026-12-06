@@ -252,10 +252,21 @@ class E2EWorkspace:
             env["GIT_CONFIG_KEY_1"] = f"url.{self.mock_github.url}/.insteadOf"
             env["GIT_CONFIG_VALUE_1"] = "https://x-access-token:ghp_e2e_secret_gh_token_12345@github.com/"
 
-        for rem in removals:
-            env.pop(rem, None)
-        if overrides:
-            env.update(overrides)
+        if os.name == "nt":
+            rem_low = {r.lower() for r in removals}
+            if rem_low:
+                for key in [k for k in env if k.lower() in rem_low]:
+                    env.pop(key, None)
+            if overrides:
+                ov_low = {k.lower() for k in overrides}
+                for key in [k for k in env if k.lower() in ov_low]:
+                    env.pop(key, None)
+                env.update(overrides)
+        else:
+            for rem in removals:
+                env.pop(rem, None)
+            if overrides:
+                env.update(overrides)
         return env
 
     def run_cli(

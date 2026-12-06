@@ -52,9 +52,10 @@ class DeployAndConfigTests(unittest.TestCase):
             "poll-once",
             "--interval",
             "review-pr",
+            "sync-upstream",
             "Task Scheduler",
             "systemd",
-            "owner_repo",
+            "target_repo",
         ):
             self.assertIn(needle, readme)
         self.assertNotIn("ntfy", readme.lower())

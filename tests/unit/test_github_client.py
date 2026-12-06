@@ -397,6 +397,13 @@ class GitHubClientTests(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+        # BITCOIN_REVIEW_BOT_DISABLE_GH=1 forces stdlib HTTPS REST fallback even when gh is installed
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/gh"),
+            mock.patch.dict(os.environ, {"BITCOIN_REVIEW_BOT_DISABLE_GH": "1"}, clear=False),
+        ):
+            self.assertIsNone(GitHubClient(owner_repo="owner/repo")._discover_gh_binary())
+
 
 if __name__ == "__main__":
     unittest.main()
