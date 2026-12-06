@@ -68,6 +68,12 @@ const inputSpec = InputSpec.of({
     default: '',
     masked: false,
   }),
+  helpWantedLabel: Value.text({
+    name: i18n('Help Wanted Label (blank to disable)'),
+    required: false,
+    default: '',
+    masked: false,
+  }),
   reviewTargetPrs: Value.toggle({
     name: i18n('Review Open Target PRs'),
     default: true,
@@ -302,6 +308,7 @@ export const configureBot = sdk.Action.withInput(
       upstreamBranch: s.upstreamBranch,
       branchPrefix: s.branchPrefix,
       reviewedLabel: s.reviewedLabel,
+      helpWantedLabel: s.helpWantedLabel,
       reviewTargetPrs: s.reviewTargetPrs,
       trustedAuthors: s.trustedAuthors,
       trustedAuthorAssociations: s.trustedAuthorAssociations,
@@ -351,6 +358,7 @@ export const configureBot = sdk.Action.withInput(
       upstreamBranch: input.upstreamBranch.trim(),
       branchPrefix: input.branchPrefix.trim(),
       reviewedLabel: (input.reviewedLabel ?? '').trim(),
+      helpWantedLabel: (input.helpWantedLabel ?? '').trim(),
       reviewTargetPrs: input.reviewTargetPrs,
       trustedAuthors: (input.trustedAuthors ?? '').trim(),
       trustedAuthorAssociations: (

@@ -58,7 +58,7 @@ export function renderBotConfigToml(
     'work_dir = "/data/work"',
     'queue_label = "needs-audit"',
     `reviewed_label = ${tomlString(store.reviewedLabel.trim())}`,
-    'help_wanted_label = "help wanted"',
+    `help_wanted_label = ${tomlString(store.helpWantedLabel.trim())}`,
     'diff_exclude_paths = [":!src/qt/locale/*.ts"]',
     'max_diff_bytes = 200000',
     'max_draft_bytes = 60000',

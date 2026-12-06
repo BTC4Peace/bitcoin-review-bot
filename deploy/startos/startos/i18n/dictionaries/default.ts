@@ -121,6 +121,7 @@ const dict = {
   'Query live DeepSeek balance, Antigravity (agy) 5-hour / weekly quotas, and Bitcoin Audit Worker health without spending any tokens.': 103,
   'All required LLM backends and audit worker checks passed.': 104,
   'One or more required LLM backends or the audit worker are below floor or unavailable (audits paused).': 105,
+  'Help Wanted Label (blank to disable)': 106,
 } as const
 
 /**

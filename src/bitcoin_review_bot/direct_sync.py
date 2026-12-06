@@ -873,7 +873,9 @@ def _post_upstream_pr_comment_and_labels(
         cfg.repository.reviewed_label,
         *(
             (cfg.repository.help_wanted_label,)
-            if help_wanted and cfg.repository.help_wanted_label.lower() not in seen_lower
+            if help_wanted
+            and cfg.repository.help_wanted_label
+            and cfg.repository.help_wanted_label.lower() not in seen_lower
             else ()
         ),
     ):
@@ -1527,7 +1529,11 @@ def _post_target_pr_review_and_labels(
     add_names: list[str] = []
     if cfg.repository.reviewed_label:
         add_names.append(cfg.repository.reviewed_label)
-    if help_wanted and cfg.repository.help_wanted_label.lower() not in {n.lower() for n in add_names}:
+    if (
+        help_wanted
+        and cfg.repository.help_wanted_label
+        and cfg.repository.help_wanted_label.lower() not in {n.lower() for n in add_names}
+    ):
         add_names.append(cfg.repository.help_wanted_label)
 
     for lbl_name in add_names:

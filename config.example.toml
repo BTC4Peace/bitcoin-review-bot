@@ -25,6 +25,7 @@ work_dir = "./data/work"
 queue_label = "needs-audit"
 # Set reviewed_label = "" to disable applying a reviewed label after posting reviews.
 reviewed_label = "audited"
+# Set help_wanted_label = "" to disable applying a help-wanted label on flagged reviews.
 help_wanted_label = "help wanted"
 diff_exclude_paths = [":!src/qt/locale/*.ts"]
 max_diff_bytes = 200000

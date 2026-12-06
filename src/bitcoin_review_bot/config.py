@@ -497,7 +497,7 @@ def load_config(path: Path) -> BotConfig:
 
     queue_label = _as_nonempty_str(repo_tbl.get("queue_label", "needs-audit"), "repository.queue_label")
     reviewed_label = _as_str(repo_tbl.get("reviewed_label", "audited"), "repository.reviewed_label")
-    help_wanted_label = _as_nonempty_str(
+    help_wanted_label = _as_str(
         repo_tbl.get("help_wanted_label", "help wanted"),
         "repository.help_wanted_label",
     )

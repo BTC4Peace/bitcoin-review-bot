@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.2.0:0',
+  version: '0.2.0:1',
   releaseNotes: {
     en_US:
-      'Integrate secret-less Bitcoin Audit Worker companion service (tree-sitter-cpp static AST/test mapping + offline BGE/FAISS historical bug RAG), dedicated Test & Harness Auditor stage, non-blocking GitHub Actions CI check-runs ingestion, and smart AST-based round caps.',
+      'Make help_wanted_label optional (blank to disable) and expose Help Wanted Label in Configure Pipeline & Sync defaulting to blank (disabled).',
   },
   migrations: {
     up: async () => {},

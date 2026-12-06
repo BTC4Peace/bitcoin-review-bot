@@ -162,7 +162,11 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
         return False
 
     add_labels = [cfg.repository.reviewed_label] if cfg.repository.reviewed_label else []
-    if result.help_wanted and cfg.repository.help_wanted_label not in add_labels:
+    if (
+        result.help_wanted
+        and cfg.repository.help_wanted_label
+        and cfg.repository.help_wanted_label not in add_labels
+    ):
         add_labels.append(cfg.repository.help_wanted_label)
     remove_labels = (
         [cfg.repository.queue_label]

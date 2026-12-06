@@ -39,6 +39,7 @@ export const storeSchema = z.looseObject({
   forkRepo: z.string().catch(''),
   branchPrefix: z.string().catch('mirror/pr-'),
   reviewedLabel: z.string().catch(''),
+  helpWantedLabel: z.string().catch(''),
   trustedAuthors: z.string().catch(''),
   trustedAuthorAssociations: z.string().catch('OWNER,MEMBER'),
   reviewTargetPrs: z.boolean().catch(true),

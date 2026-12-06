@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:1
+
+- Allowed `repository.help_wanted_label = ""` to disable attaching the `help wanted` GitHub label on flagged reviews (mirroring `reviewed_label`).
+- Added **Help Wanted Label (blank to disable)** to **Configure Pipeline & Sync**, defaulting to blank (disabled) while preserving `Triage:` verdicts in the review comment body.
+
 ## 0.2.0:0
 
 - Integrated required StartOS companion dependency `bitcoin-audit-worker` (`>=0.1.0:0`) over the internal StartOS bridge with read-only `/run/audit-worker/credentials.json` mounting, fail-closed protection by default (`workerFailOpen = false`), and configurable request timeout (`workerTimeoutS = 120s`).

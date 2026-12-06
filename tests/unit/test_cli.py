@@ -619,6 +619,50 @@ app_private_key_path = "{pem.as_posix()}"
                 collected_after_unlink = _collect_known_secrets(loaded, "ghp_cli_test_12345")
             self.assertIn("worker-env-secret-5678", collected_after_unlink)
 
+    def test_review_pr_skips_help_wanted_label_when_blank(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace(
+                    'owner_repo = "BTC4Peace/bitcoin-agentic-workflow"',
+                    'owner_repo = "BTC4Peace/bitcoin-agentic-workflow"\nreviewed_label = ""\nhelp_wanted_label = ""',
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "GH_TOKEN": "ghp_cli_blank_hw_1234",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            pr = PullRequestInfo(
+                number=77,
+                title="Test blank help wanted label",
+                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/77",
+                base_ref="master",
+                head_ref="pr-77",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                is_cross_repository=False,
+                labels=(),
+            )
+            pipe_res = PipelineResult(
+                pr_number=77,
+                final_markdown="Audit body\n\nTriage: help-wanted\n",
+                help_wanted=True,
+                ok=True,
+            )
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=pipe_res),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment") as mock_post,
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels") as mock_labels,
+            ):
+                rc = main(["--config", str(cfg_path), "review-pr", "77"])
+            self.assertEqual(rc, 0)
+            mock_post.assert_called_once()
+            mock_labels.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2546,6 +2546,66 @@ class DirectSyncTests(unittest.TestCase):
                 },
             )
 
+    def test_blank_help_wanted_label_is_not_attached_on_upstream_or_target_prs(self) -> None:
+        from dataclasses import replace as dc_replace
+        from bitcoin_review_bot.direct_sync import (
+            _post_target_pr_review_and_labels,
+            _post_upstream_pr_comment_and_labels,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-fork.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+            )
+            assert cfg.direct_sync is not None
+
+            calls: list[tuple[str, str, Any]] = []
+
+            class _FakeClient:
+                def _rest_request(self, method: str, path: str, token: str, payload: Any = None, retry: bool = False):
+                    calls.append((method, path, payload))
+                    return (200, '{"id": 999}')
+
+            fake_client: Any = _FakeClient()
+            _post_upstream_pr_comment_and_labels(
+                cfg,
+                cfg.direct_sync,
+                app_token="tok",
+                rest_client=fake_client,
+                pr_num=11,
+                audit_markdown="Audit body\n\nTriage: help-wanted\n",
+                help_wanted=True,
+                upstream_labels=[],
+            )
+            _post_target_pr_review_and_labels(
+                cfg,
+                cfg.direct_sync,
+                app_token="tok",
+                rest_client=fake_client,
+                pr_number=22,
+                audit_markdown="Review body\n\nTriage: help-wanted\n",
+                help_wanted=True,
+                remove_queue_label=False,
+                head_sha="a" * 40,
+            )
+
+            label_calls = [c for c in calls if "/labels" in c[1]]
+            self.assertEqual(label_calls, [])
+            self.assertEqual(len(calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

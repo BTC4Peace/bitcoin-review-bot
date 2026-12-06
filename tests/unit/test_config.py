@@ -478,6 +478,17 @@ sandbox = true
             with self.assertRaises(ConfigError):
                 apply_pipeline_overrides(cfg, audit_a="   ")
 
+    def test_help_wanted_label_allows_blank_to_disable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toml_text = _BASE_VALID_TOML.replace(
+                'clone_dir = "./clones/bitcoin"',
+                'clone_dir = "./clones/bitcoin"\nreviewed_label = ""\nhelp_wanted_label = ""',
+            )
+            cfg = load_config(_write_toml(root, toml_text, "blank_labels.toml"))
+            self.assertEqual(cfg.repository.reviewed_label, "")
+            self.assertEqual(cfg.repository.help_wanted_label, "")
+
 
 if __name__ == "__main__":
     unittest.main()
