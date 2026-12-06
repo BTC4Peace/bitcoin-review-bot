@@ -15,6 +15,7 @@ from bitcoin_review_bot.prompt import (
     detect_help_wanted,
     format_combined_stats_table,
     format_stats_table,
+    neutralize_github_refs,
     sanitize_markdown,
 )
 
@@ -74,7 +75,8 @@ class PromptTests(unittest.TestCase):
             "and bare file:///C:/Users/alice/.gemini/scratch/bot/data/clone/src/validation.cpp#L42 "
             "and external file:///etc/passwd "
             "and raw C:\\Users\\alice\\.gemini\\scratch\\bot\\data\\clone\\src\\net.cpp "
-            "while keeping [upstream](https://github.com/bitcoin/bitcoin/pull/36818)."
+            "while keeping [commit](https://github.com/bitcoin/bitcoin/commit/e8a59362c958) "
+            "and neutralizing [upstream](https://github.com/bitcoin/bitcoin/pull/36818)."
         )
         cleaned = sanitize_markdown(raw, repo_root=repo_root)
         self.assertNotIn("file://", cleaned.lower())
@@ -85,11 +87,86 @@ class PromptTests(unittest.TestCase):
         self.assertIn("`src/validation.cpp#L42`", cleaned)
         self.assertIn("[local-path-redacted]", cleaned)
         self.assertIn("src\\net.cpp", cleaned)
-        self.assertIn("[upstream](https://github.com/bitcoin/bitcoin/pull/36818)", cleaned)
+        self.assertIn("[commit](https://github.com/bitcoin/bitcoin/commit/e8a59362c958)", cleaned)
+        self.assertIn("upstream (`https://github.com/bitcoin/bitcoin/pull/36818`).", cleaned)
+        self.assertNotIn("[upstream](https://github.com/bitcoin/bitcoin/pull/36818)", cleaned)
 
         # Without repo_root, file:// URLs are still stripped cleanly
         no_root = sanitize_markdown("See [README.md](file:///home/bob/repo/README.md#L1) now.")
         self.assertEqual(no_root, "See `README.md` now.")
+
+    def test_neutralize_github_refs(self) -> None:
+        raw = (
+            "Upstream commit: https://github.com/bitcoin/bitcoin/commit/9846bf760be0104ff1f40f790737ab7d522b3941\n"
+            "\n"
+            "  This PR fixes https://github.com/bitcoin/bitcoin/issues/37101.\n"
+            "  Also closes (https://github.com/bitcoin/bitcoin/issues/35275#issuecomment-7357940422), "
+            "\"https://github.com/bitcoin/bitcoin/pull/37074/files?w=1\" and "
+            "https://www.github.com/bitcoin-core/gui/discussions/12!\n"
+            "  Links: [`foo()`](https://github.com/bitcoin/bitcoin/pull/37074), "
+            "[https://github.com/bitcoin/bitcoin/issues/37101](https://github.com/bitcoin/bitcoin/issues/37101), "
+            "[@maflcko's PR](<https://github.com/bitcoin/bitcoin/pull/37074> \"title\"), "
+            "<https://github.com/bitcoin/bitcoin/issues/37101>, "
+            "<a href='https://github.com/bitcoin/bitcoin/issues/35275'>issue 35275</a>.\n"
+            "  Refs: bitcoin/bitcoin#37101 and bitcoin-core/gui#912 (relative #36509 stays).\n"
+            "  Mentions: @maflcko, @0xB10C, @bitcoin-core/gui. Emails: fanquake@gmail.com, a+b@example.com, git@github.com:a/b.\n"
+            "  Safe URLs: https://bitcoin.org, https://example.com/foo/bar#123, https://medium.com/@alice/post, "
+            "[docs](https://example.com/a/b#42).\n"
+            "  Code spans: `[#37101](https://github.com/bitcoin/bitcoin/issues/37101)` and "
+            "``@maflcko `bitcoin/bitcoin#1` ``.\n"
+            "  Stray tick: can't `foo https://github.com/bitcoin/bitcoin/issues/37101\n"
+            "\n"
+            "[ref-1]: https://github.com/bitcoin/bitcoin/issues/37101 \"Ref title\"\n"
+            "\n"
+            "```markdown\n"
+            "https://github.com/bitcoin/bitcoin/issues/37101 bitcoin/bitcoin#37101 @maflcko\n"
+            "```\n"
+            "> ```\n"
+            "> https://github.com/bitcoin/bitcoin/issues/35275 @fanquake\n"
+            "> ```\n"
+            "> Outside quoted fence: https://github.com/bitcoin/bitcoin/issues/35275.\n"
+        )
+        out = neutralize_github_refs(raw)
+
+        # Commit URL and non-GitHub URLs preserved untouched
+        self.assertIn(
+            "Upstream commit: https://github.com/bitcoin/bitcoin/commit/9846bf760be0104ff1f40f790737ab7d522b3941",
+            out,
+        )
+        self.assertIn(
+            "Safe URLs: https://bitcoin.org, https://example.com/foo/bar#123, "
+            "https://medium.com/@alice/post, [docs](https://example.com/a/b#42).",
+            out,
+        )
+        # Bare GitHub issue/PR/discussion URLs backticked with trailing punctuation outside
+        self.assertIn("fixes `https://github.com/bitcoin/bitcoin/issues/37101`.", out)
+        self.assertIn("(`https://github.com/bitcoin/bitcoin/issues/35275#issuecomment-7357940422`),", out)
+        self.assertIn('"`https://github.com/bitcoin/bitcoin/pull/37074/files?w=1`"', out)
+        self.assertIn("`https://www.github.com/bitcoin-core/gui/discussions/12`!", out)
+        # Markdown links, angle links, HTML anchors, and ref definitions flattened
+        self.assertIn("`foo()` (`https://github.com/bitcoin/bitcoin/pull/37074`),", out)
+        self.assertIn("`@maflcko`'s PR (`https://github.com/bitcoin/bitcoin/pull/37074`),", out)
+        self.assertIn("issue 35275 (`https://github.com/bitcoin/bitcoin/issues/35275`).", out)
+        self.assertIn("[ref-1] (`https://github.com/bitcoin/bitcoin/issues/37101`)\n", out)
+        self.assertNotIn("[ref-1]:", out)
+        # Cross-repo refs & @mentions neutralized; relative #N and emails preserved
+        self.assertIn("`bitcoin/bitcoin#37101` and `bitcoin-core/gui#912` (relative #36509 stays).", out)
+        self.assertIn("`@maflcko`, `@0xB10C`, `@bitcoin-core/gui`.", out)
+        self.assertIn("fanquake@gmail.com, a+b@example.com, git@github.com:a/b.", out)
+        # Existing inline code spans and fenced code blocks (including quoted fences) untouched
+        self.assertIn("`[#37101](https://github.com/bitcoin/bitcoin/issues/37101)`", out)
+        self.assertIn("``@maflcko `bitcoin/bitcoin#1` ``", out)
+        self.assertIn(
+            "```markdown\nhttps://github.com/bitcoin/bitcoin/issues/37101 bitcoin/bitcoin#37101 @maflcko\n```",
+            out,
+        )
+        self.assertIn("> ```\n> https://github.com/bitcoin/bitcoin/issues/35275 @fanquake\n> ```\n", out)
+        self.assertIn("> Outside quoted fence: `https://github.com/bitcoin/bitcoin/issues/35275`.", out)
+        # Stray unclosed single backtick uses double-backtick fence so URL stays inside a valid code span
+        self.assertIn("can't `foo ``https://github.com/bitcoin/bitcoin/issues/37101``", out)
+        # Strict idempotency (pipeline calls sanitize_markdown twice)
+        self.assertEqual(neutralize_github_refs(out), out)
+        self.assertEqual(sanitize_markdown(sanitize_markdown(raw)), sanitize_markdown(raw))
 
     def test_detect_help_wanted(self) -> None:
         self.assertTrue(detect_help_wanted("6. Verdict\nTriage: help-wanted\n"))

@@ -22,14 +22,18 @@ from bitcoin_review_bot.github_app import mint_installation_token, revoke_instal
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
 from bitcoin_review_bot.pipeline import run_review_pipeline
-from bitcoin_review_bot.prompt import PRE_MERGE_SYNTHESIZER_PROMPT, PRE_MERGE_SYSTEM_PROMPT
+from bitcoin_review_bot.prompt import (
+    PRE_MERGE_SYNTHESIZER_PROMPT,
+    PRE_MERGE_SYSTEM_PROMPT,
+    neutralize_github_refs,
+)
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _MERGE_PR_RE = re.compile(r"^Merge\s+(?:bitcoin/bitcoin)?#(\d+)(?:[^0-9]|$)")
 _NEEDS_BACKPORT_RE = re.compile(r"^needs[ -]+backport", re.IGNORECASE)
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
 _UPSTREAM_GH_PR_URL_RE = re.compile(
-    r"https?://github\.com/bitcoin/bitcoin/(?:pull|issues)/(\d+)(?:#[^\s)\]>]+)?",
+    r"https?://(?:www\.)?github\.com/bitcoin/bitcoin/(?:pull|issues|discussions)/(\d+)(?:[/?#][^\s)\]>\"']*)?",
     re.IGNORECASE,
 )
 _BITCOIN_CROSS_REF_RE = re.compile(r"\bbitcoin/bitcoin#(\d+)\b", re.IGNORECASE)
@@ -712,7 +716,7 @@ def _post_upstream_pr_comment_and_labels(
     upstream_labels: Sequence[Mapping[str, str]],
 ) -> None:
     """Post the audit comment and attach upstream + review labels to an already-created PR."""
-    final_body = audit_markdown
+    final_body = neutralize_github_refs(audit_markdown)
     if len(final_body) > cfg.pipeline.max_comment_chars:
         final_body = final_body[: cfg.pipeline.max_comment_chars]
     rest_client._rest_request(
@@ -1348,8 +1352,9 @@ def _post_target_pr_review_and_labels(
     secrets: Sequence[str] = (),
 ) -> int | None:
     marker = _format_review_comment_marker(pr_number, head_sha)
+    safe_audit = neutralize_github_refs(audit_markdown)
     max_body = max(0, cfg.pipeline.max_comment_chars - len(marker))
-    final_body = marker + audit_markdown[:max_body]
+    final_body = marker + safe_audit[:max_body]
     _, post_raw = rest_client._rest_request(
         "POST",
         f"/repos/{ds.target_repo}/issues/{pr_number}/comments",
@@ -1848,9 +1853,15 @@ def run_direct_sync_cycle(
             pr_title = f"[Review] {safe_title}"
             if len(pr_title) > 256:
                 pr_title = pr_title[:253] + "..."
-            pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{raw_body}"
+            safe_body = neutralize_github_refs(raw_body)
+            pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{safe_body}"
             if len(pr_body) > 65000:
-                pr_body = pr_body[:64950] + "\n\n... [commit message truncated]"
+                cut = pr_body.rfind("\n", 0, 64950)
+                if cut <= 0:
+                    cut = pr_body.rfind(" ", 0, 64950)
+                if cut <= 0:
+                    cut = 64950
+                pr_body = pr_body[:cut] + "\n\n... [commit message truncated]"
 
             cache_path = _pending_upstream_cache_path(cfg.repository.work_dir, sha)
             cached = (

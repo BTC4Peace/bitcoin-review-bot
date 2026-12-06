@@ -147,6 +147,313 @@ _BUG_TAG_RE = re.compile(r"\[\s*Bug\s*\]")
 _FILE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((file://[^)\s]+)\)", re.IGNORECASE)
 _BARE_FILE_URL_RE = re.compile(r"file://[^\s<>)\]]+", re.IGNORECASE)
 
+_GH_ISSUE_PR_URL_PATTERN = (
+    r"https?://(?:www\.)?github\.com/"
+    r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/"
+    r"(?:issues|pull|discussions)/\d+"
+    r"(?:[/?#][^\s<>)\]`\"']*)?"
+)
+_GH_ISSUE_PR_URL_FULL_RE = re.compile(rf"^{_GH_ISSUE_PR_URL_PATTERN}$", re.IGNORECASE)
+_MD_REF_DEF_GH_RE = re.compile(
+    rf"^([ \t]*(?:>[ \t]?)*)\[([^\]]+)\]:[ \t]*<?({_GH_ISSUE_PR_URL_PATTERN})>?(?:[ \t]+[^\r\n]*)?(\r?\n?)$",
+    re.IGNORECASE,
+)
+_BLOCKQUOTE_FENCE_RE = re.compile(r"^([ \t]*(?:>[ \t]?)*)[ \t]*(`{3,}|~{3,})")
+_PROSE_TOKEN_RE = re.compile(
+    r"(?P<html_a><a\b[^>]*\bhref\s*=\s*(?:\"(?P<href_dq>[^\"]+)\"|'(?P<href_sq>[^']+)'|(?P<href_uq>[^\s>]+))[^>]*>(?P<html_inner>.*?)</a>)"
+    rf"|(?P<angle_gh><(?P<angle_url>{_GH_ISSUE_PR_URL_PATTERN})>)"
+    rf"|(?P<bare_gh>{_GH_ISSUE_PR_URL_PATTERN})"
+    r"|(?P<other_url>https?://[^\s<>)\]`\"']+)"
+    r"|(?P<cross_ref>(?<![A-Za-z0-9_./-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b)"
+    r"|(?P<mention>(?<![A-Za-z0-9_.%+:/-])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:/[A-Za-z0-9_-]+(?:[._-][A-Za-z0-9_-]+)*)?(?![A-Za-z0-9_-]))",
+    re.IGNORECASE,
+)
+_TRAILING_URL_PUNCT = ".,;:!?"
+
+
+def _wrap_inline_code(value: str, *, avoid_tick_lens: frozenset[int] = frozenset()) -> str:
+    """Wrap text in a CommonMark-safe inline code span avoiding colliding backtick lengths."""
+    used = {len(m.group(0)) for m in re.finditer(r"`+", value)} | set(avoid_tick_lens)
+    fence_len = 1
+    while fence_len in used:
+        fence_len += 1
+    fence = "`" * fence_len
+    if value.startswith(("`", " ")) or value.endswith(("`", " ")):
+        return f"{fence} {value} {fence}"
+    return f"{fence}{value}{fence}"
+
+
+def _find_closing_backticks(text: str, start: int, tick_len: int) -> int:
+    """Return index immediately after the next exact-length backtick run, or -1 if unclosed."""
+    i = start
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            if j - i == tick_len:
+                return j
+            i = j
+        else:
+            i += 1
+    return -1
+
+
+def _try_parse_md_link(text: str, start: int) -> tuple[str, str, str, int] | None:
+    """Parse an inline Markdown link [label](dest...) starting at text[start] == '['."""
+    n = len(text)
+    if start >= n or text[start] != "[":
+        return None
+    i = start + 1
+    bracket_depth = 1
+    while i < n and bracket_depth > 0:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            close_end = _find_closing_backticks(text, j, j - i)
+            i = close_end if close_end != -1 else j
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+            if bracket_depth == 0:
+                break
+        i += 1
+    if bracket_depth != 0 or i + 1 >= n or text[i + 1] != "(":
+        return None
+
+    label = text[start + 1 : i]
+    paren_start = i + 1
+    k = paren_start + 1
+    while k < n and text[k] in (" ", "\t"):
+        k += 1
+    if k >= n:
+        return None
+
+    if text[k] == "<":
+        dest_end = text.find(">", k + 1)
+        if dest_end == -1 or "\n" in text[k + 1 : dest_end]:
+            return None
+        dest = text[k + 1 : dest_end].strip()
+        k = dest_end + 1
+    else:
+        dest_start = k
+        paren_depth = 0
+        while k < n:
+            ch = text[k]
+            if ch in (" ", "\t", "\r", "\n"):
+                break
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            k += 1
+        dest = text[dest_start:k]
+
+    if not dest:
+        return None
+
+    while k < n and text[k] in (" ", "\t"):
+        k += 1
+
+    # Optional Markdown link title ("...", '...', or (...))
+    if k < n and text[k] in ('"', "'", "("):
+        quote_close = ")" if text[k] == "(" else text[k]
+        k += 1
+        while k < n and text[k] != quote_close:
+            if text[k] == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if text[k] in ("\r", "\n"):
+                return None
+            k += 1
+        if k >= n or text[k] != quote_close:
+            return None
+        k += 1
+        while k < n and text[k] in (" ", "\t"):
+            k += 1
+
+    if k >= n or text[k] != ")":
+        return None
+
+    end_idx = k + 1
+    return label, dest, text[paren_start:end_idx], end_idx
+
+
+def _neutralize_prose_chunk(chunk: str, *, avoid_tick_lens: frozenset[int] = frozenset()) -> str:
+    """Neutralize GitHub issue/PR URLs, cross-repo #refs, and @mentions in a prose chunk."""
+
+    def _repl(match: re.Match[str]) -> str:
+        if match.group("html_a") is not None:
+            href = (match.group("href_dq") or match.group("href_sq") or match.group("href_uq") or "").strip()
+            inner = match.group("html_inner") or ""
+            if _GH_ISSUE_PR_URL_FULL_RE.match(href):
+                clean_inner = _neutralize_inline(inner, avoid_tick_lens=avoid_tick_lens).strip()
+                stripped_inner = inner.strip().strip("`").strip()
+                wrapped_href = _wrap_inline_code(href, avoid_tick_lens=avoid_tick_lens)
+                if not clean_inner or stripped_inner.lower() == href.lower():
+                    return wrapped_href
+                return f"{clean_inner} ({wrapped_href})"
+            full_tag = match.group("html_a")
+            close_pos = full_tag.lower().rfind("</a>")
+            open_end = full_tag.find(">")
+            if open_end != -1 and close_pos > open_end:
+                clean_inner = _neutralize_inline(inner, avoid_tick_lens=avoid_tick_lens)
+                return full_tag[: open_end + 1] + clean_inner + full_tag[close_pos:]
+            return full_tag
+
+        if match.group("angle_gh") is not None:
+            url = match.group("angle_url")
+            return _wrap_inline_code(url, avoid_tick_lens=avoid_tick_lens)
+
+        if match.group("bare_gh") is not None:
+            raw_url = match.group("bare_gh")
+            trimmed = raw_url.rstrip(_TRAILING_URL_PUNCT)
+            trail = raw_url[len(trimmed) :]
+            return _wrap_inline_code(trimmed, avoid_tick_lens=avoid_tick_lens) + trail
+
+        if match.group("other_url") is not None:
+            return match.group("other_url")
+
+        if match.group("cross_ref") is not None:
+            return _wrap_inline_code(match.group("cross_ref"), avoid_tick_lens=avoid_tick_lens)
+
+        if match.group("mention") is not None:
+            return _wrap_inline_code(match.group("mention"), avoid_tick_lens=avoid_tick_lens)
+
+        return match.group(0)
+
+    return _PROSE_TOKEN_RE.sub(_repl, chunk)
+
+
+def _neutralize_inline(text: str, *, avoid_tick_lens: frozenset[int] = frozenset()) -> str:
+    """Scan a single non-fenced Markdown line left-to-right, preserving inline code spans."""
+    n = len(text)
+    i = 0
+    prose_start = 0
+    out: list[str] = []
+    seen_unclosed: set[int] = set(avoid_tick_lens)
+
+    def _flush_prose(end: int) -> None:
+        if end > prose_start:
+            out.append(_neutralize_prose_chunk(text[prose_start:end], avoid_tick_lens=frozenset(seen_unclosed)))
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("`", "[", "\\"):
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            tick_len = j - i
+            close_end = _find_closing_backticks(text, j, tick_len)
+            if close_end != -1:
+                _flush_prose(i)
+                out.append(text[i:close_end])
+                i = prose_start = close_end
+            else:
+                seen_unclosed.add(tick_len)
+                i = j
+            continue
+        if ch == "[":
+            parsed = _try_parse_md_link(text, i)
+            if parsed is not None:
+                label, dest, raw_parens, end_idx = parsed
+                _flush_prose(i)
+                avoid = frozenset(seen_unclosed)
+                clean_label = _neutralize_inline(label, avoid_tick_lens=avoid)
+                if _GH_ISSUE_PR_URL_FULL_RE.match(dest):
+                    stripped_label = label.strip().strip("`").strip()
+                    wrapped_dest = _wrap_inline_code(dest, avoid_tick_lens=avoid)
+                    if not clean_label.strip() or stripped_label.lower() == dest.lower():
+                        out.append(wrapped_dest)
+                    else:
+                        out.append(f"{clean_label} ({wrapped_dest})")
+                else:
+                    out.append(f"[{clean_label}]{raw_parens}")
+                i = prose_start = end_idx
+                continue
+        i += 1
+
+    _flush_prose(n)
+    return "".join(out)
+
+
+def neutralize_github_refs(text: str) -> str:
+    """Wrap cross-repo GitHub issue/PR/discussion URLs, owner/repo#N refs, and @mentions in backticks.
+
+    Leaves fenced code blocks, inline code spans, and non-issue URLs (including /commit/<sha>)
+    intact, and is strictly idempotent.
+    """
+    if not text:
+        return text
+
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_quote_depth = 0
+
+    for line in text.splitlines(keepends=True):
+        if in_fence:
+            if fence_quote_depth > 0:
+                leading_quotes = re.match(r"^[ \t]*(?:>[ \t]?)*", line)
+                cur_depth = leading_quotes.group(0).count(">") if leading_quotes else 0
+                if cur_depth < fence_quote_depth:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_quote_depth = 0
+            if in_fence:
+                m_close = _BLOCKQUOTE_FENCE_RE.match(line)
+                if (
+                    m_close
+                    and m_close.group(1).count(">") == fence_quote_depth
+                    and m_close.group(2)[0] == fence_char
+                    and len(m_close.group(2)) >= fence_len
+                    and line[m_close.end() :].strip() == ""
+                ):
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_quote_depth = 0
+                out_lines.append(line)
+                continue
+
+        m_open = _BLOCKQUOTE_FENCE_RE.match(line)
+        if m_open:
+            marker = m_open.group(2)
+            trailing = line[m_open.end() :]
+            if not (marker[0] == "`" and "`" in trailing):
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_quote_depth = m_open.group(1).count(">")
+                out_lines.append(line)
+                continue
+
+        m_ref = _MD_REF_DEF_GH_RE.match(line)
+        if m_ref:
+            prefix, ref_id, url, eol = m_ref.group(1), m_ref.group(2), m_ref.group(3), m_ref.group(4)
+            clean_id = _neutralize_inline(ref_id)
+            out_lines.append(f"{prefix}[{clean_id}] ({_wrap_inline_code(url)}){eol}")
+            continue
+
+        out_lines.append(_neutralize_inline(line))
+
+    return "".join(out_lines)
+
 
 def _normalize_file_url_path(file_url: str) -> tuple[str, str]:
     """Extract normalized POSIX-like path and optional #fragment from a file:// URL."""
@@ -213,10 +520,11 @@ def _strip_local_paths(text: str, repo_root: Path | str | None = None) -> str:
 
 
 def sanitize_markdown(text: str, *, repo_root: Path | str | None = None) -> str:
-    """Neutralize external Markdown/HTML images and strip local file:// or repo paths."""
+    """Neutralize external Markdown/HTML images, local file:// paths, and cross-repo GitHub refs."""
     text = re.sub(r"!+(?=\[)", "", text)
     text = re.sub(r"<(?=\s*/?\s*img\b)", "&lt;", text, flags=re.IGNORECASE)
     text = _strip_local_paths(text, repo_root=repo_root)
+    text = neutralize_github_refs(text)
     return text
 
 
@@ -318,7 +626,13 @@ def assemble_review_markdown(
     max_body_chars = max_chars - len(prefix) - len(stats_block)
     if len(content) > max_body_chars:
         notice = "\n\n... [review truncated to fit GitHub comment limit]"
-        content = content[: max(0, max_body_chars - len(notice))] + notice
+        budget = max(0, max_body_chars - len(notice))
+        cut = content.rfind("\n", 0, budget)
+        if cut <= 0:
+            cut = content.rfind(" ", 0, budget)
+        if cut <= 0:
+            cut = budget
+        content = content[:cut] + notice
     result = prefix + content + stats_block
     if len(result) > max_chars:
         result = result[: max(0, max_chars)]

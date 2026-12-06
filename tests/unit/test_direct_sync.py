@@ -403,7 +403,7 @@ class DirectSyncTests(unittest.TestCase):
         )
         self.assertEqual(
             _sanitize_commit_message_refs(
-                "Follow-up to #36800 (see https://github.com/bitcoin/bitcoin/pull/36961)\n\n"
+                "Follow-up to #36800 (see https://github.com/bitcoin/bitcoin/pull/36961/files?w=1)\n\n"
                 "Fixes #123 and bitcoin/bitcoin#36961 (#36962).\n"
                 "Note: item #1 stays untouched.\n"
             ),
@@ -447,6 +447,133 @@ class DirectSyncTests(unittest.TestCase):
             self.assertIn("PR 36961", msg)
             self.assertIn("upstream PR 36962", msg)
             self.assertIn("(cherry picked from commit ", msg)
+
+    def test_direct_sync_sanitizes_pr_body_and_cached_comments_preserving_commit_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"src/foo.cpp": "int a = 1;\n"}, "Base")
+            merge_msg = (
+                "Merge bitcoin/bitcoin#37103: depends, qt: Add missing <stdlib.h>\n\n"
+                "Pull request description:\n\n"
+                "  Fixes https://github.com/bitcoin/bitcoin/issues/37101.\n"
+                "  See [issue 35275](https://github.com/bitcoin/bitcoin/issues/35275) and bitcoin/bitcoin#37074.\n"
+                "  cc @maflcko\n"
+            )
+            c1 = _commit(clone_dir, {"src/foo.cpp": "int a = 2;\n"}, merge_msg)
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+
+            posted_payloads: list[tuple[str, str, object]] = []
+
+            def _fake_rest(self_client, method, path, token, payload=None, **kwargs):  # noqa: ANN001
+                posted_payloads.append((method, path, payload))
+                if method == "GET" and "/pulls?" in path:
+                    return (200, "[]")
+                if method == "POST" and path.endswith("/pulls"):
+                    return (201, json.dumps({"number": 77, "html_url": "https://github.com/example-org/example-repo/pull/77"}))
+                if method == "POST" and path.endswith("/comments"):
+                    return (201, json.dumps({"id": 901, "user": {"id": 55, "type": "Bot"}}))
+                if method == "GET" and "/labels/" in path:
+                    return (200, "{}")
+                return (200, "{}")
+
+            def _fake_pipeline(cfg_arg, pr_arg, *, sync_clone=True):  # noqa: ANN001
+                # Simulate an audit comment containing unsanitized cross-repo refs (e.g. from cache)
+                return PipelineResult(
+                    pr_number=pr_arg.number,
+                    final_markdown=(
+                        "## Summary\n"
+                        "Addresses https://github.com/bitcoin/bitcoin/issues/37101 by @hebasto.\n"
+                        "Triage: routine"
+                    ),
+                    help_wanted=False,
+                    ok=True,
+                )
+
+            env = {
+                "GH_TOKEN": "ghp_fork_test_tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.mint_installation_token",
+                    return_value=("ghs_app_tok_123", "2026-12-01T00:00:00Z"),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", wraps=run_git) as git_spy,
+                mock.patch.object(GitHubClient, "_rest_request", autospec=True, side_effect=_fake_rest),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                orig_run_git = run_git
+
+                def _skip_push(args, **kwargs):  # noqa: ANN001
+                    if args and args[0] == "push":
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    return orig_run_git(args, **kwargs)
+
+                git_spy.side_effect = _skip_push
+                ok = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+
+            self.assertTrue(ok)
+            pr_posts = [p for m, path, p in posted_payloads if m == "POST" and path.endswith("/pulls")]
+            comment_posts = [p for m, path, p in posted_payloads if m == "POST" and path.endswith("/comments")]
+            self.assertEqual(len(pr_posts), 1)
+            self.assertEqual(len(comment_posts), 1)
+
+            pr_body = pr_posts[0]["body"]
+            self.assertTrue(pr_body.startswith(f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c1}\n\n"))
+            self.assertIn("Fixes `https://github.com/bitcoin/bitcoin/issues/37101`.", pr_body)
+            self.assertIn("issue 35275 (`https://github.com/bitcoin/bitcoin/issues/35275`)", pr_body)
+            self.assertIn("`bitcoin/bitcoin#37074`.", pr_body)
+            self.assertIn("cc `@maflcko`", pr_body)
+
+            comment_body = comment_posts[0]["body"]
+            self.assertIn("`https://github.com/bitcoin/bitcoin/issues/37101`", comment_body)
+            self.assertIn("`@hebasto`.", comment_body)
+
+            # Target PR review comment helper also neutralizes refs while preserving HTML review marker
+            target_posts: list[dict[str, object]] = []
+
+            def _fake_target_rest(self_client, method, path, token, payload=None, **kwargs):  # noqa: ANN001
+                if method == "POST" and path.endswith("/comments"):
+                    target_posts.append(payload)
+                    return (201, json.dumps({"id": 902, "user": {"id": 55, "type": "Bot"}}))
+                return (200, "{}")
+
+            with mock.patch.object(GitHubClient, "_rest_request", autospec=True, side_effect=_fake_target_rest):
+                _post_target_pr_review_and_labels(
+                    cfg,
+                    cfg.direct_sync,
+                    app_token="ghs_tok",
+                    rest_client=GitHubClient(cfg.direct_sync.target_repo),
+                    pr_number=42,
+                    audit_markdown="See https://github.com/bitcoin/bitcoin/pull/37074 by @maflcko",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha=c1,
+                )
+            self.assertEqual(len(target_posts), 1)
+            t_body = str(target_posts[0]["body"])
+            self.assertTrue(t_body.startswith(f"<!-- review-bot-review pr=42 head={c1[:12]} -->\n"))
+            self.assertIn("`https://github.com/bitcoin/bitcoin/pull/37074`", t_body)
+            self.assertIn("`@maflcko`", t_body)
 
     def test_preserves_original_commits_and_authors_on_merge_prs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
