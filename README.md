@@ -107,6 +107,14 @@ PYTHONPATH=src python -m unittest discover -s tests/e2e -v
 
 - Implement a full test-suite companion
 - Expanded AI backend support (Claude, OpenAI, Grok, ...)
+- Upgrade the 2 blind Audit + Judge into several dedicated roles-audits
+- 2nd companion for bug hunting
+
+## Next version 2.0 WIP
+- Full test-suite companion running in parallel with Bitcoin's CI before auditing
+ - Aiming to cover what the current CI doesn't do or can't do
+ - Will be launched as an iterative release
+
 
 ## License
 
