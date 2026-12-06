@@ -3,6 +3,12 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.1.0:3
+
+- Added zero-token pre-audit credit and quota guards: DeepSeek `GET /user/balance` floor (default `$0.50` USD), Antigravity `agy usage --json` 5-hour (`30%`) and weekly (`10%`) quota floors, and `useG1Credits: false` session safeguard.
+- Added **Actions -> Check AI Credits & Quotas** UI action (backed by `bitcoin-review-bot check-credits --all`) to display live DeepSeek balances and Antigravity 5h/weekly quotas without spending tokens, plus live credit status in **Run Dry-Run Check**.
+- Fixed `SIGINT`/`SIGTERM` signal handler deadlock in continuous polling loops (`_cmd_poll_loop`, `_cmd_sync_upstream_loop`) by using a lock-free stop flag instead of `Event.set()`.
+
 ## 0.1.0:2
 
 - Neutralized cross-repo GitHub issue/PR/discussion URLs, `owner/repo#N` references, and `@mentions` in mirrored PR bodies and AI review comments (preserving code blocks, inline code spans, and `Upstream commit:` dedup links) to prevent upstream timeline `cross-referenced` noise and unwanted pings.
