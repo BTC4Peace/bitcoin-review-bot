@@ -16,6 +16,7 @@ from bitcoin_review_bot.backends.agy_cli import AgyCliBackend
 from bitcoin_review_bot.backends.base import ReviewerBackend
 from bitcoin_review_bot.backends.deepseek_api import DeepSeekApiBackend
 from bitcoin_review_bot.config import (
+    AuditWorkerConfig,
     BackendConfig,
     BotConfig,
     ConfigError,
@@ -476,6 +477,90 @@ min_quota_weekly = 0.10
             cfg = load_config(cfg_path)
             report_ok = format_credit_report(cfg, [fake_results[0]], True)
             self.assertIn("Overall Status: READY", report_ok)
+
+    def test_preflight_checks_test_auditor_and_audit_worker_and_formats_report(self) -> None:
+        class _FakeWorkerClient:
+            def __init__(self, res: PreflightResult) -> None:
+                self._res = res
+
+            def check_health(self) -> PreflightResult:
+                return self._res
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_closed = BotConfig(
+                repository=RepositoryConfig(
+                    owner_repo="example/repo",
+                    clone_dir=root / "clone",
+                    work_dir=root / "work",
+                ),
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    test_auditor="test_agy",
+                    fallback_on_failure=False,
+                ),
+                backends={
+                    "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
+                    "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gem"),
+                    "test_agy": BackendConfig(name="test_agy", kind="agy_cli", model="gem-test"),
+                },
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", fail_open=False),
+            )
+            overrides = {
+                "deepseek_api": _DummyBackend("deepseek_api", PreflightResult("deepseek_api", True, summary="5.00 USD")),
+                "agy_cli": _DummyBackend("agy_cli", PreflightResult("agy_cli", True, summary="OK")),
+                "test_agy": _DummyBackend("test_agy", PreflightResult("test_agy", True, summary="OK")),
+            }
+
+            # 1. Fail-closed worker indexing -> overall_ok=False
+            ok_closed, res_closed = run_preflight_checks(
+                cfg_closed,
+                backend_overrides=overrides,
+                worker_client=_FakeWorkerClient(  # type: ignore[arg-type]
+                    PreflightResult("audit_worker", False, summary="indexing", reason="building index")
+                ),
+            )
+            self.assertFalse(ok_closed)
+            self.assertEqual([r.backend_name for r in res_closed], ["deepseek_api", "agy_cli", "test_agy", "audit_worker"])
+
+            # Report includes Test Auditor role and renders audit_worker cleanly without custom/model=default
+            report = format_credit_report(cfg_closed, res_closed, ok_closed)
+            self.assertIn("roles: Test Auditor", report)
+            self.assertIn("worker (static+rag)", report)
+            self.assertNotIn("custom, model=default", report)
+
+            # 2. Fail-open worker unavailable -> overall_ok=True
+            cfg_open = BotConfig(
+                repository=cfg_closed.repository,
+                pipeline=cfg_closed.pipeline,
+                backends=cfg_closed.backends,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", fail_open=True),
+            )
+            ok_open, _ = run_preflight_checks(
+                cfg_open,
+                backend_overrides=overrides,
+                worker_client=_FakeWorkerClient(  # type: ignore[arg-type]
+                    PreflightResult("audit_worker", False, summary="unavailable", reason="conn refused")
+                ),
+            )
+            self.assertTrue(ok_open)
+
+            # 3. Failing test_auditor backend when fallback_on_failure=False -> overall_ok=False
+            overrides_test_fail = dict(overrides)
+            overrides_test_fail["test_agy"] = _DummyBackend(
+                "test_agy",
+                PreflightResult("test_agy", False, reason="quota exhausted"),
+            )
+            ok_test_fail, _ = run_preflight_checks(
+                cfg_open,
+                backend_overrides=overrides_test_fail,
+                worker_client=_FakeWorkerClient(  # type: ignore[arg-type]
+                    PreflightResult("audit_worker", True, summary="ready (100 bugs)")
+                ),
+            )
+            self.assertFalse(ok_test_fail)
 
 
 if __name__ == "__main__":

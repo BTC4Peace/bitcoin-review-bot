@@ -44,10 +44,36 @@ class DiffPayload:
     truncated: bool = False
     original_diff_bytes: int = 0
     pr_body: str = ""
+    static_analysis: str = ""
+    historical_bugs: str = ""
+    ci_status: str = ""
 
     @property
     def touches_src(self) -> bool:
         return any(path.startswith("src/") for path in self.changed_files)
+
+    @property
+    def touches_tests(self) -> bool:
+        return any(
+            path.startswith("test/")
+            or "/test/" in path
+            or path.endswith(("_test.cpp", "_tests.cpp", "_tests.py"))
+            for path in self.changed_files
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerAnalysisResult:
+    """Outcome of querying the companion audit worker /v1/analyze endpoint."""
+
+    ok: bool
+    static_markdown: str = ""
+    historical_bugs_markdown: str = ""
+    has_prod_cpp_changes: bool = False
+    changed_prod_functions_count: int = 0
+    analysis_complete: bool = False
+    elapsed_s: float = 0.0
+    error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,3 +151,4 @@ class PipelineResult:
     ok: bool = True
     error: str = ""
     preflight_failed: bool = False
+    test_auditor: StageResult | None = None

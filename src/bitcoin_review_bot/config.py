@@ -17,13 +17,14 @@ from bitcoin_review_bot.credentials import (
     credential_target_name,
     lookup_credential_manager,
 )
+from bitcoin_review_bot.http_client import is_allowed_local_http_host
 
 _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DOS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
 
-_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends", "direct_sync"})
+_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends", "direct_sync", "audit_worker"})
 _REPO_KEYS = frozenset(
     {
         "owner_repo",
@@ -44,6 +45,8 @@ _PIPELINE_KEYS = frozenset(
         "audit_a",
         "audit_b",
         "judge",
+        "test_auditor",
+        "test_max_rounds",
         "fallback_on_failure",
         "max_rounds_src",
         "max_rounds_other",
@@ -96,6 +99,21 @@ _DIRECT_SYNC_KEYS = frozenset(
     }
 )
 _ALLOWED_TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_AUDIT_WORKER_KEYS = frozenset(
+    {
+        "url",
+        "token_file",
+        "token_env",
+        "timeout_s",
+        "health_timeout_s",
+        "fail_open",
+        "max_static_bytes",
+        "max_rag_bytes",
+        "rag_top_k",
+        "suites",
+    }
+)
+_ALLOWED_WORKER_SUITES = frozenset({"static", "rag"})
 
 
 class ConfigError(ValueError):
@@ -132,6 +150,8 @@ class PipelineConfig:
     judge_soft_timeout_s: float = 240.0
     judge_hard_timeout_s: float = 300.0
     max_comment_chars: int = 65_000
+    test_auditor: str = ""
+    test_max_rounds: int = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,11 +194,26 @@ class DirectSyncConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AuditWorkerConfig:
+    url: str = ""
+    token_file: Path | None = None
+    token_env: str = ""
+    timeout_s: float = 120.0
+    health_timeout_s: float = 10.0
+    fail_open: bool = False
+    max_static_bytes: int = 24_000
+    max_rag_bytes: int = 16_000
+    rag_top_k: int = 5
+    suites: tuple[str, ...] = ("static", "rag")
+
+
+@dataclass(frozen=True, slots=True)
 class BotConfig:
     repository: RepositoryConfig
     pipeline: PipelineConfig
     backends: dict[str, BackendConfig]
     direct_sync: DirectSyncConfig | None = None
+    audit_worker: AuditWorkerConfig | None = None
 
 
 def _require_table(data: Mapping[str, Any], key: str, *, required: bool = True) -> dict[str, Any]:
@@ -578,6 +613,16 @@ def load_config(path: Path) -> BotConfig:
                 f"pipeline.{role} references unknown backend {target_backend!r} (available: {sorted(backends)})."
             )
 
+    test_auditor = _as_str(pipe_tbl.get("test_auditor", ""), "pipeline.test_auditor")
+    if test_auditor and test_auditor not in backends:
+        raise ConfigError(
+            f"pipeline.test_auditor references unknown backend {test_auditor!r} (available: {sorted(backends)})."
+        )
+    test_max_rounds = _as_positive_int(
+        pipe_tbl.get("test_max_rounds", 8),
+        "pipeline.test_max_rounds",
+    )
+
     fallback_on_failure = _as_bool(pipe_tbl.get("fallback_on_failure", True), "pipeline.fallback_on_failure")
     max_rounds_src = _as_positive_int(pipe_tbl.get("max_rounds_src", 16), "pipeline.max_rounds_src")
     max_rounds_other = _as_positive_int(pipe_tbl.get("max_rounds_other", 10), "pipeline.max_rounds_other")
@@ -631,6 +676,8 @@ def load_config(path: Path) -> BotConfig:
         judge_soft_timeout_s=judge_soft_timeout_s,
         judge_hard_timeout_s=judge_hard_timeout_s,
         max_comment_chars=max_comment_chars,
+        test_auditor=test_auditor,
+        test_max_rounds=test_max_rounds,
     )
 
     direct_sync: DirectSyncConfig | None = None
@@ -780,11 +827,114 @@ def load_config(path: Path) -> BotConfig:
             branch_retention_days=branch_retention_days,
         )
 
+    audit_worker: AuditWorkerConfig | None = None
+    if "audit_worker" in raw:
+        aw_tbl = _require_table(raw, "audit_worker", required=True)
+        _check_unknown_keys(aw_tbl, _AUDIT_WORKER_KEYS, "audit_worker")
+
+        raw_aw_url = _as_str(aw_tbl.get("url", ""), "audit_worker.url")
+        if raw_aw_url:
+            aw_url = _validate_url(
+                raw_aw_url,
+                "audit_worker.url",
+                allowed_schemes=("https", "http"),
+                allow_query_fragment=False,
+            )
+            parsed_aw = urlsplit(aw_url)
+            if parsed_aw.scheme.lower() == "http" and not is_allowed_local_http_host(parsed_aw.hostname):
+                raise ConfigError(
+                    f"audit_worker.url uses non-local HTTP host {parsed_aw.hostname!r}; "
+                    "only https:// or local/StartOS bridge http:// hosts are permitted."
+                )
+        else:
+            aw_url = ""
+
+        token_file: Path | None = None
+        if "token_file" in aw_tbl:
+            raw_token_file = _as_str(aw_tbl["token_file"], "audit_worker.token_file")
+            if raw_token_file:
+                token_file = _resolve_path(raw_token_file, "audit_worker.token_file", base_dir)
+                if token_file == clone_dir or token_file.is_relative_to(clone_dir):
+                    raise ConfigError(
+                        f"audit_worker.token_file ({token_file}) must be strictly outside "
+                        f"repository.clone_dir ({clone_dir})."
+                    )
+
+        token_env = _validate_env_name(
+            aw_tbl.get("token_env", ""),
+            "audit_worker.token_env",
+            allow_empty=True,
+        )
+        aw_timeout_s = _as_positive_float(
+            aw_tbl.get("timeout_s", 120.0),
+            "audit_worker.timeout_s",
+        )
+        health_timeout_s = _as_positive_float(
+            aw_tbl.get("health_timeout_s", 10.0),
+            "audit_worker.health_timeout_s",
+        )
+        fail_open = _as_bool(
+            aw_tbl.get("fail_open", False),
+            "audit_worker.fail_open",
+        )
+        max_static_bytes = _as_positive_int(
+            aw_tbl.get("max_static_bytes", 24_000),
+            "audit_worker.max_static_bytes",
+        )
+        max_rag_bytes = _as_positive_int(
+            aw_tbl.get("max_rag_bytes", 16_000),
+            "audit_worker.max_rag_bytes",
+        )
+        rag_top_k = _as_positive_int(
+            aw_tbl.get("rag_top_k", 5),
+            "audit_worker.rag_top_k",
+        )
+        if not (1 <= rag_top_k <= 20):
+            raise ConfigError(
+                f"audit_worker.rag_top_k must be between 1 and 20 (got {rag_top_k})."
+            )
+
+        if "suites" in aw_tbl:
+            raw_suites = _as_str_tuple(
+                aw_tbl["suites"],
+                "audit_worker.suites",
+                nonempty_items=True,
+            )
+            suites_list: list[str] = []
+            for idx, item in enumerate(raw_suites):
+                norm = item.strip().lower()
+                if norm not in _ALLOWED_WORKER_SUITES:
+                    raise ConfigError(
+                        f"audit_worker.suites[{idx}] unsupported value {item!r} "
+                        f"(allowed: {sorted(_ALLOWED_WORKER_SUITES)})."
+                    )
+                if norm not in suites_list:
+                    suites_list.append(norm)
+            if not suites_list:
+                raise ConfigError("audit_worker.suites must be a non-empty list.")
+            suites = tuple(suites_list)
+        else:
+            suites = ("static", "rag")
+
+        audit_worker = AuditWorkerConfig(
+            url=aw_url,
+            token_file=token_file,
+            token_env=token_env,
+            timeout_s=aw_timeout_s,
+            health_timeout_s=health_timeout_s,
+            fail_open=fail_open,
+            max_static_bytes=max_static_bytes,
+            max_rag_bytes=max_rag_bytes,
+            rag_top_k=rag_top_k,
+            suites=suites,
+        )
+
     return BotConfig(
         repository=repository,
         pipeline=pipeline,
         backends=backends,
         direct_sync=direct_sync,
+        audit_worker=audit_worker,
     )
 
 

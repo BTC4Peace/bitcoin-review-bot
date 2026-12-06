@@ -40,6 +40,10 @@ github_token_env = "GH_TOKEN"
 audit_a = "deepseek_api"
 audit_b = "agy_cli"
 judge = "agy_cli"
+# Optional Test & Harness Auditor (runs automatically when a PR modifies test/ or src/**/test/).
+# Set test_auditor = "" to disable.
+test_auditor = "agy_cli"
+test_max_rounds = 8
 fallback_on_failure = false
 max_rounds_src = 16
 max_rounds_other = 10
@@ -119,3 +123,18 @@ use_g1_credits = false
 # cli_path = "agy"
 # extra_args = []
 # sandbox = true
+
+# Optional: Secret-less companion static analysis + historical bug RAG worker (`bitcoin-audit-worker`).
+# On StartOS 0.4.2+, this section is configured automatically via the required `bitcoin-audit-worker`
+# dependency (bridge URL + read-only `/run/audit-worker/credentials.json`).
+# [audit_worker]
+# url = "http://127.0.0.1:8787"
+# token_file = "/run/audit-worker/credentials.json"
+# # Or set token_env = "AUDIT_WORKER_API_KEY" for standalone deployments
+# timeout_s = 120.0
+# health_timeout_s = 10.0
+# fail_open = false
+# max_static_bytes = 24000
+# max_rag_bytes = 16000
+# rag_top_k = 5
+# suites = ["static", "rag"]

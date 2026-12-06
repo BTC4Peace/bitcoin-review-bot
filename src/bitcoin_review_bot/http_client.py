@@ -1,8 +1,9 @@
-"""Hardened stdlib HTTPS JSON client with retries and redirects disabled."""
+"""Hardened stdlib HTTP(S) JSON client with retries, local HTTP allowlist, and redirects disabled."""
 
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import math
 import re
@@ -22,6 +23,25 @@ MIN_RETRY_AFTER_SECONDS: float = 0.05
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 _RETRY_AFTER_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+LOCAL_HTTP_HOSTS: frozenset[str] = frozenset(
+    {"127.0.0.1", "localhost", "::1", "startos.internal"}
+)
+_STARTOS_BRIDGE_NET = ipaddress.ip_network("10.0.3.0/24")
+
+
+def is_allowed_local_http_host(hostname: str | None) -> bool:
+    """Return True if hostname is an explicitly allowlisted local or StartOS bridge HTTP host."""
+    if not isinstance(hostname, str) or not hostname:
+        return False
+    lowered = hostname.lower()
+    if lowered in LOCAL_HTTP_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(lowered)
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _STARTOS_BRIDGE_NET
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -60,8 +80,9 @@ def _request_json(
     max_attempts: int = 3,
     ssl_context: ssl.SSLContext | None = None,
     deadline_monotonic: float | None = None,
+    allow_local_http: bool = False,
 ) -> dict[str, Any]:
-    """Send an HTTPS JSON request (GET or POST) without following redirects."""
+    """Send an HTTP(S) JSON request (GET or POST) without following redirects."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError(f"Refusing empty endpoint URL for {provider_label}.")
     try:
@@ -70,7 +91,14 @@ def _request_json(
     except ValueError as exc:
         raise ValueError(f"Invalid endpoint URL for {provider_label}: {url!r}") from exc
 
-    if parsed.scheme.lower() != "https" or not parsed.netloc or not hostname:
+    scheme = parsed.scheme.lower()
+    if not parsed.netloc or not hostname:
+        raise ValueError(f"Refusing non-HTTPS endpoint URL for {provider_label}: {url!r}")
+    if scheme == "https":
+        pass
+    elif scheme == "http" and allow_local_http and is_allowed_local_http_host(hostname):
+        pass
+    else:
         raise ValueError(f"Refusing non-HTTPS endpoint URL for {provider_label}: {url!r}")
 
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
@@ -81,11 +109,14 @@ def _request_json(
         raise ValueError(f"max_attempts must be an integer >= 1 (got {max_attempts!r}).")
 
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
-    opener = urllib.request.build_opener(
-        _NoRedirectHandler(),
-        urllib.request.HTTPSHandler(context=ctx),
-    )
+    if scheme == "https":
+        ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
+        opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+    else:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
 
     last_err = ""
     for attempt in range(1, max_attempts + 1):
@@ -182,8 +213,9 @@ def post_json(
     max_attempts: int = 3,
     ssl_context: ssl.SSLContext | None = None,
     deadline_monotonic: float | None = None,
+    allow_local_http: bool = False,
 ) -> dict[str, Any]:
-    """POST a JSON payload to an HTTPS endpoint without following redirects."""
+    """POST a JSON payload to an HTTP(S) endpoint without following redirects."""
     return _request_json(
         "POST",
         url,
@@ -195,6 +227,7 @@ def post_json(
         max_attempts=max_attempts,
         ssl_context=ssl_context,
         deadline_monotonic=deadline_monotonic,
+        allow_local_http=allow_local_http,
     )
 
 
@@ -208,8 +241,9 @@ def get_json(
     max_attempts: int = 2,
     ssl_context: ssl.SSLContext | None = None,
     deadline_monotonic: float | None = None,
+    allow_local_http: bool = False,
 ) -> dict[str, Any]:
-    """GET a JSON object from an HTTPS endpoint without following redirects."""
+    """GET a JSON object from an HTTP(S) endpoint without following redirects."""
     return _request_json(
         "GET",
         url,
@@ -221,4 +255,5 @@ def get_json(
         max_attempts=max_attempts,
         ssl_context=ssl_context,
         deadline_monotonic=deadline_monotonic,
+        allow_local_http=allow_local_http,
     )

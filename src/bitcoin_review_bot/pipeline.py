@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 
+from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import BotConfig
@@ -16,15 +19,34 @@ from bitcoin_review_bot.git_ops import (
     format_audit_user_content,
     format_synthesizer_user_content,
 )
-from bitcoin_review_bot.models import PipelineResult, PreflightResult, PullRequestInfo, TokenUsage
+from bitcoin_review_bot.models import (
+    PipelineResult,
+    PreflightResult,
+    PullRequestInfo,
+    TokenUsage,
+    WorkerAnalysisResult,
+)
 from bitcoin_review_bot.prompt import (
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
+    TEST_HARNESS_SYSTEM_PROMPT,
     assemble_review_markdown,
     detect_help_wanted,
     format_combined_stats_table,
     sanitize_markdown,
 )
+
+_BACKEND_LOCKS_GUARD = threading.Lock()
+_BACKEND_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_backend_lock(backend_name: str) -> threading.Lock:
+    with _BACKEND_LOCKS_GUARD:
+        lock = _BACKEND_LOCKS.get(backend_name)
+        if lock is None:
+            lock = threading.Lock()
+            _BACKEND_LOCKS[backend_name] = lock
+        return lock
 
 
 def _log_pipeline(message: str) -> None:
@@ -51,41 +73,42 @@ def _resolve_backend(
 
 
 def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageResult:
-    try:
-        res = backend.run_stage(request)
-    except Exception as exc:
-        err = redact_secrets(str(exc))
-        print(f"[{request.stage_name} ({backend.name})] failed: {err}", file=sys.stderr)
-        return StageResult(
-            stage_name=request.stage_name,
-            backend_name=backend.name,
-            model="",
-            body="",
-            usage=TokenUsage(),
-            elapsed_s=0.0,
-            rounds_used=0,
-            help_wanted=False,
-            ok=False,
-            error=err,
-        )
-    if not res.ok:
-        err = redact_secrets(res.error or f"{res.stage_name} failed")
-        print(f"[{res.stage_name} ({res.backend_name})] failed: {err}", file=sys.stderr)
+    with _get_backend_lock(backend.name):
+        try:
+            res = backend.run_stage(request)
+        except Exception as exc:
+            err = redact_secrets(str(exc))
+            print(f"[{request.stage_name} ({backend.name})] failed: {err}", file=sys.stderr)
+            return StageResult(
+                stage_name=request.stage_name,
+                backend_name=backend.name,
+                model="",
+                body="",
+                usage=TokenUsage(),
+                elapsed_s=0.0,
+                rounds_used=0,
+                help_wanted=False,
+                ok=False,
+                error=err,
+            )
+        if not res.ok:
+            err = redact_secrets(res.error or f"{res.stage_name} failed")
+            print(f"[{res.stage_name} ({res.backend_name})] failed: {err}", file=sys.stderr)
+            return res
+        if not res.body.strip():
+            return StageResult(
+                stage_name=res.stage_name,
+                backend_name=res.backend_name,
+                model=res.model,
+                body="",
+                usage=res.usage,
+                elapsed_s=res.elapsed_s,
+                rounds_used=res.rounds_used,
+                help_wanted=False,
+                ok=False,
+                error=res.error or f"{res.stage_name} produced an empty response.",
+            )
         return res
-    if not res.body.strip():
-        return StageResult(
-            stage_name=res.stage_name,
-            backend_name=res.backend_name,
-            model=res.model,
-            body="",
-            usage=res.usage,
-            elapsed_s=res.elapsed_s,
-            rounds_used=res.rounds_used,
-            help_wanted=False,
-            ok=False,
-            error=res.error or f"{res.stage_name} produced an empty response.",
-        )
-    return res
 
 
 def _check_credits_safe(backend: ReviewerBackend, *, force: bool = False) -> PreflightResult:
@@ -107,10 +130,14 @@ def run_preflight_checks(
     backend_overrides: Mapping[str, ReviewerBackend] | None = None,
     force: bool = False,
     include_all_configured: bool = False,
+    worker_client: AuditWorkerClient | None = None,
 ) -> tuple[bool, list[PreflightResult]]:
-    """Run zero-token credit/quota checks for active (or all) configured backends."""
+    """Run zero-token credit/quota checks for active (or all) configured backends and companion worker."""
     ordered_names: list[str] = []
-    for name in (cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge):
+    role_backends = [cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge]
+    if cfg.pipeline.test_auditor:
+        role_backends.append(cfg.pipeline.test_auditor)
+    for name in role_backends:
         if name not in ordered_names:
             ordered_names.append(name)
     if include_all_configured:
@@ -126,11 +153,32 @@ def run_preflight_checks(
         results.append(res)
         res_map[name] = res
 
-    active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
+    active_names = set(role_backends)
     if not cfg.pipeline.fallback_on_failure:
         overall_ok = all(res_map[n].ok for n in active_names)
     else:
         overall_ok = res_map[cfg.pipeline.audit_a].ok or res_map[cfg.pipeline.audit_b].ok
+
+    effective_worker = worker_client
+    if effective_worker is None and cfg.audit_worker is not None and cfg.audit_worker.url:
+        effective_worker = AuditWorkerClient(cfg.audit_worker)
+
+    if effective_worker is not None:
+        try:
+            worker_res = effective_worker.check_health()
+        except Exception as exc:
+            worker_res = PreflightResult(
+                backend_name="audit_worker",
+                ok=False,
+                summary="unavailable",
+                reason=redact_secrets(str(exc)),
+            )
+        if worker_res.backend_name != "audit_worker":
+            worker_res = replace(worker_res, backend_name="audit_worker")
+        results.append(worker_res)
+        worker_fail_open = bool(cfg.audit_worker and cfg.audit_worker.fail_open)
+        if not worker_res.ok and not worker_fail_open:
+            overall_ok = False
 
     return overall_ok, results
 
@@ -142,11 +190,14 @@ def format_credit_report(
 ) -> str:
     """Format a human-readable credit/quota report for CLI and StartOS UI output."""
     role_map: dict[str, list[str]] = {}
-    for role_label, bname in (
+    role_entries: list[tuple[str, str]] = [
         ("Audit A", cfg.pipeline.audit_a),
         ("Audit B", cfg.pipeline.audit_b),
         ("Judge", cfg.pipeline.judge),
-    ):
+    ]
+    if cfg.pipeline.test_auditor:
+        role_entries.append(("Test Auditor", cfg.pipeline.test_auditor))
+    for role_label, bname in role_entries:
         role_map.setdefault(bname, []).append(role_label)
 
     lines: list[str] = [
@@ -155,12 +206,18 @@ def format_credit_report(
         "",
     ]
     for res in results:
-        bcfg = cfg.backends.get(res.backend_name)
-        roles = ", ".join(role_map.get(res.backend_name, ["unused"]))
-        model_label = (bcfg.model if bcfg and bcfg.model else "default")
-        kind_label = (bcfg.kind if bcfg else "custom")
         status_tag = "OK" if res.ok else "FAIL"
-        lines.append(f"[{status_tag}] {res.backend_name} ({kind_label}, model={model_label}) — roles: {roles}")
+        if res.backend_name == "audit_worker":
+            mode_label = (
+                "fail-open" if (cfg.audit_worker and cfg.audit_worker.fail_open) else "fail-closed"
+            )
+            lines.append(f"[{status_tag}] audit_worker — worker (static+rag) ({mode_label})")
+        else:
+            bcfg = cfg.backends.get(res.backend_name)
+            roles = ", ".join(role_map.get(res.backend_name, ["unused"]))
+            model_label = (bcfg.model if bcfg and bcfg.model else "default")
+            kind_label = (bcfg.kind if bcfg else "custom")
+            lines.append(f"[{status_tag}] {res.backend_name} ({kind_label}, model={model_label}) — roles: {roles}")
         if res.summary:
             lines.append(f"  Summary: {res.summary}")
         if res.details:
@@ -184,17 +241,27 @@ def run_review_pipeline(
     system_prompt: str = SYSTEM_PROMPT,
     synthesizer_prompt: str = SYNTHESIZER_PROMPT,
     skip_preflight: bool = False,
+    ci_status: str = "",
+    test_system_prompt: str = TEST_HARNESS_SYSTEM_PROMPT,
+    worker_client: AuditWorkerClient | None = None,
+    repo_url: str = "",
 ) -> PipelineResult:
-    """Run Audit A + Audit B -> Judge with round caps, timeouts, and graceful fallback."""
+    """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
     backend_b = _resolve_backend(cfg.pipeline.audit_b, cfg, backend_overrides)
     backend_judge = _resolve_backend(cfg.pipeline.judge, cfg, backend_overrides)
+    backend_test = (
+        _resolve_backend(cfg.pipeline.test_auditor, cfg, backend_overrides)
+        if cfg.pipeline.test_auditor
+        else None
+    )
 
     if not skip_preflight:
         preflight_ok, preflight_results = run_preflight_checks(
             cfg,
             backend_overrides=backend_overrides,
             force=False,
+            worker_client=worker_client,
         )
         if not preflight_ok:
             reasons = [
@@ -202,7 +269,7 @@ def run_review_pipeline(
                 for r in preflight_results
                 if not r.ok
             ]
-            msg = "Pre-audit credit/quota check failed: " + "; ".join(reasons)
+            msg = redact_secrets("Pre-audit credit/quota check failed: " + "; ".join(reasons))
             _log_pipeline(f"PR #{pr.number}: {msg}")
             return PipelineResult(
                 pr_number=pr.number,
@@ -229,9 +296,75 @@ def run_review_pipeline(
         pr_body=pr.body,
     )
 
+    worker_res: WorkerAnalysisResult | None = None
+    effective_worker = worker_client
+    if effective_worker is None and cfg.audit_worker is not None and cfg.audit_worker.url:
+        effective_worker = AuditWorkerClient(cfg.audit_worker)
+
+    if effective_worker is not None:
+        analyze_repo_url = repo_url or cfg.repository.clone_url
+        normalized_pr_number = (
+            pr.number
+            if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
+            else None
+        )
+        try:
+            worker_res = effective_worker.analyze(
+                analyze_repo_url,
+                pr.base_sha,
+                pr.head_sha,
+                pr_number=normalized_pr_number,
+                pr_title=pr.title,
+            )
+        except Exception as exc:
+            worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc)))
+
+        if not worker_res.ok:
+            redacted_err = redact_secrets(worker_res.error or "audit_worker analysis failed")
+            worker_fail_open = bool(cfg.audit_worker and cfg.audit_worker.fail_open)
+            if not worker_fail_open:
+                msg = f"Audit worker analysis failed: {redacted_err}"
+                _log_pipeline(f"PR #{pr.number}: {msg}")
+                return PipelineResult(
+                    pr_number=pr.number,
+                    degraded=True,
+                    ok=False,
+                    error=msg,
+                    preflight_failed=True,
+                )
+            _log_pipeline(
+                f"PR #{pr.number}: warning: audit worker failed (fail_open=true): {redacted_err}"
+            )
+        else:
+            payload = replace(
+                payload,
+                static_analysis=worker_res.static_markdown,
+                historical_bugs=worker_res.historical_bugs_markdown,
+                ci_status=ci_status,
+            )
+            _log_pipeline(
+                f"PR #{pr.number}: audit_worker OK ({worker_res.elapsed_s:.1f}s, "
+                f"prod_cpp={worker_res.has_prod_cpp_changes}, "
+                f"changed_prod_fns={worker_res.changed_prod_functions_count})."
+            )
+
+    if ci_status and payload.ci_status != ci_status:
+        payload = replace(payload, ci_status=ci_status)
+
     if payload.touches_src:
-        audit_rounds = cfg.pipeline.max_rounds_src
-        synth_rounds = cfg.pipeline.synth_max_rounds_src
+        downgrade_src_caps = (
+            worker_res is not None
+            and worker_res.ok
+            and worker_res.analysis_complete
+            and not worker_res.has_prod_cpp_changes
+            and worker_res.changed_prod_functions_count == 0
+        )
+        if downgrade_src_caps:
+            audit_rounds = cfg.pipeline.max_rounds_other
+            synth_rounds = cfg.pipeline.synth_max_rounds_other
+        else:
+            audit_rounds = cfg.pipeline.max_rounds_src
+            synth_rounds = cfg.pipeline.synth_max_rounds_src
     else:
         audit_rounds = cfg.pipeline.max_rounds_other
         synth_rounds = cfg.pipeline.synth_max_rounds_other
@@ -260,29 +393,80 @@ def run_review_pipeline(
         hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
     )
 
-    _log_pipeline(
-        f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + Audit B ({cfg.pipeline.audit_b})..."
-    )
-    if cfg.pipeline.audit_a != cfg.pipeline.audit_b:
-        with ThreadPoolExecutor(max_workers=2) as pool:
+    run_test_auditor = backend_test is not None and payload.touches_tests
+    test_res: StageResult | None = None
+
+    if run_test_auditor:
+        assert backend_test is not None
+        req_test = StageRequest(
+            stage_name="Test Auditor",
+            mode="audit",
+            system_prompt=test_system_prompt,
+            user_content=audit_user,
+            repo_root=cfg.repository.clone_dir,
+            work_dir=cfg.repository.work_dir,
+            max_rounds=cfg.pipeline.test_max_rounds,
+            soft_timeout_s=cfg.pipeline.audit_soft_timeout_s,
+            hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
+        )
+        _log_pipeline(
+            f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + "
+            f"Audit B ({cfg.pipeline.audit_b}) + Test Auditor ({cfg.pipeline.test_auditor})..."
+        )
+        with ThreadPoolExecutor(max_workers=3) as pool:
             fut_a = pool.submit(_run_stage_safe, backend_a, req_a)
             fut_b = pool.submit(_run_stage_safe, backend_b, req_b)
+            fut_t = pool.submit(_run_stage_safe, backend_test, req_test)
             audit_a = fut_a.result()
             audit_b = fut_b.result()
+            test_res = fut_t.result()
+        _log_pipeline(
+            f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
+            f"{_format_stage_summary('Audit B', audit_b)} | "
+            f"{_format_stage_summary('Test Auditor', test_res)}"
+        )
     else:
-        audit_a = _run_stage_safe(backend_a, req_a)
-        audit_b = _run_stage_safe(backend_b, req_b)
-
-    _log_pipeline(
-        f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
-        f"{_format_stage_summary('Audit B', audit_b)}"
-    )
+        _log_pipeline(
+            f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + Audit B ({cfg.pipeline.audit_b})..."
+        )
+        if cfg.pipeline.audit_a != cfg.pipeline.audit_b:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_a = pool.submit(_run_stage_safe, backend_a, req_a)
+                fut_b = pool.submit(_run_stage_safe, backend_b, req_b)
+                audit_a = fut_a.result()
+                audit_b = fut_b.result()
+        else:
+            audit_a = _run_stage_safe(backend_a, req_a)
+            audit_b = _run_stage_safe(backend_b, req_b)
+        _log_pipeline(
+            f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
+            f"{_format_stage_summary('Audit B', audit_b)}"
+        )
 
     judge_res: StageResult | None = None
-    banner = ""
+    banners: list[str] = []
     degraded = False
     chosen: StageResult
     stages: list[tuple[str, str, TokenUsage, float, int]]
+
+    if test_res is not None and not test_res.ok:
+        if not cfg.pipeline.fallback_on_failure:
+            return PipelineResult(
+                pr_number=pr.number,
+                audit_a=audit_a,
+                audit_b=audit_b,
+                test_auditor=test_res,
+                degraded=True,
+                ok=False,
+                error=test_res.error or f"Test Auditor ({cfg.pipeline.test_auditor}) failed.",
+            )
+        banners.append(
+            f"> ⚠️ **Warning** (test auditor fallback): Test Auditor skipped "
+            f"(`{cfg.pipeline.test_auditor}` failed)."
+        )
+        degraded = True
+
+    test_ok = test_res is not None and test_res.ok
 
     if audit_a.ok and audit_b.ok:
         synth_user = format_synthesizer_user_content(
@@ -294,6 +478,9 @@ def run_review_pipeline(
             audit_a_model=audit_a.model,
             audit_b_provider=audit_b.backend_name,
             audit_b_model=audit_b.model,
+            test_audit=test_res.body if test_ok and test_res is not None else "",
+            test_audit_provider=test_res.backend_name if test_ok and test_res is not None else "",
+            test_audit_model=test_res.model if test_ok and test_res is not None else "",
         )
         req_judge = StageRequest(
             stage_name="Judge",
@@ -315,8 +502,14 @@ def run_review_pipeline(
             stages = [
                 ("Audit A", audit_a.model, audit_a.usage, audit_a.elapsed_s, audit_a.rounds_used),
                 ("Audit B", audit_b.model, audit_b.usage, audit_b.elapsed_s, audit_b.rounds_used),
-                ("Judge", judge_res.model, judge_res.usage, judge_res.elapsed_s, judge_res.rounds_used),
             ]
+            if test_ok and test_res is not None:
+                stages.append(
+                    ("Test Auditor", test_res.model, test_res.usage, test_res.elapsed_s, test_res.rounds_used)
+                )
+            stages.append(
+                ("Judge", judge_res.model, judge_res.usage, judge_res.elapsed_s, judge_res.rounds_used)
+            )
         elif cfg.pipeline.fallback_on_failure:
             if cfg.pipeline.judge == cfg.pipeline.audit_b:
                 chosen, chosen_label = audit_a, "Audit A"
@@ -327,7 +520,7 @@ def run_review_pipeline(
             stages = [
                 (chosen_label, chosen.model, chosen.usage, chosen.elapsed_s, chosen.rounds_used),
             ]
-            banner = (
+            banners.append(
                 f"> ⚠️ **Warning** (dual-audit fallback): `{cfg.pipeline.judge}` synthesizer failed; "
                 f"showing completed blind audit from `{chosen.backend_name}` (`{chosen.model}`)."
             )
@@ -338,6 +531,7 @@ def run_review_pipeline(
                 audit_a=audit_a,
                 audit_b=audit_b,
                 judge=judge_res,
+                test_auditor=test_res,
                 degraded=True,
                 ok=False,
                 error=judge_res.error or "Judge stage failed.",
@@ -350,7 +544,7 @@ def run_review_pipeline(
         stages = [
             (chosen_label, chosen.model, chosen.usage, chosen.elapsed_s, chosen.rounds_used),
         ]
-        banner = (
+        banners.append(
             f"> ⚠️ **Warning** (dual-audit fallback): `{failed_name}` was unavailable; "
             f"showing single-model audit from `{chosen.backend_name}` (`{chosen.model}`)."
         )
@@ -366,11 +560,13 @@ def run_review_pipeline(
             audit_a=audit_a,
             audit_b=audit_b,
             judge=judge_res,
+            test_auditor=test_res,
             degraded=True,
             ok=False,
             error="; ".join(err_parts) or "Review pipeline failed.",
         )
 
+    banner = "\n".join(banners)
     clean_body = sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir).strip()
     help_wanted = detect_help_wanted(clean_body)
     stats_table = format_combined_stats_table(stages)
@@ -392,4 +588,5 @@ def run_review_pipeline(
         banner=banner,
         degraded=degraded,
         ok=True,
+        test_auditor=test_res,
     )

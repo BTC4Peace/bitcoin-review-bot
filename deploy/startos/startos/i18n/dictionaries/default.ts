@@ -105,6 +105,22 @@ const dict = {
   'AI Credits & Quotas': 89,
   'All required LLM backends passed credit and quota checks.': 90,
   'One or more LLM backends are below floor or unavailable (audits paused).': 91,
+
+  // companion audit worker & test auditor (0.2.0:0)
+  'Static AST analysis and historical bug RAG worker': 92,
+  'Waiting for Bitcoin Audit Worker (>= 0.1.0:0) with public volume...': 93,
+  Disabled: 94,
+  'Test & Harness Auditor Backend': 95,
+  'Test Auditor Max Rounds': 96,
+  'Maximum agentic rounds for the Test & Harness Auditor when a PR modifies test files.': 97,
+  'Audit Worker Fail-Open': 98,
+  'Keep OFF (fail-closed) to pause audits before spending AI tokens if Bitcoin Audit Worker is unavailable or still indexing.': 99,
+  'Audit Worker Timeout (seconds)': 100,
+  'HTTP timeout for Bitcoin Audit Worker static AST and RAG analysis requests.': 101,
+  'Install and start Bitcoin Audit Worker (>= 0.1.0:0) first, or enable Audit Worker Fail-Open in Configure Pipeline & Sync.': 102,
+  'Query live DeepSeek balance, Antigravity (agy) 5-hour / weekly quotas, and Bitcoin Audit Worker health without spending any tokens.': 103,
+  'All required LLM backends and audit worker checks passed.': 104,
+  'One or more required LLM backends or the audit worker are below floor or unavailable (audits paused).': 105,
 } as const
 
 /**

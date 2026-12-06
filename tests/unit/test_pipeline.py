@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+import json
+import os
 import tempfile
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from bitcoin_review_bot.audit_worker import AuditWorkerClient
+
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult
-from bitcoin_review_bot.config import BackendConfig, BotConfig, PipelineConfig, RepositoryConfig
+from bitcoin_review_bot.config import (
+    AuditWorkerConfig,
+    BackendConfig,
+    BotConfig,
+    PipelineConfig,
+    RepositoryConfig,
+)
 from bitcoin_review_bot.git_ops import run_git
-from bitcoin_review_bot.models import PullRequestInfo, TokenUsage
+from bitcoin_review_bot.models import PreflightResult, PullRequestInfo, TokenUsage, WorkerAnalysisResult
 from bitcoin_review_bot.pipeline import run_review_pipeline
-from bitcoin_review_bot.prompt import SYNTHESIZER_PROMPT, SYSTEM_PROMPT
+from bitcoin_review_bot.prompt import (
+    PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+    SYNTHESIZER_PROMPT,
+    SYSTEM_PROMPT,
+    TEST_HARNESS_SYSTEM_PROMPT,
+)
 
 
 class _StubBackend(ReviewerBackend):
@@ -54,10 +72,13 @@ def _commit_files(repo_dir: Path, files: dict[str, str], msg: str) -> str:
 
 
 def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
+    audit_worker = pipe_kwargs.pop("audit_worker", None)
     pipe = PipelineConfig(
         audit_a=pipe_kwargs.get("audit_a", "deepseek_api"),
         audit_b=pipe_kwargs.get("audit_b", "agy_cli"),
         judge=pipe_kwargs.get("judge", "agy_cli"),
+        test_auditor=pipe_kwargs.get("test_auditor", ""),
+        test_max_rounds=pipe_kwargs.get("test_max_rounds", 8),
         fallback_on_failure=pipe_kwargs.get("fallback_on_failure", True),
         max_rounds_src=pipe_kwargs.get("max_rounds_src", 16),
         max_rounds_other=pipe_kwargs.get("max_rounds_other", 10),
@@ -76,6 +97,7 @@ def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
             "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="deepseek-reasoner"),
             "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gemini-neon"),
         },
+        audit_worker=audit_worker,
     )
 
 
@@ -423,6 +445,505 @@ class PipelineTests(unittest.TestCase):
             self.assertIn(expected_snippet, stub_b.requests[1].user_content)
             for req in (stub_a.requests[0], stub_b.requests[0], stub_b.requests[1]):
                 self.assertNotIn("hidden injection", req.user_content)
+
+    def test_worker_fail_closed_aborts_before_llm_calls_and_fail_open_continues(self) -> None:
+        class _FakeWorker:
+            def __init__(self, health_res: PreflightResult, analyze_res: WorkerAnalysisResult) -> None:
+                self._health_res = health_res
+                self._analyze_res = analyze_res
+                self.health_calls = 0
+                self.analyze_calls: list[tuple[str, str, str, int | None, str]] = []
+
+            def check_health(self) -> PreflightResult:
+                self.health_calls += 1
+                return self._health_res
+
+            def analyze(
+                self,
+                repo_url: str,
+                base_sha: str,
+                head_sha: str,
+                *,
+                pr_number: int | None = None,
+                pr_title: str = "",
+            ) -> WorkerAnalysisResult:
+                self.analyze_calls.append((repo_url, base_sha, head_sha, pr_number, pr_title))
+                return self._analyze_res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_sha = _init_git_repo(clone_dir, {"src/val.cpp": "int v = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/val.cpp": "int v = 2;\n"}, "Update val")
+            pr = PullRequestInfo(
+                number=201,
+                title="Update val",
+                url="https://github.com/o/r/pull/201",
+                base_ref="master",
+                head_ref="feat",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            # 1. Fail-closed preflight health failure -> 0 analyze calls, 0 LLM calls
+            cfg_closed = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", fail_open=False),
+            )
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")])
+            stub_b = _StubBackend("agy_cli", [_stage_ok("Audit B", "agy_cli", "B")])
+            worker_unhealthy = _FakeWorker(
+                PreflightResult("audit_worker", False, summary="indexing", reason="still building"),
+                WorkerAnalysisResult(ok=True),
+            )
+            res_health_fail = run_review_pipeline(
+                cfg_closed,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                worker_client=worker_unhealthy,  # type: ignore[arg-type]
+            )
+            self.assertFalse(res_health_fail.ok)
+            self.assertTrue(res_health_fail.preflight_failed)
+            self.assertTrue(res_health_fail.degraded)
+            self.assertEqual(worker_unhealthy.health_calls, 1)
+            self.assertEqual(len(worker_unhealthy.analyze_calls), 0)
+            self.assertEqual(len(stub_a.requests), 0)
+            self.assertEqual(len(stub_b.requests), 0)
+
+            # 2. Fail-closed analyze failure -> 0 LLM calls, preflight_failed=True
+            worker_analyze_fail = _FakeWorker(
+                PreflightResult("audit_worker", True, summary="ready (100 bugs)"),
+                WorkerAnalysisResult(ok=False, error="worker timeout"),
+            )
+            res_analyze_fail = run_review_pipeline(
+                cfg_closed,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                worker_client=worker_analyze_fail,  # type: ignore[arg-type]
+            )
+            self.assertFalse(res_analyze_fail.ok)
+            self.assertTrue(res_analyze_fail.preflight_failed)
+            self.assertTrue(res_analyze_fail.degraded)
+            self.assertIn("worker timeout", res_analyze_fail.error)
+            self.assertEqual(len(stub_a.requests), 0)
+            self.assertEqual(len(stub_b.requests), 0)
+
+            # 3. Fail-open analyze failure -> proceeds with LLM stages + attaches ci_status
+            cfg_open = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", fail_open=True),
+            )
+            stub_a_open = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")])
+            stub_b_open = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B OK"),
+                    _stage_ok("Judge", "agy_cli", "FINAL OK\nTriage: routine"),
+                ],
+            )
+            res_open = run_review_pipeline(
+                cfg_open,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_open, "agy_cli": stub_b_open},
+                sync_clone=False,
+                ci_status="CI check-runs: 1 failed",
+                worker_client=worker_analyze_fail,  # type: ignore[arg-type]
+                repo_url="https://github.com/custom/repo.git",
+            )
+            self.assertTrue(res_open.ok)
+            self.assertFalse(res_open.degraded)
+            self.assertIn("<ci_status>\nCI check-runs: 1 failed\n</ci_status>", stub_a_open.requests[0].user_content)
+            self.assertEqual(worker_analyze_fail.analyze_calls[-1][0], "https://github.com/custom/repo.git")
+
+    def test_smart_round_downgrade_test_auditor_serialization_and_judge_integration(self) -> None:
+        class _FakeWorkerOk:
+            def check_health(self) -> PreflightResult:
+                return PreflightResult("audit_worker", True, summary="ready (42 bugs)")
+
+            def analyze(self, repo_url: str, base_sha: str, head_sha: str, *, pr_number=None, pr_title=""):  # noqa: ANN001
+                return WorkerAnalysisResult(
+                    ok=True,
+                    static_markdown="Summary: analysis_complete=true; has_prod_cpp_changes=false; changed_prod_functions=0",
+                    historical_bugs_markdown="Summary: matches=1\n1. **Past test race**",
+                    has_prod_cpp_changes=False,
+                    changed_prod_functions_count=0,
+                    analysis_complete=True,
+                    elapsed_s=0.4,
+                )
+
+        class _ConcurrencyCheckingBackend(ReviewerBackend):
+            def __init__(self, name: str, outcomes: list[StageResult]) -> None:
+                super().__init__(name)
+                self.outcomes = list(outcomes)
+                self.requests: list[StageRequest] = []
+                self._state_lock = threading.Lock()
+                self.active_now = 0
+                self.max_concurrent = 0
+
+            def run_stage(self, request: StageRequest) -> StageResult:
+                with self._state_lock:
+                    self.active_now += 1
+                    self.max_concurrent = max(self.max_concurrent, self.active_now)
+                    self.requests.append(request)
+                try:
+                    time.sleep(0.03)
+                    with self._state_lock:
+                        return self.outcomes.pop(0)
+                finally:
+                    with self._state_lock:
+                        self.active_now -= 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            # PR touches src/test/foo_tests.cpp -> touches_src=True AND touches_tests=True
+            base_sha = _init_git_repo(clone_dir, {"src/test/foo_tests.cpp": "BOOST_CHECK(true);\n"}, "Base")
+            head_sha = _commit_files(
+                clone_dir,
+                {"src/test/foo_tests.cpp": "BOOST_CHECK(1 == 1);\n"},
+                "test: tighten foo test",
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                test_max_rounds=8,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787"),
+            )
+            pr = PullRequestInfo(
+                number=202,
+                title="test: tighten foo test",
+                url="https://github.com/o/r/pull/202",
+                base_ref="master",
+                head_ref="test-fix",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            stub_a = _ConcurrencyCheckingBackend(
+                "deepseek_api",
+                [_stage_ok("Audit A", "deepseek_api", "A_FINDING", "ds-r", 500)],
+            )
+            stub_b = _ConcurrencyCheckingBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B_FINDING", "gemini-neon", 600),
+                    _stage_ok("Test Auditor", "agy_cli", "TEST_FINDING_MAX_NODES", "gemini-neon", 400),
+                    _stage_ok("Judge", "agy_cli", "JUDGE_UNIFIED\nTriage: help-wanted", "gemini-neon", 800),
+                ],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                ci_status="CI check-runs: 2 passed",
+                test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+                worker_client=_FakeWorkerOk(),  # type: ignore[arg-type]
+            )
+
+            self.assertTrue(res.ok)
+            self.assertFalse(res.degraded)
+            self.assertIsNotNone(res.test_auditor)
+            assert res.test_auditor is not None
+            self.assertTrue(res.test_auditor.ok)
+
+            # Per-backend lock serialized Audit B and Test Auditor on agy_cli
+            self.assertEqual(stub_b.max_concurrent, 1)
+
+            # Smart round-cap downgrade: touches_src=True but 0 prod C++ changes -> uses 10/8 instead of 16/10
+            self.assertEqual(stub_a.requests[0].max_rounds, 10)
+            audit_b_req = next(r for r in stub_b.requests if r.stage_name == "Audit B")
+            test_req = next(r for r in stub_b.requests if r.stage_name == "Test Auditor")
+            judge_req = next(r for r in stub_b.requests if r.stage_name == "Judge")
+            self.assertEqual(audit_b_req.max_rounds, 10)
+            self.assertEqual(test_req.max_rounds, 8)
+            self.assertEqual(test_req.system_prompt, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT)
+            self.assertEqual(judge_req.max_rounds, 8)
+
+            # Static, RAG, CI, and <test_audit> blocks injected cleanly
+            self.assertIn("<ci_status>", stub_a.requests[0].user_content)
+            self.assertIn("<static_analysis>", stub_a.requests[0].user_content)
+            self.assertIn("<historical_bugs>", stub_a.requests[0].user_content)
+            self.assertIn('<test_audit provider="agy_cli" model="gemini-neon">', judge_req.user_content)
+            self.assertIn("TEST_FINDING_MAX_NODES", judge_req.user_content)
+            self.assertIn("| Test Auditor | `gemini-neon` |", res.final_markdown)
+
+            # Doc-only PR skips Test Auditor even when test_auditor is configured
+            doc_sha = _commit_files(clone_dir, {"doc/readme.md": "updated\n"}, "doc: update readme")
+            doc_pr = PullRequestInfo(
+                number=203,
+                title="doc: update readme",
+                url="https://github.com/o/r/pull/203",
+                base_ref="master",
+                head_ref="doc-fix",
+                base_sha=head_sha,
+                head_sha=doc_sha,
+                is_cross_repository=False,
+            )
+            stub_a_doc = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A DOC")])
+            stub_b_doc = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B DOC"),
+                    _stage_ok("Judge", "agy_cli", "J DOC\nTriage: routine"),
+                ],
+            )
+            res_doc = run_review_pipeline(
+                cfg,
+                doc_pr,
+                backend_overrides={"deepseek_api": stub_a_doc, "agy_cli": stub_b_doc},
+                sync_clone=False,
+                skip_preflight=True,
+                worker_client=_FakeWorkerOk(),  # type: ignore[arg-type]
+            )
+            self.assertTrue(res_doc.ok)
+            self.assertIsNone(res_doc.test_auditor)
+            self.assertEqual([r.stage_name for r in stub_b_doc.requests], ["Audit B", "Judge"])
+            self.assertNotIn("Test Auditor", res_doc.final_markdown)
+
+    def test_test_auditor_failure_strict_abort_and_accumulated_fallback_banners(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_sha = _init_git_repo(clone_dir, {"test/functional/p2p.py": "sleep(1)\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"test/functional/p2p.py": "sleep(2)\n"}, "test: p2p")
+            pr = PullRequestInfo(
+                number=204,
+                title="test: p2p",
+                url="https://github.com/o/r/pull/204",
+                base_ref="master",
+                head_ref="p2p-test",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            # 1. fallback_on_failure=False -> Test Auditor failure aborts pipeline and populates test_auditor
+            cfg_strict = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                fallback_on_failure=False,
+            )
+            stub_a1 = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A1")])
+            stub_b1 = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B1"),
+                    _stage_fail("Test Auditor", "agy_cli", "test audit boom"),
+                ],
+            )
+            res1 = run_review_pipeline(
+                cfg_strict,
+                pr,
+                backend_overrides={"deepseek_api": stub_a1, "agy_cli": stub_b1},
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertFalse(res1.ok)
+            self.assertTrue(res1.degraded)
+            self.assertIsNotNone(res1.test_auditor)
+            assert res1.test_auditor is not None
+            self.assertFalse(res1.test_auditor.ok)
+            self.assertIn("test audit boom", res1.error)
+            self.assertIsNone(res1.judge)
+
+            # 2. fallback_on_failure=True -> BOTH Test Auditor and Judge fail -> BOTH warnings preserved in banner
+            cfg_fb = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                fallback_on_failure=True,
+            )
+            stub_a2 = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A2_SURVIVED\nTriage: routine")])
+            stub_b2 = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B2"),
+                    _stage_fail("Test Auditor", "agy_cli", "test boom"),
+                    _stage_fail("Judge", "agy_cli", "judge boom"),
+                ],
+            )
+            res2 = run_review_pipeline(
+                cfg_fb,
+                pr,
+                backend_overrides={"deepseek_api": stub_a2, "agy_cli": stub_b2},
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res2.ok)
+            self.assertTrue(res2.degraded)
+            self.assertIsNotNone(res2.test_auditor)
+            assert res2.test_auditor is not None
+            self.assertFalse(res2.test_auditor.ok)
+            self.assertIn("Test Auditor skipped", res2.banner)
+            self.assertIn("synthesizer failed", res2.banner)
+            self.assertIn("Test Auditor skipped", res2.final_markdown)
+            self.assertIn("synthesizer failed", res2.final_markdown)
+            judge_req2 = next(r for r in stub_b2.requests if r.stage_name == "Judge")
+            self.assertNotIn("<test_audit", judge_req2.user_content)
+            self.assertNotIn("| Test Auditor |", res2.final_markdown)
+
+    def test_upstream_pr_number_zero_normalized_to_none_for_worker_analyze(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_sha = _init_git_repo(clone_dir, {"src/val.cpp": "int v = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/val.cpp": "int v = 2;\n"}, "Merge upstream")
+            upstream_pr = PullRequestInfo(
+                number=0,
+                title="[Review] Merge upstream",
+                url="https://github.com/bitcoin/bitcoin/commit/" + head_sha,
+                base_ref="upstream-base",
+                head_ref="upstream-merge",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            # 1. Spy worker verifies pr_number=None (not 0)
+            recorded_pr_numbers: list[object] = []
+
+            class _SpyWorker:
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult("audit_worker", True, summary="ready (10 bugs)")
+
+                def analyze(self, repo_url: str, b_sha: str, h_sha: str, *, pr_number=None, pr_title=""):  # noqa: ANN001
+                    recorded_pr_numbers.append(pr_number)
+                    return WorkerAnalysisResult(ok=True, analysis_complete=True)
+
+            cfg_spy = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787"),
+            )
+            res_spy = run_review_pipeline(
+                cfg_spy,
+                upstream_pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B OK"),
+                            _stage_ok("Judge", "agy_cli", "J OK\nTriage: routine"),
+                        ],
+                    ),
+                },
+                sync_clone=False,
+                worker_client=_SpyWorker(),  # type: ignore[arg-type]
+            )
+            self.assertTrue(res_spy.ok)
+            self.assertEqual(recorded_pr_numbers, [None])
+
+            # 2. Cross-module check: real AuditWorkerClient -> local HTTP server enforcing server.py contract
+            received_payloads: list[dict[str, object]] = []
+
+            class _ContractHandler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                    return
+
+                def do_GET(self) -> None:  # noqa: N802
+                    if self.path == "/v1/health":
+                        body = json.dumps({"status": "ok", "ready": True, "rag": {"records": 5, "embedder": "bge"}}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+                def do_POST(self) -> None:  # noqa: N802
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length)
+                    payload = json.loads(raw_body.decode("utf-8"))
+                    received_payloads.append(payload)
+                    pr_num = payload.get("pr_number")
+                    if pr_num is not None and (isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0):
+                        err = json.dumps({"error": "pr_number must be a positive integer or null"}).encode()
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    resp = json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "elapsed_s": 0.1,
+                            "static": {
+                                "analysis_complete": True,
+                                "has_prod_cpp_changes": True,
+                                "changed_prod_functions_count": 1,
+                            },
+                            "rag": {"enabled": True, "embedder": "bge", "queried_functions": 1, "matches": []},
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _ContractHandler)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                port = server.server_address[1]
+                worker_cfg = AuditWorkerConfig(
+                    url=f"http://127.0.0.1:{port}",
+                    token_env="TEST_WORKER_TOKEN",
+                    fail_open=False,
+                )
+                cfg_http = _make_cfg(clone_dir, work_dir, audit_worker=worker_cfg)
+                real_client = AuditWorkerClient(worker_cfg)
+                with mock.patch.dict(os.environ, {"TEST_WORKER_TOKEN": "tok-123"}, clear=False):
+                    res_http = run_review_pipeline(
+                        cfg_http,
+                        upstream_pr,
+                        backend_overrides={
+                            "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")]),
+                            "agy_cli": _StubBackend(
+                                "agy_cli",
+                                [
+                                    _stage_ok("Audit B", "agy_cli", "B OK"),
+                                    _stage_ok("Judge", "agy_cli", "J OK\nTriage: routine"),
+                                ],
+                            ),
+                        },
+                        sync_clone=False,
+                        worker_client=real_client,
+                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+                srv_thread.join(timeout=2.0)
+
+            self.assertTrue(res_http.ok)
+            self.assertEqual(len(received_payloads), 1)
+            self.assertIsNone(received_payloads[0]["pr_number"])
 
 
 if __name__ == "__main__":

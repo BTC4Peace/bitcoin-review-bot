@@ -42,3 +42,9 @@ deploy/startos/javascript/
 deploy/startos/app/
 deploy/startos/.startos/
 deploy/startos/*.s9pk
+deploy/startos-worker/node_modules/
+deploy/startos-worker/javascript/
+deploy/startos-worker/app/
+deploy/startos-worker/.startos/
+deploy/startos-worker/*.s9pk
+companion/*.egg-info/

@@ -3,6 +3,13 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:0
+
+- Integrated required StartOS companion dependency `bitcoin-audit-worker` (`>=0.1.0:0`) over the internal StartOS bridge with read-only `/run/audit-worker/credentials.json` mounting, fail-closed protection by default (`workerFailOpen = false`), and configurable request timeout (`workerTimeoutS = 120s`).
+- Added **Test & Harness Auditor** configuration (`testAuditor`, default `agy_cli`; `testMaxRounds`, default `8`) in **Configure Pipeline & Sync** for automated review of PRs modifying `test/` or `src/**/test/` files.
+- Updated **Check AI Credits & Quotas** and **Run Dry-Run Check** to mount the companion worker credentials volume and report live worker readiness alongside LLM credit/quota checks.
+- Upgraded `@start9labs/start-sdk` to `^4.0.0` with seamless `0.1.0:3` -> `0.2.0:0` upgrade continuity.
+
 ## 0.1.0:3
 
 - Added zero-token pre-audit credit and quota guards: DeepSeek `GET /user/balance` floor (default `$0.50` USD), Antigravity `agy usage --json` 5-hour (`30%`) and weekly (`10%`) quota floors, and `useG1Credits: false` session safeguard.

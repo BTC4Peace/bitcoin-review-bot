@@ -28,6 +28,9 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.pipeline.audit_a, "deepseek_api")
         self.assertEqual(cfg.pipeline.audit_b, "agy_cli")
         self.assertEqual(cfg.pipeline.judge, "agy_cli")
+        self.assertEqual(cfg.pipeline.test_auditor, "agy_cli")
+        self.assertEqual(cfg.pipeline.test_max_rounds, 8)
+        self.assertIsNone(cfg.audit_worker)
         self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
 
     def test_pyproject_and_readme_requirements(self) -> None:
@@ -56,9 +59,24 @@ class DeployAndConfigTests(unittest.TestCase):
             "Task Scheduler",
             "systemd",
             "target_repo",
+            "bitcoin-audit-worker",
+            "Test & Harness Auditor",
+            "check-runs",
+            "Bruno Garcia (`brunoerg`)",
+            "bcore-mutation-plan",
+            "1dffae0184cc6188ba6f247effd507579ad4ab5a",
+            "bcore-mutation-rag",
+            "d6a6facfa2915adad115bd0cfa84814f9c8701ed",
+            "LICENSE",
+            "tree-sitter-cpp",
+            "FAISS",
+            "Sentence-Transformers",
+            "BAAI/bge-base-en-v1.5",
+            "@start9labs/start-sdk",
         ):
             self.assertIn(needle, readme)
         self.assertNotIn("ntfy", readme.lower())
+        self.assertNotIn(".onion", readme.lower())
 
     def test_windows_deploy_scripts_and_xml_templates(self) -> None:
         win_dir = _PROJECT_ROOT / "deploy" / "windows"

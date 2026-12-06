@@ -9,6 +9,12 @@ const BACKEND_CHOICES = {
   agy_cli: i18n('Antigravity CLI (agy)'),
 } as const
 
+const TEST_AUDITOR_CHOICES = {
+  agy_cli: i18n('Antigravity CLI (agy)'),
+  deepseek_api: i18n('DeepSeek API'),
+  disabled: i18n('Disabled'),
+} as const
+
 const REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/
 
 const inputSpec = InputSpec.of({
@@ -97,6 +103,22 @@ const inputSpec = InputSpec.of({
     name: i18n('Judge Backend'),
     default: 'agy_cli',
     values: BACKEND_CHOICES,
+  }),
+  testAuditor: Value.select({
+    name: i18n('Test & Harness Auditor Backend'),
+    default: 'agy_cli',
+    values: TEST_AUDITOR_CHOICES,
+  }),
+  testMaxRounds: Value.number({
+    name: i18n('Test Auditor Max Rounds'),
+    description: i18n(
+      'Maximum agentic rounds for the Test & Harness Auditor when a PR modifies test files.',
+    ),
+    required: true,
+    default: 8,
+    integer: true,
+    min: 1,
+    max: 32,
   }),
   fallbackOnFailure: Value.toggle({
     name: i18n('Fallback on Single-Model Failure'),
@@ -233,6 +255,24 @@ const inputSpec = InputSpec.of({
     min: 60,
     max: 86400,
   }),
+  workerFailOpen: Value.toggle({
+    name: i18n('Audit Worker Fail-Open'),
+    description: i18n(
+      'Keep OFF (fail-closed) to pause audits before spending AI tokens if Bitcoin Audit Worker is unavailable or still indexing.',
+    ),
+    default: false,
+  }),
+  workerTimeoutS: Value.number({
+    name: i18n('Audit Worker Timeout (seconds)'),
+    description: i18n(
+      'HTTP timeout for Bitcoin Audit Worker static AST and RAG analysis requests.',
+    ),
+    required: true,
+    default: 120,
+    integer: true,
+    min: 10,
+    max: 600,
+  }),
 })
 
 export const configureBot = sdk.Action.withInput(
@@ -268,6 +308,8 @@ export const configureBot = sdk.Action.withInput(
       auditA: s.auditA,
       auditB: s.auditB,
       judge: s.judge,
+      testAuditor: s.testAuditor,
+      testMaxRounds: s.testMaxRounds,
       fallbackOnFailure: s.fallbackOnFailure,
       deepseekModel: s.deepseekModel,
       agyModel: s.agyModel,
@@ -285,6 +327,8 @@ export const configureBot = sdk.Action.withInput(
       cleanupForkBranches: s.cleanupForkBranches,
       branchRetentionDays: s.branchRetentionDays,
       pollIntervalSeconds: s.pollIntervalSeconds,
+      workerFailOpen: s.workerFailOpen,
+      workerTimeoutS: s.workerTimeoutS,
     }
   },
 
@@ -315,6 +359,8 @@ export const configureBot = sdk.Action.withInput(
       auditA: input.auditA,
       auditB: input.auditB,
       judge: input.judge,
+      testAuditor: input.testAuditor,
+      testMaxRounds: input.testMaxRounds,
       fallbackOnFailure: input.fallbackOnFailure,
       deepseekModel: input.deepseekModel.trim(),
       agyModel: input.agyModel.trim(),
@@ -332,6 +378,8 @@ export const configureBot = sdk.Action.withInput(
       cleanupForkBranches: input.cleanupForkBranches,
       branchRetentionDays: input.branchRetentionDays,
       pollIntervalSeconds: input.pollIntervalSeconds,
+      workerFailOpen: input.workerFailOpen,
+      workerTimeoutS: input.workerTimeoutS,
     })
 
     return {

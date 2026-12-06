@@ -82,8 +82,25 @@ def _collect_known_secrets(cfg: BotConfig, gh_token: str) -> list[str]:
                 val = resolve_secret(env_name, required=False)
             except ConfigError:
                 val = ""
-            if val:
+            if val and val not in secrets:
                 secrets.append(val)
+    if cfg.audit_worker is not None:
+        if cfg.audit_worker.token_env:
+            try:
+                val = resolve_secret(cfg.audit_worker.token_env, required=False)
+            except ConfigError:
+                val = ""
+            if val and val not in secrets:
+                secrets.append(val)
+        if cfg.audit_worker.token_file is not None:
+            try:
+                from bitcoin_review_bot.audit_worker import AuditWorkerClient
+
+                tok = AuditWorkerClient(cfg.audit_worker).resolve_token()
+            except Exception:
+                tok = ""
+            if tok and tok not in secrets:
+                secrets.append(tok)
     return secrets
 
 
@@ -527,11 +544,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_active_backend_kinds(cfg: BotConfig) -> None:
-    for role, bname in (
+    role_entries: list[tuple[str, str]] = [
         ("audit_a", cfg.pipeline.audit_a),
         ("audit_b", cfg.pipeline.audit_b),
         ("judge", cfg.pipeline.judge),
-    ):
+    ]
+    if cfg.pipeline.test_auditor:
+        role_entries.append(("test_auditor", cfg.pipeline.test_auditor))
+    for role, bname in role_entries:
         kind = cfg.backends[bname].kind
         if kind not in SUPPORTED_BACKEND_KINDS:
             raise ConfigError(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import runpy
 import signal
@@ -13,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bitcoin_review_bot.cli import _cmd_poll_loop, build_parser, main
+from bitcoin_review_bot.cli import _cmd_poll_loop, _collect_known_secrets, build_parser, main
 from bitcoin_review_bot.config import load_config
 from bitcoin_review_bot.lock import LockBusyError
 from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
@@ -568,6 +569,55 @@ app_private_key_path = "{pem.as_posix()}"
                 runpy.run_module("bitcoin_review_bot", run_name="__main__")
         self.assertEqual(cm.exception.code, 0)
         self.assertIn("poll-once", stdout_buf.getvalue())
+
+    def test_validates_test_auditor_backend_kind_and_collects_worker_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            token_file = root / "worker_creds.json"
+            token_file.write_text(json.dumps({"apiKey": "worker-file-secret-1234"}), encoding="utf-8")
+
+            bad_test_cfg = root / "bad_test_auditor.toml"
+            bad_test_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").replace(
+                    'github_token_env = "GH_TOKEN"',
+                    'github_token_env = "GH_TOKEN"\n\n[pipeline]\ntest_auditor = "future_test_ai"',
+                )
+                + '\n[backends.future_test_ai]\nkind = "grok_cli"\nmodel = "grok-3"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "GH_TOKEN": "ghp_cli_test_12345",
+                "AUDIT_WORKER_TOKEN": "worker-env-secret-5678",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc = main(["--config", str(bad_test_cfg), "check-credits"])
+            self.assertEqual(rc, 2)
+            self.assertIn("pipeline.test_auditor", stderr_buf.getvalue())
+            self.assertIn("unsupported kind", stderr_buf.getvalue().lower())
+
+            worker_cfg_path = root / "worker_secrets.toml"
+            worker_cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + f'\n[audit_worker]\nurl = "http://127.0.0.1:8787"\ntoken_file = "{token_file.as_posix()}"\ntoken_env = "AUDIT_WORKER_TOKEN"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, env, clear=False):
+                loaded = load_config(worker_cfg_path)
+                collected = _collect_known_secrets(loaded, "ghp_cli_test_12345")
+            self.assertIn("worker-file-secret-1234", collected)
+            self.assertIn("worker-env-secret-5678", collected)
+
+            # Missing token_file must not raise
+            token_file.unlink()
+            with mock.patch.dict(os.environ, env, clear=False):
+                collected_after_unlink = _collect_known_secrets(loaded, "ghp_cli_test_12345")
+            self.assertIn("worker-env-secret-5678", collected_after_unlink)
 
 
 if __name__ == "__main__":

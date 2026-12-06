@@ -29,7 +29,15 @@ export function hasRequiredRepoConfig(
   return Boolean(store && store.targetRepo.trim() && store.forkRepo.trim())
 }
 
-export function renderBotConfigToml(store: BotStore): string {
+export interface WorkerOptions {
+  workerUrl?: string
+  workerTokenFile?: string
+}
+
+export function renderBotConfigToml(
+  store: BotStore,
+  workerOpts?: WorkerOptions,
+): string {
   const targetRepo = store.targetRepo.trim()
   const forkRepo = store.forkRepo.trim()
   if (!targetRepo || !forkRepo) {
@@ -60,6 +68,8 @@ export function renderBotConfigToml(store: BotStore): string {
     `audit_a = ${tomlString(store.auditA)}`,
     `audit_b = ${tomlString(store.auditB)}`,
     `judge = ${tomlString(store.judge)}`,
+    `test_auditor = ${tomlString(store.testAuditor === 'disabled' ? '' : store.testAuditor)}`,
+    `test_max_rounds = ${Math.max(1, Math.trunc(store.testMaxRounds))}`,
     `fallback_on_failure = ${store.fallbackOnFailure ? 'true' : 'false'}`,
     'max_rounds_src = 16',
     'max_rounds_other = 10',
@@ -108,17 +118,35 @@ export function renderBotConfigToml(store: BotStore): string {
     `max_reviews_per_pr = ${Math.max(1, Math.trunc(store.maxReviewsPerPr))}`,
     `cleanup_fork_branches = ${store.cleanupForkBranches ? 'true' : 'false'}`,
     `branch_retention_days = ${Math.max(0, Math.trunc(store.branchRetentionDays))}`,
+    ...(workerOpts?.workerUrl?.trim()
+      ? [
+          '',
+          '[audit_worker]',
+          `url = ${tomlString(workerOpts.workerUrl.trim())}`,
+          `token_file = ${tomlString(workerOpts.workerTokenFile?.trim() || '/run/audit-worker/credentials.json')}`,
+          `timeout_s = ${Math.max(10, Number(store.workerTimeoutS) || 120).toFixed(1)}`,
+          'health_timeout_s = 10.0',
+          `fail_open = ${store.workerFailOpen ? 'true' : 'false'}`,
+          'max_static_bytes = 24000',
+          'max_rag_bytes = 16000',
+          'rag_top_k = 5',
+          'suites = ["static", "rag"]',
+        ]
+      : []),
     '',
   ].join('\n')
 }
 
-export function buildDaemonEnv(store: BotStore): Record<string, string> {
+export function buildDaemonEnv(
+  store: BotStore,
+  workerOpts?: WorkerOptions,
+): Record<string, string> {
   const env: Record<string, string> = {
     HOME: '/data/home',
     GH_TOKEN: store.ghToken,
     DEEPSEEK_API_KEY: store.deepseekApiKey,
     GITHUB_APP_PEM: store.githubAppPem,
-    BOT_CONFIG_TOML: renderBotConfigToml(store),
+    BOT_CONFIG_TOML: renderBotConfigToml(store, workerOpts),
     POLL_INTERVAL: String(Math.max(30, Math.trunc(store.pollIntervalSeconds))),
   }
   if (store.geminiApiKey.trim()) {

@@ -13,6 +13,8 @@ export const storeSchema = z.looseObject({
   auditA: z.enum(['deepseek_api', 'agy_cli']).catch('deepseek_api'),
   auditB: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
   judge: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
+  testAuditor: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('agy_cli'),
+  testMaxRounds: z.number().catch(8),
   fallbackOnFailure: z.boolean().catch(false),
   deepseekModel: z.string().catch('deepseek-v4-pro'),
   agyModel: z.string().catch('gemini-4-neon-high'),
@@ -24,6 +26,10 @@ export const storeSchema = z.looseObject({
   auditHardTimeoutS: z.number().catch(630),
   judgeSoftTimeoutS: z.number().catch(240),
   judgeHardTimeoutS: z.number().catch(300),
+
+  // Companion audit worker configuration
+  workerFailOpen: z.boolean().catch(false),
+  workerTimeoutS: z.number().catch(120),
 
   // Direct sync & repository configuration (must be configured in StartOS UI)
   upstreamUrl: z.string().catch('https://github.com/bitcoin/bitcoin.git'),

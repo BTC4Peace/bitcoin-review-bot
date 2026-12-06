@@ -1,0 +1,361 @@
+"""Isolated git clone synchronization and strict input validation."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import subprocess
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
+
+_STRIPPED_GIT_ENV_KEYS = (
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_SSH_COMMAND",
+)
+
+
+class GitSyncError(RuntimeError):
+    """Raised when git synchronization or verification fails."""
+
+
+def validate_sha(sha: str, label: str = "sha") -> str:
+    """Validate that sha is a strict 40-character hexadecimal commit hash."""
+    if not isinstance(sha, str) or not SHA40_RE.fullmatch(sha):
+        raise ValueError(f"Invalid {label}: expected 40-hex commit SHA, got {sha!r}")
+    return sha.lower()
+
+
+def validate_repo_url(repo_url: str, *, allow_local_repos: bool = False) -> str:
+    """Validate repository URL against strict transport and injection rules."""
+    if not isinstance(repo_url, str) or not repo_url:
+        raise ValueError("repo_url must be a non-empty string.")
+    if any(ch.isspace() for ch in repo_url):
+        raise ValueError(f"repo_url must not contain whitespace: {repo_url!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in repo_url):
+        raise ValueError(f"repo_url must not contain control characters: {repo_url!r}")
+    if repo_url.startswith("-"):
+        raise ValueError(f"repo_url must not start with '-': {repo_url!r}")
+
+    lowered = repo_url.lower()
+    if _REMOTE_HELPER_PREFIX_RE.match(repo_url) or lowered.startswith(("ext:", "fd:")):
+        raise ValueError(f"repo_url must not use git remote-helper transport: {repo_url!r}")
+
+    if "://" not in repo_url:
+        raise ValueError(f"repo_url must include an explicit URL scheme: {repo_url!r}")
+
+    parsed = urlsplit(repo_url)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        if (
+            not parsed.netloc
+            or not parsed.hostname
+            or parsed.netloc.startswith("-")
+            or parsed.hostname.startswith("-")
+        ):
+            raise ValueError(f"https repo_url must include a valid host: {repo_url!r}")
+        return repo_url
+
+    if scheme == "file":
+        if not allow_local_repos:
+            raise ValueError("file:// repository URLs are disabled.")
+        if not parsed.path:
+            raise ValueError(f"file:// repo_url must include a path: {repo_url!r}")
+        if parsed.netloc and parsed.netloc.startswith("-"):
+            raise ValueError(f"Invalid file:// repo_url host: {repo_url!r}")
+        return repo_url
+
+    raise ValueError(f"Unsupported repo_url scheme {parsed.scheme!r}: {repo_url!r}")
+
+
+def isolated_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a clean git environment isolated from system/global/repo-injected config."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in _STRIPPED_GIT_ENV_KEYS:
+        env.pop(key, None)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    timeout_s: float = 600.0,
+    env: Mapping[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Execute git with fsmonitor and hooks disabled in an isolated environment."""
+    cmd = [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        *args,
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=isolated_git_env(env),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise GitSyncError(f"git {' '.join(args)} failed (exit {proc.returncode}): {detail}")
+    return proc
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a directory tree, clearing read-only attributes (e.g., Windows .git objects)."""
+    if not path.exists():
+        return
+
+    def _handle_remove_readonly(func, target, _exc_info) -> None:
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(target)
+
+    shutil.rmtree(path, onerror=_handle_remove_readonly)
+
+
+class GitCloneManager:
+    """Thread-safe manager for a persistent detached git clone directory."""
+
+    def __init__(
+        self,
+        clone_dir: Path | str,
+        *,
+        default_repo_url: str = "",
+        allow_local_repos: bool = False,
+        git_timeout_s: float = 600.0,
+    ) -> None:
+        self.clone_dir = Path(clone_dir)
+        self.default_repo_url = default_repo_url
+        self.allow_local_repos = allow_local_repos
+        self.git_timeout_s = git_timeout_s
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def clone_lock(self) -> Iterator[None]:
+        """Acquire exclusive access to clone_dir across fetch, checkout, and analysis."""
+        self._lock.acquire()
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def has_clone(self) -> bool:
+        """Return True if a .git directory exists inside clone_dir."""
+        return (self.clone_dir / ".git").exists()
+
+    def _is_valid_git_repo(self) -> bool:
+        if not (self.clone_dir / ".git").exists():
+            return False
+        probe = run_git(
+            ["rev-parse", "--is-inside-work-tree"],
+            cwd=self.clone_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+        if probe.returncode != 0 or probe.stdout.strip().lower() != "true":
+            return False
+        obj_probe = run_git(
+            ["rev-parse", "--git-dir"],
+            cwd=self.clone_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+        return obj_probe.returncode == 0
+
+    def _clean_stale_locks(self) -> None:
+        git_dir = self.clone_dir / ".git"
+        for lock_name in ("index.lock", "HEAD.lock", "shallow.lock"):
+            lock_path = git_dir / lock_name
+            if lock_path.exists():
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+
+    def _has_commit(self, sha: str) -> bool:
+        probe = run_git(
+            ["cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=self.clone_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+        return probe.returncode == 0
+
+    def _ensure_commit(
+        self,
+        repo_url: str,
+        sha: str,
+        *,
+        pr_number: int | None = None,
+        allow_pr_fallback: bool = False,
+    ) -> None:
+        if self._has_commit(sha):
+            return
+
+        fetch_sha = run_git(
+            ["fetch", "--no-tags", "--", repo_url, sha],
+            cwd=self.clone_dir,
+            timeout_s=self.git_timeout_s,
+            check=False,
+        )
+        if fetch_sha.returncode == 0 and self._has_commit(sha):
+            return
+
+        if allow_pr_fallback and pr_number is not None and pr_number > 0:
+            fetch_pr = run_git(
+                ["fetch", "--no-tags", "--", repo_url, f"refs/pull/{pr_number}/head"],
+                cwd=self.clone_dir,
+                timeout_s=self.git_timeout_s,
+                check=False,
+            )
+            if fetch_pr.returncode == 0 and self._has_commit(sha):
+                return
+
+        # Last-resort fetch of advertised heads when direct SHA fetch is disabled.
+        run_git(
+            ["fetch", "--no-tags", "--", repo_url],
+            cwd=self.clone_dir,
+            timeout_s=self.git_timeout_s,
+            check=False,
+        )
+        if not self._has_commit(sha):
+            raise GitSyncError(f"Commit {sha} not found in {repo_url} after fetch.")
+
+    def _sync_once(
+        self,
+        validated_url: str,
+        validated_base: str,
+        validated_head: str,
+        *,
+        pr_number: int | None,
+    ) -> Path:
+        if self.clone_dir.exists() and not self._is_valid_git_repo():
+            _remove_tree(self.clone_dir)
+
+        if not (self.clone_dir / ".git").exists():
+            self.clone_dir.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                run_git(
+                    ["clone", "--no-checkout", "--", validated_url, str(self.clone_dir)],
+                    cwd=self.clone_dir.parent,
+                    timeout_s=self.git_timeout_s,
+                )
+            except Exception:
+                _remove_tree(self.clone_dir)
+                raise
+        else:
+            self._clean_stale_locks()
+            current_url = run_git(
+                ["remote", "get-url", "origin"],
+                cwd=self.clone_dir,
+                timeout_s=30.0,
+                check=False,
+            )
+            if current_url.returncode != 0:
+                run_git(
+                    ["remote", "add", "origin", "--", validated_url],
+                    cwd=self.clone_dir,
+                    timeout_s=30.0,
+                )
+            elif current_url.stdout.strip() != validated_url:
+                run_git(
+                    ["remote", "set-url", "origin", "--", validated_url],
+                    cwd=self.clone_dir,
+                    timeout_s=30.0,
+                )
+
+        self._ensure_commit(validated_url, validated_base, allow_pr_fallback=False)
+        self._ensure_commit(
+            validated_url,
+            validated_head,
+            pr_number=pr_number,
+            allow_pr_fallback=True,
+        )
+
+        run_git(
+            ["checkout", "--force", "--detach", validated_head],
+            cwd=self.clone_dir,
+            timeout_s=self.git_timeout_s,
+        )
+        run_git(
+            ["clean", "-fdx"],
+            cwd=self.clone_dir,
+            timeout_s=self.git_timeout_s,
+        )
+        head_check = run_git(
+            ["rev-parse", "HEAD"],
+            cwd=self.clone_dir,
+            timeout_s=30.0,
+        )
+        if head_check.stdout.strip().lower() != validated_head:
+            raise GitSyncError(
+                f"Checked out HEAD {head_check.stdout.strip()} does not match {validated_head}."
+            )
+        return self.clone_dir
+
+    def sync_and_checkout(
+        self,
+        repo_url: str,
+        base_sha: str,
+        head_sha: str,
+        *,
+        pr_number: int | None = None,
+    ) -> Path:
+        """Fetch base_sha and head_sha and check out detached head_sha cleanly."""
+        validated_url = validate_repo_url(repo_url, allow_local_repos=self.allow_local_repos)
+        validated_base = validate_sha(base_sha, "base_sha")
+        validated_head = validate_sha(head_sha, "head_sha")
+        if pr_number is not None and (isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0):
+            raise ValueError(f"pr_number must be a positive integer or None, got {pr_number!r}")
+
+        with self.clone_lock():
+            had_existing = self.clone_dir.exists()
+            try:
+                return self._sync_once(
+                    validated_url,
+                    validated_base,
+                    validated_head,
+                    pr_number=pr_number,
+                )
+            except (GitSyncError, subprocess.SubprocessError):
+                if not had_existing:
+                    raise
+                # Automatic recovery from corrupt or incomplete pre-existing clone.
+                _remove_tree(self.clone_dir)
+                return self._sync_once(
+                    validated_url,
+                    validated_base,
+                    validated_head,
+                    pr_number=pr_number,
+                )

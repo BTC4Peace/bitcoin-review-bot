@@ -1,0 +1,111 @@
+import { i18n } from './i18n'
+import { sdk } from './sdk'
+import { storeJson } from './fileModels/store.json'
+
+export const main = sdk.setupMain(async ({ effects }) => {
+  console.info(i18n('Starting Bitcoin Audit Worker'))
+
+  const store = await storeJson.read().const(effects)
+  if (!store || !store.apiKey.trim()) {
+    return sdk.Daemons.of(effects)
+  }
+
+  const gatewayIp = await sdk.getOsIp(effects)
+
+  const workerSub = sdk.SubContainer.of(
+    effects,
+    { imageId: 'bitcoin-audit-worker' },
+    sdk.Mounts.of()
+      .mountVolume({
+        volumeId: 'main',
+        subpath: null,
+        mountpoint: '/data',
+        readonly: false,
+      })
+      .mountVolume({
+        volumeId: 'public',
+        subpath: null,
+        mountpoint: '/run/worker-public',
+        readonly: true,
+      }),
+    'bitcoin-audit-worker-sub',
+  )
+
+  return sdk.Daemons.of(effects).addDaemon('worker-api', {
+    subcontainer: workerSub,
+    exec: {
+      command: sdk.useEntrypoint(),
+      env: {
+        WORKER_HOST: '0.0.0.0',
+        WORKER_PORT: '8787',
+        WORKER_AUTH_MODE: 'proxy',
+        STARTOS_GATEWAY_IP: gatewayIp,
+        WORKER_TOKEN_FILE: '/run/worker-public/credentials.json',
+        WORKER_CLONE_DIR: '/data/clone',
+        WORKER_RAG_INDEX_DIR: '/data/rag_index',
+        WORKER_DEFAULT_REPO_URL:
+          store.upstreamUrl.trim() || 'https://github.com/bitcoin/bitcoin.git',
+        WORKER_RAG_TOP_K: String(
+          Math.max(1, Math.min(20, Math.trunc(store.ragTopK))),
+        ),
+        WORKER_TRIAGE_MIN_CONFIDENCE: String(store.triageMinConfidence),
+        HF_HOME: '/opt/audit-worker/hf_cache',
+        HF_HUB_OFFLINE: '1',
+      },
+    },
+    ready: {
+      display: i18n('Worker API'),
+      fn: async () => {
+        const check = await workerSub.exec([
+          'python3',
+          '-c',
+          [
+            'import json, sys, urllib.error, urllib.request',
+            'req = urllib.request.Request("http://127.0.0.1:8787/v1/health")',
+            'try:',
+            '    with urllib.request.urlopen(req, timeout=5) as resp:',
+            '        body = resp.read().decode("utf-8", "replace")',
+            'except urllib.error.HTTPError as exc:',
+            '    body = exc.read().decode("utf-8", "replace")',
+            'except Exception:',
+            '    sys.exit(2)',
+            'try:',
+            '    data = json.loads(body)',
+            'except Exception:',
+            '    sys.exit(2)',
+            'if data.get("ready"):',
+            '    sys.exit(0)',
+            'if data.get("status") == "error":',
+            '    sys.exit(3)',
+            'sys.exit(1)',
+          ].join('\n'),
+        ])
+
+        if (check.exitCode === 0) {
+          return {
+            result: 'success',
+            message: i18n('Static + RAG worker ready'),
+          }
+        }
+        if (check.exitCode === 3) {
+          return {
+            result: 'failure',
+            message: i18n('Worker RAG index error'),
+          }
+        }
+        if (check.exitCode === 1) {
+          return {
+            result: 'loading',
+            message: i18n('Building historical bug index...'),
+          }
+        }
+        return {
+          result: 'loading',
+          message: i18n('Starting Bitcoin Audit Worker...'),
+        }
+      },
+      gracePeriod: 30_000,
+    },
+    requires: [],
+  })
+})

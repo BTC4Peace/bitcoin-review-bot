@@ -15,6 +15,8 @@ from bitcoin_review_bot.http_client import (
     MIN_RETRY_AFTER_SECONDS,
     _NoRedirectHandler,
     _retry_delay,
+    get_json,
+    is_allowed_local_http_host,
     post_json,
 )
 
@@ -268,3 +270,79 @@ class HttpClientTests(TestCase):
                     deadline_monotonic=102.0,
                 )
         sleep_mock2.assert_not_called()
+
+    def test_is_allowed_local_http_host_and_allow_local_http(self) -> None:
+        for allowed in (
+            "127.0.0.1",
+            "localhost",
+            "LOCALHOST",
+            "::1",
+            "startos.internal",
+            "StartOS.Internal",
+            "10.0.3.1",
+            "10.0.3.42",
+            "10.0.3.254",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertTrue(is_allowed_local_http_host(allowed))
+
+        for disallowed in (
+            "",
+            None,
+            "api.example.com",
+            "10.0.4.1",
+            "10.0.2.1",
+            "192.168.1.10",
+            "127.0.0.2",
+            "not-a-host",
+            "::ffff:10.0.3.1",
+        ):
+            with self.subTest(disallowed=disallowed):
+                self.assertFalse(is_allowed_local_http_host(disallowed))
+
+        # Default allow_local_http=False refuses even localhost / bridge HTTP
+        for local_url in (
+            "http://127.0.0.1:8787/v1/health",
+            "http://localhost:8787/v1/health",
+            "http://[::1]:8787/v1/health",
+            "http://startos.internal:8787/v1/health",
+            "http://10.0.3.1:8787/v1/health",
+        ):
+            with self.subTest(local_url=local_url):
+                with self.assertRaises(ValueError):
+                    get_json(local_url, {})
+                with self.assertRaises(ValueError):
+                    post_json(local_url, {}, {})
+
+        # With allow_local_http=True, non-allowlisted HTTP hosts are still refused
+        for bad_http_url in (
+            "http://api.example.com/v1/health",
+            "http://10.0.4.1:8787/v1/health",
+            "http://169.254.169.254/latest/meta-data",
+            "file:///etc/passwd",
+        ):
+            with self.subTest(bad_http_url=bad_http_url):
+                with self.assertRaises(ValueError):
+                    get_json(bad_http_url, {}, allow_local_http=True)
+
+        # With allow_local_http=True, allowlisted local/bridge HTTP succeeds and preserves _NoRedirectHandler
+        for ok_url in (
+            "http://127.0.0.1:8787/v1/health",
+            "http://localhost:8787/v1/health",
+            "http://[::1]:8787/v1/health",
+            "http://startos.internal:8787/v1/health",
+            "http://10.0.3.5:8787/v1/health",
+        ):
+            fake_opener = mock.MagicMock()
+            fake_opener.open.return_value = _FakeResponse(b'{"status": "ok"}')
+            with (
+                self.subTest(ok_url=ok_url),
+                mock.patch(
+                    "bitcoin_review_bot.http_client.urllib.request.build_opener",
+                    return_value=fake_opener,
+                ) as build_mock,
+            ):
+                res = get_json(ok_url, {}, allow_local_http=True)
+            self.assertEqual(res, {"status": "ok"})
+            handlers = build_mock.call_args.args
+            self.assertTrue(any(isinstance(h, _NoRedirectHandler) for h in handlers))

@@ -18,8 +18,10 @@ from bitcoin_review_bot.cli import main
 from bitcoin_review_bot.config import ConfigError, DirectSyncConfig, load_config
 from bitcoin_review_bot.direct_sync import (
     _balance_details_tags,
+    _call_pipeline_runner,
     _cleanup_stale_fork_branches,
     _extract_upstream_pr_labels,
+    _fetch_pr_ci_status,
     _format_exc,
     _is_own_collapsible_review_comment,
     _load_pending_audit,
@@ -47,6 +49,10 @@ from bitcoin_review_bot.github_app import (
 )
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.models import PipelineResult
+from bitcoin_review_bot.prompt import (
+    PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+    TEST_HARNESS_SYSTEM_PROMPT,
+)
 
 
 def _init_repo(repo_dir: Path, files: dict[str, str], msg: str) -> str:
@@ -2337,6 +2343,207 @@ class DirectSyncTests(unittest.TestCase):
                     expected_base_sha=c0,
                     now_utc=now,
                 )
+            )
+
+    def test_fetch_pr_ci_status_non_blocking_formatting_and_error_degradation(self) -> None:
+        head_sha = "a" * 40
+        client = GitHubClient("example-org/example-repo", token_env="GH_TOKEN")
+
+        # 1. Failed + passed + pending check-runs rendered concisely within max_bytes
+        payload_mixed = {
+            "total_count": 3,
+            "check_runs": [
+                {
+                    "name": "ci / lint",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "output": {"title": "Format check failed", "summary": "Line 42 trailing whitespace"},
+                },
+                {"name": "ci / unit", "status": "completed", "conclusion": "success", "output": {}},
+                {"name": "ci / fuzz", "status": "in_progress", "conclusion": None, "output": {}},
+            ],
+        }
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(200, json.dumps(payload_mixed))) as m_req:
+            ci_text = _fetch_pr_ci_status("ghp_tok_secret", "example-org/example-repo", head_sha, rest_client=client)
+        self.assertIn("1 failed, 1 passed, 1 pending", ci_text)
+        self.assertIn("**ci / lint** (`failure`)", ci_text)
+        self.assertIn("Format check failed", ci_text)
+        self.assertEqual(m_req.call_args.kwargs["retry"], False)
+        self.assertEqual(m_req.call_args.kwargs["accept_statuses"], (403, 404, 422))
+
+        # 2. All passed / pending returns one-line summary
+        payload_pending = {
+            "total_count": 2,
+            "check_runs": [
+                {"name": "ci / lint", "status": "completed", "conclusion": "success", "output": {}},
+                {"name": "ci / unit", "status": "queued", "conclusion": None, "output": {}},
+            ],
+        }
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(200, json.dumps(payload_pending))):
+            ci_pending = _fetch_pr_ci_status("ghp_tok", "example-org/example-repo", head_sha, rest_client=client)
+        self.assertIn("1 passed, 1 pending, 0 failed", ci_pending)
+
+        # 3. Empty check_runs or 403/404 or exception degrades to "" without blocking
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(200, json.dumps({"total_count": 0, "check_runs": []}))):
+            self.assertEqual(_fetch_pr_ci_status("ghp_tok", "example-org/example-repo", head_sha, rest_client=client), "")
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(403, "{}")):
+            self.assertEqual(_fetch_pr_ci_status("ghp_tok", "example-org/example-repo", head_sha, rest_client=client), "")
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(GitHubClient, "_rest_request", side_effect=GitHubClientError("503 ghp_tok_secret")),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            self.assertEqual(
+                _fetch_pr_ci_status("ghp_tok_secret", "example-org/example-repo", head_sha, rest_client=client),
+                "",
+            )
+        self.assertNotIn("ghp_tok_secret", stderr_buf.getvalue())
+
+        # 4. Byte cap truncation never breaks UTF-8
+        huge_summary = "é" * 5000
+        payload_huge = {
+            "total_count": 1,
+            "check_runs": [
+                {
+                    "name": "ci / huge",
+                    "status": "completed",
+                    "conclusion": "timed_out",
+                    "output": {"title": "Timed out", "summary": huge_summary},
+                }
+            ],
+        }
+        with mock.patch.object(GitHubClient, "_rest_request", return_value=(200, json.dumps(payload_huge))):
+            capped = _fetch_pr_ci_status("ghp_tok", "example-org/example-repo", head_sha, rest_client=client, max_bytes=200)
+        self.assertLessEqual(len(capped.encode("utf-8")), 200)
+
+    def test_direct_sync_forwards_ci_status_test_prompts_and_repo_urls_compatibly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clone_dir = root / "clone"
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int a = 1;\n"}, "Base")
+            c_up = _commit(clone_dir, {"src/a.cpp": "int a = 2;\n"}, "Merge bitcoin/bitcoin#38001: Update a")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_up], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8") + '\nreview_target_prs = true\ntrusted_authors = ["trusted_dev"]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+
+            # _call_pipeline_runner filters unsupported kwargs on legacy runners
+            def _legacy_runner(cfg_arg, pr_arg, *, sync_clone=True):  # noqa: ANN001
+                return PipelineResult(pr_number=pr_arg.number, final_markdown="legacy", ok=True)
+
+            pr_dummy = mock.Mock(number=1)
+            self.assertEqual(
+                _call_pipeline_runner(
+                    _legacy_runner,
+                    cfg,
+                    pr_dummy,
+                    sync_clone=False,
+                    ci_status="x",
+                    test_system_prompt="y",
+                    repo_url="z",
+                ).final_markdown,
+                "legacy",
+            )
+
+            sha_pr = "9" * 40
+            target_prs = [
+                {
+                    "number": 50,
+                    "state": "open",
+                    "draft": False,
+                    "title": "PR #50",
+                    "html_url": "https://github.com/example-org/example-repo/pull/50",
+                    "user": {"login": "trusted_dev", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "feat50", "sha": sha_pr, "user": {"login": "trusted_dev"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                }
+            ]
+            captured_calls: list[dict[str, object]] = []
+
+            def _capturing_pipeline(
+                cfg_arg,
+                pr_arg,
+                *,
+                sync_clone=True,
+                system_prompt="",
+                synthesizer_prompt="",
+                ci_status="",
+                test_system_prompt="",
+                repo_url="",
+            ):  # noqa: ANN001
+                captured_calls.append(
+                    {
+                        "pr_number": pr_arg.number,
+                        "ci_status": ci_status,
+                        "test_system_prompt": test_system_prompt,
+                        "repo_url": repo_url,
+                    }
+                )
+                return PipelineResult(pr_number=pr_arg.number, final_markdown="OK\nTriage: routine", ok=True)
+
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._publish_branch_and_pr",
+                    return_value="https://github.com/example-org/example-repo/pull/99",
+                ),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._checkout_target_pr_for_review",
+                    side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"]),
+                ),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._fetch_pr_ci_status",
+                    return_value="CI check-runs: 1 failed",
+                ) as mock_ci,
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels"),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_capturing_pipeline)
+
+            self.assertTrue(ok)
+            mock_ci.assert_called_once()
+            self.assertEqual(len(captured_calls), 2)
+            self.assertEqual(
+                captured_calls[0],
+                {
+                    "pr_number": 0,
+                    "ci_status": "",
+                    "test_system_prompt": TEST_HARNESS_SYSTEM_PROMPT,
+                    "repo_url": "https://github.com/bitcoin/bitcoin.git",
+                },
+            )
+            self.assertEqual(
+                captured_calls[1],
+                {
+                    "pr_number": 50,
+                    "ci_status": "CI check-runs: 1 failed",
+                    "test_system_prompt": PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+                    "repo_url": "https://github.com/example-org/example-repo.git",
+                },
             )
 
 

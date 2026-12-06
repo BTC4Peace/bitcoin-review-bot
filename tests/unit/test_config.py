@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from bitcoin_review_bot.config import (
+    AuditWorkerConfig,
     BotConfig,
     ConfigError,
     apply_pipeline_overrides,
@@ -22,6 +23,7 @@ from bitcoin_review_bot.models import (
     StageRequest,
     StageResult,
     TokenUsage,
+    WorkerAnalysisResult,
 )
 
 
@@ -88,6 +90,9 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.pipeline.synth_max_rounds_other, 8)
             self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
             self.assertTrue(cfg.pipeline.fallback_on_failure)
+            self.assertEqual(cfg.pipeline.test_auditor, "")
+            self.assertEqual(cfg.pipeline.test_max_rounds, 8)
+            self.assertIsNone(cfg.audit_worker)
 
             self.assertIsInstance(cfg.backends["agy_cli"].cli_path, str)
             self.assertEqual(cfg.backends["agy_cli"].cli_path, "agy")
@@ -313,6 +318,126 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(req.mode, "audit")
         self.assertEqual(pipe_res.pr_number, 42)
         self.assertTrue(pipe_res.ok)
+        self.assertIsNone(pipe_res.test_auditor)
+
+        # touches_tests & new DiffPayload / WorkerAnalysisResult contracts
+        self.assertFalse(payload_src.touches_tests)
+        self.assertTrue(payload_doc.touches_tests)
+        for test_path in (
+            "test/functional/p2p.py",
+            "src/test/validation_tests.cpp",
+            "src/wallet/test/coinselector_tests.cpp",
+            "src/foo_test.cpp",
+            "src/foo_tests.cpp",
+            "contrib/check_tests.py",
+        ):
+            p = DiffPayload(
+                base_sha="a" * 40,
+                merge_sha="b" * 40,
+                title="t",
+                body="b",
+                diff_stat="s",
+                diff="d",
+                diff_mode="full",
+                changed_files=(test_path,),
+            )
+            self.assertTrue(p.touches_tests, msg=f"Expected touches_tests=True for {test_path}")
+        self.assertEqual(payload_src.static_analysis, "")
+        self.assertEqual(payload_src.historical_bugs, "")
+        self.assertEqual(payload_src.ci_status, "")
+
+        worker_res = WorkerAnalysisResult(
+            ok=True,
+            static_markdown="static",
+            historical_bugs_markdown="rag",
+            has_prod_cpp_changes=True,
+            changed_prod_functions_count=2,
+            analysis_complete=True,
+            elapsed_s=1.25,
+        )
+        self.assertTrue(worker_res.ok)
+        self.assertEqual(worker_res.changed_prod_functions_count, 2)
+        self.assertEqual(worker_res.error, "")
+
+    def test_audit_worker_and_test_auditor_config_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Valid [audit_worker] with empty url (disabled)
+            disabled_toml = _BASE_VALID_TOML + '\n[audit_worker]\nurl = ""\n'
+            cfg_dis = load_config(_write_toml(root, disabled_toml, "aw_disabled.toml"))
+            self.assertIsInstance(cfg_dis.audit_worker, AuditWorkerConfig)
+            assert cfg_dis.audit_worker is not None
+            self.assertEqual(cfg_dis.audit_worker.url, "")
+            self.assertEqual(cfg_dis.audit_worker.suites, ("static", "rag"))
+            self.assertEqual(cfg_dis.audit_worker.rag_top_k, 5)
+            self.assertFalse(cfg_dis.audit_worker.fail_open)
+
+            # Valid [audit_worker] with local/StartOS bridge URLs & test_auditor
+            for valid_url in (
+                "http://127.0.0.1:8787/",
+                "http://localhost:8787",
+                "http://[::1]:8787",
+                "http://startos.internal:8787",
+                "http://10.0.3.1:8787",
+                "https://worker.example.com:8443",
+            ):
+                with self.subTest(valid_url=valid_url):
+                    toml_ok = (
+                        _BASE_VALID_TOML.replace(
+                            'judge = "agy_cli"',
+                            'judge = "agy_cli"\ntest_auditor = "agy_cli"\ntest_max_rounds = 6',
+                        )
+                        + f"""
+[audit_worker]
+url = "{valid_url}"
+token_file = "./worker_creds.json"
+token_env = "WORKER_API_KEY"
+timeout_s = 90.0
+health_timeout_s = 5.0
+fail_open = true
+max_static_bytes = 20000
+max_rag_bytes = 12000
+rag_top_k = 12
+suites = ["static"]
+"""
+                    )
+                    cfg_ok = load_config(_write_toml(root, toml_ok, "aw_ok.toml"))
+                    self.assertEqual(cfg_ok.pipeline.test_auditor, "agy_cli")
+                    self.assertEqual(cfg_ok.pipeline.test_max_rounds, 6)
+                    assert cfg_ok.audit_worker is not None
+                    self.assertEqual(cfg_ok.audit_worker.url, valid_url.rstrip("/"))
+                    self.assertEqual(cfg_ok.audit_worker.token_file, (root / "worker_creds.json").resolve())
+                    self.assertEqual(cfg_ok.audit_worker.token_env, "WORKER_API_KEY")
+                    self.assertEqual(cfg_ok.audit_worker.timeout_s, 90.0)
+                    self.assertEqual(cfg_ok.audit_worker.health_timeout_s, 5.0)
+                    self.assertTrue(cfg_ok.audit_worker.fail_open)
+                    self.assertEqual(cfg_ok.audit_worker.max_static_bytes, 20_000)
+                    self.assertEqual(cfg_ok.audit_worker.max_rag_bytes, 12_000)
+                    self.assertEqual(cfg_ok.audit_worker.rag_top_k, 12)
+                    self.assertEqual(cfg_ok.audit_worker.suites, ("static",))
+
+            # Invalid cases
+            bad_cases = [
+                ("unknown_test_auditor", _BASE_VALID_TOML.replace('judge = "agy_cli"', 'judge = "agy_cli"\ntest_auditor = "missing"')),
+                ("zero_test_max_rounds", _BASE_VALID_TOML.replace('judge = "agy_cli"', 'judge = "agy_cli"\ntest_max_rounds = 0')),
+                ("bool_test_max_rounds", _BASE_VALID_TOML.replace('judge = "agy_cli"', 'judge = "agy_cli"\ntest_max_rounds = true')),
+                ("remote_http_worker", _BASE_VALID_TOML + '\n[audit_worker]\nurl = "http://worker.example.com:8787"\n'),
+                ("wrong_subnet_http_worker", _BASE_VALID_TOML + '\n[audit_worker]\nurl = "http://10.0.4.1:8787"\n'),
+                ("worker_url_query", _BASE_VALID_TOML + '\n[audit_worker]\nurl = "https://worker.example.com?a=1"\n'),
+                ("worker_url_userinfo", _BASE_VALID_TOML + '\n[audit_worker]\nurl = "http://u:p@127.0.0.1:8787"\n'),
+                ("worker_unknown_key", _BASE_VALID_TOML + '\n[audit_worker]\nurl = ""\nextra = 1\n'),
+                ("token_file_in_clone_dir", _BASE_VALID_TOML + '\n[audit_worker]\nurl = ""\ntoken_file = "./clones/bitcoin/creds.json"\n'),
+                ("rag_top_k_zero", _BASE_VALID_TOML + '\n[audit_worker]\nrag_top_k = 0\n'),
+                ("rag_top_k_over_20", _BASE_VALID_TOML + '\n[audit_worker]\nrag_top_k = 21\n'),
+                ("suites_empty", _BASE_VALID_TOML + '\n[audit_worker]\nsuites = []\n'),
+                ("suites_unknown", _BASE_VALID_TOML + '\n[audit_worker]\nsuites = ["static", "fuzz"]\n'),
+                ("invalid_token_env", _BASE_VALID_TOML + '\n[audit_worker]\ntoken_env = "sk-bad-secret"\n'),
+            ]
+            for idx, (label, content) in enumerate(bad_cases):
+                with self.subTest(label=label):
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, content, f"aw_bad_{idx}.toml"))
 
     def test_apply_pipeline_overrides_and_multiple_named_profiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

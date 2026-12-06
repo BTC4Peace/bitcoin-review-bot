@@ -1,0 +1,68 @@
+name: Build Worker StartOS s9pk
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'companion/**'
+      - 'deploy/startos-worker/**'
+      - '.github/workflows/build-worker-s9pk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-worker-s9pk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12 for companion unit tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run companion worker unit tests
+        shell: bash
+        run: |
+          PYTHONPATH=companion python3 -m unittest discover -s companion/tests -p "test_*.py" -v
+
+      - name: Setup StartOS build environment
+        uses: Start9Labs/start-technologies/.github/actions/setup-build-env@master
+        with:
+          start-cli-channel: release
+
+      - name: Provision signing key
+        shell: bash
+        run: |
+          if [ -n "${{ secrets.STARTOS_DEV_KEY }}" ]; then
+            mkdir -p ~/.startos
+            printf '%s' "${{ secrets.STARTOS_DEV_KEY }}" > ~/.startos/id.key.pem
+          else
+            start-cli init-key
+          fi
+          mkdir -p deploy/startos-worker/.startos
+          cp ~/.startos/id.key.pem deploy/startos-worker/.startos/build.key.pem
+
+      - name: Install StartOS SDK dependencies
+        working-directory: deploy/startos-worker
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          touch node_modules
+
+      - name: Type-check and build bitcoin-audit-worker_x86_64.s9pk
+        working-directory: deploy/startos-worker
+        shell: bash
+        run: |
+          npx tsc --noEmit
+          npx prettier --config node_modules/@start9labs/start-sdk/prettier.config.json --write startos
+          make x86_64
+
+      - name: Upload worker s9pk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitcoin-audit-worker-startos-x86_64
+          path: deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk
+          retention-days: 14

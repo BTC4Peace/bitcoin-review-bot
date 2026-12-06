@@ -14,7 +14,7 @@ from bitcoin_review_bot.models import DiffPayload
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b)\b)",
+    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|static_analysis|historical_bugs|ci_status)\b)",
     re.IGNORECASE,
 )
 MAX_PR_BODY_BYTES = 16_000
@@ -355,7 +355,7 @@ def format_audit_user_content(payload: DiffPayload) -> str:
     pr_desc_block = ""
     if cleaned_pr_body and cleaned_pr_body != normalized_commit_body:
         pr_desc_block = f"\nPR description:\n{escape_tags(cleaned_pr_body)}\n"
-    return (
+    out = (
         "<commit_metadata>\n"
         f"Commit: {payload.merge_sha}\n"
         f"Title: {escape_tags(payload.title)}\n\n"
@@ -370,6 +370,13 @@ def format_audit_user_content(payload: DiffPayload) -> str:
         f"{escape_tags(payload.diff)}\n"
         "</diff>\n"
     )
+    if payload.ci_status:
+        out += f"\n<ci_status>\n{escape_tags(payload.ci_status)}\n</ci_status>\n"
+    if payload.static_analysis:
+        out += f"\n<static_analysis>\n{escape_tags(payload.static_analysis)}\n</static_analysis>\n"
+    if payload.historical_bugs:
+        out += f"\n<historical_bugs>\n{escape_tags(payload.historical_bugs)}\n</historical_bugs>\n"
+    return out
 
 
 def _format_audit_attrs(provider: str, model: str) -> str:
@@ -391,6 +398,9 @@ def format_synthesizer_user_content(
     audit_a_model: str = "",
     audit_b_provider: str = "",
     audit_b_model: str = "",
+    test_audit: str = "",
+    test_audit_provider: str = "",
+    test_audit_model: str = "",
 ) -> str:
     """Render synthesizer user content with UTF-8-safe draft truncation before XML tag escaping."""
     base_content = format_audit_user_content(payload)
@@ -398,7 +408,7 @@ def format_synthesizer_user_content(
     draft_b, _, _ = _truncate_utf8_bytes(audit_b, max_draft_bytes)
     attrs_a = _format_audit_attrs(audit_a_provider, audit_a_model)
     attrs_b = _format_audit_attrs(audit_b_provider, audit_b_model)
-    return (
+    out = (
         f"{base_content}\n"
         f"<audit_a{attrs_a}>\n"
         f"{escape_tags(draft_a)}\n"
@@ -407,3 +417,12 @@ def format_synthesizer_user_content(
         f"{escape_tags(draft_b)}\n"
         "</audit_b>\n"
     )
+    if test_audit:
+        draft_test, _, _ = _truncate_utf8_bytes(test_audit, max_draft_bytes)
+        attrs_test = _format_audit_attrs(test_audit_provider, test_audit_model)
+        out += (
+            f"\n<test_audit{attrs_test}>\n"
+            f"{escape_tags(draft_test)}\n"
+            "</test_audit>\n"
+        )
+    return out

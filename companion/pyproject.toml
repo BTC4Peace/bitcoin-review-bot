@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitcoin-audit-worker"
+version = "0.1.0"
+description = "Secret-less static AST and historical bug RAG companion worker for bitcoin-review-bot"
+requires-python = ">=3.12"
+# Runtime ML & upstream dependencies are installed in the worker image / optional extras:
+#   - bcore-mutation-plan @ 1dffae0184cc6188ba6f247effd507579ad4ab5a
+#   - bcore-mutation-rag  @ d6a6facfa2915adad115bd0cfa84814f9c8701ed
+#   - tree-sitter-cpp, faiss-cpu, sentence-transformers, CPU-only torch
+dependencies = []
+
+[project.optional-dependencies]
+ml = [
+    "tree-sitter-cpp",
+    "faiss-cpu",
+    "sentence-transformers",
+]
+upstream = [
+    "bcore-mutation-plan @ git+https://github.com/brunoerg/bcore-mutation-plan.git@1dffae0184cc6188ba6f247effd507579ad4ab5a",
+    "bcore-mutation-rag @ git+https://github.com/brunoerg/bcore-mutation-rag.git@d6a6facfa2915adad115bd0cfa84814f9c8701ed",
+]
+
+[project.scripts]
+bitcoin-audit-worker = "bitcoin_audit_worker.server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bitcoin_audit_worker*"]

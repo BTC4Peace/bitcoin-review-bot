@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,8 @@ from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipelin
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
+    PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+    TEST_HARNESS_SYSTEM_PROMPT,
     neutralize_github_refs,
 )
 
@@ -58,6 +61,143 @@ _GITHUB_HARD_COMMENT_CHARS = 65_000
 _PENDING_AUDITS_DIRNAME = "pending_audits"
 _PENDING_AUDIT_TTL_DAYS = 7
 _MAX_PENDING_AUDIT_BYTES = 512 * 1024
+_CI_FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "cancelled", "stale"})
+
+
+def _truncate_utf8_text(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    notice = "\n... [truncated]"
+    notice_bytes = len(notice.encode("utf-8"))
+    if max_bytes <= notice_bytes:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    head = encoded[: max_bytes - notice_bytes].decode("utf-8", errors="ignore").rstrip()
+    if not head:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return head + notice
+
+
+def _fetch_pr_ci_status(
+    gh_token: str,
+    target_repo: str,
+    head_sha: str,
+    *,
+    rest_client: GitHubClient | None = None,
+    max_bytes: int = 4096,
+) -> str:
+    """Best-effort single non-blocking fetch of GitHub Check Runs for head_sha."""
+    cleaned_sha = head_sha.strip()
+    if not target_repo or not _SHA40_RE.fullmatch(cleaned_sha):
+        return ""
+    client = rest_client if rest_client is not None else GitHubClient(target_repo)
+    secret_list = [gh_token] if gh_token else ()
+    try:
+        status, raw = client._rest_request(
+            "GET",
+            f"/repos/{target_repo}/commits/{cleaned_sha}/check-runs?per_page=100",
+            gh_token,
+            retry=False,
+            accept_statuses=(403, 404, 422),
+        )
+    except Exception as exc:
+        _log_err(
+            f"Warning: failed to fetch CI check-runs for {target_repo}@{cleaned_sha[:12]}: {exc}",
+            secret_list,
+        )
+        return ""
+
+    if status != 200 or not raw:
+        return ""
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        _log_err(
+            f"Warning: invalid JSON from CI check-runs for {target_repo}@{cleaned_sha[:12]}: {exc}",
+            secret_list,
+        )
+        return ""
+
+    if not isinstance(data, Mapping):
+        return ""
+    check_runs = data.get("check_runs")
+    if not isinstance(check_runs, list) or not check_runs:
+        return ""
+
+    passed = 0
+    pending = 0
+    failed_items: list[tuple[str, str, str, str]] = []
+    total = 0
+
+    for run in check_runs:
+        if not isinstance(run, Mapping):
+            continue
+        total += 1
+        name = str(run.get("name") or "unnamed").strip()
+        run_status = str(run.get("status") or "").strip().lower()
+        conclusion = str(run.get("conclusion") or "").strip().lower()
+        if run_status != "completed" or not conclusion:
+            pending += 1
+            continue
+        if conclusion in _CI_FAILURE_CONCLUSIONS:
+            output = run.get("output") if isinstance(run.get("output"), Mapping) else {}
+            out_title = str(output.get("title") or "").strip()
+            out_summary = str(output.get("summary") or "").strip()
+            failed_items.append((name, conclusion, out_title, out_summary))
+        else:
+            passed += 1
+
+    if total == 0:
+        return ""
+
+    if failed_items:
+        lines = [
+            (
+                f"CI check-runs for {cleaned_sha[:12]}: "
+                f"{len(failed_items)} failed, {passed} passed, {pending} pending (total {total})."
+            ),
+            "",
+            "Failed checks:",
+        ]
+        for name, conclusion, out_title, out_summary in failed_items:
+            detail_parts: list[str] = []
+            if out_title:
+                detail_parts.append(out_title[:200])
+            if out_summary:
+                clean_summary = " ".join(out_summary.splitlines()).strip()
+                if clean_summary:
+                    detail_parts.append(clean_summary[:400])
+            detail = (" — " + ": ".join(detail_parts)) if detail_parts else ""
+            lines.append(f"- **{name}** (`{conclusion}`){detail}")
+        text = "\n".join(lines)
+    else:
+        text = (
+            f"CI check-runs for {cleaned_sha[:12]}: "
+            f"{passed} passed, {pending} pending, 0 failed (total {total})."
+        )
+
+    return _truncate_utf8_text(text, max_bytes)
+
+
+def _call_pipeline_runner(
+    pipeline_runner: Callable[..., PipelineResult],
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    **kwargs: Any,
+) -> PipelineResult:
+    """Invoke pipeline_runner while filtering optional kwargs unsupported by legacy test doubles."""
+    try:
+        sig = inspect.signature(pipeline_runner)
+    except (TypeError, ValueError):
+        return pipeline_runner(cfg, pr, **kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return pipeline_runner(cfg, pr, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return pipeline_runner(cfg, pr, **filtered)
 
 
 def _sanitize_upstream_pr_title(raw_title: str) -> str:
@@ -1837,7 +1977,10 @@ def run_direct_sync_cycle(
 
     if dry_run:
         active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
-        if any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):
+        if cfg.pipeline.test_auditor:
+            active_names.add(cfg.pipeline.test_auditor)
+        has_worker = bool(cfg.audit_worker and cfg.audit_worker.url)
+        if has_worker or any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):
             pf_ok, pf_results = run_preflight_checks(cfg, force=False)
             summary = "; ".join(
                 f"{r.backend_name}={'OK' if r.ok else 'FAIL'} ({r.summary or r.reason})"
@@ -2050,7 +2193,14 @@ def run_direct_sync_cycle(
                     is_cross_repository=False,
                 )
                 try:
-                    result = pipeline_runner(cfg, synthetic_pr, sync_clone=False)
+                    result = _call_pipeline_runner(
+                        pipeline_runner,
+                        cfg,
+                        synthetic_pr,
+                        sync_clone=False,
+                        test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
+                        repo_url=ds.upstream_url,
+                    )
                 except Exception as exc:
                     _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
                     all_ok = False
@@ -2307,13 +2457,23 @@ def run_direct_sync_cycle(
                         is_cross_repository=True,
                         body=pr_body_str,
                     )
+                    ci_status = _fetch_pr_ci_status(
+                        read_token,
+                        ds.target_repo,
+                        resolved_head,
+                        rest_client=rest_client,
+                    )
                     try:
-                        result = pipeline_runner(
+                        result = _call_pipeline_runner(
+                            pipeline_runner,
                             cfg,
                             pr_info,
                             sync_clone=False,
                             system_prompt=PRE_MERGE_SYSTEM_PROMPT,
                             synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+                            ci_status=ci_status,
+                            test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+                            repo_url=ds.target_url,
                         )
                     except Exception as exc:
                         _log_err(f"Review pipeline error for {ds.target_repo}#{pr_num}: {exc}", all_secrets)

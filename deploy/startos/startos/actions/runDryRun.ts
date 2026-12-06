@@ -42,12 +42,54 @@ export const runDryRun = sdk.Action.withoutInput(
       )
     }
 
-    const mounts = sdk.Mounts.of().mountVolume({
+    const hasWorkerPublic = await sdk
+      .getServiceManifest(effects, 'bitcoin-audit-worker', (m) =>
+        Boolean(m?.volumes.includes('public')),
+      )
+      .const()
+
+    const bridgeAddr = hasWorkerPublic
+      ? await sdk.host
+          .getBridgeAddress(effects, {
+            packageId: 'bitcoin-audit-worker',
+            hostId: 'worker-api',
+            internalPort: 8787,
+            ssl: false,
+          })
+          .const()
+      : null
+
+    const workerReady = Boolean(hasWorkerPublic && bridgeAddr)
+    if (!workerReady && !store.workerFailOpen) {
+      throw new Error(
+        i18n(
+          'Install and start Bitcoin Audit Worker (>= 0.1.0:0) first, or enable Audit Worker Fail-Open in Configure Pipeline & Sync.',
+        ),
+      )
+    }
+
+    const workerOpts = workerReady
+      ? {
+          workerUrl: `http://${bridgeAddr}`,
+          workerTokenFile: '/run/audit-worker/credentials.json',
+        }
+      : undefined
+
+    let mounts = sdk.Mounts.of().mountVolume({
       volumeId: 'main',
       subpath: null,
       mountpoint: '/data',
       readonly: false,
     })
+    if (workerReady) {
+      mounts = mounts.mountDependency({
+        dependencyId: 'bitcoin-audit-worker',
+        volumeId: 'public',
+        subpath: null,
+        mountpoint: '/run/audit-worker',
+        readonly: true,
+      })
+    }
 
     let output = ''
     await sdk.SubContainer.withTemp(
@@ -70,7 +112,7 @@ export const runDryRun = sdk.Action.withoutInput(
           ],
           {
             env: {
-              ...buildDaemonEnv(store),
+              ...buildDaemonEnv(store, workerOpts),
               PYTHONUNBUFFERED: '1',
             },
             timeout: DRY_RUN_TIMEOUT_MS,

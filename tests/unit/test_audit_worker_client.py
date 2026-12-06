@@ -1,0 +1,331 @@
+"""Unit tests for bitcoin_review_bot.audit_worker."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_review_bot.audit_worker import (
+    AuditWorkerClient,
+    format_historical_bugs,
+    format_static_analysis,
+)
+from bitcoin_review_bot.config import AuditWorkerConfig
+
+
+class AuditWorkerClientTests(unittest.TestCase):
+    def test_resolve_token_supports_json_plain_text_env_and_redacts_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            json_tok = root / "creds.json"
+            json_tok.write_text('{"apiKey": "  json-secret-9999  "}\n', encoding="utf-8")
+            plain_tok = root / "token.txt"
+            plain_tok.write_text("  plain-secret-8888 \n", encoding="utf-8")
+            bad_json_tok = root / "bad.json"
+            bad_json_tok.write_text("{not-json secret-leak-check", encoding="utf-8")
+
+            c1 = AuditWorkerClient(AuditWorkerConfig(url="http://127.0.0.1:8787", token_file=json_tok))
+            self.assertEqual(c1.resolve_token(), "json-secret-9999")
+
+            c2 = AuditWorkerClient(AuditWorkerConfig(url="http://127.0.0.1:8787", token_file=plain_tok))
+            self.assertEqual(c2.resolve_token(), "plain-secret-8888")
+
+            with mock.patch.dict("os.environ", {"WORKER_KEY_TEST": "env-secret-7777"}):
+                c3 = AuditWorkerClient(
+                    AuditWorkerConfig(
+                        url="http://127.0.0.1:8787",
+                        token_file=root / "missing.json",
+                        token_env="WORKER_KEY_TEST",
+                    )
+                )
+                self.assertEqual(c3.resolve_token(), "env-secret-7777")
+
+            c_bad = AuditWorkerClient(AuditWorkerConfig(url="http://127.0.0.1:8787", token_file=bad_json_tok))
+            with self.assertRaises(RuntimeError) as ctx_bad:
+                c_bad.resolve_token()
+            self.assertNotIn("secret-leak-check", str(ctx_bad.exception))
+
+            c_empty = AuditWorkerClient(AuditWorkerConfig(url="http://127.0.0.1:8787"))
+            with self.assertRaises(RuntimeError):
+                c_empty.resolve_token()
+
+    def test_check_health_ready_indexing_truncated_503_auth_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "super-secret-worker-token-12345"
+            tok_path.write_text(json.dumps({"apiKey": secret}), encoding="utf-8")
+
+            cfg = AuditWorkerConfig(url="http://10.0.3.1:8787", token_file=tok_path, health_timeout_s=7.5)
+            client = AuditWorkerClient(cfg)
+
+            # 1. Healthy 200 ready
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "status": "ok",
+                    "ready": True,
+                    "rag": {"state": "ready", "records": 412, "embedder": "BAAI/bge-base-en-v1.5"},
+                },
+            ) as get_mock:
+                res = client.check_health()
+            self.assertTrue(res.ok)
+            self.assertEqual(res.backend_name, "audit_worker")
+            self.assertEqual(res.summary, "ready (412 bugs, BAAI/bge-base-en-v1.5)")
+            get_mock.assert_called_once()
+            self.assertTrue(get_mock.call_args.kwargs["allow_local_http"])
+            self.assertEqual(get_mock.call_args.kwargs["timeout"], 7.5)
+            self.assertEqual(get_mock.call_args.args[1]["Authorization"], f"Bearer {secret}")
+
+            # 2. HTTP 503 with complete JSON indexing status
+            err_503_full = RuntimeError(
+                'HTTP 503: {"status": "indexing", "ready": false, "rag": {"state": "indexing", "records": 0, "error": ""}}'
+            )
+            with mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=err_503_full):
+                res_idx = client.check_health()
+            self.assertFalse(res_idx.ok)
+            self.assertEqual(res_idx.summary, "indexing")
+
+            # 3. HTTP 503 with 500-byte truncated JSON body (invalid JSON) still detected as indexing
+            truncated_body = (
+                'HTTP 503: {"status": "indexing", "ready": false, "rag": {"state": "indexing", '
+                '"details": "' + ("x" * 420)
+            )[:510]
+            with mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=RuntimeError(truncated_body)):
+                res_trunc = client.check_health()
+            self.assertFalse(res_trunc.ok)
+            self.assertEqual(res_trunc.summary, "indexing")
+
+            # 4. HTTP 503 with error state (even if message mentions indexing) -> unavailable
+            err_503_fail = RuntimeError(
+                f'HTTP 503: {{"status": "error", "rag": {{"state": "error", "error": "failed while indexing {secret}"}}}}'
+            )
+            with mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=err_503_fail):
+                res_err = client.check_health()
+            self.assertFalse(res_err.ok)
+            self.assertEqual(res_err.summary, "unavailable")
+            self.assertNotIn(secret, res_err.reason)
+            self.assertIn("[REDACTED]", res_err.reason)
+
+            # 5. HTTP 401/403 -> auth failed + redaction
+            for code in (401, 403):
+                with mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    side_effect=RuntimeError(f"HTTP {code}: denied {secret}"),
+                ):
+                    res_auth = client.check_health()
+                self.assertFalse(res_auth.ok)
+                self.assertEqual(res_auth.summary, "auth failed")
+                self.assertNotIn(secret, res_auth.reason)
+                self.assertIn("[REDACTED]", res_auth.reason)
+
+            # 6. Network exception redacts token
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                side_effect=RuntimeError(f"connection refused with {secret}"),
+            ):
+                res_net = client.check_health()
+            self.assertFalse(res_net.ok)
+            self.assertEqual(res_net.summary, "unavailable")
+            self.assertNotIn(secret, res_net.reason)
+
+            # 7. Disabled URL
+            dis_res = AuditWorkerClient(AuditWorkerConfig(url="")).check_health()
+            self.assertFalse(dis_res.ok)
+            self.assertEqual(dis_res.summary, "disabled")
+
+    def test_analyze_sends_suites_top_k_formats_markdown_and_redacts_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "worker-analyze-secret-67890"
+            tok_path.write_text(secret, encoding="utf-8")
+
+            cfg = AuditWorkerConfig(
+                url="http://startos.internal:8787",
+                token_file=tok_path,
+                timeout_s=45.0,
+                max_static_bytes=2000,
+                max_rag_bytes=2000,
+                rag_top_k=7,
+                suites=("static", "rag"),
+            )
+            client = AuditWorkerClient(cfg)
+
+            sample_response = {
+                "schema_version": "1.0",
+                "elapsed_s": 1.42,
+                "static": {
+                    "analysis_complete": True,
+                    "has_prod_cpp_changes": True,
+                    "changed_prod_functions_count": 1,
+                    "file_counts_by_class": {"production_cpp": 1, "test_source": 1},
+                    "affected_classes": ["Chainstate"],
+                    "changed_functions": [
+                        {
+                            "file": "src/validation.cpp",
+                            "name": "ConnectBlock",
+                            "short_name": "ConnectBlock",
+                            "enclosing_scope": "Chainstate",
+                            "kind": "function_definition",
+                            "start_line": 100,
+                            "end_line": 140,
+                            "changed_lines": [120, 121],
+                            "rpc_name": "submitblock",
+                            "snippet": "bool ConnectBlock() { return true; }",
+                        }
+                    ],
+                    "changed_string_literals": ["bad-txns"],
+                    "candidate_tests": {
+                        "unit": [
+                            {
+                                "test_id": "validation_tests",
+                                "strength": "direct",
+                                "score": 1.0,
+                                "relationships": ["calls ConnectBlock"],
+                                "evidence": "src/test/validation_tests.cpp",
+                            }
+                        ],
+                        "functional": [],
+                        "fuzz": [],
+                    },
+                    "unattributed_changes": [],
+                },
+                "rag": {
+                    "enabled": True,
+                    "embedder": "BAAI/bge-base-en-v1.5",
+                    "queried_functions": 1,
+                    "matches": [
+                        {
+                            "record_id": "rec-1",
+                            "commit_sha": "a" * 40,
+                            "file_path": "src/validation.cpp",
+                            "function_name": "ConnectBlock",
+                            "subsystem": "validation",
+                            "subject": "Fix UTXO edge case",
+                            "score": 0.912,
+                            "triage_bug_pattern": "missing check",
+                            "triage_reason": "unvalidated input",
+                            "diff_excerpt": "-old\n+new",
+                        }
+                    ],
+                },
+            }
+
+            with mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value=sample_response) as post_mock:
+                res = client.analyze(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    pr_number=123,
+                    pr_title="Fix ConnectBlock",
+                )
+
+            post_mock.assert_called_once()
+            self.assertTrue(post_mock.call_args.kwargs["allow_local_http"])
+            self.assertEqual(post_mock.call_args.kwargs["timeout"], 45.0)
+            sent_payload = post_mock.call_args.args[2]
+            self.assertEqual(sent_payload["suites"], ["static", "rag"])
+            self.assertEqual(sent_payload["rag_top_k"], 7)
+            self.assertEqual(sent_payload["pr_number"], 123)
+
+            self.assertTrue(res.ok)
+            self.assertTrue(res.has_prod_cpp_changes)
+            self.assertEqual(res.changed_prod_functions_count, 1)
+            self.assertTrue(res.analysis_complete)
+            self.assertAlmostEqual(res.elapsed_s, 1.42)
+            self.assertIn("ConnectBlock", res.static_markdown)
+            self.assertIn("submitblock", res.static_markdown)
+            self.assertIn("validation_tests", res.static_markdown)
+            self.assertIn("Fix UTXO edge case", res.historical_bugs_markdown)
+            self.assertIn("0.912", res.historical_bugs_markdown)
+
+            # Error path redacts token
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.post_json",
+                side_effect=RuntimeError(f"boom {secret}"),
+            ):
+                err_res = client.analyze("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertFalse(err_res.ok)
+            self.assertNotIn(secret, err_res.error)
+            self.assertIn("[REDACTED]", err_res.error)
+
+    def test_analyze_normalizes_non_positive_or_bool_pr_number_to_none(self) -> None:
+        cfg = AuditWorkerConfig(url="http://127.0.0.1:8787")
+        client = AuditWorkerClient(cfg)
+
+        for raw_pr, expected_pr in (
+            (0, None),
+            (-5, None),
+            (False, None),
+            (True, None),
+            (None, None),
+            (42, 42),
+        ):
+            with (
+                self.subTest(raw_pr=raw_pr),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.post_json",
+                    return_value={"schema_version": "1.0", "elapsed_s": 0.1, "static": None, "rag": None},
+                ) as post_mock,
+            ):
+                res = client.analyze(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    pr_number=raw_pr,  # type: ignore[arg-type]
+                )
+            self.assertTrue(res.ok)
+            sent_payload = post_mock.call_args.args[2]
+            self.assertIs(sent_payload["pr_number"], expected_pr) if expected_pr is None else self.assertEqual(
+                sent_payload["pr_number"], expected_pr
+            )
+            self.assertIn(f'"pr_number": {json.dumps(expected_pr)}', json.dumps(sent_payload))
+
+    def test_formatters_handle_none_and_multibyte_utf8_byte_caps(self) -> None:
+        self.assertEqual(format_static_analysis(None, 1000), "")
+        self.assertEqual(format_historical_bugs(None, 1000), "")
+        self.assertEqual(format_historical_bugs({"matches": []}, 1000), "")
+
+        static_mb = {
+            "analysis_complete": True,
+            "has_prod_cpp_changes": True,
+            "changed_prod_functions_count": 1,
+            "changed_functions": [
+                {
+                    "file": "src/utf8.cpp",
+                    "name": "Parse",
+                    "start_line": 1,
+                    "end_line": 10,
+                    "snippet": "😀" * 100,
+                }
+            ],
+        }
+        static_out = format_static_analysis(static_mb, max_bytes=120)
+        encoded_static = static_out.encode("utf-8")
+        self.assertLessEqual(len(encoded_static), 120)
+        self.assertEqual(encoded_static.decode("utf-8"), static_out)
+
+        rag_mb = {
+            "embedder": "BAAI/bge-base-en-v1.5",
+            "queried_functions": 1,
+            "matches": [
+                {
+                    "commit_sha": "b" * 40,
+                    "file_path": "src/utf8.cpp",
+                    "function_name": "Parse",
+                    "subject": "Fix " + ("é" * 80),
+                    "score": 0.85,
+                    "diff_excerpt": "😀" * 60,
+                }
+            ],
+        }
+        rag_out = format_historical_bugs(rag_mb, max_bytes=110)
+        encoded_rag = rag_out.encode("utf-8")
+        self.assertLessEqual(len(encoded_rag), 110)
+        self.assertEqual(encoded_rag.decode("utf-8"), rag_out)
+
+
+if __name__ == "__main__":
+    unittest.main()
