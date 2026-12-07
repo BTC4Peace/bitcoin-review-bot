@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.2.0:3',
+  version: '0.2.0:4',
   releaseNotes: {
     en_US:
-      'Add hunk-only diff3 AI conflict resolution for conflicting upstream cherry-picks into Draft PRs with collapsible git range-diff banners, automatic resolution drop and fresh Phase 1 audit once prerequisite PRs merge into the target base, and StartOS UI controls (defaulting to ON with agy_cli).',
+      'Allow bounded same-file surgical extra_edits for code-move conflicts (e.g., moved functions smuggling unmerged upstream blocks), automatically retry skipped conflicts whenever master advances on their conflicted files, and maintain a single rolling GitHub tracking issue for blocked upstream merges (auto-closed once cleared).',
   },
   migrations: {
     up: async () => {},

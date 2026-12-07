@@ -3,6 +3,12 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:4
+
+- Extended `conflict_resolver.py` with bounded same-file `"extra_edits"` (`<= 2` edits per commit, `<= 40` lines each, strict exact-unique match inside already-conflicted non-protected files only, `max_rounds = 3`) so code-move conflicts that silently carry unmerged blocks outside conflict markers resolve cleanly into audited Draft PRs.
+- Added `pending_conflicts` auto-retry reconciliation in `direct_sync.py` (coordinated with the auto-dropper via a single `prev_target_base_sha` snapshot): skipped/bailed-out conflicts record their conflicted files and are automatically retried whenever `target_base` advances on those files.
+- Added a single rolling GitHub tracking issue (`[Sync] Upstream merges awaiting manual rebase`, tagged `<!-- review-bot-conflict-tracker -->`) created on first bail-out, updated in-place with neutralized titles/reasons, and auto-closed once all blocked commits are resolved or mirrored.
+
 ## 0.2.0:3
 
 - Added **Hunk-Only AI Conflict Resolution** (`conflict_resolver.py`): when an incoming upstream `bitcoin/bitcoin:master` merge fails clean cherry-pick onto `target_base`, the bot extracts `diff3` conflict hunks, checks guardrails (text-only `UU` conflicts, max files/hunks, protected consensus/script/validation paths), asks the configured AI backend (`conflict_resolver = "agy_cli"`) to resolve only the conflict spans, verifies clean splicing, runs the full Phase 1 audit with `<conflict_resolution>` context, and opens a **Draft PR** with a collapsible `git range-diff` banner.

@@ -3007,6 +3007,230 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(final_state["auto_resolved_prs"], {})
             self.assertEqual(final_state["last_target_base_sha"], c1)
 
+    def test_pending_conflicts_auto_retry_and_rolling_tracking_issue_lifecycle(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(
+                clone_dir,
+                {"src/validation.cpp": "int Check() {\n    return 1;\n}\n", "doc/other.md": "v0\n"},
+                "base",
+            )
+            # Unrelated target master advance (Cycle 2)
+            run_git(["checkout", "-b", "target_unrelated", c0], cwd=clone_dir)
+            c_unrelated = _commit(clone_dir, {"doc/other.md": "v1\n"}, "unrelated master commit")
+
+            # Upstream prerequisite on protected path src/validation.cpp
+            run_git(["checkout", "master"], cwd=clone_dir)
+            c_prereq = _commit(
+                clone_dir,
+                {"src/validation.cpp": "int Check() {\n    int guard = 1;\n    return 1;\n}\n"},
+                "Merge bitcoin/bitcoin#36000: add guard",
+            )
+            # Incoming upstream merge on top of c_prereq (conflicts with c0 on protected src/validation.cpp)
+            run_git(["checkout", "-b", "pr_val", c_prereq], cwd=clone_dir)
+            _commit(
+                clone_dir,
+                {"src/validation.cpp": "int Check() {\n    int guard = 1;\n    return 2;\n}\n"},
+                "Return 2 in Check()",
+            )
+            run_git(["checkout", "master"], cwd=clone_dir)
+            run_git(
+                ["merge", "--no-ff", "pr_val", "-m", "Merge bitcoin/bitcoin#37010: Return 2 in Check()"],
+                cwd=clone_dir,
+            )
+            c_merge = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+            run_git(["update-ref", "refs/remotes/upstream/master", c_merge], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+                pipeline=dc_replace(base_cfg.pipeline, conflict_resolver="agy_cli"),
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    auto_resolve_conflicts=True,
+                    review_target_prs=False,
+                    cleanup_fork_branches=False,
+                ),
+            )
+
+            st_path = state_file_path(cfg.repository.work_dir)
+            save_direct_sync_state(st_path, {"last_seen_sha": c_prereq, "last_target_base_sha": c0})
+
+            issues_store: dict[int, dict[str, Any]] = {}
+            issue_ops: list[tuple[str, str, Any]] = []
+            pr_creates: list[dict[str, Any]] = []
+            pipeline_calls: list[dict[str, Any]] = []
+
+            def _fake_rest(self_client, method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+                if "/issues" in path and "/comments" not in path and "/labels" not in path:
+                    issue_ops.append((method, path, payload))
+                    if method == "GET":
+                        return (200, json.dumps(list(issues_store.values())))
+                    if method == "POST" and path.endswith("/issues"):
+                        num = 301 + len(issues_store)
+                        obj = {
+                            "number": num,
+                            "title": (payload or {}).get("title", ""),
+                            "body": (payload or {}).get("body", ""),
+                            "state": "open",
+                            "user": {"id": 555, "type": "Bot"},
+                        }
+                        issues_store[num] = obj
+                        return (201, json.dumps(obj))
+                    if method == "PATCH":
+                        num = int(path.rsplit("/", 1)[-1])
+                        if num in issues_store and isinstance(payload, dict):
+                            issues_store[num].update(payload)
+                            return (200, json.dumps(issues_store[num]))
+                        return (404, "{}")
+                if method == "POST" and path.endswith("/pulls"):
+                    pr_creates.append(dict(payload or {}))
+                    return (
+                        201,
+                        json.dumps({"number": 90, "html_url": "https://github.com/example-org/example-repo/pull/90"}),
+                    )
+                if method == "POST" and "/comments" in path:
+                    return (201, json.dumps({"id": 4001, "user": {"id": 555, "type": "Bot"}}))
+                return (200, "[]")
+
+            real_run_git = run_git
+
+            def _patched_run_git(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            def _capturing_pipeline(cfg_arg, pr_arg, **kwargs):  # noqa: ANN001
+                pipeline_calls.append({"pr": pr_arg, "kwargs": kwargs})
+                return PipelineResult(pr_number=pr_arg.number, final_markdown="Clean audit.\nTriage: routine", ok=True)
+
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+
+            # Cycle 1: protected path bailout -> records pending_conflicts & creates rolling tracking issue #301
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_merge, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok1 = run_direct_sync_cycle(
+                    cfg,
+                    max_prs=5,
+                    pipeline_runner=_capturing_pipeline,
+                    resolver_backend_override=mock.MagicMock(),
+                )
+
+            self.assertTrue(ok1)
+            self.assertEqual(pipeline_calls, [])
+            st1 = load_direct_sync_state(st_path)
+            self.assertIn(c_merge, st1["pending_conflicts"])
+            self.assertEqual(st1["pending_conflicts"][c_merge]["conflict_files"], ["src/validation.cpp"])
+            self.assertEqual(st1["conflict_tracking_issue_number"], 301)
+            self.assertEqual(issues_store[301]["state"], "open")
+            self.assertIn("<!-- review-bot-conflict-tracker -->", issues_store[301]["body"])
+            self.assertIn("`src/validation.cpp`", issues_store[301]["body"])
+            self.assertIn("protected path", issues_store[301]["body"].lower())
+            # Must neutralize bitcoin/bitcoin#37010 to avoid upstream cross-reference spam
+            self.assertNotIn("bitcoin/bitcoin#37010", issues_store[301]["body"].replace("`bitcoin/bitcoin#37010`", ""))
+
+            # Cycle 2: unrelated master advance -> skips pending conflict, issue #301 stays open
+            issue_ops.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_merge, c_unrelated)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok2 = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_capturing_pipeline)
+
+            self.assertTrue(ok2)
+            self.assertEqual(pipeline_calls, [])
+            self.assertEqual(issue_ops, [])
+            self.assertIn(c_merge, load_direct_sync_state(st_path)["pending_conflicts"])
+
+            # Cycle 3: prerequisite merges into target master (c_prereq) -> auto-retries cleanly, opens PR #90, closes issue #301
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_merge, c_prereq)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok3 = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_capturing_pipeline)
+
+            self.assertTrue(ok3)
+            self.assertEqual(len(pipeline_calls), 1)
+            self.assertEqual(len(pr_creates), 1)
+            self.assertFalse(pr_creates[0].get("draft", False))
+            st3 = load_direct_sync_state(st_path)
+            self.assertEqual(st3["pending_conflicts"], {})
+            self.assertNotIn(c_merge, st3["conflicts"])
+            self.assertEqual(st3["conflict_tracking_issue_number"], 301)
+            self.assertEqual(issues_store[301]["state"], "closed")
+            self.assertEqual(len(issues_store), 1)
+
+            # Cycle 4: a brand-new conflict lands later -> re-opens & updates SAME issue #301 (no duplicate #302)
+            run_git(["checkout", "master"], cwd=clone_dir)
+            c_second = _commit(
+                clone_dir,
+                {"src/validation.cpp": "int Check() {\n    int guard = 1;\n    return 99;\n}\n"},
+                "Merge bitcoin/bitcoin#37099: Second validation conflict",
+            )
+            run_git(["update-ref", "refs/remotes/upstream/master", c_second], cwd=clone_dir)
+            # Revert target_base back to c0 so c_second conflicts on protected src/validation.cpp
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_second, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok4 = run_direct_sync_cycle(
+                    cfg,
+                    max_prs=5,
+                    pipeline_runner=_capturing_pipeline,
+                    resolver_backend_override=mock.MagicMock(),
+                )
+
+            self.assertTrue(ok4)
+            self.assertEqual(len(issues_store), 1)
+            self.assertEqual(issues_store[301]["state"], "open")
+            self.assertIn(c_second[:12], issues_store[301]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

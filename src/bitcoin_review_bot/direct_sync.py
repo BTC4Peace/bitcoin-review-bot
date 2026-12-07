@@ -525,6 +525,47 @@ def _normalize_auto_resolved_prs(raw_map: Any) -> dict[str, dict[str, Any]]:
     return cleaned
 
 
+_CONFLICT_TRACKER_MARKER = "<!-- review-bot-conflict-tracker -->"
+_CONFLICT_TRACKER_TITLE = "[Sync] Upstream merges awaiting manual rebase"
+
+
+def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
+    cleaned: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_map, Mapping):
+        return cleaned
+    for sha, val in raw_map.items():
+        if not isinstance(sha, str) or not _SHA40_RE.fullmatch(sha.strip()) or not isinstance(val, Mapping):
+            continue
+        norm_sha = sha.strip()
+        up_base = str(val.get("upstream_base_sha") or "").strip()
+        if not _SHA40_RE.fullmatch(up_base):
+            continue
+        raw_files = val.get("conflict_files")
+        cfiles = (
+            sorted({str(f).strip() for f in raw_files if isinstance(f, str) and str(f).strip()})
+            if isinstance(raw_files, list)
+            else []
+        )
+        entry: dict[str, Any] = {
+            "upstream_base_sha": up_base,
+            "pr_title": str(val.get("pr_title") or "").strip()[:300],
+            "conflict_files": cfiles,
+            "reason": str(val.get("reason") or "").strip()[:800],
+            "recorded_at": str(val.get("recorded_at") or "").strip(),
+        }
+        last_att = str(val.get("last_attempted_base_sha") or "").strip()
+        if last_att and _SHA40_RE.fullmatch(last_att):
+            entry["last_attempted_base_sha"] = last_att
+        cleaned[norm_sha] = entry
+    return cleaned
+
+
+def _normalize_issue_number(raw_val: Any) -> int | None:
+    if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val > 0:
+        return raw_val
+    return None
+
+
 def load_direct_sync_state(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {
@@ -536,6 +577,8 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
             "last_branch_cleanup_date": "",
             "last_target_base_sha": "",
             "auto_resolved_prs": {},
+            "pending_conflicts": {},
+            "conflict_tracking_issue_number": None,
         }
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -559,6 +602,10 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "last_branch_cleanup_date": str(raw.get("last_branch_cleanup_date") or "").strip(),
         "last_target_base_sha": last_target_base,
         "auto_resolved_prs": _normalize_auto_resolved_prs(raw.get("auto_resolved_prs")),
+        "pending_conflicts": _normalize_pending_conflicts(raw.get("pending_conflicts")),
+        "conflict_tracking_issue_number": _normalize_issue_number(
+            raw.get("conflict_tracking_issue_number")
+        ),
     }
 
 
@@ -576,6 +623,10 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "last_branch_cleanup_date": str(state.get("last_branch_cleanup_date") or "").strip(),
         "last_target_base_sha": last_target_base,
         "auto_resolved_prs": _normalize_auto_resolved_prs(state.get("auto_resolved_prs")),
+        "pending_conflicts": _normalize_pending_conflicts(state.get("pending_conflicts")),
+        "conflict_tracking_issue_number": _normalize_issue_number(
+            state.get("conflict_tracking_issue_number")
+        ),
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -771,12 +822,16 @@ def _prepare_mirror_commit(
 
         cp = run_git(cp_args, cwd=clone_dir, check=False)
         if cp.returncode != 0:
-            unmerged = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=clone_dir, check=False).stdout.strip()
+            unmerged = run_git(
+                ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=U"],
+                cwd=clone_dir,
+                check=False,
+            ).stdout.strip()
             if not unmerged:
                 run_git(["cherry-pick", "--skip"], cwd=clone_dir, check=False)
                 continue
             run_git(["cherry-pick", "--abort"], cwd=clone_dir, check=False)
-            return "conflict", "", "", ""
+            return "conflict", "", "", unmerged
 
         cur_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=clone_dir).stdout
         clean_msg = _sanitize_commit_message_refs(cur_msg)
@@ -2077,6 +2132,7 @@ def _reconcile_auto_resolved_prs(
     cfg: BotConfig,
     ds: DirectSyncConfig,
     *,
+    prev_target_base_sha: str,
     target_base_sha: str,
     fork_token: str,
     read_token: str,
@@ -2090,22 +2146,19 @@ def _reconcile_auto_resolved_prs(
     dry_run: bool,
     secrets: Sequence[str],
     pipeline_runner: Callable[..., PipelineResult],
-) -> tuple[int, int, bool]:
+) -> tuple[int, int, bool, bool]:
     """Auto-drop synthetic conflict resolutions on open Draft PRs once master advances cleanly.
 
-    Returns (updated_daily_count, updated_processed_new, preflight_blocked).
+    Returns (updated_daily_count, updated_processed_new, preflight_blocked, deferred).
     """
     auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
     state["auto_resolved_prs"] = auto_map
     if not auto_map:
-        if not dry_run and state.get("last_target_base_sha") != target_base_sha:
-            state["last_target_base_sha"] = target_base_sha
-            save_direct_sync_state(state_path, state)
-        return daily_count, processed_new, False
+        return daily_count, processed_new, False, False
 
-    old_base = str(state.get("last_target_base_sha") or "").strip()
+    old_base = prev_target_base_sha.strip()
     if old_base and old_base.lower() == target_base_sha.lower():
-        return daily_count, processed_new, False
+        return daily_count, processed_new, False, False
 
     changed_on_master: set[str] = set()
     if old_base and _SHA40_RE.fullmatch(old_base):
@@ -2358,14 +2411,502 @@ def _reconcile_auto_resolved_prs(
             secrets,
         )
 
-    if not dry_run and not preflight_blocked and not deferred:
-        if state.get("last_target_base_sha") != target_base_sha or dirty_state:
-            state["last_target_base_sha"] = target_base_sha
-            save_direct_sync_state(state_path, state)
-    elif not dry_run and dirty_state:
+    if not dry_run and dirty_state:
         save_direct_sync_state(state_path, state)
 
-    return daily_count, processed_new, preflight_blocked
+    return daily_count, processed_new, preflight_blocked, deferred
+
+
+def _format_conflict_tracking_issue_body(
+    pending_map: Mapping[str, Mapping[str, Any]],
+    *,
+    target_repo: str,
+    target_base: str,
+    target_base_sha: str,
+) -> str:
+    """Render the single rolling GitHub Issue body listing skipped upstream conflicts."""
+    lines: list[str] = [_CONFLICT_TRACKER_MARKER, ""]
+    if not pending_map:
+        lines.append(
+            f"All previously blocked upstream merges have now been resolved, mirrored, or superseded on "
+            f"`{target_repo}:{target_base}` (`{target_base_sha[:12]}`)."
+        )
+        return "\n".join(lines) + "\n"
+
+    lines.append(
+        f"**{len(pending_map)}** upstream merge(s) could not cherry-pick or auto-resolve cleanly onto "
+        f"`{target_repo}:{target_base}` (`{target_base_sha[:12]}`)."
+    )
+    lines.append("")
+    lines.append(
+        "This issue is updated automatically. Entries are retried whenever `master` advances on their "
+        "conflicted files and removed automatically once a PR is opened or superseded."
+    )
+    lines.append("")
+    for sha, entry in pending_map.items():
+        raw_title = str(entry.get("pr_title") or sha[:12]).strip()
+        safe_title = neutralize_github_refs(raw_title)
+        cfiles = entry.get("conflict_files") or []
+        files_md = ", ".join(f"`{f}`" for f in cfiles[:8]) if cfiles else "*(unknown)*"
+        reason_raw = str(entry.get("reason") or "Cherry-pick conflict (manual rebase needed).").strip()
+        if len(reason_raw) > 450:
+            reason_raw = reason_raw[:447].rstrip() + "..."
+        safe_reason = neutralize_github_refs(reason_raw)
+        lines.append(f"### `{sha[:12]}` — {safe_title}")
+        lines.append(f"- Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}")
+        lines.append(f"- Conflicted files: {files_md}")
+        lines.append(f"- Reason: {safe_reason}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _sync_conflict_tracking_issue(
+    ds: DirectSyncConfig,
+    *,
+    read_token: str,
+    get_app_token: Callable[[], str],
+    rest_client: GitHubClient,
+    state: dict[str, Any],
+    state_path: Path,
+    target_base_sha: str,
+    secrets: Sequence[str],
+) -> None:
+    """Create, update, or auto-close the single rolling GitHub tracking issue for pending conflicts."""
+    pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
+    state["pending_conflicts"] = pending_map
+    issue_num = _normalize_issue_number(state.get("conflict_tracking_issue_number"))
+
+    if not pending_map and issue_num is None:
+        return
+
+    try:
+        if issue_num is None and pending_map:
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{ds.target_repo}/issues?state=all&per_page=50",
+                read_token,
+                retry=False,
+            )
+            if status == 200:
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, Mapping) or "pull_request" in item:
+                            continue
+                        user = item.get("user") if isinstance(item.get("user"), Mapping) else {}
+                        if str(user.get("type") or "").strip().lower() != "bot":
+                            continue
+                        body_txt = str(item.get("body") or "")
+                        if _CONFLICT_TRACKER_MARKER in body_txt:
+                            found_num = _normalize_issue_number(item.get("number"))
+                            if found_num is not None:
+                                issue_num = found_num
+                                state["conflict_tracking_issue_number"] = issue_num
+                                break
+
+        body = _format_conflict_tracking_issue_body(
+            pending_map,
+            target_repo=ds.target_repo,
+            target_base=ds.target_base,
+            target_base_sha=target_base_sha,
+        )
+        tok = get_app_token()
+
+        if issue_num is not None:
+            patch_payload: dict[str, Any] = {
+                "title": _CONFLICT_TRACKER_TITLE,
+                "body": body,
+                "state": "open" if pending_map else "closed",
+            }
+            p_status, _ = rest_client._rest_request(
+                "PATCH",
+                f"/repos/{ds.target_repo}/issues/{issue_num}",
+                tok,
+                payload=patch_payload,
+                retry=False,
+                accept_statuses=frozenset({200, 404}),
+            )
+            if p_status == 200:
+                save_direct_sync_state(state_path, state)
+                return
+            if not pending_map:
+                state["conflict_tracking_issue_number"] = None
+                save_direct_sync_state(state_path, state)
+                return
+            issue_num = None
+            state["conflict_tracking_issue_number"] = None
+
+        if pending_map:
+            c_status, c_raw = rest_client._rest_request(
+                "POST",
+                f"/repos/{ds.target_repo}/issues",
+                tok,
+                payload={"title": _CONFLICT_TRACKER_TITLE, "body": body},
+                retry=False,
+            )
+            if c_status in (200, 201):
+                created = json.loads(c_raw) if c_raw else None
+                if isinstance(created, Mapping):
+                    new_num = _normalize_issue_number(created.get("number"))
+                    if new_num is not None:
+                        state["conflict_tracking_issue_number"] = new_num
+                        save_direct_sync_state(state_path, state)
+                        _log_info(
+                            f"Created rolling conflict tracking issue #{new_num} on {ds.target_repo} "
+                            f"({len(pending_map)} blocked upstream merge(s)).",
+                            secrets,
+                        )
+    except Exception as exc:
+        _log_err(
+            f"Warning: failed to update conflict tracking issue on {ds.target_repo}: {_format_exc(exc)}",
+            secrets,
+        )
+
+
+def _reconcile_pending_conflicts(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    prev_target_base_sha: str,
+    target_base_sha: str,
+    fork_token: str,
+    read_token: str,
+    get_app_token: Callable[[], str],
+    rest_client: GitHubClient,
+    recent_target_prs: Sequence[Mapping[str, Any]],
+    fork_owner: str,
+    state: dict[str, Any],
+    state_path: Path,
+    daily_count: int,
+    processed_new: int,
+    limit: int,
+    dry_run: bool,
+    secrets: Sequence[str],
+    pipeline_runner: Callable[..., PipelineResult],
+    resolver_backend_override: ReviewerBackend | None = None,
+) -> tuple[int, int, bool, bool, bool]:
+    """Retry previously skipped conflicts whenever target_base_sha advances on their conflicted files.
+
+    Returns (updated_daily_count, updated_processed_new, preflight_blocked, deferred, conflicts_changed).
+    """
+    pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
+    state["pending_conflicts"] = pending_map
+    if not pending_map:
+        return daily_count, processed_new, False, False, False
+
+    old_base = prev_target_base_sha.strip()
+    if old_base and old_base.lower() == target_base_sha.lower():
+        return daily_count, processed_new, False, False, False
+
+    changed_on_master: set[str] = set()
+    if old_base and _SHA40_RE.fullmatch(old_base):
+        probe = run_git(["cat-file", "-e", f"{old_base}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False)
+        if probe.returncode == 0:
+            diff_out = run_git(
+                ["-c", "core.quotePath=false", "diff", "--name-only", f"{old_base}..{target_base_sha}"],
+                cwd=cfg.repository.clone_dir,
+                check=False,
+            ).stdout
+            changed_on_master = {ln.strip() for ln in diff_out.splitlines() if ln.strip()}
+
+    preflight_blocked = False
+    deferred = False
+    conflicts_changed = False
+
+    def _remove_conflict(target_sha: str) -> None:
+        nonlocal conflicts_changed
+        pending_map.pop(target_sha, None)
+        if target_sha in state.get("conflicts", []):
+            state["conflicts"] = [c for c in state["conflicts"] if c != target_sha]
+        conflicts_changed = True
+
+    for sha in list(pending_map.keys()):
+        entry = pending_map[sha]
+        short_sha = sha[:12]
+        mirror_branch = f"{ds.branch_prefix}{short_sha}"
+        up_base = entry["upstream_base_sha"]
+        cfiles = set(entry.get("conflict_files") or [])
+
+        existing_url = _find_existing_target_pr(
+            rest_client,
+            read_token,
+            ds.target_repo,
+            fork_owner=fork_owner,
+            mirror_branch=mirror_branch,
+            sha=sha,
+            recent_prs=recent_target_prs,
+        )
+        if existing_url:
+            _log_info(
+                f"[Pending conflict] Commit {short_sha}: PR already exists on {ds.target_repo} ({existing_url}); removing from conflict tracker.",
+                secrets,
+            )
+            if not dry_run:
+                _remove_conflict(sha)
+                save_direct_sync_state(state_path, state)
+            continue
+
+        if changed_on_master and cfiles and not (changed_on_master & cfiles):
+            continue
+
+        has_up_head = (
+            run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False).returncode
+            == 0
+        )
+        has_up_base = (
+            run_git(["cat-file", "-e", f"{up_base}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False).returncode
+            == 0
+        )
+        if not (has_up_head and has_up_base):
+            continue
+
+        mode, cherry_commit_sha, cherry_tree_sha, cherry_msg = _prepare_mirror_commit(
+            cfg.repository.clone_dir,
+            base_sha=up_base,
+            head_sha=sha,
+            target_base_sha=target_base_sha,
+        )
+        if mode == "empty":
+            _log_info(
+                f"[Pending conflict] Commit {short_sha}: now already present on {ds.target_repo}:{ds.target_base}; removing from conflict tracker.",
+                secrets,
+            )
+            if not dry_run:
+                _remove_conflict(sha)
+                save_direct_sync_state(state_path, state)
+            continue
+
+        draft_pr = False
+        conflict_files_list: list[str] = []
+        conflict_audit_context = ""
+        conflict_pr_body_note = ""
+        effective_audit_base = up_base
+        effective_audit_head = sha
+
+        if mode == "conflict":
+            detected_files = sorted({ln.strip() for ln in cherry_msg.splitlines() if ln.strip()})
+            if detected_files and detected_files != entry.get("conflict_files"):
+                entry["conflict_files"] = detected_files
+                conflicts_changed = True
+
+            resolver_name = cfg.pipeline.conflict_resolver
+            can_retry_ai = bool(
+                ds.auto_resolve_conflicts
+                and (resolver_backend_override is not None or resolver_name)
+                and entry.get("last_attempted_base_sha", "").lower() != target_base_sha.lower()
+            )
+            if not can_retry_ai:
+                continue
+
+            if dry_run:
+                _log_info(
+                    f"[dry-run] [Pending conflict] Commit {short_sha}: still conflicts on {target_base_sha[:12]}; "
+                    f"would re-attempt AI conflict resolution ({resolver_name or 'override'}).",
+                    secrets,
+                )
+                continue
+
+            if processed_new >= limit:
+                deferred = True
+                continue
+            if daily_count >= ds.max_reviews_per_day:
+                deferred = True
+                continue
+            if preflight_blocked:
+                continue
+
+            if resolver_backend_override is None:
+                pf_ok, _ = run_preflight_checks(cfg, force=False)
+                if not pf_ok:
+                    preflight_blocked = True
+                    continue
+
+            resolver_backend = (
+                resolver_backend_override
+                if resolver_backend_override is not None
+                else create_backend(resolver_name, cfg.backends[resolver_name])
+            )
+            _log_info(
+                f"[Pending conflict] Retrying AI conflict resolution for {short_sha} on updated {ds.target_base} ({target_base_sha[:12]})...",
+                secrets,
+            )
+            resolution = cherry_pick_with_auto_resolve(
+                cfg.repository.clone_dir,
+                base_sha=up_base,
+                head_sha=sha,
+                target_base_sha=target_base_sha,
+                backend=resolver_backend,
+                work_dir=cfg.repository.work_dir,
+                max_files=ds.conflict_max_files,
+                max_hunks=ds.conflict_max_hunks,
+                protected_paths=ds.conflict_protected_paths,
+                sanitize_msg_fn=_sanitize_commit_message_refs,
+            )
+            if resolution.ok and resolution.empty:
+                _remove_conflict(sha)
+                save_direct_sync_state(state_path, state)
+                continue
+            if not resolution.ok or not resolution.resolved_head_sha:
+                entry["reason"] = (resolution.error or "unresolved")[:800]
+                entry["last_attempted_base_sha"] = target_base_sha
+                if resolution.conflict_files:
+                    entry["conflict_files"] = list(resolution.conflict_files)
+                conflicts_changed = True
+                save_direct_sync_state(state_path, state)
+                continue
+
+            mode = "auto_resolved"
+            cherry_commit_sha = resolution.resolved_head_sha
+            draft_pr = True
+            conflict_files_list = list(resolution.conflict_files)
+            conflict_audit_context = _format_conflict_audit_context(resolution)
+            conflict_pr_body_note = _format_conflict_pr_body_note(
+                resolution,
+                target_repo=ds.target_repo,
+                target_base=ds.target_base,
+                target_base_sha=target_base_sha,
+            )
+            effective_audit_base = target_base_sha
+            effective_audit_head = resolution.resolved_head_sha
+        else:
+            if dry_run:
+                _log_info(
+                    f"[dry-run] [Pending conflict] Commit {short_sha}: now applies cleanly onto "
+                    f"{ds.target_repo}:{ds.target_base} ({mode}); would audit and open PR.",
+                    secrets,
+                )
+                continue
+            if processed_new >= limit:
+                deferred = True
+                continue
+            if daily_count >= ds.max_reviews_per_day:
+                deferred = True
+                continue
+            if preflight_blocked:
+                continue
+
+        raw_title = run_git(["log", "-1", "--format=%s", sha], cwd=cfg.repository.clone_dir).stdout.strip()
+        raw_body = run_git(["log", "-1", "--format=%b", sha], cwd=cfg.repository.clone_dir).stdout.strip()
+        safe_title = _sanitize_upstream_pr_title(raw_title)
+        pr_title = f"[Review] {safe_title}"
+        if len(pr_title) > 256:
+            pr_title = pr_title[:253] + "..."
+        pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{neutralize_github_refs(raw_body)}"
+        if conflict_pr_body_note:
+            pr_body = f"{conflict_pr_body_note}\n\n{pr_body}"
+        if len(pr_body) > 65000:
+            pr_body = pr_body[:64950] + "\n\n... [commit message truncated]"
+
+        run_git(["checkout", "--detach", "--force", effective_audit_head], cwd=cfg.repository.clone_dir)
+        run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
+        _log_info(
+            f"[Pending conflict] Auditing unblocked upstream merge {short_sha} ({mode}): {raw_title}",
+            secrets,
+        )
+        synthetic_pr = PullRequestInfo(
+            number=0,
+            title=pr_title,
+            url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+            base_ref=ds.target_base if draft_pr else "upstream-base",
+            head_ref=mirror_branch,
+            base_sha=effective_audit_base,
+            head_sha=effective_audit_head,
+            is_cross_repository=False,
+        )
+        try:
+            audit_res = _call_pipeline_runner(
+                pipeline_runner,
+                cfg,
+                synthetic_pr,
+                sync_clone=False,
+                test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
+                repo_url=ds.upstream_url,
+                conflict_resolution=conflict_audit_context,
+                worker_base_sha=up_base,
+                worker_head_sha=sha,
+            )
+        except Exception as exc:
+            _log_err(f"[Pending conflict] Audit pipeline error for {short_sha}: {_format_exc(exc)}", secrets)
+            deferred = True
+            continue
+
+        if not audit_res.ok or not audit_res.final_markdown.strip():
+            _log_err(
+                f"[Pending conflict] Audit pipeline failed for {short_sha}: {audit_res.error or 'empty review output'}",
+                secrets,
+            )
+            if audit_res.preflight_failed:
+                preflight_blocked = True
+            deferred = True
+            continue
+
+        tok = get_app_token()
+        upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+        created_pr_num_box: list[int] = []
+        posted_comment_id_box: list[int | None] = [None]
+
+        def _on_created(num: int, _url: str) -> None:
+            created_pr_num_box.append(num)
+
+        def _on_comment(_num: int, cid: int | None) -> None:
+            posted_comment_id_box[0] = cid
+
+        try:
+            pr_url = _publish_branch_and_pr(
+                cfg,
+                ds,
+                fork_token=fork_token,
+                app_token=tok,
+                rest_client=rest_client,
+                mode=mode,
+                head_sha=sha,
+                target_base_sha=target_base_sha,
+                mirror_branch=mirror_branch,
+                cherry_commit_sha=cherry_commit_sha,
+                cherry_tree_sha=cherry_tree_sha,
+                cherry_msg="" if draft_pr else cherry_msg,
+                pr_title=pr_title,
+                pr_body=pr_body,
+                audit_markdown=audit_res.final_markdown,
+                help_wanted=bool(audit_res.help_wanted),
+                upstream_labels=upstream_labels,
+                on_pr_created=_on_created,
+                draft=draft_pr,
+                marker_head_sha=cherry_commit_sha if draft_pr else "",
+                on_comment_posted=_on_comment,
+            )
+        except Exception as exc:
+            _log_err(f"[Pending conflict] Failed to publish PR for {short_sha}: {_format_exc(exc)}", secrets)
+            deferred = True
+            continue
+
+        if draft_pr and created_pr_num_box and cherry_commit_sha:
+            auto_entry: dict[str, Any] = {
+                "upstream_base_sha": up_base,
+                "upstream_head_sha": sha,
+                "mirror_branch": mirror_branch,
+                "bot_pushed_sha": cherry_commit_sha,
+                "conflict_files": list(conflict_files_list),
+                "pr_title": pr_title,
+            }
+            if posted_comment_id_box[0] is not None:
+                auto_entry["last_comment_id"] = posted_comment_id_box[0]
+            state.setdefault("auto_resolved_prs", {})[str(created_pr_num_box[0])] = auto_entry
+
+        _remove_conflict(sha)
+        daily_count = _increment_daily_review_count(state)
+        processed_new += 1
+        save_direct_sync_state(state_path, state)
+        draft_note = " [Draft]" if draft_pr else ""
+        _log_info(
+            f"[Pending conflict] Published unblocked PR for {short_sha} ({mode}){draft_note}: {pr_url}",
+            secrets,
+        )
+
+    if not dry_run and conflicts_changed:
+        save_direct_sync_state(state_path, state)
+
+    return daily_count, processed_new, preflight_blocked, deferred, conflicts_changed
 
 
 def run_direct_sync_cycle(
@@ -2451,11 +2992,14 @@ def run_direct_sync_cycle(
         )
         return True
 
+    prev_target_base_sha = str(state.get("last_target_base_sha") or "").strip()
     auto_resolved_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
     state["auto_resolved_prs"] = auto_resolved_map
-    has_auto_resolved_to_check = bool(auto_resolved_map) and (
-        str(state.get("last_target_base_sha") or "").strip().lower() != target_base_sha.lower()
-    )
+    pending_conflicts_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
+    state["pending_conflicts"] = pending_conflicts_map
+    base_advanced = prev_target_base_sha.lower() != target_base_sha.lower()
+    has_auto_resolved_to_check = bool(auto_resolved_map) and base_advanced
+    has_pending_conflicts_to_check = bool(pending_conflicts_map) and base_advanced
 
     if commits:
         _log_info(
@@ -2463,7 +3007,7 @@ def run_direct_sync_cycle(
             f"(cap: {limit} new audit(s)/run, daily: {daily_count}/{ds.max_reviews_per_day}).",
             all_secrets,
         )
-    elif not ds.review_target_prs and not has_auto_resolved_to_check:
+    elif not ds.review_target_prs and not has_auto_resolved_to_check and not has_pending_conflicts_to_check:
         if not dry_run and state.get("last_target_base_sha") != target_base_sha:
             state["last_target_base_sha"] = target_base_sha
             save_direct_sync_state(state_path, state)
@@ -2531,11 +3075,13 @@ def run_direct_sync_cycle(
                 all_secrets,
             )
 
+    conflicts_changed = False
     try:
         # --- Auto-dropper: check open auto-resolved Draft PRs when target_base_sha advances ---
-        daily_count, processed_new, drop_preflight_blocked = _reconcile_auto_resolved_prs(
+        daily_count, processed_new, drop_preflight_blocked, drop_deferred = _reconcile_auto_resolved_prs(
             cfg,
             ds,
+            prev_target_base_sha=prev_target_base_sha,
             target_base_sha=target_base_sha,
             fork_token=fork_token,
             read_token=read_token,
@@ -2552,6 +3098,44 @@ def run_direct_sync_cycle(
         )
         if drop_preflight_blocked:
             preflight_blocked = True
+
+        # --- Pending conflicts auto-retry: re-check skipped conflicts when target_base_sha advances ---
+        (
+            daily_count,
+            processed_new,
+            pending_preflight_blocked,
+            pending_deferred,
+            pending_changed,
+        ) = _reconcile_pending_conflicts(
+            cfg,
+            ds,
+            prev_target_base_sha=prev_target_base_sha,
+            target_base_sha=target_base_sha,
+            fork_token=fork_token,
+            read_token=read_token,
+            get_app_token=_get_app_token,
+            rest_client=rest_client,
+            recent_target_prs=recent_target_prs,
+            fork_owner=fork_owner,
+            state=state,
+            state_path=state_path,
+            daily_count=daily_count,
+            processed_new=processed_new,
+            limit=limit,
+            dry_run=dry_run,
+            secrets=all_secrets,
+            pipeline_runner=pipeline_runner,
+            resolver_backend_override=resolver_backend_override,
+        )
+        if pending_preflight_blocked:
+            preflight_blocked = True
+        if pending_changed:
+            conflicts_changed = True
+
+        if not dry_run and not preflight_blocked and not drop_deferred and not pending_deferred:
+            if state.get("last_target_base_sha") != target_base_sha:
+                state["last_target_base_sha"] = target_base_sha
+                save_direct_sync_state(state_path, state)
 
         # --- Priority 1: Upstream bitcoin/bitcoin merges ---
         for sha in commits:
@@ -2735,6 +3319,15 @@ def run_direct_sync_cycle(
                         _delete_pending_audit(cache_path)
                         if sha not in state["conflicts"]:
                             state["conflicts"].append(sha)
+                        cfiles_raw = sorted({ln.strip() for ln in cherry_msg.splitlines() if ln.strip()})
+                        state.setdefault("pending_conflicts", {})[sha] = {
+                            "upstream_base_sha": base_sha,
+                            "pr_title": raw_title[:300],
+                            "conflict_files": cfiles_raw,
+                            "reason": "Auto conflict resolution disabled; cherry-pick conflicted.",
+                            "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        }
+                        conflicts_changed = True
                         state["last_seen_sha"] = sha
                         save_direct_sync_state(state_path, state)
                     continue
@@ -2841,6 +3434,20 @@ def run_direct_sync_cycle(
                         _delete_pending_audit(cache_path)
                         if sha not in state["conflicts"]:
                             state["conflicts"].append(sha)
+                        cfiles_bail = (
+                            list(resolution.conflict_files)
+                            if resolution.conflict_files
+                            else sorted({ln.strip() for ln in cherry_msg.splitlines() if ln.strip()})
+                        )
+                        state.setdefault("pending_conflicts", {})[sha] = {
+                            "upstream_base_sha": base_sha,
+                            "pr_title": raw_title[:300],
+                            "conflict_files": cfiles_bail,
+                            "reason": (resolution.error or "Auto conflict resolution bailed out.")[:800],
+                            "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "last_attempted_base_sha": target_base_sha,
+                        }
+                        conflicts_changed = True
                         state["last_seen_sha"] = sha
                         save_direct_sync_state(state_path, state)
                         continue
@@ -3323,6 +3930,24 @@ def run_direct_sync_cycle(
                     f"[PR {pr_count + 1}/{ds.max_reviews_per_pr}, daily {daily_count}/{ds.max_reviews_per_day}]: {pr_html_url}",
                     all_secrets,
                 )
+
+        if not dry_run and (
+            conflicts_changed
+            or (
+                bool(state.get("pending_conflicts"))
+                and _normalize_issue_number(state.get("conflict_tracking_issue_number")) is None
+            )
+        ):
+            _sync_conflict_tracking_issue(
+                ds,
+                read_token=read_token,
+                get_app_token=_get_app_token,
+                rest_client=rest_client,
+                state=state,
+                state_path=state_path,
+                target_base_sha=target_base_sha,
+                secrets=all_secrets,
+            )
 
         _maybe_run_fork_branch_cleanup(
             ds,

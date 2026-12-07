@@ -12,11 +12,14 @@ from typing import Callable
 from bitcoin_review_bot.backends.base import ReviewerBackend
 from bitcoin_review_bot.conflict_resolver import (
     ConflictBailout,
+    ExtraEdit,
+    apply_extra_edits,
     apply_hunk_resolutions,
     cherry_pick_with_auto_resolve,
     inspect_unmerged_files,
     parse_diff3_hunks,
     parse_resolver_json,
+    parse_resolver_response,
 )
 from bitcoin_review_bot.git_ops import run_git
 from bitcoin_review_bot.models import StageRequest, StageResult, TokenUsage
@@ -383,6 +386,7 @@ class ConflictResolverUnitTests(unittest.TestCase):
                 )
                 self.assertFalse(res.ok)
                 self.assertIn("protected path", res.error.lower())
+                self.assertEqual(res.conflict_files, (p_path,))
                 # Repo must be clean after bailout
                 self.assertEqual(run_git(["status", "--porcelain"], cwd=repo).stdout.strip(), "")
 
@@ -518,6 +522,173 @@ class ConflictResolverUnitTests(unittest.TestCase):
             _init_repo(repo, {"a.txt": "hi\n"})
             with self.assertRaises(ConflictBailout):
                 inspect_unmerged_files(repo)
+
+    def test_code_move_same_file_extra_edits_reproduces_35911_and_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            work = root / "work"
+            work.mkdir()
+
+            filler = "".join(f"// line {i}\n" for i in range(1, 25))
+            c0_fuzz = (
+                "// top\n"
+                "// pragma_slot\n"
+                + filler
+                + "extern \"C\" int LLVMFuzzerInitialize() {\n"
+                "    InitFuzz();\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            c0 = _init_repo(repo, {"src/test/fuzz/fuzz.cpp": c0_fuzz, "doc/other.txt": "keep\n"})
+
+            # Upstream prerequisite adds #ifdef FUZZ_MSAN inside LLVMFuzzerInitialize (not on target c0)
+            c_prereq_fuzz = (
+                "// top\n"
+                "// pragma_slot\n"
+                + filler
+                + "extern \"C\" int LLVMFuzzerInitialize() {\n"
+                "    InitFuzz();\n"
+                "#ifdef FUZZ_MSAN\n"
+                "    __msan_unpoison();\n"
+                "#endif\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            c_prereq = _git_commit(repo, {"src/test/fuzz/fuzz.cpp": c_prereq_fuzz}, "Add FUZZ_MSAN")
+
+            # Upstream PR #35911 moves LLVMFuzzerInitialize up into pragma_slot and deletes bottom copy
+            c_move_fuzz = (
+                "// top\n"
+                "#pragma GCC diagnostic push\n"
+                "extern \"C\" int LLVMFuzzerInitialize() {\n"
+                "    InitFuzz();\n"
+                "#ifdef FUZZ_MSAN\n"
+                "    __msan_unpoison();\n"
+                "#endif\n"
+                "    return 0;\n"
+                "}\n"
+                "#pragma GCC diagnostic pop\n"
+                + filler
+            )
+            c_move = _git_commit(
+                repo,
+                {"src/test/fuzz/fuzz.cpp": c_move_fuzz},
+                "refactor: pragma around build-dependant missing noreturn",
+            )
+
+            # 1. Valid same-file extra_edit removes smuggled FUZZ_MSAN block cleanly
+            good_resp = json.dumps(
+                {
+                    "abort": False,
+                    "reason": "",
+                    "resolutions": [
+                        {
+                            "id": "hunk_0",
+                            "replacement": "",
+                            "rationale": "Removed moved definition from old location.",
+                        }
+                    ],
+                    "extra_edits": [
+                        {
+                            "file": "src/test/fuzz/fuzz.cpp",
+                            "old_text": "    InitFuzz();\n#ifdef FUZZ_MSAN\n    __msan_unpoison();\n#endif\n    return 0;\n",
+                            "new_text": "    InitFuzz();\n    return 0;\n",
+                            "rationale": "Dropped unmerged FUZZ_MSAN block smuggled by moved function.",
+                        }
+                    ],
+                }
+            )
+            parsed = parse_resolver_response(good_resp)
+            self.assertEqual(len(parsed.extra_edits), 1)
+
+            backend = _FakeResolverBackend(
+                lambda req: StageResult(
+                    stage_name=req.stage_name,
+                    backend_name="agy_cli",
+                    model="fake",
+                    body=good_resp,
+                    usage=TokenUsage(prompt=50, completion=30, total=80),
+                    elapsed_s=0.4,
+                    rounds_used=2,
+                    help_wanted=False,
+                    ok=True,
+                )
+            )
+            res = cherry_pick_with_auto_resolve(
+                repo,
+                base_sha=c_prereq,
+                head_sha=c_move,
+                target_base_sha=c0,
+                backend=backend,
+                work_dir=work,
+            )
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(res.conflict_files, ("src/test/fuzz/fuzz.cpp",))
+            final_text = (repo / "src/test/fuzz/fuzz.cpp").read_text(encoding="utf-8")
+            self.assertIn("#pragma GCC diagnostic push", final_text)
+            self.assertIn("LLVMFuzzerInitialize()", final_text)
+            self.assertNotIn("FUZZ_MSAN", final_text)
+            self.assertEqual(final_text.count("LLVMFuzzerInitialize"), 1)
+            self.assertTrue(any("extra_edit(src/test/fuzz/fuzz.cpp)" in r for r in res.rationales))
+
+            # 2. Targeting a non-conflicted file MUST bail out
+            bad_file_resp = json.dumps(
+                {
+                    "abort": False,
+                    "resolutions": [{"id": "hunk_0", "replacement": ""}],
+                    "extra_edits": [
+                        {
+                            "file": "doc/other.txt",
+                            "old_text": "keep",
+                            "new_text": "pwned",
+                        }
+                    ],
+                }
+            )
+            res_bad_file = cherry_pick_with_auto_resolve(
+                repo,
+                base_sha=c_prereq,
+                head_sha=c_move,
+                target_base_sha=c0,
+                backend=_FakeResolverBackend(
+                    lambda req: StageResult(
+                        stage_name=req.stage_name,
+                        backend_name="agy_cli",
+                        model="fake",
+                        body=bad_file_resp,
+                        usage=TokenUsage(),
+                        elapsed_s=0.1,
+                        rounds_used=1,
+                        help_wanted=False,
+                        ok=True,
+                    )
+                ),
+                work_dir=work,
+            )
+            self.assertFalse(res_bad_file.ok)
+            self.assertIn("non-conflicted file", res_bad_file.error.lower())
+
+            # 3. Direct apply_extra_edits guardrails: missing, duplicate, too many edits, too many lines, markers
+            with self.assertRaises(ConflictBailout):
+                apply_extra_edits("f.cpp", "a\nb\n", [ExtraEdit("f.cpp", "missing", "x")])
+            with self.assertRaises(ConflictBailout):
+                apply_extra_edits("f.cpp", "dup\ndup\n", [ExtraEdit("f.cpp", "dup", "x")])
+            with self.assertRaises(ConflictBailout):
+                apply_extra_edits(
+                    "f.cpp",
+                    "a\nb\nc\n",
+                    [
+                        ExtraEdit("f.cpp", "a", "1"),
+                        ExtraEdit("f.cpp", "b", "2"),
+                        ExtraEdit("f.cpp", "c", "3"),
+                    ],
+                )
+            with self.assertRaises(ConflictBailout):
+                big = "".join(f"L{i}\n" for i in range(45))
+                apply_extra_edits("f.cpp", big, [ExtraEdit("f.cpp", big, "small\n")])
+            with self.assertRaises(ConflictBailout):
+                apply_extra_edits("f.cpp", "a\n", [ExtraEdit("f.cpp", "a\n", "<<<<<<< HEAD\nb\n")])
 
 
 if __name__ == "__main__":
