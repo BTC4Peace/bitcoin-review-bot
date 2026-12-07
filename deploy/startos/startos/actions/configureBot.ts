@@ -126,6 +126,53 @@ const inputSpec = InputSpec.of({
     min: 1,
     max: 32,
   }),
+  autoResolveConflicts: Value.toggle({
+    name: i18n('Auto-Resolve Cherry-Pick Conflicts'),
+    description: i18n(
+      'When an upstream merge cannot cherry-pick cleanly onto the target base, attempt hunk-only AI conflict resolution into a Draft PR and auto-drop the resolution once prerequisites merge.',
+    ),
+    default: true,
+  }),
+  conflictResolver: Value.select({
+    name: i18n('Conflict Resolver Backend'),
+    description: i18n(
+      'AI backend used for hunk-only diff3 conflict resolution when Auto-Resolve Cherry-Pick Conflicts is enabled.',
+    ),
+    default: 'agy_cli',
+    values: TEST_AUDITOR_CHOICES,
+  }),
+  conflictMaxFiles: Value.number({
+    name: i18n('Conflict Resolver Max Files'),
+    description: i18n(
+      'Bail out (skip auto-resolution) if a conflicting commit touches more than this many files.',
+    ),
+    required: true,
+    default: 3,
+    integer: true,
+    min: 1,
+    max: 20,
+  }),
+  conflictMaxHunks: Value.number({
+    name: i18n('Conflict Resolver Max Hunks'),
+    description: i18n(
+      'Bail out (skip auto-resolution) if a conflicting commit has more than this many diff3 conflict hunks.',
+    ),
+    required: true,
+    default: 8,
+    integer: true,
+    min: 1,
+    max: 50,
+  }),
+  conflictProtectedPaths: Value.text({
+    name: i18n('Conflict Protected Paths (comma-separated)'),
+    description: i18n(
+      'Never auto-resolve conflicts in files matching these path prefixes or exact paths.',
+    ),
+    required: false,
+    default: 'src/consensus/,src/script/,src/validation.cpp',
+    masked: false,
+    placeholder: 'src/consensus/,src/script/,src/validation.cpp',
+  }),
   fallbackOnFailure: Value.toggle({
     name: i18n('Fallback on Single-Model Failure'),
     description: i18n(
@@ -317,6 +364,11 @@ export const configureBot = sdk.Action.withInput(
       judge: s.judge,
       testAuditor: s.testAuditor,
       testMaxRounds: s.testMaxRounds,
+      autoResolveConflicts: s.autoResolveConflicts,
+      conflictResolver: s.conflictResolver,
+      conflictMaxFiles: s.conflictMaxFiles,
+      conflictMaxHunks: s.conflictMaxHunks,
+      conflictProtectedPaths: s.conflictProtectedPaths,
       fallbackOnFailure: s.fallbackOnFailure,
       deepseekModel: s.deepseekModel,
       agyModel: s.agyModel,
@@ -369,6 +421,11 @@ export const configureBot = sdk.Action.withInput(
       judge: input.judge,
       testAuditor: input.testAuditor,
       testMaxRounds: input.testMaxRounds,
+      autoResolveConflicts: input.autoResolveConflicts,
+      conflictResolver: input.conflictResolver,
+      conflictMaxFiles: input.conflictMaxFiles,
+      conflictMaxHunks: input.conflictMaxHunks,
+      conflictProtectedPaths: (input.conflictProtectedPaths ?? '').trim(),
       fallbackOnFailure: input.fallbackOnFailure,
       deepseekModel: input.deepseekModel.trim(),
       agyModel: input.agyModel.trim(),

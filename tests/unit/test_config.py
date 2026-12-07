@@ -489,6 +489,74 @@ sandbox = true
             self.assertEqual(cfg.repository.reviewed_label, "")
             self.assertEqual(cfg.repository.help_wanted_label, "")
 
+    def test_conflict_resolver_and_direct_sync_conflict_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pem = root / "secrets" / "app.pem"
+            pem.parent.mkdir(parents=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            # Defaults (backwards-compatible)
+            cfg_default = load_config(_write_toml(root, _BASE_VALID_TOML, "def.toml"))
+            self.assertEqual(cfg_default.pipeline.conflict_resolver, "")
+
+            # Valid conflict_resolver + direct_sync conflict fields
+            valid_toml = (
+                _BASE_VALID_TOML.replace(
+                    'judge = "agy_cli"',
+                    'judge = "agy_cli"\nconflict_resolver = "agy_cli"',
+                )
+                + f"""
+[direct_sync]
+target_repo = "example-org/example-repo"
+app_client_id = "Iv23liTest"
+app_private_key_path = "{pem.as_posix()}"
+auto_resolve_conflicts = true
+conflict_max_files = 4
+conflict_max_hunks = 10
+conflict_protected_paths = ["src/consensus/", "src/validation.cpp"]
+"""
+            )
+            cfg = load_config(_write_toml(root, valid_toml, "cr_ok.toml"))
+            self.assertEqual(cfg.pipeline.conflict_resolver, "agy_cli")
+            assert cfg.direct_sync is not None
+            self.assertTrue(cfg.direct_sync.auto_resolve_conflicts)
+            self.assertEqual(cfg.direct_sync.conflict_max_files, 4)
+            self.assertEqual(cfg.direct_sync.conflict_max_hunks, 10)
+            self.assertEqual(
+                cfg.direct_sync.conflict_protected_paths,
+                ("src/consensus/", "src/validation.cpp"),
+            )
+
+            # Invalid conflict_resolver / direct_sync conflict fields
+            for label, bad in (
+                (
+                    "unknown_backend",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\nconflict_resolver = "missing_backend"',
+                    ),
+                ),
+                (
+                    "zero_max_files",
+                    valid_toml.replace("conflict_max_files = 4", "conflict_max_files = 0"),
+                ),
+                (
+                    "bool_max_hunks",
+                    valid_toml.replace("conflict_max_hunks = 10", "conflict_max_hunks = true"),
+                ),
+                (
+                    "empty_protected_item",
+                    valid_toml.replace(
+                        'conflict_protected_paths = ["src/consensus/", "src/validation.cpp"]',
+                        'conflict_protected_paths = [""]',
+                    ),
+                ),
+            ):
+                with self.subTest(label=label):
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, bad, f"cr_bad_{label}.toml"))
+
 
 if __name__ == "__main__":
     unittest.main()

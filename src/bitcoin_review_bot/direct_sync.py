@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from bitcoin_review_bot.backends import ReviewerBackend, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import BotConfig, ConfigError, DirectSyncConfig, resolve_secret
+from bitcoin_review_bot.conflict_resolver import ConflictResolution, cherry_pick_with_auto_resolve
 from bitcoin_review_bot.git_ops import isolated_git_env, run_git
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
@@ -372,6 +374,19 @@ def _load_pending_audit(
         created_pr_number = raw_created_pr
     created_pr_url = str(raw.get("created_pr_url") or "").strip()
 
+    auto_resolved = bool(raw.get("auto_resolved", False))
+    draft = bool(raw.get("draft", False))
+    resolved_head_sha = str(raw.get("resolved_head_sha") or "").strip()
+    if resolved_head_sha and not _SHA40_RE.fullmatch(resolved_head_sha):
+        resolved_head_sha = ""
+    raw_cfiles = raw.get("conflict_files")
+    conflict_files = (
+        [str(f).strip() for f in raw_cfiles if isinstance(f, str) and str(f).strip()]
+        if isinstance(raw_cfiles, list)
+        else []
+    )
+    conflict_pr_body_note = str(raw.get("conflict_pr_body_note") or "")
+
     return {
         "target_repo": target_repo,
         "pr_number": pr_number,
@@ -383,6 +398,11 @@ def _load_pending_audit(
         "created_at": str(raw.get("created_at") or "").strip(),
         "created_pr_number": created_pr_number,
         "created_pr_url": created_pr_url,
+        "auto_resolved": auto_resolved,
+        "draft": draft,
+        "resolved_head_sha": resolved_head_sha,
+        "conflict_files": conflict_files,
+        "conflict_pr_body_note": conflict_pr_body_note,
     }
 
 
@@ -466,6 +486,45 @@ def _normalize_pr_reviews(raw_prs: Any) -> dict[str, dict[str, Any]]:
     return cleaned
 
 
+def _normalize_auto_resolved_prs(raw_map: Any) -> dict[str, dict[str, Any]]:
+    cleaned: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_map, Mapping):
+        return cleaned
+    for key, val in raw_map.items():
+        if not isinstance(key, str) or not key.isdigit() or not isinstance(val, Mapping):
+            continue
+        up_base = str(val.get("upstream_base_sha") or "").strip()
+        up_head = str(val.get("upstream_head_sha") or "").strip()
+        bot_sha = str(val.get("bot_pushed_sha") or "").strip()
+        branch = str(val.get("mirror_branch") or "").strip()
+        if (
+            not _SHA40_RE.fullmatch(up_base)
+            or not _SHA40_RE.fullmatch(up_head)
+            or not _SHA40_RE.fullmatch(bot_sha)
+            or not branch
+        ):
+            continue
+        raw_files = val.get("conflict_files")
+        cfiles = (
+            sorted({str(f).strip() for f in raw_files if isinstance(f, str) and str(f).strip()})
+            if isinstance(raw_files, list)
+            else []
+        )
+        entry: dict[str, Any] = {
+            "upstream_base_sha": up_base,
+            "upstream_head_sha": up_head,
+            "mirror_branch": branch,
+            "bot_pushed_sha": bot_sha,
+            "conflict_files": cfiles,
+            "pr_title": str(val.get("pr_title") or "").strip(),
+        }
+        raw_cid = val.get("last_comment_id")
+        if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+            entry["last_comment_id"] = raw_cid
+        cleaned[key] = entry
+    return cleaned
+
+
 def load_direct_sync_state(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {
@@ -475,6 +534,8 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
             "daily_reviews": _normalize_daily_reviews(None),
             "pr_reviews": {},
             "last_branch_cleanup_date": "",
+            "last_target_base_sha": "",
+            "auto_resolved_prs": {},
         }
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -485,6 +546,9 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
     last_sha = str(raw.get("last_seen_sha") or "").strip()
     if last_sha and not _SHA40_RE.fullmatch(last_sha):
         raise RuntimeError(f"Invalid last_seen_sha in {path}: {last_sha!r}")
+    last_target_base = str(raw.get("last_target_base_sha") or "").strip()
+    if last_target_base and not _SHA40_RE.fullmatch(last_target_base):
+        last_target_base = ""
     conflicts = [str(c) for c in raw.get("conflicts", []) if isinstance(c, str)]
     return {
         "last_seen_sha": last_sha,
@@ -493,11 +557,16 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "daily_reviews": _normalize_daily_reviews(raw.get("daily_reviews")),
         "pr_reviews": _normalize_pr_reviews(raw.get("pr_reviews")),
         "last_branch_cleanup_date": str(raw.get("last_branch_cleanup_date") or "").strip(),
+        "last_target_base_sha": last_target_base,
+        "auto_resolved_prs": _normalize_auto_resolved_prs(raw.get("auto_resolved_prs")),
     }
 
 
 def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    last_target_base = str(state.get("last_target_base_sha") or "").strip()
+    if last_target_base and not _SHA40_RE.fullmatch(last_target_base):
+        last_target_base = ""
     payload = {
         "last_seen_sha": str(state.get("last_seen_sha") or ""),
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -505,6 +574,8 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "daily_reviews": _normalize_daily_reviews(state.get("daily_reviews")),
         "pr_reviews": _normalize_pr_reviews(state.get("pr_reviews")),
         "last_branch_cleanup_date": str(state.get("last_branch_cleanup_date") or "").strip(),
+        "last_target_base_sha": last_target_base,
+        "auto_resolved_prs": _normalize_auto_resolved_prs(state.get("auto_resolved_prs")),
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -854,18 +925,43 @@ def _post_upstream_pr_comment_and_labels(
     audit_markdown: str,
     help_wanted: bool,
     upstream_labels: Sequence[Mapping[str, str]],
-) -> None:
+    marker_head_sha: str = "",
+    prior_comment_id: int | None = None,
+    collapse_prior: bool = False,
+    secrets: Sequence[str] = (),
+) -> int | None:
     """Post the audit comment and attach upstream + review labels to an already-created PR."""
-    final_body = neutralize_github_refs(audit_markdown)
-    if len(final_body) > cfg.pipeline.max_comment_chars:
-        final_body = final_body[: cfg.pipeline.max_comment_chars]
-    rest_client._rest_request(
+    marker = _format_review_comment_marker(pr_num, marker_head_sha) if marker_head_sha else ""
+    safe_body = neutralize_github_refs(audit_markdown)
+    max_body = max(0, cfg.pipeline.max_comment_chars - len(marker))
+    final_body = marker + safe_body[:max_body]
+    _, post_raw = rest_client._rest_request(
         "POST",
         f"/repos/{ds.target_repo}/issues/{pr_num}/comments",
         app_token,
         payload={"body": final_body},
         retry=True,
     )
+    comment_id: int | None = None
+    bot_user_id: int | None = None
+    try:
+        posted = json.loads(post_raw)
+        if isinstance(posted, Mapping):
+            cid = posted.get("id")
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                comment_id = cid
+            user = posted.get("user")
+            if isinstance(user, Mapping):
+                uid = user.get("id")
+                if (
+                    isinstance(uid, int)
+                    and not isinstance(uid, bool)
+                    and uid > 0
+                    and str(user.get("type") or "").strip().lower() == "bot"
+                ):
+                    bot_user_id = uid
+    except (json.JSONDecodeError, TypeError):
+        pass
 
     labels_to_attach: list[dict[str, str]] = [dict(x) for x in upstream_labels]
     seen_lower = {x["name"].lower() for x in labels_to_attach}
@@ -902,6 +998,31 @@ def _post_upstream_pr_comment_and_labels(
         except GitHubClientError:
             pass
 
+    has_prior_id = (
+        isinstance(prior_comment_id, int)
+        and not isinstance(prior_comment_id, bool)
+        and prior_comment_id > 0
+    )
+    if comment_id is not None and bot_user_id is not None and (has_prior_id or collapse_prior):
+        try:
+            _collapse_superseded_target_pr_reviews(
+                cfg,
+                ds,
+                app_token=app_token,
+                rest_client=rest_client,
+                pr_number=pr_num,
+                new_comment_id=comment_id,
+                bot_user_id=bot_user_id,
+                prior_comment_id=prior_comment_id if has_prior_id else None,
+                should_scan_legacy=collapse_prior and not has_prior_id,
+            )
+        except Exception as exc:
+            _log_err(
+                f"Warning: failed to collapse superseded review(s) on {ds.target_repo}#{pr_num}: {_format_exc(exc)}",
+                secrets,
+            )
+    return comment_id
+
 
 def _publish_branch_and_pr(
     cfg: BotConfig,
@@ -925,6 +1046,9 @@ def _publish_branch_and_pr(
     existing_pr_number: int | None = None,
     existing_pr_url: str = "",
     on_pr_created: Callable[[int, str], None] | None = None,
+    draft: bool = False,
+    marker_head_sha: str = "",
+    on_comment_posted: Callable[[int, int | None], None] | None = None,
 ) -> str:
     """Push PR branch to fork preserving original commits & authors, open PR on target_repo, post audit & labels."""
     if isinstance(existing_pr_number, int) and not isinstance(existing_pr_number, bool) and existing_pr_number > 0:
@@ -944,17 +1068,20 @@ def _publish_branch_and_pr(
         )
 
         fork_owner = ds.fork_repo.split("/", 1)[0]
+        pr_payload: dict[str, Any] = {
+            "title": pr_title,
+            "head": f"{fork_owner}:{mirror_branch}",
+            "base": ds.target_base,
+            "body": pr_body,
+            "maintainer_can_modify": False,
+        }
+        if draft:
+            pr_payload["draft"] = True
         _, created_raw = rest_client._rest_request(
             "POST",
             f"/repos/{ds.target_repo}/pulls",
             app_token,
-            payload={
-                "title": pr_title,
-                "head": f"{fork_owner}:{mirror_branch}",
-                "base": ds.target_base,
-                "body": pr_body,
-                "maintainer_can_modify": False,
-            },
+            payload=pr_payload,
             retry=True,
         )
         created = json.loads(created_raw)
@@ -963,7 +1090,7 @@ def _publish_branch_and_pr(
         if on_pr_created is not None:
             on_pr_created(pr_num, pr_url)
 
-    _post_upstream_pr_comment_and_labels(
+    comment_id = _post_upstream_pr_comment_and_labels(
         cfg,
         ds,
         app_token=app_token,
@@ -972,7 +1099,10 @@ def _publish_branch_and_pr(
         audit_markdown=audit_markdown,
         help_wanted=help_wanted,
         upstream_labels=upstream_labels,
+        marker_head_sha=marker_head_sha,
     )
+    if on_comment_posted is not None:
+        on_comment_posted(pr_num, comment_id)
     return pr_url
 
 
@@ -1844,6 +1974,400 @@ def _maybe_run_fork_branch_cleanup(
         save_direct_sync_state(state_path, state)
 
 
+def _format_conflict_pr_body_note(
+    resolution: ConflictResolution,
+    *,
+    target_repo: str,
+    target_base: str,
+    target_base_sha: str,
+) -> str:
+    """Format a collapsible Conflict Resolution Delta banner for a Draft PR description."""
+    files_md = ", ".join(f"`{f}`" for f in resolution.conflict_files) or "conflicted files"
+    lines: list[str] = [
+        (
+            f"> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto "
+            f"`{target_repo}:{target_base}` (`{target_base_sha[:12]}`) conflicted in {files_md}. "
+            "Hunk-only AI conflict resolution was applied and audited below. "
+            "If the prerequisite PR merges into `master` first, this branch will automatically "
+            "drop the synthetic resolution and replace itself with the clean upstream commits."
+        ),
+        "",
+        "<details>",
+        "<summary>Conflict Resolution Delta (git range-diff vs upstream)</summary>",
+        "",
+    ]
+    if resolution.rationales:
+        lines.append("**Resolver summary:**")
+        for rat in resolution.rationales[:16]:
+            lines.append(f"- {neutralize_github_refs(rat)}")
+        lines.append("")
+    if resolution.range_diff:
+        lines.append("```diff")
+        lines.append(neutralize_github_refs(resolution.range_diff))
+        lines.append("```")
+    else:
+        lines.append("*(No range-diff output available.)*")
+    lines.append("</details>")
+    return "\n".join(lines)
+
+
+def _format_conflict_audit_context(resolution: ConflictResolution) -> str:
+    """Build untrusted <conflict_resolution> context injected into auditors and Judge."""
+    parts: list[str] = [
+        f"Auto-resolved conflicted files: {', '.join(resolution.conflict_files)}",
+        f"Resolved commits: {resolution.resolved_commits}",
+    ]
+    if resolution.rationales:
+        parts.append("")
+        parts.append("Resolver rationales:")
+        for rat in resolution.rationales[:16]:
+            parts.append(f"- {rat}")
+    if resolution.range_diff:
+        parts.append("")
+        parts.append("git range-diff (upstream vs auto-resolved target branch):")
+        parts.append(resolution.range_diff)
+    return "\n".join(parts)
+
+
+def _promote_draft_pr_to_ready(
+    rest_client: GitHubClient,
+    app_token: str,
+    node_id: str,
+    *,
+    pr_num: int,
+    secrets: Sequence[str] = (),
+) -> bool:
+    """Best-effort GraphQL mutation to convert a Draft PR to Ready for Review."""
+    if not node_id or not app_token:
+        return False
+    mutation = (
+        "mutation($id: ID!) { "
+        "markPullRequestReadyForReview(input: { pullRequestId: $id }) { "
+        "pullRequest { id isDraft } "
+        "} }"
+    )
+    try:
+        status, raw = rest_client._rest_request(
+            "POST",
+            "/graphql",
+            app_token,
+            payload={"query": mutation, "variables": {"id": node_id}},
+            retry=False,
+            accept_statuses=frozenset({200, 400, 403, 404, 422}),
+        )
+        if status != 200:
+            return False
+        parsed = json.loads(raw)
+        if isinstance(parsed, Mapping) and parsed.get("errors"):
+            _log_err(
+                f"Auto-drop: GraphQL markPullRequestReadyForReview returned errors for PR #{pr_num}.",
+                secrets,
+            )
+            return False
+        return True
+    except Exception as exc:
+        _log_err(
+            f"Auto-drop: failed to promote Draft PR #{pr_num} to Ready for Review: {_format_exc(exc)}",
+            secrets,
+        )
+        return False
+
+
+def _reconcile_auto_resolved_prs(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    target_base_sha: str,
+    fork_token: str,
+    read_token: str,
+    get_app_token: Callable[[], str],
+    rest_client: GitHubClient,
+    state: dict[str, Any],
+    state_path: Path,
+    daily_count: int,
+    processed_new: int,
+    limit: int,
+    dry_run: bool,
+    secrets: Sequence[str],
+    pipeline_runner: Callable[..., PipelineResult],
+) -> tuple[int, int, bool]:
+    """Auto-drop synthetic conflict resolutions on open Draft PRs once master advances cleanly.
+
+    Returns (updated_daily_count, updated_processed_new, preflight_blocked).
+    """
+    auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
+    state["auto_resolved_prs"] = auto_map
+    if not auto_map:
+        if not dry_run and state.get("last_target_base_sha") != target_base_sha:
+            state["last_target_base_sha"] = target_base_sha
+            save_direct_sync_state(state_path, state)
+        return daily_count, processed_new, False
+
+    old_base = str(state.get("last_target_base_sha") or "").strip()
+    if old_base and old_base.lower() == target_base_sha.lower():
+        return daily_count, processed_new, False
+
+    changed_on_master: set[str] = set()
+    if old_base and _SHA40_RE.fullmatch(old_base):
+        probe = run_git(["cat-file", "-e", f"{old_base}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False)
+        if probe.returncode == 0:
+            diff_out = run_git(
+                ["-c", "core.quotePath=false", "diff", "--name-only", f"{old_base}..{target_base_sha}"],
+                cwd=cfg.repository.clone_dir,
+                check=False,
+            ).stdout
+            changed_on_master = {ln.strip() for ln in diff_out.splitlines() if ln.strip()}
+
+    preflight_blocked = False
+    deferred = False
+    dirty_state = False
+
+    for pr_key in list(auto_map.keys()):
+        entry = auto_map[pr_key]
+        pr_num = int(pr_key)
+        cfiles = set(entry.get("conflict_files") or [])
+
+        # Fetch live PR status (checks closed/merged AND guards against overwriting manual human commits).
+        try:
+            p_status, p_raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{ds.target_repo}/pulls/{pr_num}",
+                read_token,
+                retry=False,
+                accept_statuses=frozenset({404}),
+            )
+        except GitHubClientError as exc:
+            _log_err(
+                f"Auto-drop: failed to inspect PR #{pr_num}: {_format_exc(exc)}",
+                secrets,
+            )
+            continue
+
+        if p_status == 404:
+            auto_map.pop(pr_key, None)
+            dirty_state = True
+            continue
+        if p_status != 200:
+            continue
+        try:
+            pr_obj = json.loads(p_raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(pr_obj, Mapping):
+            continue
+
+        if str(pr_obj.get("state") or "").lower() != "open":
+            auto_map.pop(pr_key, None)
+            dirty_state = True
+            continue
+
+        head_obj = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+        live_head_sha = str(head_obj.get("sha") or "").strip()
+        if live_head_sha.lower() != str(entry["bot_pushed_sha"]).lower():
+            _log_info(
+                f"Auto-drop: PR #{pr_num} head SHA changed externally ({live_head_sha[:12]} != "
+                f"{entry['bot_pushed_sha'][:12]}); preserving manual commits and removing from auto-drop tracker.",
+                secrets,
+            )
+            auto_map.pop(pr_key, None)
+            dirty_state = True
+            continue
+
+        # Skip unrelated merges on master unless conflict_files overlap changed_on_master.
+        if changed_on_master and cfiles and not (changed_on_master & cfiles):
+            continue
+
+        up_base = entry["upstream_base_sha"]
+        up_head = entry["upstream_head_sha"]
+        # Ensure upstream commits are present in clone_dir before re-checking.
+        has_up_head = (
+            run_git(["cat-file", "-e", f"{up_head}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False).returncode
+            == 0
+        )
+        has_up_base = (
+            run_git(["cat-file", "-e", f"{up_base}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False).returncode
+            == 0
+        )
+        if not (has_up_head and has_up_base):
+            continue
+
+        clean_mode, clean_commit_sha, _, _ = _prepare_mirror_commit(
+            cfg.repository.clone_dir,
+            base_sha=up_base,
+            head_sha=up_head,
+            target_base_sha=target_base_sha,
+        )
+        if clean_mode == "conflict":
+            continue
+
+        if clean_mode == "empty":
+            _log_info(
+                f"Auto-drop: PR #{pr_num} upstream changes are now already present on {ds.target_repo}:{ds.target_base}.",
+                secrets,
+            )
+            if not dry_run:
+                try:
+                    tok = get_app_token()
+                    rest_client._rest_request(
+                        "POST",
+                        f"/repos/{ds.target_repo}/issues/{pr_num}/comments",
+                        tok,
+                        payload={
+                            "body": (
+                                f"> ℹ️ Upstream changes from `{up_head[:12]}` are now already present on "
+                                f"`{ds.target_base}` (`{target_base_sha[:12]}`)."
+                            )
+                        },
+                        retry=False,
+                    )
+                except Exception:
+                    pass
+                auto_map.pop(pr_key, None)
+                dirty_state = True
+            continue
+
+        clean_push_sha = up_head if clean_mode == "fast_path" else clean_commit_sha
+        if not _SHA40_RE.fullmatch(clean_push_sha):
+            continue
+
+        if dry_run:
+            _log_info(
+                f"[dry-run] Auto-drop: PR #{pr_num} ({up_head[:12]}) now applies cleanly onto "
+                f"{ds.target_repo}:{ds.target_base} ({clean_mode}); would drop synthetic conflict resolution, "
+                f"run fresh audit, and promote Draft -> Ready.",
+                secrets,
+            )
+            continue
+
+        if processed_new >= limit:
+            _log_info(
+                f"Auto-drop: PR #{pr_num} is ready to drop synthetic resolution, deferring to next cycle (max_prs_per_run={limit}).",
+                secrets,
+            )
+            deferred = True
+            continue
+        if daily_count >= ds.max_reviews_per_day:
+            _log_info(
+                f"Auto-drop: PR #{pr_num} ready to drop synthetic resolution, deferring until daily review cap resets.",
+                secrets,
+            )
+            deferred = True
+            continue
+        if preflight_blocked:
+            continue
+
+        # Run fresh Phase 1 audit on the clean commits BEFORE force-pushing.
+        run_git(["checkout", "--detach", "--force", clean_push_sha], cwd=cfg.repository.clone_dir)
+        run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
+        pr_title_str = entry.get("pr_title") or str(pr_obj.get("title") or f"PR #{pr_num}")
+        _log_info(
+            f"[Auto-drop] PR #{pr_num} ({up_head[:12]}) now applies cleanly ({clean_mode}); running fresh audit...",
+            secrets,
+        )
+        synthetic_pr = PullRequestInfo(
+            number=pr_num,
+            title=pr_title_str,
+            url=str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"),
+            base_ref=ds.target_base,
+            head_ref=entry["mirror_branch"],
+            base_sha=target_base_sha,
+            head_sha=clean_push_sha,
+            is_cross_repository=False,
+        )
+        try:
+            audit_res = _call_pipeline_runner(
+                pipeline_runner,
+                cfg,
+                synthetic_pr,
+                sync_clone=False,
+                test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
+                repo_url=ds.upstream_url,
+                worker_base_sha=up_base,
+                worker_head_sha=up_head,
+            )
+        except Exception as exc:
+            _log_err(f"Auto-drop: audit pipeline error for PR #{pr_num}: {_format_exc(exc)}", secrets)
+            deferred = True
+            continue
+
+        if not audit_res.ok or not audit_res.final_markdown.strip():
+            _log_err(
+                f"Auto-drop: audit pipeline failed for PR #{pr_num}: {audit_res.error or 'empty review output'}",
+                secrets,
+            )
+            if audit_res.preflight_failed:
+                preflight_blocked = True
+            deferred = True
+            continue
+
+        # Force-push clean unmodified upstream commits to the mirror branch.
+        fork_url = f"https://github.com/{ds.fork_repo}.git"
+        push_env = _git_auth_env_for_url(fork_url, fork_token)
+        try:
+            run_git(
+                ["push", "--force", "--", fork_url, f"{clean_push_sha}:refs/heads/{entry['mirror_branch']}"],
+                cwd=cfg.repository.clone_dir,
+                env=push_env,
+                timeout_s=180.0,
+            )
+        except Exception as exc:
+            _log_err(f"Auto-drop: failed to force-push clean branch for PR #{pr_num}: {_format_exc(exc)}", secrets)
+            deferred = True
+            continue
+
+        tok = get_app_token()
+        drop_banner = (
+            f"> ✅ **Auto-resolved conflict dropped:** Upstream commits from `{up_head[:12]}` now apply cleanly "
+            f"onto `{ds.target_base}` (`{target_base_sha[:12]}`). Replaced branch with unmodified upstream commits "
+            "and ran a fresh audit below.\n\n"
+        )
+        _post_upstream_pr_comment_and_labels(
+            cfg,
+            ds,
+            app_token=tok,
+            rest_client=rest_client,
+            pr_num=pr_num,
+            audit_markdown=drop_banner + audit_res.final_markdown,
+            help_wanted=bool(audit_res.help_wanted),
+            upstream_labels=(),
+            marker_head_sha=clean_push_sha,
+            prior_comment_id=entry.get("last_comment_id"),
+            collapse_prior=True,
+            secrets=secrets,
+        )
+
+        if pr_obj.get("draft") is True:
+            node_id = str(pr_obj.get("node_id") or "").strip()
+            promoted = _promote_draft_pr_to_ready(
+                rest_client,
+                tok,
+                node_id,
+                pr_num=pr_num,
+                secrets=secrets,
+            )
+            if promoted:
+                _log_info(f"Auto-drop: promoted Draft PR #{pr_num} to Ready for Review.", secrets)
+
+        daily_count = _increment_daily_review_count(state)
+        processed_new += 1
+        auto_map.pop(pr_key, None)
+        dirty_state = True
+        save_direct_sync_state(state_path, state)
+        _log_info(
+            f"Auto-drop: PR #{pr_num} replaced with clean upstream commits ({clean_push_sha[:12]}) and re-audited.",
+            secrets,
+        )
+
+    if not dry_run and not preflight_blocked and not deferred:
+        if state.get("last_target_base_sha") != target_base_sha or dirty_state:
+            state["last_target_base_sha"] = target_base_sha
+            save_direct_sync_state(state_path, state)
+    elif not dry_run and dirty_state:
+        save_direct_sync_state(state_path, state)
+
+    return daily_count, processed_new, preflight_blocked
+
+
 def run_direct_sync_cycle(
     cfg: BotConfig,
     *,
@@ -1852,6 +2376,7 @@ def run_direct_sync_cycle(
     dry_run: bool = False,
     secrets: Sequence[str] = (),
     pipeline_runner: Callable[..., PipelineResult] = run_review_pipeline,
+    resolver_backend_override: ReviewerBackend | None = None,
 ) -> bool:
     """Sync upstream bitcoin/bitcoin merges -> audit locally -> open PRs directly on target_repo."""
     if cfg.direct_sync is None:
@@ -1926,13 +2451,22 @@ def run_direct_sync_cycle(
         )
         return True
 
+    auto_resolved_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
+    state["auto_resolved_prs"] = auto_resolved_map
+    has_auto_resolved_to_check = bool(auto_resolved_map) and (
+        str(state.get("last_target_base_sha") or "").strip().lower() != target_base_sha.lower()
+    )
+
     if commits:
         _log_info(
             f"Found {len(commits)} new upstream merge(s) after {last_seen[:12]} "
             f"(cap: {limit} new audit(s)/run, daily: {daily_count}/{ds.max_reviews_per_day}).",
             all_secrets,
         )
-    elif not ds.review_target_prs:
+    elif not ds.review_target_prs and not has_auto_resolved_to_check:
+        if not dry_run and state.get("last_target_base_sha") != target_base_sha:
+            state["last_target_base_sha"] = target_base_sha
+            save_direct_sync_state(state_path, state)
         _log_info(
             f"Direct sync complete: no new upstream merges after {last_seen[:12]}.",
             all_secrets,
@@ -1998,6 +2532,27 @@ def run_direct_sync_cycle(
             )
 
     try:
+        # --- Auto-dropper: check open auto-resolved Draft PRs when target_base_sha advances ---
+        daily_count, processed_new, drop_preflight_blocked = _reconcile_auto_resolved_prs(
+            cfg,
+            ds,
+            target_base_sha=target_base_sha,
+            fork_token=fork_token,
+            read_token=read_token,
+            get_app_token=_get_app_token,
+            rest_client=rest_client,
+            state=state,
+            state_path=state_path,
+            daily_count=daily_count,
+            processed_new=processed_new,
+            limit=limit,
+            dry_run=dry_run,
+            secrets=all_secrets,
+            pipeline_runner=pipeline_runner,
+        )
+        if drop_preflight_blocked:
+            preflight_blocked = True
+
         # --- Priority 1: Upstream bitcoin/bitcoin merges ---
         for sha in commits:
             if processed_new >= limit:
@@ -2050,6 +2605,12 @@ def run_direct_sync_cycle(
                 )
                 tok = _get_app_token()
                 upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+                resumed_comment_id: int | None = None
+
+                def _record_resumed_comment(_num: int, cid: int | None) -> None:
+                    nonlocal resumed_comment_id
+                    resumed_comment_id = cid
+
                 try:
                     pr_url = _publish_branch_and_pr(
                         cfg,
@@ -2071,6 +2632,8 @@ def run_direct_sync_cycle(
                         upstream_labels=upstream_labels,
                         existing_pr_number=created_pr_num,
                         existing_pr_url=created_pr_url,
+                        marker_head_sha=str(cached.get("resolved_head_sha") or ""),
+                        on_comment_posted=_record_resumed_comment,
                     )
                 except Exception as exc:
                     _log_err(
@@ -2080,6 +2643,20 @@ def run_direct_sync_cycle(
                     )
                     all_ok = False
                     break
+
+                if cached.get("auto_resolved") and cached.get("resolved_head_sha"):
+                    auto_entry: dict[str, Any] = {
+                        "upstream_base_sha": base_sha,
+                        "upstream_head_sha": sha,
+                        "mirror_branch": mirror_branch,
+                        "bot_pushed_sha": str(cached["resolved_head_sha"]),
+                        "conflict_files": list(cached.get("conflict_files") or []),
+                        "pr_title": pr_title,
+                    }
+                    if resumed_comment_id is not None:
+                        auto_entry["last_comment_id"] = resumed_comment_id
+                    state.setdefault("auto_resolved_prs", {})[str(created_pr_num)] = auto_entry
+                    state["last_target_base_sha"] = target_base_sha
 
                 _delete_pending_audit(cache_path)
                 state["last_seen_sha"] = sha
@@ -2136,18 +2713,162 @@ def run_direct_sync_cycle(
                     state["last_seen_sha"] = sha
                     save_direct_sync_state(state_path, state)
                 continue
+            draft_pr = False
+            conflict_files_list: list[str] = []
+            conflict_audit_context = ""
+            conflict_pr_body_note = ""
+            effective_audit_base = base_sha
+            effective_audit_head = sha
+
             if mode == "conflict":
-                _log_err(
-                    f"Commit {short_sha}: cherry-pick conflict against {ds.target_repo}:{ds.target_base}; skipping (manual rebase needed).",
-                    all_secrets,
+                resolver_name = cfg.pipeline.conflict_resolver
+                can_auto_resolve = bool(
+                    ds.auto_resolve_conflicts
+                    and (resolver_backend_override is not None or resolver_name)
                 )
-                if not dry_run:
-                    _delete_pending_audit(cache_path)
-                    if sha not in state["conflicts"]:
-                        state["conflicts"].append(sha)
-                    state["last_seen_sha"] = sha
-                    save_direct_sync_state(state_path, state)
-                continue
+                if not can_auto_resolve:
+                    _log_err(
+                        f"Commit {short_sha}: cherry-pick conflict against {ds.target_repo}:{ds.target_base}; skipping (manual rebase needed).",
+                        all_secrets,
+                    )
+                    if not dry_run:
+                        _delete_pending_audit(cache_path)
+                        if sha not in state["conflicts"]:
+                            state["conflicts"].append(sha)
+                        state["last_seen_sha"] = sha
+                        save_direct_sync_state(state_path, state)
+                    continue
+
+                if dry_run:
+                    _log_info(
+                        f"[dry-run] Commit {short_sha}: cherry-pick conflict against {ds.target_repo}:{ds.target_base}; "
+                        f"would attempt hunk-only AI conflict resolution ({resolver_name or 'override'}) and open Draft PR.",
+                        all_secrets,
+                    )
+                    processed_new += 1
+                    continue
+
+                # Reuse previously cached auto-resolved commit & audit if still present in local clone.
+                cached_resolved_sha = (
+                    str(cached.get("resolved_head_sha") or "")
+                    if (cached is not None and cached.get("auto_resolved"))
+                    else ""
+                )
+                has_cached_resolved = bool(
+                    cached_resolved_sha
+                    and run_git(
+                        ["cat-file", "-e", f"{cached_resolved_sha}^{{commit}}"],
+                        cwd=cfg.repository.clone_dir,
+                        check=False,
+                    ).returncode
+                    == 0
+                )
+                if has_cached_resolved:
+                    mode = "auto_resolved"
+                    cherry_commit_sha = cached_resolved_sha
+                    draft_pr = True
+                    conflict_files_list = list(cached.get("conflict_files") or [])
+                    conflict_pr_body_note = str(cached.get("conflict_pr_body_note") or "")
+                    effective_audit_base = target_base_sha
+                    effective_audit_head = cached_resolved_sha
+                else:
+                    if preflight_blocked:
+                        all_ok = False
+                        break
+                    if daily_count >= ds.max_reviews_per_day:
+                        _log_info(
+                            f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
+                            f"remaining work will resume tomorrow.",
+                            all_secrets,
+                        )
+                        break
+
+                    if resolver_backend_override is None:
+                        pf_ok, pf_results = run_preflight_checks(cfg, force=False)
+                        if not pf_ok:
+                            reasons = [
+                                f"{r.backend_name}: {r.reason or r.summary or 'failed'}"
+                                for r in pf_results
+                                if not r.ok
+                            ]
+                            _log_err(
+                                f"Commit {short_sha}: skipping AI conflict resolution because preflight failed: "
+                                + "; ".join(reasons),
+                                all_secrets,
+                            )
+                            preflight_blocked = True
+                            all_ok = False
+                            break
+
+                    resolver_backend = (
+                        resolver_backend_override
+                        if resolver_backend_override is not None
+                        else create_backend(resolver_name, cfg.backends[resolver_name])
+                    )
+                    _log_info(
+                        f"[P1 upstream] Commit {short_sha}: cherry-pick conflict against "
+                        f"{ds.target_repo}:{ds.target_base}; attempting hunk-only AI conflict resolution "
+                        f"via {resolver_backend.name}...",
+                        all_secrets,
+                    )
+                    resolution = cherry_pick_with_auto_resolve(
+                        cfg.repository.clone_dir,
+                        base_sha=base_sha,
+                        head_sha=sha,
+                        target_base_sha=target_base_sha,
+                        backend=resolver_backend,
+                        work_dir=cfg.repository.work_dir,
+                        max_files=ds.conflict_max_files,
+                        max_hunks=ds.conflict_max_hunks,
+                        protected_paths=ds.conflict_protected_paths,
+                        sanitize_msg_fn=_sanitize_commit_message_refs,
+                    )
+                    if resolution.ok and resolution.empty:
+                        _log_info(
+                            f"Commit {short_sha}: auto-resolved diff is already present on {ds.target_repo}:{ds.target_base}; skipping.",
+                            all_secrets,
+                        )
+                        _delete_pending_audit(cache_path)
+                        state["last_seen_sha"] = sha
+                        save_direct_sync_state(state_path, state)
+                        continue
+                    if not resolution.ok or not resolution.resolved_head_sha:
+                        _log_err(
+                            f"Commit {short_sha}: auto conflict resolution bailed out "
+                            f"({resolution.error or 'unresolved'}); skipping (manual rebase needed).",
+                            all_secrets,
+                        )
+                        _delete_pending_audit(cache_path)
+                        if sha not in state["conflicts"]:
+                            state["conflicts"].append(sha)
+                        state["last_seen_sha"] = sha
+                        save_direct_sync_state(state_path, state)
+                        continue
+
+                    mode = "auto_resolved"
+                    cherry_commit_sha = resolution.resolved_head_sha
+                    draft_pr = True
+                    conflict_files_list = list(resolution.conflict_files)
+                    conflict_audit_context = _format_conflict_audit_context(resolution)
+                    conflict_pr_body_note = _format_conflict_pr_body_note(
+                        resolution,
+                        target_repo=ds.target_repo,
+                        target_base=ds.target_base,
+                        target_base_sha=target_base_sha,
+                    )
+                    effective_audit_base = target_base_sha
+                    effective_audit_head = resolution.resolved_head_sha
+                    _log_info(
+                        f"[P1 upstream] Commit {short_sha}: auto-resolved {resolution.resolved_commits} commit(s) "
+                        f"in {', '.join(conflict_files_list)} -> {cherry_commit_sha[:12]} (will open as Draft PR).",
+                        all_secrets,
+                    )
+
+            if conflict_pr_body_note:
+                combined_body = f"{conflict_pr_body_note}\n\n{pr_body}"
+                if len(combined_body) > 65000:
+                    combined_body = combined_body[:64950] + "\n\n... [PR description truncated]"
+                pr_body = combined_body
 
             if dry_run:
                 if daily_count >= ds.max_reviews_per_day:
@@ -2165,7 +2886,7 @@ def run_direct_sync_cycle(
                 continue
 
             # 3. Reuse cached pending audit if available, otherwise run fresh AI audit and cache before publishing
-            if cached is not None:
+            if cached is not None and (mode != "auto_resolved" or cached.get("auto_resolved")):
                 audit_markdown = str(cached["final_markdown"])
                 help_wanted = bool(cached["help_wanted"])
                 degraded = bool(cached["degraded"])
@@ -2184,7 +2905,7 @@ def run_direct_sync_cycle(
                     )
                     break
 
-                run_git(["checkout", "--detach", "--force", sha], cwd=cfg.repository.clone_dir)
+                run_git(["checkout", "--detach", "--force", effective_audit_head], cwd=cfg.repository.clone_dir)
                 run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
 
                 _log_info(f"[P1 upstream] Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
@@ -2194,8 +2915,8 @@ def run_direct_sync_cycle(
                     url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
                     base_ref=f"upstream-base-{short_sha}",
                     head_ref=f"upstream-merge-{short_sha}",
-                    base_sha=base_sha,
-                    head_sha=sha,
+                    base_sha=effective_audit_base,
+                    head_sha=effective_audit_head,
                     is_cross_repository=False,
                 )
                 try:
@@ -2206,6 +2927,9 @@ def run_direct_sync_cycle(
                         sync_clone=False,
                         test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
                         repo_url=ds.upstream_url,
+                        conflict_resolution=conflict_audit_context,
+                        worker_base_sha=base_sha,
+                        worker_head_sha=sha,
                     )
                 except Exception as exc:
                     _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
@@ -2237,6 +2961,11 @@ def run_direct_sync_cycle(
                     "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "created_pr_number": None,
                     "created_pr_url": "",
+                    "auto_resolved": mode == "auto_resolved",
+                    "draft": draft_pr,
+                    "resolved_head_sha": cherry_commit_sha if mode == "auto_resolved" else "",
+                    "conflict_files": conflict_files_list,
+                    "conflict_pr_body_note": conflict_pr_body_note,
                 }
                 _save_pending_audit(cache_path, cached_record)
                 daily_count = _increment_daily_review_count(state)
@@ -2245,11 +2974,17 @@ def run_direct_sync_cycle(
             # 4. Publish branch (fork PAT) + PR, comment, labels (GitHub App token)
             tok = _get_app_token()
             upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+            created_pr_num_holder: list[int] = []
+            posted_comment_id_holder: list[int | None] = []
 
             def _record_created_pr(created_num: int, created_url: str) -> None:
+                created_pr_num_holder.append(created_num)
                 cached_record["created_pr_number"] = created_num
                 cached_record["created_pr_url"] = created_url
                 _save_pending_audit(cache_path, cached_record)
+
+            def _record_posted_comment(_num: int, cid: int | None) -> None:
+                posted_comment_id_holder.append(cid)
 
             try:
                 pr_url = _publish_branch_and_pr(
@@ -2271,6 +3006,9 @@ def run_direct_sync_cycle(
                     help_wanted=help_wanted,
                     upstream_labels=upstream_labels,
                     on_pr_created=_record_created_pr,
+                    draft=draft_pr,
+                    marker_head_sha=cherry_commit_sha if mode == "auto_resolved" else "",
+                    on_comment_posted=_record_posted_comment,
                 )
             except Exception as exc:
                 _log_err(
@@ -2281,14 +3019,30 @@ def run_direct_sync_cycle(
                 all_ok = False
                 break
 
+            if mode == "auto_resolved" and created_pr_num_holder:
+                auto_pr_num = created_pr_num_holder[0]
+                auto_entry = {
+                    "upstream_base_sha": base_sha,
+                    "upstream_head_sha": sha,
+                    "mirror_branch": mirror_branch,
+                    "bot_pushed_sha": cherry_commit_sha,
+                    "conflict_files": conflict_files_list,
+                    "pr_title": pr_title,
+                }
+                if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
+                    auto_entry["last_comment_id"] = posted_comment_id_holder[0]
+                state.setdefault("auto_resolved_prs", {})[str(auto_pr_num)] = auto_entry
+                state["last_target_base_sha"] = target_base_sha
+
             _delete_pending_audit(cache_path)
             state["last_seen_sha"] = sha
             save_direct_sync_state(state_path, state)
             processed_new += 1
             status_note = " (degraded fallback)" if degraded else ""
             cache_note = ", cached retry" if from_cache else ""
+            draft_note = " [Draft]" if draft_pr else ""
             _log_info(
-                f"Published audited PR for {short_sha} ({mode}{cache_note}){status_note}: {pr_url} "
+                f"Published audited PR for {short_sha} ({mode}{cache_note}){draft_note}{status_note}: {pr_url} "
                 f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                 all_secrets,
             )

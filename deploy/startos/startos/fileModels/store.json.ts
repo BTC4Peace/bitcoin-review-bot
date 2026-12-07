@@ -15,6 +15,7 @@ export const storeSchema = z.looseObject({
   judge: z.enum(['deepseek_api', 'agy_cli']).catch('agy_cli'),
   testAuditor: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('agy_cli'),
   testMaxRounds: z.number().catch(8),
+  conflictResolver: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('agy_cli'),
   fallbackOnFailure: z.boolean().catch(false),
   deepseekModel: z.string().catch('deepseek-v4-pro'),
   agyModel: z.string().catch('gemini-4-neon-high'),
@@ -48,6 +49,12 @@ export const storeSchema = z.looseObject({
   maxReviewsPerPr: z.number().catch(5),
   cleanupForkBranches: z.boolean().catch(true),
   branchRetentionDays: z.number().catch(30),
+  autoResolveConflicts: z.boolean().catch(true),
+  conflictMaxFiles: z.number().catch(3),
+  conflictMaxHunks: z.number().catch(8),
+  conflictProtectedPaths: z
+    .string()
+    .catch('src/consensus/,src/script/,src/validation.cpp'),
   pollIntervalSeconds: z.number().catch(300),
 })
 

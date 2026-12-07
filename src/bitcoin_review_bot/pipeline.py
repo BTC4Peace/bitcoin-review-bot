@@ -137,6 +137,12 @@ def run_preflight_checks(
     role_backends = [cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge]
     if cfg.pipeline.test_auditor:
         role_backends.append(cfg.pipeline.test_auditor)
+    if (
+        cfg.direct_sync is not None
+        and cfg.direct_sync.auto_resolve_conflicts
+        and cfg.pipeline.conflict_resolver
+    ):
+        role_backends.append(cfg.pipeline.conflict_resolver)
     for name in role_backends:
         if name not in ordered_names:
             ordered_names.append(name)
@@ -197,6 +203,11 @@ def format_credit_report(
     ]
     if cfg.pipeline.test_auditor:
         role_entries.append(("Test Auditor", cfg.pipeline.test_auditor))
+    if (
+        cfg.pipeline.conflict_resolver
+        and (cfg.direct_sync is None or cfg.direct_sync.auto_resolve_conflicts)
+    ):
+        role_entries.append(("Conflict Resolver", cfg.pipeline.conflict_resolver))
     for role_label, bname in role_entries:
         role_map.setdefault(bname, []).append(role_label)
 
@@ -242,9 +253,12 @@ def run_review_pipeline(
     synthesizer_prompt: str = SYNTHESIZER_PROMPT,
     skip_preflight: bool = False,
     ci_status: str = "",
+    conflict_resolution: str = "",
     test_system_prompt: str = TEST_HARNESS_SYSTEM_PROMPT,
     worker_client: AuditWorkerClient | None = None,
     repo_url: str = "",
+    worker_base_sha: str = "",
+    worker_head_sha: str = "",
 ) -> PipelineResult:
     """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
@@ -311,8 +325,8 @@ def run_review_pipeline(
         try:
             worker_res = effective_worker.analyze(
                 analyze_repo_url,
-                pr.base_sha,
-                pr.head_sha,
+                worker_base_sha or pr.base_sha,
+                worker_head_sha or pr.head_sha,
                 pr_number=normalized_pr_number,
                 pr_title=pr.title,
             )
@@ -352,6 +366,8 @@ def run_review_pipeline(
 
     if ci_status and payload.ci_status != ci_status:
         payload = replace(payload, ci_status=ci_status)
+    if conflict_resolution and payload.conflict_resolution != conflict_resolution:
+        payload = replace(payload, conflict_resolution=conflict_resolution)
 
     if payload.touches_src:
         downgrade_src_caps = (

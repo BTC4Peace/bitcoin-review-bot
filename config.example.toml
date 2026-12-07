@@ -45,6 +45,9 @@ judge = "agy_cli"
 # Set test_auditor = "" to disable.
 test_auditor = "agy_cli"
 test_max_rounds = 8
+# Optional AI backend for hunk-only diff3 cherry-pick conflict resolution when
+# [direct_sync].auto_resolve_conflicts = true. Set conflict_resolver = "" to disable.
+conflict_resolver = "agy_cli"
 fallback_on_failure = false
 max_rounds_src = 16
 max_rounds_other = 10
@@ -112,6 +115,12 @@ use_g1_credits = false
 # # (never touches target_repo) once older than branch_retention_days (0 = delete immediately once closed).
 # # cleanup_fork_branches = true
 # # branch_retention_days = 30
+# # Optional: Hunk-only AI conflict resolution for conflicting upstream cherry-picks into Draft PRs,
+# # with automatic resolution drop + fresh audit once prerequisites merge into target_base.
+# # auto_resolve_conflicts = true
+# # conflict_max_files = 3
+# # conflict_max_hunks = 8
+# # conflict_protected_paths = ["src/consensus/", "src/script/", "src/validation.cpp"]
 #
 # Optional additional named profiles (uncomment and reference from [pipeline] or CLI flags):
 # [backends.deepseek_chat]

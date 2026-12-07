@@ -30,8 +30,43 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.pipeline.judge, "agy_cli")
         self.assertEqual(cfg.pipeline.test_auditor, "agy_cli")
         self.assertEqual(cfg.pipeline.test_max_rounds, 8)
+        self.assertEqual(cfg.pipeline.conflict_resolver, "agy_cli")
         self.assertIsNone(cfg.audit_worker)
         self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
+
+    def test_startos_i18n_keys_cover_configure_bot_and_defaults(self) -> None:
+        startos_dir = _PROJECT_ROOT / "deploy" / "startos" / "startos"
+        cfg_bot = (startos_dir / "actions" / "configureBot.ts").read_text(encoding="utf-8")
+        default_ts = (startos_dir / "i18n" / "dictionaries" / "default.ts").read_text(encoding="utf-8")
+        builder_ts = (startos_dir / "configBuilder.ts").read_text(encoding="utf-8")
+        store_ts = (startos_dir / "fileModels" / "store.json.ts").read_text(encoding="utf-8")
+
+        for needle in (
+            "conflictResolver",
+            "autoResolveConflicts",
+            "conflictMaxFiles",
+            "conflictMaxHunks",
+            "conflictProtectedPaths",
+        ):
+            self.assertIn(needle, store_ts)
+            self.assertIn(needle, cfg_bot)
+            self.assertIn(needle, builder_ts)
+
+        for toml_key in (
+            "conflict_resolver",
+            "auto_resolve_conflicts",
+            "conflict_max_files",
+            "conflict_max_hunks",
+            "conflict_protected_paths",
+        ):
+            self.assertIn(toml_key, builder_ts)
+
+        # Verify every single-quoted i18n('...') call in configureBot.ts exists in default.ts
+        import re
+
+        for match in re.finditer(r"i18n\(\s*'([^']+)'", cfg_bot):
+            key = match.group(1)
+            self.assertIn(key, default_ts, f"Missing i18n key in default.ts: {key!r}")
 
     def test_pyproject_and_readme_requirements(self) -> None:
         pyproject_path = _PROJECT_ROOT / "pyproject.toml"

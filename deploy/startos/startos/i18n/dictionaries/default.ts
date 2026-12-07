@@ -122,6 +122,18 @@ const dict = {
   'All required LLM backends and audit worker checks passed.': 104,
   'One or more required LLM backends or the audit worker are below floor or unavailable (audits paused).': 105,
   'Help Wanted Label (blank to disable)': 106,
+
+  // hunk-only AI conflict resolver (0.2.0:3)
+  'Auto-Resolve Cherry-Pick Conflicts': 107,
+  'When an upstream merge cannot cherry-pick cleanly onto the target base, attempt hunk-only AI conflict resolution into a Draft PR and auto-drop the resolution once prerequisites merge.': 108,
+  'Conflict Resolver Backend': 109,
+  'AI backend used for hunk-only diff3 conflict resolution when Auto-Resolve Cherry-Pick Conflicts is enabled.': 110,
+  'Conflict Resolver Max Files': 111,
+  'Bail out (skip auto-resolution) if a conflicting commit touches more than this many files.': 112,
+  'Conflict Resolver Max Hunks': 113,
+  'Bail out (skip auto-resolution) if a conflicting commit has more than this many diff3 conflict hunks.': 114,
+  'Conflict Protected Paths (comma-separated)': 115,
+  'Never auto-resolve conflicts in files matching these path prefixes or exact paths.': 116,
 } as const
 
 /**

@@ -50,6 +50,8 @@ export function renderBotConfigToml(
   const trustedAuthorsToml = `[${trustedAuthors.map(tomlString).join(', ')}]`
   const trustedAssociations = parseCsvList(store.trustedAuthorAssociations)
   const trustedAssociationsToml = `[${trustedAssociations.map(tomlString).join(', ')}]`
+  const conflictProtectedPaths = parseCsvList(store.conflictProtectedPaths)
+  const conflictProtectedPathsToml = `[${conflictProtectedPaths.map(tomlString).join(', ')}]`
 
   return [
     '[repository]',
@@ -70,6 +72,7 @@ export function renderBotConfigToml(
     `judge = ${tomlString(store.judge)}`,
     `test_auditor = ${tomlString(store.testAuditor === 'disabled' ? '' : store.testAuditor)}`,
     `test_max_rounds = ${Math.max(1, Math.trunc(store.testMaxRounds))}`,
+    `conflict_resolver = ${tomlString(store.conflictResolver === 'disabled' ? '' : store.conflictResolver)}`,
     `fallback_on_failure = ${store.fallbackOnFailure ? 'true' : 'false'}`,
     'max_rounds_src = 16',
     'max_rounds_other = 10',
@@ -120,6 +123,10 @@ export function renderBotConfigToml(
     `max_reviews_per_pr = ${Math.max(1, Math.trunc(store.maxReviewsPerPr))}`,
     `cleanup_fork_branches = ${store.cleanupForkBranches ? 'true' : 'false'}`,
     `branch_retention_days = ${Math.max(0, Math.trunc(store.branchRetentionDays))}`,
+    `auto_resolve_conflicts = ${store.autoResolveConflicts && store.conflictResolver !== 'disabled' ? 'true' : 'false'}`,
+    `conflict_max_files = ${Math.max(1, Math.trunc(store.conflictMaxFiles))}`,
+    `conflict_max_hunks = ${Math.max(1, Math.trunc(store.conflictMaxHunks))}`,
+    `conflict_protected_paths = ${conflictProtectedPathsToml}`,
     ...(workerOpts?.workerUrl?.trim()
       ? [
           '',

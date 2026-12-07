@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.2.0:2',
+  version: '0.2.0:3',
   releaseNotes: {
     en_US:
-      'Tighten Test & Harness Auditor prompt scoping and timeouts (180s soft / 240s hard), and add a one-line companion audit_worker summary inside the collapsed Token Usage & Review Stats block.',
+      'Add hunk-only diff3 AI conflict resolution for conflicting upstream cherry-picks into Draft PRs with collapsible git range-diff banners, automatic resolution drop and fresh Phase 1 audit once prerequisite PRs merge into the target base, and StartOS UI controls (defaulting to ON with agy_cli).',
   },
   migrations: {
     up: async () => {},

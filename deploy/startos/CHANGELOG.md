@@ -3,6 +3,12 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:3
+
+- Added **Hunk-Only AI Conflict Resolution** (`conflict_resolver.py`): when an incoming upstream `bitcoin/bitcoin:master` merge fails clean cherry-pick onto `target_base`, the bot extracts `diff3` conflict hunks, checks guardrails (text-only `UU` conflicts, max files/hunks, protected consensus/script/validation paths), asks the configured AI backend (`conflict_resolver = "agy_cli"`) to resolve only the conflict spans, verifies clean splicing, runs the full Phase 1 audit with `<conflict_resolution>` context, and opens a **Draft PR** with a collapsible `git range-diff` banner.
+- Added **Auto-Dropper reconciliation**: whenever `target_base` advances and touches any resolved conflict file on an open auto-resolved Draft PR (and no manual human commits were pushed on top), the bot retries a pure deterministic cherry-pick, runs a fresh Phase 1 audit, force-pushes pristine upstream commits, collapses the old review comment, posts the fresh review with a drop banner, and promotes the Draft PR to Ready for Review.
+- Exposed **Auto-Resolve Cherry-Pick Conflicts** (default ON), **Conflict Resolver Backend** (default `agy_cli`), **Max Files**, **Max Hunks**, and **Protected Paths** in **Configure Pipeline & Sync**.
+
 ## 0.2.0:2
 
 - Tightened `Test & Harness Auditor` prompts (`TEST_HARNESS_SYSTEM_PROMPT` and `PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT`) to stay strictly scoped to modified test files and test helpers (targeting 2–5 tool calls total) and added dedicated `test_soft_timeout_s = 180.0` / `test_hard_timeout_s = 240.0` timeouts.

@@ -948,6 +948,68 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(received_payloads), 1)
             self.assertIsNone(received_payloads[0]["pr_number"])
 
+    def test_conflict_resolution_injected_and_worker_shas_overridden(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_sha = _init_git_repo(clone_dir, {"src/fuzz.cpp": "int v = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/fuzz.cpp": "int v = 2;\n"}, "Resolved commit")
+            pr = PullRequestInfo(
+                number=0,
+                title="[Review] Resolved commit",
+                url="https://github.com/bitcoin/bitcoin/commit/" + head_sha,
+                base_ref="master",
+                head_ref="resolved",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            worker_shas: list[tuple[str, str]] = []
+
+            class _SpyWorker:
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult("audit_worker", True, summary="ready (5 bugs)")
+
+                def analyze(self, repo_url: str, b_sha: str, h_sha: str, *, pr_number=None, pr_title=""):  # noqa: ANN001
+                    worker_shas.append((b_sha, h_sha))
+                    return WorkerAnalysisResult(ok=True, analysis_complete=True)
+
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B OK"),
+                    _stage_ok("Judge", "agy_cli", "J OK\nTriage: routine"),
+                ],
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787"),
+            )
+            up_base = "1" * 40
+            up_head = "2" * 40
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                worker_client=_SpyWorker(),  # type: ignore[arg-type]
+                conflict_resolution="Auto-resolved hunk in src/fuzz.cpp",
+                worker_base_sha=up_base,
+                worker_head_sha=up_head,
+            )
+            self.assertTrue(res.ok)
+            self.assertEqual(worker_shas, [(up_base, up_head)])
+            self.assertIn("<conflict_resolution>", stub_a.requests[0].user_content)
+            self.assertIn("Auto-resolved hunk in src/fuzz.cpp", stub_a.requests[0].user_content)
+            self.assertIn("<conflict_resolution>", stub_b.requests[0].user_content)
+            self.assertIn("<conflict_resolution>", stub_b.requests[1].user_content)
+
 
 if __name__ == "__main__":
     unittest.main()

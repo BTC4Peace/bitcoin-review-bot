@@ -47,6 +47,7 @@ class DiffPayload:
     static_analysis: str = ""
     historical_bugs: str = ""
     ci_status: str = ""
+    conflict_resolution: str = ""
 
     @property
     def touches_src(self) -> bool:

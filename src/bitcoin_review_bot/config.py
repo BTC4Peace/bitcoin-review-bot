@@ -47,6 +47,7 @@ _PIPELINE_KEYS = frozenset(
         "judge",
         "test_auditor",
         "test_max_rounds",
+        "conflict_resolver",
         "fallback_on_failure",
         "max_rounds_src",
         "max_rounds_other",
@@ -98,6 +99,10 @@ _DIRECT_SYNC_KEYS = frozenset(
         "max_reviews_per_pr",
         "cleanup_fork_branches",
         "branch_retention_days",
+        "auto_resolve_conflicts",
+        "conflict_max_files",
+        "conflict_max_hunks",
+        "conflict_protected_paths",
     }
 )
 _ALLOWED_TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -156,6 +161,7 @@ class PipelineConfig:
     test_max_rounds: int = 8
     test_soft_timeout_s: float = 180.0
     test_hard_timeout_s: float = 240.0
+    conflict_resolver: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +201,14 @@ class DirectSyncConfig:
     max_reviews_per_pr: int = 5
     cleanup_fork_branches: bool = False
     branch_retention_days: int = 30
+    auto_resolve_conflicts: bool = False
+    conflict_max_files: int = 3
+    conflict_max_hunks: int = 8
+    conflict_protected_paths: tuple[str, ...] = (
+        "src/consensus/",
+        "src/script/",
+        "src/validation.cpp",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,6 +636,11 @@ def load_config(path: Path) -> BotConfig:
         raise ConfigError(
             f"pipeline.test_auditor references unknown backend {test_auditor!r} (available: {sorted(backends)})."
         )
+    conflict_resolver = _as_str(pipe_tbl.get("conflict_resolver", ""), "pipeline.conflict_resolver")
+    if conflict_resolver and conflict_resolver not in backends:
+        raise ConfigError(
+            f"pipeline.conflict_resolver references unknown backend {conflict_resolver!r} (available: {sorted(backends)})."
+        )
     test_max_rounds = _as_positive_int(
         pipe_tbl.get("test_max_rounds", 8),
         "pipeline.test_max_rounds",
@@ -697,6 +716,7 @@ def load_config(path: Path) -> BotConfig:
         test_max_rounds=test_max_rounds,
         test_soft_timeout_s=test_soft_timeout_s,
         test_hard_timeout_s=test_hard_timeout_s,
+        conflict_resolver=conflict_resolver,
     )
 
     direct_sync: DirectSyncConfig | None = None
@@ -824,6 +844,30 @@ def load_config(path: Path) -> BotConfig:
             raise ConfigError(
                 "direct_sync.cleanup_fork_branches requires fork_repo to be a separate fork from target_repo."
             )
+        auto_resolve_conflicts = _as_bool(
+            ds_tbl.get("auto_resolve_conflicts", False),
+            "direct_sync.auto_resolve_conflicts",
+        )
+        conflict_max_files = _as_positive_int(
+            ds_tbl.get("conflict_max_files", 3),
+            "direct_sync.conflict_max_files",
+        )
+        conflict_max_hunks = _as_positive_int(
+            ds_tbl.get("conflict_max_hunks", 8),
+            "direct_sync.conflict_max_hunks",
+        )
+        if "conflict_protected_paths" in ds_tbl:
+            conflict_protected_paths = _as_str_tuple(
+                ds_tbl["conflict_protected_paths"],
+                "direct_sync.conflict_protected_paths",
+                nonempty_items=True,
+            )
+        else:
+            conflict_protected_paths = (
+                "src/consensus/",
+                "src/script/",
+                "src/validation.cpp",
+            )
 
         direct_sync = DirectSyncConfig(
             target_repo=target_repo,
@@ -844,6 +888,10 @@ def load_config(path: Path) -> BotConfig:
             max_reviews_per_pr=max_reviews_per_pr,
             cleanup_fork_branches=cleanup_fork_branches,
             branch_retention_days=branch_retention_days,
+            auto_resolve_conflicts=auto_resolve_conflicts,
+            conflict_max_files=conflict_max_files,
+            conflict_max_hunks=conflict_max_hunks,
+            conflict_protected_paths=conflict_protected_paths,
         )
 
     audit_worker: AuditWorkerConfig | None = None
