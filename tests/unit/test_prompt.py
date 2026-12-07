@@ -53,6 +53,9 @@ class PromptTests(unittest.TestCase):
 
         for judge_prompt in (SYNTHESIZER_PROMPT, PRE_MERGE_SYNTHESIZER_PROMPT):
             self.assertIn("<test_audit>", judge_prompt)
+            self.assertIn("Top Verdict Callout", judge_prompt)
+            self.assertIn("No issues found in:", judge_prompt)
+            self.assertIn("<details>", judge_prompt)
 
         for test_prompt in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
             self.assertIn("MAX_NODES", test_prompt)

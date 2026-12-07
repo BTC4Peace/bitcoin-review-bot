@@ -120,6 +120,8 @@ class ConflictResolution:
     resolved_head_sha: str = ""
     conflict_files: tuple[str, ...] = ()
     resolved_commits: int = 0
+    total_commits: int = 0
+    used_extra_edits: bool = False
     range_diff: str = ""
     rationales: tuple[str, ...] = ()
     error: str = ""
@@ -649,6 +651,7 @@ def cherry_pick_with_auto_resolve(
     total_hunks_used = 0
     applied_count = 0
     resolved_commits = 0
+    used_extra_edits = False
     total_usage = TokenUsage()
     total_elapsed = 0.0
 
@@ -789,6 +792,8 @@ def cherry_pick_with_auto_resolve(
 
             norm_commit_files = {rel.replace("\\", "/").lstrip("./"): rel for rel in commit_files}
             extra_edits_by_file: dict[str, list[ExtraEdit]] = {}
+            if resp.extra_edits:
+                used_extra_edits = True
             for edit in resp.extra_edits:
                 if edit.file_path not in norm_commit_files:
                     raise ConflictBailout(
@@ -899,6 +904,8 @@ def cherry_pick_with_auto_resolve(
             resolved_head_sha=resolved_head,
             conflict_files=tuple(sorted(all_conflict_files)),
             resolved_commits=resolved_commits,
+            total_commits=applied_count,
+            used_extra_edits=used_extra_edits,
             range_diff=range_diff,
             rationales=tuple(all_rationales),
             usage=total_usage,

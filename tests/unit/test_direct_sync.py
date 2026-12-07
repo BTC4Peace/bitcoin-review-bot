@@ -3231,6 +3231,47 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(issues_store[301]["state"], "open")
             self.assertIn(c_second[:12], issues_store[301]["body"])
 
+    def test_format_conflict_pr_body_note_groups_by_commit_and_preserves_raw_range_diff(self) -> None:
+        from bitcoin_review_bot.conflict_resolver import ConflictResolution
+        from bitcoin_review_bot.direct_sync import _format_conflict_pr_body_note
+
+        res = ConflictResolution(
+            ok=True,
+            resolved_head_sha="c" * 40,
+            conflict_files=("src/bitcoind.cpp", "src/test/fuzz/fuzz.cpp"),
+            resolved_commits=2,
+            total_commits=4,
+            used_extra_edits=True,
+            range_diff=(
+                "1:  a24ca064d4 ! 1:  57c90098e8 refactor\n"
+                "-+    // See https://github.com/google/oss-fuzz/pull/16707.\n"
+                "```cpp\n"
+                "int x = 1;\n"
+                "```\n"
+            ),
+            rationales=(
+                "[a24ca064d492] hunk_0: Delete old definition (ref bitcoin/bitcoin#35911).",
+                "[a24ca064d492] extra_edit(src/test/fuzz/fuzz.cpp): Drop unmerged FUZZ_MSAN block.",
+                "[f02f9415f93a] hunk_0: Keep <any> and add <cstdlib>.",
+            ),
+        )
+        note = _format_conflict_pr_body_note(
+            res,
+            target_repo="example-org/example-repo",
+            target_base="master",
+            target_base_sha="d" * 40,
+        )
+        self.assertIn("2 of 4 commits auto-resolved", note)
+        self.assertIn("scoped AI conflict resolution", note)
+        # Grouped by commit SHA with neutralized prose refs
+        self.assertIn("- **`a24ca064d492`**\n  - hunk_0: Delete old definition (ref `bitcoin/bitcoin#35911`).", note)
+        self.assertIn("  - extra_edit(src/test/fuzz/fuzz.cpp): Drop unmerged FUZZ_MSAN block.", note)
+        self.assertIn("- **`f02f9415f93a`**: hunk_0: Keep <any> and add <cstdlib>.", note)
+        # Uses 4-backtick fence because range_diff contains triple backticks, and does NOT inject backticks inside diff
+        self.assertIn("````diff\n", note)
+        self.assertIn("-+    // See https://github.com/google/oss-fuzz/pull/16707.\n", note)
+        self.assertNotIn("`https://github.com/google/oss-fuzz/pull/16707`", note)
+
 
 if __name__ == "__main__":
     unittest.main()

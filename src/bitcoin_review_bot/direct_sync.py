@@ -2029,6 +2029,15 @@ def _maybe_run_fork_branch_cleanup(
         save_direct_sync_state(state_path, state)
 
 
+_RATIONALE_COMMIT_RE = re.compile(r"^\[([0-9a-fA-F]{7,40})\]\s+(.*)$")
+
+
+def _fence_for_block(text: str) -> str:
+    """Return a backtick fence strictly longer than any backtick run in text (min 3)."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def _format_conflict_pr_body_note(
     resolution: ConflictResolution,
     *,
@@ -2036,15 +2045,26 @@ def _format_conflict_pr_body_note(
     target_base: str,
     target_base_sha: str,
 ) -> str:
-    """Format a collapsible Conflict Resolution Delta banner for a Draft PR description."""
+    """Format a scannable Draft PR conflict banner with commit-grouped summary and raw git range-diff."""
     files_md = ", ".join(f"`{f}`" for f in resolution.conflict_files) or "conflicted files"
+    resolved_n = resolution.resolved_commits or 1
+    if resolution.total_commits > 1:
+        scope_md = f"{resolved_n} of {resolution.total_commits} commits auto-resolved"
+    else:
+        scope_md = f"{resolved_n} commit auto-resolved"
+    method_md = (
+        "scoped AI conflict resolution"
+        if resolution.used_extra_edits
+        else "hunk-only AI conflict resolution"
+    )
     lines: list[str] = [
         (
-            f"> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto "
-            f"`{target_repo}:{target_base}` (`{target_base_sha[:12]}`) conflicted in {files_md}. "
-            "Hunk-only AI conflict resolution was applied and audited below. "
-            "If the prerequisite PR merges into `master` first, this branch will automatically "
-            "drop the synthetic resolution and replace itself with the clean upstream commits."
+            f"> ⚠️ **Draft PR (auto-resolved merge conflict):** {scope_md} in {files_md} "
+            f"against `{target_repo}:{target_base}` (`{target_base_sha[:12]}`) via {method_md} (audited below)."
+        ),
+        (
+            f"> If prerequisite PRs merge into `{target_base}` first, this branch will automatically "
+            "drop the synthetic resolution, re-audit, and promote to Ready for Review."
         ),
         "",
         "<details>",
@@ -2053,13 +2073,29 @@ def _format_conflict_pr_body_note(
     ]
     if resolution.rationales:
         lines.append("**Resolver summary:**")
+        grouped: dict[str, list[str]] = {}
+        ungrouped: list[str] = []
         for rat in resolution.rationales[:16]:
-            lines.append(f"- {neutralize_github_refs(rat)}")
+            m = _RATIONALE_COMMIT_RE.match(rat.strip())
+            if m:
+                grouped.setdefault(m.group(1), []).append(m.group(2).strip())
+            else:
+                ungrouped.append(rat.strip())
+        for commit_sha, items in grouped.items():
+            if len(items) == 1:
+                lines.append(f"- **`{commit_sha}`**: {neutralize_github_refs(items[0])}")
+            else:
+                lines.append(f"- **`{commit_sha}`**")
+                for item in items:
+                    lines.append(f"  - {neutralize_github_refs(item)}")
+        for item in ungrouped:
+            lines.append(f"- {neutralize_github_refs(item)}")
         lines.append("")
     if resolution.range_diff:
-        lines.append("```diff")
-        lines.append(neutralize_github_refs(resolution.range_diff))
-        lines.append("```")
+        fence = _fence_for_block(resolution.range_diff)
+        lines.append(f"{fence}diff")
+        lines.append(resolution.range_diff)
+        lines.append(fence)
     else:
         lines.append("*(No range-diff output available.)*")
     lines.append("</details>")

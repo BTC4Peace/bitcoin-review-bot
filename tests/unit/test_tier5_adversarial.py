@@ -354,6 +354,9 @@ class Tier5AdversarialUnitTests(unittest.TestCase):
 
         class _RedirHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
                 self.send_response(302)
                 self.send_header("Location", trap_url)
                 self.send_header("Content-Length", "0")

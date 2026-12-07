@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:6
+
+- Improved audit review readability in `SYNTHESIZER_PROMPT` and `PRE_MERGE_SYNTHESIZER_PROMPT`: added a compact 2-line **Top Verdict Callout** (`Risk`, `Triage`, headline findings), folded clean/unaffected categories into a single summary line instead of empty `None.` headings, and collapsed **Cross-Audit Reconciliation** into a `<details>` block while keeping **Key Lines to Double-Check** visible.
+- Polished the Draft PR conflict banner (`_format_conflict_pr_body_note`): added `N of M commits auto-resolved` scope and accurate `scoped` vs `hunk-only` wording, grouped resolver summary bullets by commit SHA, and wrapped `git range-diff` inside a dynamic backtick fence without injecting inline backticks around URLs inside diff lines.
+
 ## 0.2.0:5
 
 - Fixed a bug where `agy_cli` and `deepseek_api` ran `sanitize_markdown()` on raw JSON responses from `Conflict Resolver`, wrapping GitHub PR URLs inside C++ comments (such as `https://github.com/google/oss-fuzz/pull/16707` in `#35911`) in backticks and breaking exact `old_text` matching. Raw JSON conflict-resolver calls now use `StageRequest.mode = "resolve"` and bypass Markdown sanitization (while PR bodies, review comments, and tracking issues remain fully neutralized).
