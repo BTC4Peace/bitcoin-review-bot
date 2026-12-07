@@ -71,6 +71,8 @@ class WorkerAnalysisResult:
     historical_bugs_markdown: str = ""
     has_prod_cpp_changes: bool = False
     changed_prod_functions_count: int = 0
+    candidate_tests_count: int = 0
+    rag_matches_count: int = 0
     analysis_complete: bool = False
     elapsed_s: float = 0.0
     error: str = ""

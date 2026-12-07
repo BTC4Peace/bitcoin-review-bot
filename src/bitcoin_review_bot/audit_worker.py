@@ -437,6 +437,21 @@ class AuditWorkerClient:
         changed_prod_count = (
             _safe_int(static_map.get("changed_prod_functions_count", 0)) if static_map else 0
         )
+        candidate_tests_count = 0
+        if static_map:
+            raw_candidates = static_map.get("candidate_tests")
+            if isinstance(raw_candidates, Mapping):
+                for cat in ("unit", "functional", "fuzz"):
+                    cat_entries = raw_candidates.get(cat)
+                    if isinstance(cat_entries, Sequence) and not isinstance(
+                        cat_entries, (str, bytes, bytearray)
+                    ):
+                        candidate_tests_count += sum(1 for item in cat_entries if isinstance(item, Mapping))
+        rag_matches_count = 0
+        if rag_map:
+            raw_matches = rag_map.get("matches")
+            if isinstance(raw_matches, Sequence) and not isinstance(raw_matches, (str, bytes, bytearray)):
+                rag_matches_count = sum(1 for item in raw_matches if isinstance(item, Mapping))
         analysis_complete = bool(static_map.get("analysis_complete", False)) if static_map else False
         elapsed_s = _safe_float(data.get("elapsed_s", 0.0))
 
@@ -446,6 +461,8 @@ class AuditWorkerClient:
             historical_bugs_markdown=rag_md,
             has_prod_cpp_changes=has_prod_cpp,
             changed_prod_functions_count=changed_prod_count,
+            candidate_tests_count=candidate_tests_count,
+            rag_matches_count=rag_matches_count,
             analysis_complete=analysis_complete,
             elapsed_s=elapsed_s,
         )

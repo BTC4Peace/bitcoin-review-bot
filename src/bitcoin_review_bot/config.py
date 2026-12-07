@@ -56,6 +56,8 @@ _PIPELINE_KEYS = frozenset(
         "audit_hard_timeout_s",
         "judge_soft_timeout_s",
         "judge_hard_timeout_s",
+        "test_soft_timeout_s",
+        "test_hard_timeout_s",
         "max_comment_chars",
     }
 )
@@ -152,6 +154,8 @@ class PipelineConfig:
     max_comment_chars: int = 65_000
     test_auditor: str = ""
     test_max_rounds: int = 8
+    test_soft_timeout_s: float = 180.0
+    test_hard_timeout_s: float = 240.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,6 +664,19 @@ def load_config(path: Path) -> BotConfig:
             f"pipeline.judge_hard_timeout_s ({judge_hard_timeout_s}) must be >= "
             f"pipeline.judge_soft_timeout_s ({judge_soft_timeout_s})."
         )
+    test_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("test_soft_timeout_s", 180.0),
+        "pipeline.test_soft_timeout_s",
+    )
+    test_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("test_hard_timeout_s", 240.0),
+        "pipeline.test_hard_timeout_s",
+    )
+    if test_hard_timeout_s < test_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.test_hard_timeout_s ({test_hard_timeout_s}) must be >= "
+            f"pipeline.test_soft_timeout_s ({test_soft_timeout_s})."
+        )
     max_comment_chars = _as_positive_int(pipe_tbl.get("max_comment_chars", 65_000), "pipeline.max_comment_chars")
 
     pipeline = PipelineConfig(
@@ -678,6 +695,8 @@ def load_config(path: Path) -> BotConfig:
         max_comment_chars=max_comment_chars,
         test_auditor=test_auditor,
         test_max_rounds=test_max_rounds,
+        test_soft_timeout_s=test_soft_timeout_s,
+        test_hard_timeout_s=test_hard_timeout_s,
     )
 
     direct_sync: DirectSyncConfig | None = None

@@ -345,7 +345,9 @@ def run_review_pipeline(
             _log_pipeline(
                 f"PR #{pr.number}: audit_worker OK ({worker_res.elapsed_s:.1f}s, "
                 f"prod_cpp={worker_res.has_prod_cpp_changes}, "
-                f"changed_prod_fns={worker_res.changed_prod_functions_count})."
+                f"changed_prod_fns={worker_res.changed_prod_functions_count}, "
+                f"candidate_tests={worker_res.candidate_tests_count}, "
+                f"rag_matches={worker_res.rag_matches_count})."
             )
 
     if ci_status and payload.ci_status != ci_status:
@@ -406,8 +408,8 @@ def run_review_pipeline(
             repo_root=cfg.repository.clone_dir,
             work_dir=cfg.repository.work_dir,
             max_rounds=cfg.pipeline.test_max_rounds,
-            soft_timeout_s=cfg.pipeline.audit_soft_timeout_s,
-            hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
+            soft_timeout_s=cfg.pipeline.test_soft_timeout_s,
+            hard_timeout_s=cfg.pipeline.test_hard_timeout_s,
         )
         _log_pipeline(
             f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + "
@@ -569,7 +571,17 @@ def run_review_pipeline(
     banner = "\n".join(banners)
     clean_body = sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir).strip()
     help_wanted = detect_help_wanted(clean_body)
-    stats_table = format_combined_stats_table(stages)
+    worker_summary = ""
+    if worker_res is not None:
+        if worker_res.ok:
+            worker_summary = (
+                f"*Companion worker (`audit_worker`): static ({worker_res.changed_prod_functions_count} prod fn(s), "
+                f"{worker_res.candidate_tests_count} candidate test(s)) + "
+                f"RAG ({worker_res.rag_matches_count} historical bug(s)) in {worker_res.elapsed_s:.1f}s.*"
+            )
+        else:
+            worker_summary = "*Companion worker (`audit_worker`): unavailable (fail-open).*"
+    stats_table = format_combined_stats_table(stages, worker_summary=worker_summary)
     final_markdown = assemble_review_markdown(
         clean_body,
         stats_table,

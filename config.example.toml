@@ -54,6 +54,8 @@ audit_soft_timeout_s = 330.0
 audit_hard_timeout_s = 420.0
 judge_soft_timeout_s = 240.0
 judge_hard_timeout_s = 300.0
+test_soft_timeout_s = 180.0
+test_hard_timeout_s = 240.0
 max_comment_chars = 65000
 
 [backends.deepseek_api]

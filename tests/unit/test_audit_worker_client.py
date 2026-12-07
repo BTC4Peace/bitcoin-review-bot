@@ -233,6 +233,8 @@ class AuditWorkerClientTests(unittest.TestCase):
             self.assertTrue(res.ok)
             self.assertTrue(res.has_prod_cpp_changes)
             self.assertEqual(res.changed_prod_functions_count, 1)
+            self.assertEqual(res.candidate_tests_count, 1)
+            self.assertEqual(res.rag_matches_count, 1)
             self.assertTrue(res.analysis_complete)
             self.assertAlmostEqual(res.elapsed_s, 1.42)
             self.assertIn("ConnectBlock", res.static_markdown)

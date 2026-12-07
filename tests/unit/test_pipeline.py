@@ -671,6 +671,8 @@ class PipelineTests(unittest.TestCase):
             judge_req = next(r for r in stub_b.requests if r.stage_name == "Judge")
             self.assertEqual(audit_b_req.max_rounds, 10)
             self.assertEqual(test_req.max_rounds, 8)
+            self.assertEqual(test_req.soft_timeout_s, 180.0)
+            self.assertEqual(test_req.hard_timeout_s, 240.0)
             self.assertEqual(test_req.system_prompt, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT)
             self.assertEqual(judge_req.max_rounds, 8)
 
@@ -681,6 +683,7 @@ class PipelineTests(unittest.TestCase):
             self.assertIn('<test_audit provider="agy_cli" model="gemini-neon">', judge_req.user_content)
             self.assertIn("TEST_FINDING_MAX_NODES", judge_req.user_content)
             self.assertIn("| Test Auditor | `gemini-neon` |", res.final_markdown)
+            self.assertIn("*Companion worker (`audit_worker`): static (", res.final_markdown)
 
             # Doc-only PR skips Test Auditor even when test_auditor is configured
             doc_sha = _commit_files(clone_dir, {"doc/readme.md": "updated\n"}, "doc: update readme")

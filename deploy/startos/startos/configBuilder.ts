@@ -79,6 +79,8 @@ export function renderBotConfigToml(
     `audit_hard_timeout_s = ${Number(store.auditHardTimeoutS).toFixed(1)}`,
     `judge_soft_timeout_s = ${Number(store.judgeSoftTimeoutS).toFixed(1)}`,
     `judge_hard_timeout_s = ${Number(store.judgeHardTimeoutS).toFixed(1)}`,
+    'test_soft_timeout_s = 180.0',
+    'test_hard_timeout_s = 240.0',
     'max_comment_chars = 65000',
     '',
     '[backends.deepseek_api]',

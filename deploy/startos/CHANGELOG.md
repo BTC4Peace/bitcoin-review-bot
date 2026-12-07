@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:2
+
+- Tightened `Test & Harness Auditor` prompts (`TEST_HARNESS_SYSTEM_PROMPT` and `PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT`) to stay strictly scoped to modified test files and test helpers (targeting 2–5 tool calls total) and added dedicated `test_soft_timeout_s = 180.0` / `test_hard_timeout_s = 240.0` timeouts.
+- Added a one-line `audit_worker` summary (`prod fn(s)`, `candidate test(s)`, `historical bug(s)`, and elapsed latency) inside the collapsed **Token Usage & Review Stats** `<details>` block on every audited PR.
+
 ## 0.2.0:1
 
 - Allowed `repository.help_wanted_label = ""` to disable attaching the `help wanted` GitHub label on flagged reviews (mirroring `reviewed_label`).
