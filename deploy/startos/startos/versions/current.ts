@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.2.0:4',
+  version: '0.2.0:5',
   releaseNotes: {
     en_US:
-      'Allow bounded same-file surgical extra_edits for code-move conflicts (e.g., moved functions smuggling unmerged upstream blocks), automatically retry skipped conflicts whenever master advances on their conflicted files, and maintain a single rolling GitHub tracking issue for blocked upstream merges (auto-closed once cleared).',
+      'Skip Markdown link/ref sanitization on raw JSON conflict-resolver responses (mode="resolve") so C++ comments containing GitHub PR URLs or @tags are preserved verbatim, and add a safe unique line-trimmed fallback in apply_extra_edits.',
   },
   migrations: {
     up: async () => {},

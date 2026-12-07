@@ -407,15 +407,44 @@ def apply_extra_edits(
         norm_old = old_raw.replace("\r\n", "\n").replace("\n", line_ending)
         norm_new = new_raw.replace("\r\n", "\n").replace("\n", line_ending)
         occurrences = updated.count(norm_old)
-        if occurrences == 0:
-            raise ConflictBailout(
-                f"Extra edit #{idx} old_text not found in {file_path!r}."
-            )
+        if occurrences == 1:
+            updated = updated.replace(norm_old, norm_new, 1)
+            continue
         if occurrences > 1:
             raise ConflictBailout(
                 f"Extra edit #{idx} old_text matched {occurrences} times in {file_path!r} (must be unique)."
             )
-        updated = updated.replace(norm_old, norm_new, 1)
+
+        # Safe fallback: exact unique line-trimmed sequence match (handles minor indentation typos only).
+        old_lines = [ln.strip(" \t") for ln in old_raw.replace("\r\n", "\n").splitlines()]
+        file_lines_keep = updated.splitlines(keepends=True)
+        file_lines_trimmed = [ln.rstrip("\r\n").strip(" \t") for ln in file_lines_keep]
+        match_starts: list[int] = []
+        if old_lines and len(old_lines) <= len(file_lines_trimmed):
+            span = len(old_lines)
+            for pos in range(len(file_lines_trimmed) - span + 1):
+                if file_lines_trimmed[pos : pos + span] == old_lines:
+                    match_starts.append(pos)
+        if len(match_starts) == 1:
+            start_pos = match_starts[0]
+            end_pos = start_pos + len(old_lines)
+            replacement_block = norm_new
+            if replacement_block and not replacement_block.endswith(("\n", "\r\n")):
+                replacement_block += line_ending
+            updated = "".join(
+                file_lines_keep[:start_pos]
+                + ([replacement_block] if replacement_block else [])
+                + file_lines_keep[end_pos:]
+            )
+            continue
+        if len(match_starts) > 1:
+            raise ConflictBailout(
+                f"Extra edit #{idx} old_text matched {len(match_starts)} times (line-trimmed) in {file_path!r} (must be unique)."
+            )
+        first_line = (old_raw.splitlines()[0] if old_raw.splitlines() else "").strip()[:100]
+        raise ConflictBailout(
+            f"Extra edit #{idx} old_text not found in {file_path!r} (first line: {first_line!r})."
+        )
 
     for line_no, ln in enumerate(updated.splitlines(), start=1):
         if _MARKER_LINE_RE.match(ln):
@@ -729,7 +758,7 @@ def cherry_pick_with_auto_resolve(
             )
             req = StageRequest(
                 stage_name="Conflict Resolver",
-                mode="audit",
+                mode="resolve",
                 system_prompt=CONFLICT_RESOLVER_SYSTEM_PROMPT,
                 user_content=user_content,
                 repo_root=clone_path,

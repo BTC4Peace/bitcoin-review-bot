@@ -352,7 +352,11 @@ class DeepSeekApiBackend(ReviewerBackend):
                 )
 
             raw_body = str(data.get("body") or "")
-            clean_body = sanitize_markdown(raw_body, repo_root=request.repo_root).strip()
+            clean_body = (
+                raw_body.strip()
+                if request.mode == "resolve"
+                else sanitize_markdown(raw_body, repo_root=request.repo_root).strip()
+            )
             if not clean_body:
                 return StageResult(
                     stage_name=request.stage_name,
@@ -385,6 +389,6 @@ class DeepSeekApiBackend(ReviewerBackend):
                 usage=usage,
                 elapsed_s=float(data.get("elapsed_s") or elapsed_s),
                 rounds_used=int(data.get("rounds_used") or 1),
-                help_wanted=detect_help_wanted(clean_body),
+                help_wanted=False if request.mode == "resolve" else detect_help_wanted(clean_body),
                 ok=True,
             )

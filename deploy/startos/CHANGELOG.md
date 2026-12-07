@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.2.0:5
+
+- Fixed a bug where `agy_cli` and `deepseek_api` ran `sanitize_markdown()` on raw JSON responses from `Conflict Resolver`, wrapping GitHub PR URLs inside C++ comments (such as `https://github.com/google/oss-fuzz/pull/16707` in `#35911`) in backticks and breaking exact `old_text` matching. Raw JSON conflict-resolver calls now use `StageRequest.mode = "resolve"` and bypass Markdown sanitization (while PR bodies, review comments, and tracking issues remain fully neutralized).
+- Added a safe unique line-trimmed matching fallback and concise first-line diagnostics in `apply_extra_edits()`.
+
 ## 0.2.0:4
 
 - Extended `conflict_resolver.py` with bounded same-file `"extra_edits"` (`<= 2` edits per commit, `<= 40` lines each, strict exact-unique match inside already-conflicted non-protected files only, `max_rounds = 3`) so code-move conflicts that silently carry unmerged blocks outside conflict markers resolve cleanly into audited Draft PRs.

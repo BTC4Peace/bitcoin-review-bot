@@ -690,6 +690,138 @@ class ConflictResolverUnitTests(unittest.TestCase):
             with self.assertRaises(ConflictBailout):
                 apply_extra_edits("f.cpp", "a\n", [ExtraEdit("f.cpp", "a\n", "<<<<<<< HEAD\nb\n")])
 
+    def test_resolve_mode_skips_markdown_sanitization_and_line_trimmed_fallback(self) -> None:
+        from unittest import mock
+        from bitcoin_review_bot.backends.agy_cli import AgyCliBackend
+        from bitcoin_review_bot.backends.deepseek_api import DeepSeekApiBackend
+        from bitcoin_review_bot.config import BackendConfig
+
+        raw_resolver_json = json.dumps(
+            {
+                "abort": False,
+                "reason": "",
+                "resolutions": [{"id": "hunk_0", "replacement": ""}],
+                "extra_edits": [
+                    {
+                        "file": "src/test/fuzz/fuzz.cpp",
+                        "old_text": (
+                            "#ifdef FUZZ_MSAN\n"
+                            "    // libFuzzer's main() is not MSan-instrumented, which causes false\n"
+                            "    // positives. See https://github.com/google/oss-fuzz/pull/16707.\n"
+                            "    // @param argc ![0]\n"
+                            "    __msan_unpoison(argc, sizeof(*argc));\n"
+                            "#endif\n"
+                        ),
+                        "new_text": "",
+                        "rationale": "Remove unmerged MSAN block",
+                    }
+                ],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            work = root / "work"
+            repo.mkdir()
+            work.mkdir()
+
+            req = StageRequest(
+                stage_name="Conflict Resolver",
+                mode="resolve",
+                system_prompt="sys",
+                user_content="usr",
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=2,
+                soft_timeout_s=30.0,
+                hard_timeout_s=60.0,
+            )
+
+            agy = AgyCliBackend("agy_cli", BackendConfig(name="agy_cli", kind="agy_cli", model="m", cli_path="agy"))
+            fake_proc = mock.MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = (
+                json.dumps({"status": "success", "response": raw_resolver_json}),
+                "",
+            )
+            fake_proc.poll.return_value = 0
+            with (
+                mock.patch("shutil.which", return_value="/usr/local/bin/agy"),
+                mock.patch("subprocess.Popen", return_value=fake_proc),
+            ):
+                agy_res = agy.run_stage(req)
+            self.assertTrue(agy_res.ok, agy_res.error)
+            self.assertEqual(agy_res.body, raw_resolver_json)
+            self.assertNotIn("`https://github.com/google/oss-fuzz/pull/16707`", agy_res.body)
+            self.assertIn("https://github.com/google/oss-fuzz/pull/16707", agy_res.body)
+
+            ds = DeepSeekApiBackend(
+                "deepseek_api",
+                BackendConfig(
+                    name="deepseek_api",
+                    kind="deepseek_api",
+                    model="deepseek-v4-pro",
+                    api_url="https://api.deepseek.com/chat/completions",
+                    api_key_env="DEEPSEEK_API_KEY",
+                ),
+            )
+            def _fake_ds_popen(cmd, **kwargs):  # noqa: ANN001
+                out_idx = cmd.index("--output-json") + 1
+                Path(cmd[out_idx]).write_text(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "model": "deepseek-v4-pro",
+                            "body": raw_resolver_json,
+                            "usage": {"prompt": 10, "completion": 10, "total": 20},
+                            "rounds_used": 1,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                p = mock.MagicMock()
+                p.returncode = 0
+                p.communicate.return_value = ("", "")
+                return p
+
+            with (
+                mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test-key"}, clear=False),
+                mock.patch("subprocess.Popen", side_effect=_fake_ds_popen),
+            ):
+                ds_res = ds.run_stage(req)
+            self.assertTrue(ds_res.ok, ds_res.error)
+            self.assertEqual(ds_res.body, raw_resolver_json)
+
+        src_text = (
+            "extern \"C\" int LLVMFuzzerInitialize(int* argc, char*** argv)\n"
+            "{\n"
+            "#ifdef FUZZ_MSAN\n"
+            "    // positives. See https://github.com/google/oss-fuzz/pull/16707.\n"
+            "    __msan_unpoison(argc, sizeof(*argc));\n"
+            "#endif\n"
+            "    SetArgs(*argc, *argv);\n"
+            "}\n"
+        )
+        edited = apply_extra_edits(
+            "src/test/fuzz/fuzz.cpp",
+            src_text,
+            [
+                ExtraEdit(
+                    "src/test/fuzz/fuzz.cpp",
+                    "#ifdef FUZZ_MSAN\n  // positives. See https://github.com/google/oss-fuzz/pull/16707.\n  __msan_unpoison(argc, sizeof(*argc));\n#endif",
+                    "",
+                )
+            ],
+        )
+        self.assertEqual(
+            edited,
+            "extern \"C\" int LLVMFuzzerInitialize(int* argc, char*** argv)\n"
+            "{\n"
+            "    SetArgs(*argc, *argv);\n"
+            "}\n",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -818,7 +818,11 @@ class AgyCliBackend(ReviewerBackend):
         )
         if not isinstance(raw_resp, str):
             raw_resp = ""
-        clean_body = sanitize_markdown(raw_resp, repo_root=request.repo_root).strip()
+        clean_body = (
+            raw_resp.strip()
+            if request.mode == "resolve"
+            else sanitize_markdown(raw_resp, repo_root=request.repo_root).strip()
+        )
         if not clean_body:
             return StageResult(
                 stage_name=request.stage_name,
@@ -848,6 +852,6 @@ class AgyCliBackend(ReviewerBackend):
             usage=usage,
             elapsed_s=elapsed_s,
             rounds_used=rounds_used,
-            help_wanted=detect_help_wanted(clean_body),
+            help_wanted=False if request.mode == "resolve" else detect_help_wanted(clean_body),
             ok=True,
         )
