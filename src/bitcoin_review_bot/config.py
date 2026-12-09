@@ -118,9 +118,32 @@ _AUDIT_WORKER_KEYS = frozenset(
         "max_rag_bytes",
         "rag_top_k",
         "suites",
+        "dynamic_enabled",
+        "dynamic_timeout_s",
+        "dynamic_poll_interval_s",
+        "max_dynamic_bytes",
+        "dynamic_suites",
     }
 )
 _ALLOWED_WORKER_SUITES = frozenset({"static", "rag"})
+_ALLOWED_DYNAMIC_SUITES = frozenset(
+    {
+        "ctest_all",
+        "unit_stress",
+        "functional_all",
+        "flake_stress",
+        "fuzz_smoke",
+        "draft_compile_check",
+    }
+)
+_DEFAULT_DYNAMIC_SUITES: tuple[str, ...] = (
+    "ctest_all",
+    "unit_stress",
+    "functional_all",
+    "flake_stress",
+    "fuzz_smoke",
+    "draft_compile_check",
+)
 
 
 class ConfigError(ValueError):
@@ -223,6 +246,11 @@ class AuditWorkerConfig:
     max_rag_bytes: int = 16_000
     rag_top_k: int = 5
     suites: tuple[str, ...] = ("static", "rag")
+    dynamic_enabled: bool = False
+    dynamic_timeout_s: float = 2400.0
+    dynamic_poll_interval_s: float = 5.0
+    max_dynamic_bytes: int = 16_000
+    dynamic_suites: tuple[str, ...] = _DEFAULT_DYNAMIC_SUITES
 
 
 @dataclass(frozen=True, slots=True)
@@ -983,6 +1011,44 @@ def load_config(path: Path) -> BotConfig:
         else:
             suites = ("static", "rag")
 
+        dynamic_enabled = _as_bool(
+            aw_tbl.get("dynamic_enabled", False),
+            "audit_worker.dynamic_enabled",
+        )
+        dynamic_timeout_s = _as_positive_float(
+            aw_tbl.get("dynamic_timeout_s", 2400.0),
+            "audit_worker.dynamic_timeout_s",
+        )
+        dynamic_poll_interval_s = _as_positive_float(
+            aw_tbl.get("dynamic_poll_interval_s", 5.0),
+            "audit_worker.dynamic_poll_interval_s",
+        )
+        max_dynamic_bytes = _as_positive_int(
+            aw_tbl.get("max_dynamic_bytes", 16_000),
+            "audit_worker.max_dynamic_bytes",
+        )
+        if "dynamic_suites" in aw_tbl:
+            raw_dyn_suites = _as_str_tuple(
+                aw_tbl["dynamic_suites"],
+                "audit_worker.dynamic_suites",
+                nonempty_items=True,
+            )
+            dyn_suites_list: list[str] = []
+            for idx, item in enumerate(raw_dyn_suites):
+                norm = item.strip().lower()
+                if norm not in _ALLOWED_DYNAMIC_SUITES:
+                    raise ConfigError(
+                        f"audit_worker.dynamic_suites[{idx}] unsupported value {item!r} "
+                        f"(allowed: {sorted(_ALLOWED_DYNAMIC_SUITES)})."
+                    )
+                if norm not in dyn_suites_list:
+                    dyn_suites_list.append(norm)
+            if not dyn_suites_list:
+                raise ConfigError("audit_worker.dynamic_suites must be a non-empty list.")
+            dynamic_suites = tuple(dyn_suites_list)
+        else:
+            dynamic_suites = _DEFAULT_DYNAMIC_SUITES
+
         audit_worker = AuditWorkerConfig(
             url=aw_url,
             token_file=token_file,
@@ -994,6 +1060,11 @@ def load_config(path: Path) -> BotConfig:
             max_rag_bytes=max_rag_bytes,
             rag_top_k=rag_top_k,
             suites=suites,
+            dynamic_enabled=dynamic_enabled,
+            dynamic_timeout_s=dynamic_timeout_s,
+            dynamic_poll_interval_s=dynamic_poll_interval_s,
+            max_dynamic_bytes=max_dynamic_bytes,
+            dynamic_suites=dynamic_suites,
         )
 
     return BotConfig(

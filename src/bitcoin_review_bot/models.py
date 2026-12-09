@@ -48,6 +48,7 @@ class DiffPayload:
     historical_bugs: str = ""
     ci_status: str = ""
     conflict_resolution: str = ""
+    dynamic_verification: str = ""
 
     @property
     def touches_src(self) -> bool:
@@ -75,6 +76,25 @@ class WorkerAnalysisResult:
     candidate_tests_count: int = 0
     rag_matches_count: int = 0
     analysis_complete: bool = False
+    elapsed_s: float = 0.0
+    error: str = ""
+    candidate_functional_tests: tuple[str, ...] = ()
+    candidate_unit_tests: tuple[str, ...] = ()
+    candidate_fuzz_targets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicVerificationResult:
+    """Outcome of running or polling a companion worker /v1/dynamic/jobs verification job."""
+
+    ok: bool
+    ran: bool = False
+    all_passed: bool = True
+    build_ok: bool = True
+    compile_error: str = ""
+    failure_summary: str = ""
+    markdown: str = ""
+    summary_line: str = ""
     elapsed_s: float = 0.0
     error: str = ""
 

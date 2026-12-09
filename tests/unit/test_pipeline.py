@@ -23,8 +23,14 @@ from bitcoin_review_bot.config import (
     RepositoryConfig,
 )
 from bitcoin_review_bot.git_ops import run_git
-from bitcoin_review_bot.models import PreflightResult, PullRequestInfo, TokenUsage, WorkerAnalysisResult
-from bitcoin_review_bot.pipeline import run_review_pipeline
+from bitcoin_review_bot.models import (
+    DynamicVerificationResult,
+    PreflightResult,
+    PullRequestInfo,
+    TokenUsage,
+    WorkerAnalysisResult,
+)
+from bitcoin_review_bot.pipeline import run_review_pipeline, select_dynamic_suites
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
@@ -1009,6 +1015,308 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("Auto-resolved hunk in src/fuzz.cpp", stub_a.requests[0].user_content)
             self.assertIn("<conflict_resolution>", stub_b.requests[0].user_content)
             self.assertIn("<conflict_resolution>", stub_b.requests[1].user_content)
+
+    def test_select_dynamic_suites_strict_skip_matrix(self) -> None:
+        all_cfg = (
+            "ctest_all",
+            "unit_stress",
+            "functional_all",
+            "flake_stress",
+            "fuzz_smoke",
+            "draft_compile_check",
+        )
+        # Empty changed_files guard
+        self.assertEqual(
+            select_dynamic_suites(
+                [],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            (),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                [],
+                has_prod_cpp_changes=True,
+                candidate_fuzz_targets=("tx_pool",),
+                configured_suites=all_cfg,
+            ),
+            ("ctest_all", "unit_stress", "functional_all", "fuzz_smoke"),
+        )
+
+        # Row 1: Pure non-code / docs / translations -> empty
+        self.assertEqual(
+            select_dynamic_suites(
+                ["doc/release-notes.md", "README.md", "COPYING", "SECURITY.md", ".github/workflows/ci.yml", "src/qt/locale/bitcoin_en.ts"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            (),
+        )
+
+        # Row 2: Pure standalone test/functional/*.py
+        self.assertEqual(
+            select_dynamic_suites(
+                ["./test/functional/mempool_limit.py", "doc/notes.md"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            ("flake_stress",),
+        )
+
+        # Row 3: test_framework / test_runner / data / mocks / share / test/util
+        self.assertEqual(
+            select_dynamic_suites(
+                ["test/functional/test_framework/test_node.py"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            ("functional_all",),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["test/util/bitcoin-util-test.py", "test/functional/p2p_segwit.py"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            ("ctest_all", "functional_all", "flake_stress"),
+        )
+
+        # Row 4: Pure src/test/fuzz/*.cpp only (note: .h or util/ falls into Row 6)
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/test/fuzz/tx_pool.cpp"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            ("fuzz_smoke",),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/test/fuzz/fuzz.h"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            ("ctest_all", "functional_all"),
+        )
+
+        # Row 5: Pure C++ unit test files only
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/test/mempool_tests.cpp", "src/wallet/test/coinselector_tests.cpp", "src/qt/test/uritests_tests.cpp"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_cfg,
+            ),
+            ("ctest_all", "unit_stress"),
+        )
+
+        # Row 6: Production src/ / CMakeLists.txt / headers + candidate fuzz targets + unit + functional
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/txmempool.cpp", "src/test/mempool_tests.cpp", "test/functional/mempool_limit.py"],
+                has_prod_cpp_changes=True,
+                candidate_fuzz_targets=("tx_pool",),
+                configured_suites=all_cfg,
+            ),
+            ("ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke"),
+        )
+        # draft_compile_check is never selected by select_dynamic_suites; configured_suites filters
+        self.assertEqual(
+            select_dynamic_suites(
+                ["CMakeLists.txt"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=("ctest_all", "draft_compile_check"),
+            ),
+            ("ctest_all",),
+        )
+
+    def test_pipeline_dynamic_gate_failure_timeout_unavailable_and_allow_dynamic_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            base_sha = _init_git_repo(clone_dir, {"src/txmempool.cpp": "int x = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/txmempool.cpp": "int x = 2;\n"}, "Update mempool")
+            pr = PullRequestInfo(
+                number=301,
+                title="Update mempool",
+                url="https://github.com/o/r/pull/301",
+                base_ref="master",
+                head_ref="feat",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            class _DynWorker:
+                def __init__(self, dyn_res: DynamicVerificationResult) -> None:
+                    self._dyn_res = dyn_res
+                    self.dyn_calls: list[dict[str, object]] = []
+
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult("audit_worker", True, summary="ready (10 bugs)")
+
+                def analyze(self, repo_url: str, b_sha: str, h_sha: str, *, pr_number=None, pr_title=""):  # noqa: ANN001
+                    return WorkerAnalysisResult(
+                        ok=True,
+                        has_prod_cpp_changes=True,
+                        changed_prod_functions_count=1,
+                        analysis_complete=True,
+                        candidate_fuzz_targets=("tx_pool",),
+                    )
+
+                def run_dynamic_job(self, repo_url: str, b_sha: str, h_sha: str, **kwargs):  # noqa: ANN001
+                    self.dyn_calls.append({"repo_url": repo_url, "base": b_sha, "head": h_sha, **kwargs})
+                    return self._dyn_res
+
+            cfg_dyn = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+
+            # 1. allow_dynamic=False -> run_dynamic_job NOT called even when dynamic_enabled=True
+            w_no = _DynWorker(DynamicVerificationResult(ok=True, ran=True, all_passed=True))
+            res_no = run_review_pipeline(
+                cfg_dyn,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", "Clean\nTriage: routine")],
+                    ),
+                },
+                sync_clone=False,
+                worker_client=w_no,  # type: ignore[arg-type]
+                allow_dynamic=False,
+            )
+            self.assertTrue(res_no.ok)
+            self.assertFalse(res_no.help_wanted)
+            self.assertEqual(w_no.dyn_calls, [])
+
+            # 2. Deterministic Anti-Faulty-PR Gate on failure (AND timeout) even when Judge says "Triage: routine"
+            for label, dyn_outcome in (
+                (
+                    "asan_fail",
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=False,
+                        build_ok=True,
+                        failure_summary="functional_all failed mempool_limit.py (ASan)",
+                        markdown="Summary: status=`completed`; all_passed=`false`\n- **functional_all**: `FAIL`",
+                        summary_line="FAILED (func 307/308) in 120.0s",
+                    ),
+                ),
+                (
+                    "timeout",
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=False,
+                        build_ok=True,
+                        failure_summary="ctest_all timed out after 600s",
+                        markdown="Summary: status=`timed_out`; all_passed=`false`",
+                        summary_line="TIMED OUT (ctest 0/14) in 600.0s",
+                    ),
+                ),
+            ):
+                with self.subTest(label=label):
+                    w_fail = _DynWorker(dyn_outcome)
+                    stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")])
+                    stub_b = _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Judge", "agy_cli", "No Issues Found.\nTriage: routine"),
+                        ],
+                    )
+                    res_fail = run_review_pipeline(
+                        cfg_dyn,
+                        pr,
+                        backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                        sync_clone=False,
+                        worker_client=w_fail,  # type: ignore[arg-type]
+                        allow_dynamic=True,
+                    )
+                    self.assertTrue(res_fail.ok)
+                    self.assertTrue(res_fail.help_wanted)
+                    self.assertIn("> ❌ **Dynamic Verification Failed:**", res_fail.banner)
+                    self.assertIn(dyn_outcome.failure_summary, res_fail.banner)
+                    self.assertIn("<dynamic_verification>", stub_a.requests[0].user_content)
+                    self.assertIn(f"*Dynamic verification: {dyn_outcome.summary_line}*", res_fail.final_markdown)
+                    self.assertEqual(len(w_fail.dyn_calls), 1)
+                    self.assertEqual(w_fail.dyn_calls[0]["candidate_fuzz_targets"], ("tx_pool",))
+
+            # 3. Worker outage -> fail-open warning banner
+            w_out = _DynWorker(
+                DynamicVerificationResult(
+                    ok=False,
+                    ran=False,
+                    all_passed=False,
+                    build_ok=True,
+                    error="connection refused",
+                )
+            )
+            res_out = run_review_pipeline(
+                cfg_dyn,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", "Clean\nTriage: routine")],
+                    ),
+                },
+                sync_clone=False,
+                worker_client=w_out,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_out.ok)
+            self.assertFalse(res_out.help_wanted)
+            self.assertIn("> ⚠️ **Dynamic Verification Unavailable:** connection refused", res_out.banner)
+            self.assertIn("*Dynamic verification: unavailable (fail-open).*", res_out.final_markdown)
+
+            # 4. dynamic_result_override works even when worker_client is None
+            override_res = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=False,
+                build_ok=True,
+                failure_summary="fuzz_smoke crash in tx_pool",
+                markdown="fuzz_smoke FAIL",
+                summary_line="FAILED (fuzz 1 targets) in 35.0s",
+            )
+            res_ovr = run_review_pipeline(
+                _make_cfg(clone_dir, work_dir),
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", "Clean\nTriage: routine")],
+                    ),
+                },
+                sync_clone=False,
+                allow_dynamic=True,
+                dynamic_result_override=override_res,
+            )
+            self.assertTrue(res_ovr.ok)
+            self.assertTrue(res_ovr.help_wanted)
+            self.assertIn("> ❌ **Dynamic Verification Failed:** fuzz_smoke crash in tx_pool", res_ovr.banner)
+            self.assertIn("*Dynamic verification: FAILED (fuzz 1 targets) in 35.0s*", res_ovr.final_markdown)
 
 
 if __name__ == "__main__":

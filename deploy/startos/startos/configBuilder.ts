@@ -140,6 +140,11 @@ export function renderBotConfigToml(
           'max_rag_bytes = 16000',
           'rag_top_k = 5',
           'suites = ["static", "rag"]',
+          `dynamic_enabled = ${store.workerDynamicEnabled ? 'true' : 'false'}`,
+          `dynamic_timeout_s = ${Math.max(120, Number(store.workerDynamicTimeoutS) || 2400).toFixed(1)}`,
+          'dynamic_poll_interval_s = 5.0',
+          'max_dynamic_bytes = 16000',
+          'dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check"]',
         ]
       : []),
     '',

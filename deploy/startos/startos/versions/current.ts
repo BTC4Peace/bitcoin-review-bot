@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.2.0:6',
+  version: '0.3.0:0',
   releaseNotes: {
     en_US:
-      'Improve audit comment and Draft PR conflict banner readability: add a 2-line Top Verdict Callout, fold unaffected review categories into one line, collapse Cross-Audit Reconciliation into <details>, group resolver summary bullets by commit SHA with N-of-M commit counts, and keep fenced git range-diff blocks free of inline backtick artifacts.',
+      'Add Mode B zero-compromise dynamic verification & fuzzing integration: Strict Skip Matrix suite selection, Clang ASan/UBSan + 100% CTest + 308 functional/extended + 10x flake + parallel libFuzzer reporting in <dynamic_verification>, deterministic help-wanted gate on failures or timeouts, shared Draft PR compile gate with 1 bounded compiler-feedback retry, and P1/P2 vs P3 trust gating.',
   },
   migrations: {
     up: async () => {},

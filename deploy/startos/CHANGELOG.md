@@ -3,6 +3,15 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.3.0:0
+
+- Added **Mode B (Zero-Compromise Dynamic Verification & Fuzzing)** integration with `bitcoin-audit-worker` (`>=0.2.0:0`, backwards-compatible with `0.1.0:x` via `404`/`503` handling):
+  - Implemented the Strict Skip Matrix (`select_dynamic_suites`) so suites are skipped only when mathematically unaffected (e.g., pure docs/translations), running 100% CTest (`ctest_all`), `5×` modified unit suites (`unit_stress`), all 308 functional+extended tests (`functional_all`), `10×` modified functional scripts (`flake_stress`), and parallel libFuzzer (`fuzz_smoke`).
+  - Added the **Deterministic Anti-Faulty-PR Gate**: any build, sanitizer, test, fuzz failure, or timeout (`status == "timed_out"`) deterministically forces `help_wanted = true` and prepends `> ❌ Dynamic Verification Failed:`, while worker outages fail open with `> ⚠️ Dynamic Verification Unavailable:`.
+  - Added the shared **Draft PR Compile Gate** (`_resolve_and_compile_check` with strict 1 MB patch refusal and 1 bounded `compile_feedback` retry in `conflict_resolver.py`) before spending AI audit tokens or pushing branches.
+  - Enforced the P1/P2 vs P3 trust gate so dynamic verification runs only on P1 upstream merges and P2 `trusted_authors` / `trusted_author_associations` (never untrusted P3 `needs-audit` PRs).
+  - Exposed **Dynamic Sanitizer & Fuzz Verification** (`workerDynamicEnabled`, default `true`) and **Dynamic Verification Timeout (seconds)** (`workerDynamicTimeoutS`, default `2400`) in **Configure Pipeline & Sync**.
+
 ## 0.2.0:6
 
 - Improved audit review readability in `SYNTHESIZER_PROMPT` and `PRE_MERGE_SYNTHESIZER_PROMPT`: added a compact 2-line **Top Verdict Callout** (`Risk`, `Triage`, headline findings), folded clean/unaffected categories into a single summary line instead of empty `None.` headings, and collapsed **Cross-Audit Reconciliation** into a `<details>` block while keeping **Key Lines to Double-Check** visible.

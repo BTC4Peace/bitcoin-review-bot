@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 from collections.abc import Mapping, Sequence
@@ -20,6 +21,7 @@ from bitcoin_review_bot.git_ops import (
     format_synthesizer_user_content,
 )
 from bitcoin_review_bot.models import (
+    DynamicVerificationResult,
     PipelineResult,
     PreflightResult,
     PullRequestInfo,
@@ -243,6 +245,138 @@ def format_credit_report(
     return "\n".join(lines).rstrip() + "\n"
 
 
+_PURE_FUZZ_CPP_RE = re.compile(r"^src/test/fuzz/[^/]+\.cpp$")
+_PURE_UNIT_CPP_RE = re.compile(r"^src/(?:test|wallet/test|qt/test)/[^/]+_tests\.cpp$")
+
+
+def _is_non_code_doc(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    if path.startswith(("doc/", ".github/")):
+        return True
+    if path.startswith("src/qt/locale/") and path.endswith(".ts"):
+        return True
+    if path.endswith(".md"):
+        return True
+    if name.startswith(("README", "COPYING", "SECURITY")):
+        return True
+    return False
+
+
+def _is_standalone_functional_py(path: str) -> bool:
+    return (
+        path.startswith("test/functional/")
+        and path.endswith(".py")
+        and not path.startswith(
+            ("test/functional/test_framework/", "test/functional/data/", "test/functional/mocks/")
+        )
+        and path != "test/functional/test_runner.py"
+    )
+
+
+def _is_framework_or_harness(path: str) -> bool:
+    return (
+        path.startswith(
+            (
+                "test/functional/test_framework/",
+                "test/functional/data/",
+                "test/functional/mocks/",
+                "test/util/",
+                "share/",
+            )
+        )
+        or path == "test/functional/test_runner.py"
+    )
+
+
+def _normalize_repo_path(raw: str) -> str:
+    norm = raw.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def select_dynamic_suites(
+    changed_files: Sequence[str],
+    *,
+    has_prod_cpp_changes: bool = False,
+    candidate_fuzz_targets: Sequence[str] = (),
+    configured_suites: Sequence[str] = (
+        "ctest_all",
+        "unit_stress",
+        "functional_all",
+        "flake_stress",
+        "fuzz_smoke",
+        "draft_compile_check",
+    ),
+) -> tuple[str, ...]:
+    """Select Mode B dynamic suites strictly per the Zero-Compromise Skip Matrix."""
+    norm_files = [
+        norm
+        for p in changed_files
+        if isinstance(p, str) and (norm := _normalize_repo_path(p))
+    ]
+    allowed = {
+        s.strip().lower()
+        for s in configured_suites
+        if isinstance(s, str) and s.strip() and s.strip().lower() != "draft_compile_check"
+    }
+    if not allowed:
+        return ()
+
+    # Empty changed_files guard BEFORE any all(...) predicate.
+    if not norm_files:
+        if not has_prod_cpp_changes:
+            return ()
+        selected: list[str] = ["ctest_all", "unit_stress", "functional_all"]
+        if any(str(t).strip() for t in candidate_fuzz_targets):
+            selected.append("fuzz_smoke")
+        return tuple(s for s in selected if s in allowed)
+
+    code_files = [p for p in norm_files if not _is_non_code_doc(p)]
+    if not code_files:
+        if not has_prod_cpp_changes:
+            return ()
+        selected = ["ctest_all", "functional_all"]
+        if any(str(t).strip() for t in candidate_fuzz_targets):
+            selected.append("fuzz_smoke")
+        return tuple(s for s in selected if s in allowed)
+
+    if not has_prod_cpp_changes:
+        if all(_is_standalone_functional_py(p) for p in code_files):
+            selected = ["flake_stress"]
+            return tuple(s for s in selected if s in allowed)
+
+        if all(_is_framework_or_harness(p) or _is_standalone_functional_py(p) for p in code_files):
+            selected = []
+            if any(p.startswith("test/util/") for p in code_files):
+                selected.append("ctest_all")
+            selected.append("functional_all")
+            if any(_is_standalone_functional_py(p) for p in code_files):
+                selected.append("flake_stress")
+            return tuple(s for s in selected if s in allowed)
+
+        if all(_PURE_FUZZ_CPP_RE.fullmatch(p) for p in code_files):
+            selected = ["fuzz_smoke"]
+            return tuple(s for s in selected if s in allowed)
+
+        if all(_PURE_UNIT_CPP_RE.fullmatch(p) for p in code_files):
+            selected = ["ctest_all", "unit_stress"]
+            return tuple(s for s in selected if s in allowed)
+
+    # Row 6: Production C++ / headers / build files / fuzz util or headers / unknown / has_prod_cpp_changes
+    selected = ["ctest_all"]
+    if any(_PURE_UNIT_CPP_RE.fullmatch(p) for p in norm_files):
+        selected.append("unit_stress")
+    selected.append("functional_all")
+    if any(_is_standalone_functional_py(p) for p in norm_files):
+        selected.append("flake_stress")
+    if any(str(t).strip() for t in candidate_fuzz_targets) or any(
+        p.startswith("src/test/fuzz/") and p.endswith(".cpp") for p in norm_files
+    ):
+        selected.append("fuzz_smoke")
+    return tuple(s for s in selected if s in allowed)
+
+
 def run_review_pipeline(
     cfg: BotConfig,
     pr: PullRequestInfo,
@@ -259,6 +393,8 @@ def run_review_pipeline(
     repo_url: str = "",
     worker_base_sha: str = "",
     worker_head_sha: str = "",
+    allow_dynamic: bool = False,
+    dynamic_result_override: DynamicVerificationResult | None = None,
 ) -> PipelineResult:
     """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
@@ -368,6 +504,73 @@ def run_review_pipeline(
         payload = replace(payload, ci_status=ci_status)
     if conflict_resolution and payload.conflict_resolution != conflict_resolution:
         payload = replace(payload, conflict_resolution=conflict_resolution)
+
+    dyn_res: DynamicVerificationResult | None = dynamic_result_override
+    if (
+        dyn_res is None
+        and allow_dynamic
+        and cfg.audit_worker is not None
+        and cfg.audit_worker.dynamic_enabled
+        and effective_worker is not None
+        and hasattr(effective_worker, "run_dynamic_job")
+    ):
+        has_prod_cpp = (
+            bool(worker_res.has_prod_cpp_changes)
+            if (worker_res is not None and worker_res.ok)
+            else False
+        )
+        cand_func = (
+            worker_res.candidate_functional_tests
+            if (worker_res is not None and worker_res.ok)
+            else ()
+        )
+        cand_unit = (
+            worker_res.candidate_unit_tests
+            if (worker_res is not None and worker_res.ok)
+            else ()
+        )
+        cand_fuzz = (
+            worker_res.candidate_fuzz_targets
+            if (worker_res is not None and worker_res.ok)
+            else ()
+        )
+        dyn_suites = select_dynamic_suites(
+            payload.changed_files,
+            has_prod_cpp_changes=has_prod_cpp,
+            candidate_fuzz_targets=cand_fuzz,
+            configured_suites=cfg.audit_worker.dynamic_suites,
+        )
+        if dyn_suites:
+            dyn_repo_url = repo_url or cfg.repository.clone_url
+            normalized_dyn_pr = (
+                pr.number
+                if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
+                else None
+            )
+            try:
+                dyn_res = effective_worker.run_dynamic_job(
+                    dyn_repo_url,
+                    worker_base_sha or pr.base_sha,
+                    worker_head_sha or pr.head_sha,
+                    pr_number=normalized_dyn_pr,
+                    has_prod_cpp_changes=has_prod_cpp,
+                    suites=dyn_suites,
+                    changed_files=payload.changed_files,
+                    candidate_functional_tests=cand_func,
+                    candidate_unit_tests=cand_unit,
+                    candidate_fuzz_targets=cand_fuzz,
+                )
+            except Exception as exc:
+                dyn_res = DynamicVerificationResult(
+                    ok=False,
+                    ran=False,
+                    all_passed=False,
+                    build_ok=True,
+                    error=redact_secrets(str(exc)),
+                )
+
+    if dyn_res is not None and dyn_res.ran and dyn_res.markdown:
+        payload = replace(payload, dynamic_verification=dyn_res.markdown)
 
     if payload.touches_src:
         downgrade_src_caps = (
@@ -584,19 +787,38 @@ def run_review_pipeline(
             error="; ".join(err_parts) or "Review pipeline failed.",
         )
 
-    banner = "\n".join(banners)
     clean_body = sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir).strip()
     help_wanted = detect_help_wanted(clean_body)
-    worker_summary = ""
+    if dyn_res is not None:
+        if not dyn_res.ok and not dyn_res.ran:
+            unavailable_err = redact_secrets(dyn_res.error or "dynamic verification worker unreachable")
+            banners.insert(0, f"> ⚠️ **Dynamic Verification Unavailable:** {unavailable_err}")
+        elif dyn_res.ran and not dyn_res.all_passed:
+            help_wanted = True
+            fail_summary = redact_secrets(
+                dyn_res.failure_summary or dyn_res.error or "dynamic verification failed"
+            )
+            banners.insert(0, f"> ❌ **Dynamic Verification Failed:** {fail_summary}")
+    banner = "\n".join(banners)
+
+    summary_parts: list[str] = []
     if worker_res is not None:
         if worker_res.ok:
-            worker_summary = (
+            summary_parts.append(
                 f"*Companion worker (`audit_worker`): static ({worker_res.changed_prod_functions_count} prod fn(s), "
                 f"{worker_res.candidate_tests_count} candidate test(s)) + "
                 f"RAG ({worker_res.rag_matches_count} historical bug(s)) in {worker_res.elapsed_s:.1f}s.*"
             )
         else:
-            worker_summary = "*Companion worker (`audit_worker`): unavailable (fail-open).*"
+            summary_parts.append("*Companion worker (`audit_worker`): unavailable (fail-open).*")
+    if dyn_res is not None:
+        if dyn_res.ran and dyn_res.summary_line:
+            summary_parts.append(f"*Dynamic verification: {dyn_res.summary_line}*")
+        elif not dyn_res.ok and not dyn_res.ran:
+            summary_parts.append("*Dynamic verification: unavailable (fail-open).*")
+        elif dyn_res.ok and not dyn_res.ran and dyn_res.summary_line:
+            summary_parts.append(f"*Dynamic verification: {dyn_res.summary_line}*")
+    worker_summary = "\n".join(summary_parts)
     stats_table = format_combined_stats_table(stages, worker_summary=worker_summary)
     final_markdown = assemble_review_markdown(
         clean_body,

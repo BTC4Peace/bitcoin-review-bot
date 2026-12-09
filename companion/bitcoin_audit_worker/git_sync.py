@@ -252,14 +252,7 @@ class GitCloneManager:
         if not self._has_commit(sha):
             raise GitSyncError(f"Commit {sha} not found in {repo_url} after fetch.")
 
-    def _sync_once(
-        self,
-        validated_url: str,
-        validated_base: str,
-        validated_head: str,
-        *,
-        pr_number: int | None,
-    ) -> Path:
+    def _ensure_clone_ready(self, validated_url: str) -> None:
         if self.clone_dir.exists() and not self._is_valid_git_repo():
             _remove_tree(self.clone_dir)
 
@@ -294,6 +287,16 @@ class GitCloneManager:
                     cwd=self.clone_dir,
                     timeout_s=30.0,
                 )
+
+    def _sync_once(
+        self,
+        validated_url: str,
+        validated_base: str,
+        validated_head: str,
+        *,
+        pr_number: int | None,
+    ) -> Path:
+        self._ensure_clone_ready(validated_url)
 
         self._ensure_commit(validated_url, validated_base, allow_pr_fallback=False)
         self._ensure_commit(
@@ -359,3 +362,114 @@ class GitCloneManager:
                     validated_head,
                     pr_number=pr_number,
                 )
+
+    def _prepare_worktree_once(
+        self,
+        validated_url: str,
+        validated_base: str,
+        validated_head: str,
+        wt_path: Path,
+        *,
+        pr_number: int | None,
+    ) -> None:
+        self._ensure_clone_ready(validated_url)
+        self._ensure_commit(validated_url, validated_base, allow_pr_fallback=False)
+        self._ensure_commit(
+            validated_url,
+            validated_head,
+            pr_number=pr_number,
+            allow_pr_fallback=True,
+        )
+
+        run_git(["worktree", "prune"], cwd=self.clone_dir, timeout_s=30.0, check=False)
+        if wt_path.exists():
+            run_git(
+                ["worktree", "remove", "--force", str(wt_path)],
+                cwd=self.clone_dir,
+                timeout_s=60.0,
+                check=False,
+            )
+            _remove_tree(wt_path)
+            run_git(["worktree", "prune"], cwd=self.clone_dir, timeout_s=30.0, check=False)
+
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        run_git(
+            ["worktree", "add", "--detach", "--force", str(wt_path), validated_head],
+            cwd=self.clone_dir,
+            timeout_s=self.git_timeout_s,
+        )
+
+    def prepare_worktree(
+        self,
+        repo_url: str,
+        base_sha: str,
+        head_sha: str,
+        worktree_dir: Path | str,
+        *,
+        pr_number: int | None = None,
+    ) -> Path:
+        """Prepare an isolated detached git worktree at head_sha without touching clone_dir's working tree."""
+        validated_url = validate_repo_url(repo_url, allow_local_repos=self.allow_local_repos)
+        validated_base = validate_sha(base_sha, "base_sha")
+        validated_head = validate_sha(head_sha, "head_sha")
+        if pr_number is not None and (isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0):
+            raise ValueError(f"pr_number must be a positive integer or None, got {pr_number!r}")
+
+        wt_path = Path(worktree_dir)
+        with self.clone_lock():
+            had_existing = self.clone_dir.exists()
+            try:
+                self._prepare_worktree_once(
+                    validated_url,
+                    validated_base,
+                    validated_head,
+                    wt_path,
+                    pr_number=pr_number,
+                )
+            except (GitSyncError, subprocess.SubprocessError):
+                if not had_existing:
+                    raise
+                _remove_tree(self.clone_dir)
+                self._prepare_worktree_once(
+                    validated_url,
+                    validated_base,
+                    validated_head,
+                    wt_path,
+                    pr_number=pr_number,
+                )
+
+        head_check = run_git(
+            ["rev-parse", "HEAD"],
+            cwd=wt_path,
+            timeout_s=30.0,
+        )
+        if head_check.stdout.strip().lower() != validated_head:
+            raise GitSyncError(
+                f"Worktree HEAD {head_check.stdout.strip()} does not match {validated_head}."
+            )
+        return wt_path
+
+    def resolve_remote_head(self, repo_url: str, branch: str = "master") -> str:
+        """Resolve the 40-hex commit SHA of refs/heads/<branch> on repo_url."""
+        validated_url = validate_repo_url(repo_url, allow_local_repos=self.allow_local_repos)
+        if not isinstance(branch, str) or not branch:
+            raise ValueError("branch must be a non-empty string.")
+        if branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in branch):
+            raise ValueError(f"Invalid branch name: {branch!r}")
+
+        cwd = self.clone_dir if self.clone_dir.exists() else self.clone_dir.parent
+        cwd.mkdir(parents=True, exist_ok=True)
+        proc = run_git(
+            ["ls-remote", "--heads", "--", validated_url, f"refs/heads/{branch}"],
+            cwd=cwd,
+            timeout_s=min(self.git_timeout_s, 120.0),
+        )
+        target_ref = f"refs/heads/{branch}"
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1] == target_ref:
+                try:
+                    return validate_sha(parts[0], "remote_head")
+                except ValueError as exc:
+                    raise GitSyncError(str(exc)) from exc
+        raise GitSyncError(f"Branch {target_ref} not found in {validated_url}.")

@@ -12,11 +12,11 @@ StartOS 0.4.2+ (`.s9pk`) service package for the secret-less **`bitcoin-audit-wo
 
 ## Layout
 
-- `Dockerfile` & `entrypoint.sh`: Debian Bookworm Python 3.12 container with `git`, `gosu`, CPU-only `torch`, `faiss-cpu`, `sentence-transformers`, `tree-sitter-cpp`, pinned `bcore-mutation-plan` and `bcore-mutation-rag`, pre-cached `BAAI/bge-base-en-v1.5`, and non-root `worker` user.
-- `startos/fileModels/store.json.ts`: Stores `apiKey`, `upstreamUrl`, `ragTopK`, and `triageMinConfidence` on the `startos` volume.
+- `Dockerfile` & `entrypoint.sh`: Debian Trixie Python 3.12 container with Clang, `lld`, `llvm`, `libclang-rt-dev`, CMake, Ninja, `ccache`, Boost/Event/SQLite/ZMQ/Cap'n Proto/Qt6/QRencode, `pyzmq`, `pycapnp`, `git`, `gosu`, CPU-only `torch`, `faiss-cpu`, `sentence-transformers`, `tree-sitter-cpp`, pinned `bcore-mutation-plan` and `bcore-mutation-rag`, pre-cached `BAAI/bge-base-en-v1.5`, and non-root `worker` user.
+- `startos/fileModels/store.json.ts`: Stores `apiKey`, `upstreamUrl`, `ragTopK`, `triageMinConfidence`, and dynamic build/test/fuzz configuration on the `startos` volume.
 - `startos/fileModels/publicCredentials.json.ts`: Manages `credentials.json` on the `public` volume for dependent services.
 - `startos/interfaces.ts`: Configures the bridge-only Bearer-authenticated `worker-api` port binding.
-- `startos/actions/`: UI actions for **Configure Worker**, **Check Worker Health & Index**, **Rebuild Historical Bug Index**, and **Rotate Worker API Key**.
+- `startos/actions/`: UI actions for **Configure Worker**, **Check Worker Health & Index**, **Rebuild Historical Bug Index**, **Warm Up Dynamic Build**, **Clear Dynamic Build Cache**, and **Rotate Worker API Key**.
 - `startos/main.ts`: Runs `bitcoin-audit-worker` as non-root `worker` with `/v1/health` readiness checks (`worker-api`).
 
 ## Building

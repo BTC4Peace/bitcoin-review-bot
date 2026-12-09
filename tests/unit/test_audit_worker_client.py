@@ -10,6 +10,7 @@ from unittest import mock
 
 from bitcoin_review_bot.audit_worker import (
     AuditWorkerClient,
+    format_dynamic_verification,
     format_historical_bugs,
     format_static_analysis,
 )
@@ -327,6 +328,219 @@ class AuditWorkerClientTests(unittest.TestCase):
         encoded_rag = rag_out.encode("utf-8")
         self.assertLessEqual(len(encoded_rag), 110)
         self.assertEqual(encoded_rag.decode("utf-8"), rag_out)
+
+    def test_check_health_with_dynamic_and_analyze_candidate_test_extraction(self) -> None:
+        cfg = AuditWorkerConfig(url="http://127.0.0.1:8787")
+        client = AuditWorkerClient(cfg)
+
+        health_dyn = {
+            "status": "ok",
+            "ready": True,
+            "version": "0.2.0",
+            "suites_available": ["static", "rag", "ctest_all", "functional_all"],
+            "rag": {"state": "ready", "records": 161, "embedder": "BAAI/bge-base-en-v1.5"},
+            "dynamic": {"enabled": True, "state": "warming"},
+        }
+        with mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=health_dyn):
+            res = client.check_health()
+        self.assertTrue(res.ok)
+        self.assertIn("dynamic=warming", res.summary)
+        self.assertIn("suites=static,rag,ctest_all,functional_all", res.summary)
+
+        analyze_resp = {
+            "schema_version": "1.0",
+            "elapsed_s": 0.5,
+            "static": {
+                "analysis_complete": True,
+                "has_prod_cpp_changes": True,
+                "changed_prod_functions_count": 1,
+                "candidate_tests": {
+                    "unit": [{"test_id": "mempool_tests"}, {"test_id": "mempool_tests"}],
+                    "functional": [{"test_id": "mempool_limit.py"}, "feature_pruning.py"],
+                    "fuzz": [{"test_id": "tx_pool"}, {"test_id": "process_message"}],
+                },
+            },
+            "rag": {"matches": []},
+        }
+        with mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value=analyze_resp):
+            ares = client.analyze("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+        self.assertTrue(ares.ok)
+        self.assertEqual(ares.candidate_unit_tests, ("mempool_tests",))
+        self.assertEqual(ares.candidate_functional_tests, ("mempool_limit.py", "feature_pruning.py"))
+        self.assertEqual(ares.candidate_fuzz_targets, ("tx_pool", "process_message"))
+
+    def test_format_dynamic_verification_and_run_dynamic_job_lifecycle(self) -> None:
+        self.assertEqual(format_dynamic_verification(None, 1000), ("", ""))
+
+        sample_job = {
+            "job_id": "abc123",
+            "status": "completed",
+            "all_passed": False,
+            "failure_summary": "flake_stress failed on mempool_limit.py",
+            "elapsed_s": 123.4,
+            "patch_applied": True,
+            "build": {
+                "ran": True,
+                "ok": True,
+                "sanitizers": "address,undefined",
+                "targets": ["all"],
+                "elapsed_s": 40.0,
+                "ccache_hit_rate": "94.2%",
+                "diff_warnings": ["src/txmempool.cpp:12: warning: unused variable 'x'"],
+            },
+            "fuzz_build": {"ran": True, "ok": True, "elapsed_s": 12.0, "error_tail": ""},
+            "suites": {
+                "ctest_all": {"ran": True, "ok": True, "total": 14, "passed": 14, "failed": 0, "elapsed_s": 20.0, "timed_out": False, "failed_tests": []},
+                "unit_stress": {"ran": True, "ok": True, "runs_per_suite": 5, "elapsed_s": 10.0, "timed_out": False, "results": [{"suite": "mempool_tests", "runs": 5, "passed": 5, "failed": 0}]},
+                "functional_all": {"ran": True, "ok": True, "total": 308, "passed": 306, "skipped": 2, "failed": 0, "elapsed_s": 30.0, "timed_out": False, "skipped_tests": ["interface_usdt_coinselection.py"], "failed_results": []},
+                "flake_stress": {
+                    "ran": True,
+                    "ok": False,
+                    "runs_per_file": 10,
+                    "elapsed_s": 11.4,
+                    "timed_out": False,
+                    "results": [
+                        {"test": "skipped_only.py", "runs": 10, "passed": 0, "failed": 0, "skipped": 10, "skipped_all": True, "failure_tail": ""},
+                        {"test": "mempool_limit.py", "runs": 10, "passed": 9, "failed": 1, "skipped": 0, "skipped_all": False, "failure_tail": "AssertionError 😀"},
+                    ],
+                },
+                "fuzz_smoke": {"ran": True, "ok": True, "seconds_per_target": 30, "elapsed_s": 30.5, "timed_out": False, "results": [{"target": "tx_pool", "ok": True, "seeded_corpus": True, "runs": 14820, "elapsed_s": 30.5}]},
+            },
+        }
+        md, summary = format_dynamic_verification(sample_job, max_bytes=16_000)
+        self.assertIn("ccache_hit=94.2%", md)
+        self.assertIn("unused variable", md)
+        self.assertIn("interface_usdt_coinselection.py", md)
+        self.assertIn("[WARNING: SKIPPED ALL]", md)
+        self.assertIn("AssertionError", md)
+        self.assertIn("seeded_corpus=true", md)
+        self.assertIn("FAILED", summary)
+        self.assertIn("123.4s", summary)
+
+        # UTF-8 byte cap enforcement
+        capped_md, _ = format_dynamic_verification(sample_job, max_bytes=350)
+        self.assertLessEqual(len(capped_md.encode("utf-8")), 350)
+        capped_md.encode("utf-8").decode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "dyn-secret-token-xyz"
+            tok_path.write_text(json.dumps({"apiKey": secret}), encoding="utf-8")
+            cfg = AuditWorkerConfig(
+                url="http://127.0.0.1:8787",
+                token_file=tok_path,
+                dynamic_enabled=True,
+                dynamic_timeout_s=60.0,
+                dynamic_poll_interval_s=0.01,
+            )
+            client = AuditWorkerClient(cfg)
+
+            # 1. 404 / 503 graceful fallback (old worker or dynamic disabled)
+            for code in (404, 503):
+                with mock.patch("bitcoin_review_bot.audit_worker.post_json", side_effect=RuntimeError(f"HTTP {code}: nope")):
+                    fb = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+                self.assertTrue(fb.ok)
+                self.assertFalse(fb.ran)
+                self.assertTrue(fb.all_passed)
+
+            # 2. Submit network/auth error redacts token
+            with mock.patch("bitcoin_review_bot.audit_worker.post_json", side_effect=RuntimeError(f"HTTP 401: bad {secret}")):
+                err_sub = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertFalse(err_sub.ok)
+            self.assertFalse(err_sub.ran)
+            self.assertNotIn(secret, err_sub.error)
+            self.assertIn("[REDACTED]", err_sub.error)
+
+            # 3. 202 + running -> completed (checks 30s per-request HTTP timeout)
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j1", "status": "queued"}) as p_mock,
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    side_effect=[
+                        {"job_id": "j1", "status": "running"},
+                        {
+                            "job_id": "j1",
+                            "status": "completed",
+                            "all_passed": True,
+                            "elapsed_s": 5.0,
+                            "build": {"ran": True, "ok": True},
+                            "suites": {"ctest_all": {"ran": True, "ok": True, "total": 10, "passed": 10, "failed": 0}},
+                        },
+                    ],
+                ) as g_mock,
+            ):
+                ok_res = client.run_dynamic_job(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    pr_number=0,
+                    suites=["ctest_all"],
+                )
+            self.assertTrue(ok_res.ok)
+            self.assertTrue(ok_res.ran)
+            self.assertTrue(ok_res.all_passed)
+            self.assertTrue(ok_res.build_ok)
+            self.assertEqual(p_mock.call_args.kwargs["timeout"], 30.0)
+            self.assertEqual(p_mock.call_args.kwargs["max_attempts"], 1)
+            self.assertIsNone(p_mock.call_args.args[2]["pr_number"])
+            self.assertEqual(g_mock.call_args.kwargs["timeout"], 30.0)
+            self.assertEqual(g_mock.call_args.kwargs["max_attempts"], 1)
+
+            # 4. Failed build with build.ran=False (e.g. git apply failure) populates compile_error & redacts secret
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j2", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j2",
+                        "status": "failed",
+                        "all_passed": False,
+                        "failure_summary": "git apply failed",
+                        "build": {"ran": False, "ok": False, "error_tail": f"error: patch failed {secret}"},
+                        "suites": {},
+                    },
+                ),
+            ):
+                bld_fail = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertTrue(bld_fail.ok)
+            self.assertTrue(bld_fail.ran)
+            self.assertFalse(bld_fail.all_passed)
+            self.assertFalse(bld_fail.build_ok)
+            self.assertNotIn(secret, bld_fail.compile_error)
+            self.assertIn("[REDACTED]", bld_fail.compile_error)
+
+            # 5. status == "timed_out" ALWAYS forces all_passed=False
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j3", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={"job_id": "j3", "status": "timed_out", "all_passed": True, "build": {"ran": True, "ok": True}, "suites": {}},
+                ),
+            ):
+                to_res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertTrue(to_res.ok)
+            self.assertTrue(to_res.ran)
+            self.assertFalse(to_res.all_passed)
+
+            # 6. Wall-clock polling deadline exceeded while job remains running -> ran=True, all_passed=False
+            short_client = AuditWorkerClient(
+                AuditWorkerConfig(
+                    url="http://127.0.0.1:8787",
+                    token_file=tok_path,
+                    dynamic_enabled=True,
+                    dynamic_timeout_s=0.05,
+                    dynamic_poll_interval_s=0.02,
+                )
+            )
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j4", "status": "queued"}),
+                mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value={"job_id": "j4", "status": "running"}),
+            ):
+                dl_res = short_client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertTrue(dl_res.ok)
+            self.assertTrue(dl_res.ran)
+            self.assertFalse(dl_res.all_passed)
+            self.assertIn("deadline exceeded", dl_res.failure_summary.lower())
 
 
 if __name__ == "__main__":

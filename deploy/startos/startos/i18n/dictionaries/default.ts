@@ -134,6 +134,12 @@ const dict = {
   'Bail out (skip auto-resolution) if a conflicting commit has more than this many diff3 conflict hunks.': 114,
   'Conflict Protected Paths (comma-separated)': 115,
   'Never auto-resolve conflicts in files matching these path prefixes or exact paths.': 116,
+
+  // Mode B dynamic verification (0.3.0:0)
+  'Dynamic Sanitizer & Fuzz Verification': 117,
+  'Run Mode B dynamic verification (Clang ASan/UBSan build, 100% CTest, all functional tests, flake stress, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.': 118,
+  'Dynamic Verification Timeout (seconds)': 119,
+  'Overall wall-clock polling deadline for companion worker dynamic verification jobs.': 120,
 } as const
 
 /**

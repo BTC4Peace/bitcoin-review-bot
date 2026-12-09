@@ -326,6 +326,24 @@ const inputSpec = InputSpec.of({
     min: 10,
     max: 600,
   }),
+  workerDynamicEnabled: Value.toggle({
+    name: i18n('Dynamic Sanitizer & Fuzz Verification'),
+    description: i18n(
+      'Run Mode B dynamic verification (Clang ASan/UBSan build, 100% CTest, all functional tests, flake stress, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.',
+    ),
+    default: true,
+  }),
+  workerDynamicTimeoutS: Value.number({
+    name: i18n('Dynamic Verification Timeout (seconds)'),
+    description: i18n(
+      'Overall wall-clock polling deadline for companion worker dynamic verification jobs.',
+    ),
+    required: true,
+    default: 2400,
+    integer: true,
+    min: 120,
+    max: 7200,
+  }),
 })
 
 export const configureBot = sdk.Action.withInput(
@@ -388,6 +406,8 @@ export const configureBot = sdk.Action.withInput(
       pollIntervalSeconds: s.pollIntervalSeconds,
       workerFailOpen: s.workerFailOpen,
       workerTimeoutS: s.workerTimeoutS,
+      workerDynamicEnabled: s.workerDynamicEnabled,
+      workerDynamicTimeoutS: s.workerDynamicTimeoutS,
     }
   },
 
@@ -445,6 +465,8 @@ export const configureBot = sdk.Action.withInput(
       pollIntervalSeconds: input.pollIntervalSeconds,
       workerFailOpen: input.workerFailOpen,
       workerTimeoutS: input.workerTimeoutS,
+      workerDynamicEnabled: input.workerDynamicEnabled,
+      workerDynamicTimeoutS: input.workerDynamicTimeoutS,
     })
 
     return {

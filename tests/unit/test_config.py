@@ -18,6 +18,7 @@ from bitcoin_review_bot.config import (
 )
 from bitcoin_review_bot.models import (
     DiffPayload,
+    DynamicVerificationResult,
     PipelineResult,
     PullRequestInfo,
     StageRequest,
@@ -358,6 +359,17 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(worker_res.ok)
         self.assertEqual(worker_res.changed_prod_functions_count, 2)
         self.assertEqual(worker_res.error, "")
+        self.assertEqual(worker_res.candidate_functional_tests, ())
+        self.assertEqual(worker_res.candidate_unit_tests, ())
+        self.assertEqual(worker_res.candidate_fuzz_targets, ())
+        self.assertEqual(payload_src.dynamic_verification, "")
+
+        dyn_res = DynamicVerificationResult(ok=True)
+        self.assertTrue(dyn_res.ok)
+        self.assertFalse(dyn_res.ran)
+        self.assertTrue(dyn_res.all_passed)
+        self.assertTrue(dyn_res.build_ok)
+        self.assertEqual(dyn_res.compile_error, "")
 
     def test_audit_worker_and_test_auditor_config_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,6 +384,14 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg_dis.audit_worker.suites, ("static", "rag"))
             self.assertEqual(cfg_dis.audit_worker.rag_top_k, 5)
             self.assertFalse(cfg_dis.audit_worker.fail_open)
+            self.assertFalse(cfg_dis.audit_worker.dynamic_enabled)
+            self.assertEqual(cfg_dis.audit_worker.dynamic_timeout_s, 2400.0)
+            self.assertEqual(cfg_dis.audit_worker.dynamic_poll_interval_s, 5.0)
+            self.assertEqual(cfg_dis.audit_worker.max_dynamic_bytes, 16_000)
+            self.assertEqual(
+                cfg_dis.audit_worker.dynamic_suites,
+                ("ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check"),
+            )
 
             # Valid [audit_worker] with local/StartOS bridge URLs & test_auditor
             for valid_url in (
@@ -400,6 +420,11 @@ max_static_bytes = 20000
 max_rag_bytes = 12000
 rag_top_k = 12
 suites = ["static"]
+dynamic_enabled = true
+dynamic_timeout_s = 1800.0
+dynamic_poll_interval_s = 2.5
+max_dynamic_bytes = 12000
+dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "ctest_all"]
 """
                     )
                     cfg_ok = load_config(_write_toml(root, toml_ok, "aw_ok.toml"))
@@ -416,6 +441,11 @@ suites = ["static"]
                     self.assertEqual(cfg_ok.audit_worker.max_rag_bytes, 12_000)
                     self.assertEqual(cfg_ok.audit_worker.rag_top_k, 12)
                     self.assertEqual(cfg_ok.audit_worker.suites, ("static",))
+                    self.assertTrue(cfg_ok.audit_worker.dynamic_enabled)
+                    self.assertEqual(cfg_ok.audit_worker.dynamic_timeout_s, 1800.0)
+                    self.assertEqual(cfg_ok.audit_worker.dynamic_poll_interval_s, 2.5)
+                    self.assertEqual(cfg_ok.audit_worker.max_dynamic_bytes, 12_000)
+                    self.assertEqual(cfg_ok.audit_worker.dynamic_suites, ("ctest_all", "fuzz_smoke"))
 
             # Invalid cases
             bad_cases = [
@@ -433,6 +463,12 @@ suites = ["static"]
                 ("suites_empty", _BASE_VALID_TOML + '\n[audit_worker]\nsuites = []\n'),
                 ("suites_unknown", _BASE_VALID_TOML + '\n[audit_worker]\nsuites = ["static", "fuzz"]\n'),
                 ("invalid_token_env", _BASE_VALID_TOML + '\n[audit_worker]\ntoken_env = "sk-bad-secret"\n'),
+                ("dyn_enabled_str", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_enabled = "yes"\n'),
+                ("dyn_timeout_bool", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_timeout_s = true\n'),
+                ("dyn_poll_zero", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_poll_interval_s = 0\n'),
+                ("dyn_bytes_bool", _BASE_VALID_TOML + '\n[audit_worker]\nmax_dynamic_bytes = false\n'),
+                ("dyn_suites_empty", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_suites = []\n'),
+                ("dyn_suites_unknown", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_suites = ["ctest_all", "bogus"]\n'),
             ]
             for idx, (label, content) in enumerate(bad_cases):
                 with self.subTest(label=label):

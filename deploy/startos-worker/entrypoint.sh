@@ -2,7 +2,10 @@
 set -euo pipefail
 
 export PYTHONUNBUFFERED=1
-mkdir -p /data/clone /data/rag_index /data/ccache /data/build /data/fuzz_corpora
+mkdir -p /data/clone /data/worktrees/dynamic /data/rag_index /data/ccache /data/build /data/build-fuzz /data/fuzz_corpora /data/tmp
+
+# Clean stale temporary job directories from /data/tmp on startup
+find /data/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
 
 # Recover cleanly if a previous initial git clone was interrupted before .git finished initializing
 if [ -d /data/clone ] && [ -n "$(ls -A /data/clone 2>/dev/null || true)" ] && ! git -C /data/clone rev-parse --git-dir >/dev/null 2>&1; then

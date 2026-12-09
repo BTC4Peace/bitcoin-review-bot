@@ -1,0 +1,883 @@
+"""Unit and HTTP tests for Track A dynamic verification, sanitizer, and fuzz engine."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_audit_worker import __version__
+from bitcoin_audit_worker.dynamic_runner import (
+    DYNAMIC_SUITES,
+    JOB_RING_BUFFER_SIZE,
+    MAX_DIFF_WARNINGS,
+    MAX_PATCH_BYTES,
+    MAX_TAIL_BYTES,
+    DynamicConfig,
+    DynamicConflictError,
+    DynamicJobManager,
+    DynamicRunner,
+    _run_subprocess,
+    _tail_utf8,
+    build_fuzz_cmake_configure_cmd,
+    build_primary_cmake_configure_cmd,
+    build_sanitizer_env,
+    classify_changed_files,
+    extract_boost_test_suites,
+    extract_diff_warnings,
+    extract_fuzz_targets,
+    parse_test_runner_scripts,
+)
+from bitcoin_audit_worker.git_sync import GitCloneManager, GitSyncError, run_git
+from bitcoin_audit_worker.rag_engine import RagEngine
+from bitcoin_audit_worker.server import (
+    MAX_DYNAMIC_REQUEST_BYTES,
+    WorkerConfig,
+    build_server,
+    parse_args,
+    serve_until_stopped,
+)
+
+try:
+    from test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+    from test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+except ImportError:
+    from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+    from tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+
+
+def _http_call(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        req_headers = dict(headers or {})
+        if body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
+class TestParsersAndHelpers(unittest.TestCase):
+    def test_version_bumped_to_0_2_0(self) -> None:
+        self.assertEqual(__version__, "0.2.0")
+
+    def test_parse_test_runner_scripts_ast_without_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp) / "test_runner.py"
+            runner.write_text(
+                "\n".join(
+                    [
+                        "raise RuntimeError('must never execute target repo python')",
+                        "TOOL_BENCH_SANITY_CHECK = 'tool_bench_sanity_check.py'",
+                        "TEST_FRAMEWORK_UNIT_TESTS = 'test_framework_unit.py'",
+                        "BASE_SCRIPTS = [",
+                        "    'mempool_limit.py',",
+                        "    'rpc_bind.py --ipv4',",
+                        "    TEST_FRAMEWORK_UNIT_TESTS,",
+                        "]",
+                        "EXTENDED_SCRIPTS = [",
+                        "    'feature_pruning.py',",
+                        "    TOOL_BENCH_SANITY_CHECK,",
+                        "]",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            base, ext = parse_test_runner_scripts(runner)
+            self.assertEqual(
+                base,
+                ["mempool_limit.py", "rpc_bind.py", "test_framework_unit.py"],
+            )
+            self.assertEqual(
+                ext,
+                ["feature_pruning.py", "tool_bench_sanity_check.py"],
+            )
+
+    def test_extract_boost_and_fuzz_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unit_cpp = Path(tmp) / "mempool_tests.cpp"
+            unit_cpp.write_text(
+                "\n".join(
+                    [
+                        "BOOST_FIXTURE_TEST_SUITE(mempool_tests, TestingSetup)",
+                        "BOOST_AUTO_TEST_SUITE(mempool_extra_tests)",
+                        "BOOST_AUTO_TEST_CASE(test_one) {}",
+                        "BOOST_AUTO_TEST_SUITE_END()",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                extract_boost_test_suites(unit_cpp),
+                ["mempool_tests", "mempool_extra_tests"],
+            )
+
+            fuzz_cpp = Path(tmp) / "tx_pool.cpp"
+            fuzz_cpp.write_text(
+                "\n".join(
+                    [
+                        "FUZZ_TARGET_INIT(tx_pool, initialize_tx_pool)",
+                        "FUZZ_TARGET(tx_pool_standard)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                extract_fuzz_targets(fuzz_cpp),
+                ["tx_pool", "tx_pool_standard"],
+            )
+
+    def test_classify_changed_files_strict_skip_matrix(self) -> None:
+        self.assertEqual(classify_changed_files([]), "empty")
+        self.assertEqual(
+            classify_changed_files([], has_prod_cpp_changes=True),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(
+                [
+                    "doc/release-notes.md",
+                    "README.md",
+                    ".github/workflows/ci.yml",
+                    "src/qt/locale/bitcoin_en.ts",
+                    "src/qt/locale/sub/bitcoin_en.ts",
+                ]
+            ),
+            "docs",
+        )
+        self.assertEqual(
+            classify_changed_files(["doc/fuzzing.md", "src/test/fuzz/tx_pool.cpp"]),
+            "fuzz_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["README.md", "src/test/mempool_tests.cpp"]),
+            "unit_only",
+        )
+        self.assertEqual(
+            classify_changed_files([".\\test\\functional\\mempool_limit.py", "./test/functional/rpc_bind.py"]),
+            "functional_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["test/functional/test_framework/test_node.py", "test/functional/mempool_limit.py"]),
+            "framework_or_util",
+        )
+        self.assertEqual(
+            classify_changed_files(["test/util/bitcoin-util-test.py"]),
+            "framework_or_util",
+        )
+        self.assertEqual(
+            classify_changed_files(["share/rpcauth/rpcauth.py"]),
+            "framework_or_util",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/test/fuzz/tx_pool.cpp"]),
+            "fuzz_only",
+        )
+        # Headers, fuzz/util, and test/util/*_tests.cpp are NOT fuzz_only/unit_only -> full
+        self.assertEqual(
+            classify_changed_files(["src/test/fuzz/fuzz.h"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/test/fuzz/util/mempool.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/test/fuzz/util/foo_tests.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/test/util/tx_tests.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/test/mempool_tests.cpp", "src/qt/test/wallettests.cpp"]),
+            "full",  # wallettests.cpp does not end with _tests.cpp
+        )
+        self.assertEqual(
+            classify_changed_files(["src/test/mempool_tests.cpp", "src/wallet/test/coinselector_tests.cpp", "src/qt/test/wallet_tests.cpp"]),
+            "unit_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/txmempool.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["doc/foo.md"], draft_compile_check=True),
+            "full",
+        )
+
+    def test_tail_utf8_and_diff_warnings(self) -> None:
+        long_text = ("é" * 5000) + "\nERROR: AddressSanitizer: heap-use-after-free\n"
+        tailed = _tail_utf8(long_text, MAX_TAIL_BYTES)
+        self.assertLessEqual(len(tailed.encode("utf-8")), MAX_TAIL_BYTES)
+        self.assertTrue(tailed.startswith("[truncated]...\n"))
+        self.assertIn("AddressSanitizer: heap-use-after-free", tailed)
+
+        warnings_output = "\n".join(
+            [
+                "/data/worktrees/dynamic/src/other.cpp:10:5: warning: unused variable [-Wunused-variable]",
+                *[
+                    f"/data/worktrees/dynamic/src/txmempool.cpp:{i}:3: warning: warn #{i}"
+                    for i in range(1, 70)
+                ],
+                "/data/worktrees/dynamic/src/txmempool.cpp:1:3: warning: warn #1",
+            ]
+        )
+        diffs = extract_diff_warnings(warnings_output, ["src/txmempool.cpp"])
+        self.assertEqual(len(diffs), MAX_DIFF_WARNINGS)
+        self.assertTrue(all("txmempool.cpp" in w for w in diffs))
+        self.assertFalse(any("other.cpp" in w for w in diffs))
+
+    def test_sanitizer_env_and_cmake_cmds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+            )
+            env = build_sanitizer_env(cfg.worktree_dir, cfg)
+            self.assertIn("detect_leaks=0", env["ASAN_OPTIONS"])
+            self.assertIn("abort_on_error=1", env["ASAN_OPTIONS"])
+            self.assertIn("halt_on_error=1", env["UBSAN_OPTIONS"])
+            self.assertEqual(env["QT_QPA_PLATFORM"], "minimal")
+            self.assertEqual(env["CCACHE_DIR"], str(cfg.ccache_dir))
+            self.assertEqual(env["CCACHE_MAXSIZE"], "50G")
+
+            primary_cmd = build_primary_cmake_configure_cmd(cfg.worktree_dir, cfg.build_dir, cfg)
+            self.assertIn("-DBUILD_GUI=ON", primary_cmd)
+            self.assertIn("-DBUILD_GUI_TESTS=ON", primary_cmd)
+            self.assertIn("-DENABLE_IPC=ON", primary_cmd)
+            self.assertIn("-DWITH_ZMQ=ON", primary_cmd)
+            self.assertIn(f"-DSANITIZERS={cfg.sanitizers}", primary_cmd)
+
+            fuzz_cmd = build_fuzz_cmake_configure_cmd(cfg.worktree_dir, cfg.fuzz_build_dir, cfg)
+            self.assertIn("-DBUILD_FOR_FUZZING=ON", fuzz_cmd)
+            self.assertIn("-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer", fuzz_cmd)
+
+    def test_run_subprocess_timeout_termination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _out, timed_out, _elapsed = _run_subprocess(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                cwd=Path(tmp),
+                timeout_s=0.3,
+            )
+            self.assertTrue(timed_out)
+            self.assertNotEqual(rc, 0)
+
+
+class TestGitWorktreeAndRemoteHead(unittest.TestCase):
+    def test_prepare_worktree_and_resolve_remote_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            clone_dir = root / "clone"
+            wt_dir = root / "worktrees" / "dynamic"
+            mgr = GitCloneManager(clone_dir, allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = mgr.prepare_worktree(upstream.as_uri(), base_sha, pr_sha, wt_dir, pr_number=42)
+                self.assertEqual(wt, wt_dir)
+                self.assertEqual(
+                    run_git(["rev-parse", "HEAD"], cwd=wt_dir).stdout.strip().lower(),
+                    pr_sha,
+                )
+                # /data/clone remains untouched without checked out files (only .git)
+                self.assertFalse((clone_dir / "src" / "validation.cpp").exists())
+
+            # Test resolve_remote_head via ls-remote
+            fake_ls = subprocess.CompletedProcess(
+                ["git", "ls-remote"],
+                0,
+                f"{head_sha}\trefs/heads/master\n",
+                "",
+            )
+            with mock.patch("bitcoin_audit_worker.git_sync.run_git", return_value=fake_ls):
+                self.assertEqual(mgr.resolve_remote_head("https://github.com/bitcoin/bitcoin.git", "master"), head_sha)
+
+            fake_empty = subprocess.CompletedProcess(["git", "ls-remote"], 0, "", "")
+            with mock.patch("bitcoin_audit_worker.git_sync.run_git", return_value=fake_empty):
+                with self.assertRaises(GitSyncError):
+                    mgr.resolve_remote_head("https://github.com/bitcoin/bitcoin.git", "missing")
+
+
+class TestDynamicRunnerSuites(unittest.TestCase):
+    def _make_setup(self, tmp: str):
+        root = Path(tmp)
+        upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+        cfg = DynamicConfig(
+            enabled=True,
+            worktree_dir=root / "wt",
+            build_dir=root / "build",
+            fuzz_build_dir=root / "build-fuzz",
+            ccache_dir=root / "ccache",
+            fuzz_corpora_dir=root / "fuzz_corpora",
+            tmp_dir=root / "tmp",
+            unit_runs=2,
+            flake_runs=3,
+            fuzz_jobs=2,
+            fuzz_seconds_per_target=5,
+            fuzz_pure_seconds_per_target=10,
+        )
+        gm = GitCloneManager(root / "clone", allow_local_repos=True)
+        runner = DynamicRunner(cfg, gm)
+        return root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner
+
+    def _populate_warm_build(self, cfg: DynamicConfig, *, runner_body: str = "BASE_SCRIPTS = ['mempool_limit.py']\nEXTENDED_SCRIPTS = []\n") -> None:
+        (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+        (cfg.build_dir / "bin" / "bitcoind").write_text("", encoding="utf-8")
+        (cfg.build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+        (cfg.build_dir / "test" / "functional" / "test_runner.py").write_text(runner_body, encoding="utf-8")
+        (cfg.build_dir / "test" / "config.ini").write_text("[environment]\n", encoding="utf-8")
+
+    def test_pure_python_fast_path_symlink_refresh_and_flake_stress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner = self._make_setup(tmp)
+            # Commit a new functional test in upstream
+            func_dir = upstream / "test" / "functional"
+            func_dir.mkdir(parents=True, exist_ok=True)
+            (func_dir / "mempool_limit.py").write_text("print('ok')\n", encoding="utf-8")
+            (func_dir / "rpc_bind.py").write_text("print('ok')\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add functional tests"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            self._populate_warm_build(
+                cfg,
+                runner_body="BASE_SCRIPTS = ['mempool_limit.py', 'rpc_bind.py --ipv4']\nEXTENDED_SCRIPTS = []\n",
+            )
+            # Note: mempool_limit.py is intentionally NOT symlinked in build_dir yet!
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                # Symlink refresh cmake
+                if cmd_list[0] == "cmake" and "-B" in cmd_list and "--build" not in cmd_list:
+                    (cfg.build_dir / "test" / "functional" / "mempool_limit.py").write_text("", encoding="utf-8")
+                    return 0, "Configuring done\n", False, 0.1
+                # flake_stress test_runner.py
+                if "test_runner.py" in str(cmd_list[1]):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    csv_path = Path(res_arg.split("=", 1)[1])
+                    csv_path.write_text(
+                        "test,status,duration(seconds)\n"
+                        "rpc_bind.py --ipv4,Passed,1.1\n"
+                        "rpc_bind.py --ipv4,Passed,1.2\n"
+                        "rpc_bind.py --ipv4,Passed,1.3\n"
+                        "mempool_limit.py,Skipped,0.1\n"
+                        "mempool_limit.py,Skipped,0.1\n"
+                        "mempool_limit.py,Skipped,0.1\n"
+                        "ALL,Passed,3.9\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res = runner.run_job(
+                        job_id="job1",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=new_head,
+                        suites=["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke"],
+                        changed_files=["test/functional/mempool_limit.py", "test/functional/rpc_bind.py"],
+                    )
+
+            self.assertTrue(res["all_passed"])
+            self.assertTrue(res["build"]["skipped_no_cpp_changes"])
+            self.assertFalse(res["build"]["ran"])
+            self.assertFalse(res["suites"]["ctest_all"]["ran"])
+            self.assertFalse(res["suites"]["functional_all"]["ran"])
+            flake = res["suites"]["flake_stress"]
+            self.assertTrue(flake["ran"])
+            self.assertTrue(flake["ok"])
+            by_name = {r["test"]: r for r in flake["results"]}
+            self.assertEqual(by_name["rpc_bind.py"]["runs"], 3)
+            self.assertFalse(by_name["rpc_bind.py"]["skipped_all"])
+            self.assertTrue(by_name["mempool_limit.py"]["skipped_all"])
+            # Symlink refresh was called
+            self.assertTrue(any(c[0] == "cmake" and "-S" in c for c in seen_cmds))
+
+    def test_full_suites_unit_qt_functional_fuzz_and_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner = self._make_setup(tmp)
+            # Create a real patch against base_sha including validation, unit, qt unit, and fuzz files
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() { return 3; }\n", encoding="utf-8")
+            (upstream / "src" / "test").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "test" / "mempool_tests.cpp").write_text(
+                "BOOST_FIXTURE_TEST_SUITE(mempool_tests, TestingSetup)\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "qt" / "test").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "qt" / "test" / "wallet_tests.cpp").write_text(
+                "BOOST_AUTO_TEST_SUITE(qt_wallet)\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "test" / "fuzz").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "test" / "fuzz" / "tx_pool.cpp").write_text(
+                "FUZZ_TARGET(tx_pool)\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "-N", "src/test/mempool_tests.cpp", "src/qt/test/wallet_tests.cpp", "src/test/fuzz/tx_pool.cpp"], cwd=upstream)
+            patch_text = run_git(["diff"], cwd=upstream).stdout
+            run_git(["reset", "HEAD"], cwd=upstream)
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+            for rel in ("src/test/mempool_tests.cpp", "src/qt/test/wallet_tests.cpp", "src/test/fuzz/tx_pool.cpp"):
+                (upstream / rel).unlink()
+
+            # Pre-seed one fuzz corpus to test seeded_corpus=True vs offline fallback
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "seed1").write_bytes(b"abc")
+
+            seen_cmds: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append((cmd_list, dict(env) if env else None))
+                exe = Path(cmd_list[0]).name
+                if exe == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 14\n", False, 1.0
+                if exe.startswith("test_bitcoin-qt"):
+                    # Must have zero Boost flags
+                    self.assertEqual(len(cmd_list), 1)
+                    return 0, "PASS qt\n", False, 0.2
+                if exe.startswith("test_bitcoin"):
+                    self.assertIn("--catch_system_error=no", cmd_list)
+                    return 0, "OK\n", False, 0.2
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    csv_path = Path(res_arg.split("=", 1)[1])
+                    csv_path.write_text(
+                        "test,status,duration(seconds)\n"
+                        "feature_pruning.py,Passed,2.0\n"
+                        "interface_usdt_coinselection.py,Skipped,0.1\n"
+                        "ALL,Passed,2.1\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 0.5
+                if exe.startswith("fuzz"):
+                    if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                        return 0, "tx_pool\nprocess_message\n", False, 0.05
+                    return 0, "Done 1234 runs in 1 second(s)\n", False, 0.3
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    return 0, f"{cfg.worktree_dir}/src/validation.cpp:1:5: warning: test warning\n", False, 0.4
+                return 0, "", False, 0.1
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res = runner.run_job(
+                        job_id="job2",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=head_sha,
+                        suites=list(DYNAMIC_SUITES),
+                        candidate_tests={"fuzz": ["process_message"]},
+                        patch_text=patch_text,
+                    )
+
+            self.assertTrue(res["patch_applied"])
+            self.assertTrue(res["all_passed"])
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(len(res["build"]["diff_warnings"]), 1)
+            self.assertEqual(res["suites"]["ctest_all"]["total"], 14)
+            self.assertEqual(res["suites"]["functional_all"]["passed"], 1)
+            self.assertEqual(res["suites"]["functional_all"]["skipped_tests"], ["interface_usdt_coinselection.py"])
+            unit_names = {r["suite"] for r in res["suites"]["unit_stress"]["results"]}
+            self.assertEqual(unit_names, {"mempool_tests", "test_bitcoin-qt"})
+            fuzz_by_t = {r["target"]: r for r in res["suites"]["fuzz_smoke"]["results"]}
+            self.assertTrue(fuzz_by_t["tx_pool"]["seeded_corpus"])
+            self.assertEqual(fuzz_by_t["tx_pool"]["runs"], 1234)
+            self.assertFalse(fuzz_by_t["process_message"]["seeded_corpus"])
+
+    def test_zero_tests_failure_and_timeout_forces_all_passed_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner = self._make_setup(tmp)
+
+            def fake_subproc_zero(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                exe = Path(cmd_list[0]).name
+                if exe == "ctest":
+                    return 8, "No tests were found!!!\n", False, 0.1
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text("test,status,duration(seconds)\nALL,Passed,0.0\n", encoding="utf-8")
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.1
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc_zero):
+                    res = runner.run_job(
+                        job_id="job_zero",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        suites=["ctest_all", "functional_all"],
+                        changed_files=["src/validation.cpp"],
+                    )
+            self.assertFalse(res["all_passed"])
+            self.assertFalse(res["suites"]["ctest_all"]["ok"])
+            self.assertFalse(res["suites"]["functional_all"]["ok"])
+
+            def fake_subproc_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name == "ctest":
+                    return -1, "hang\n", True, 10.0
+                return 0, "", False, 0.1
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc_timeout):
+                    res_to = runner.run_job(
+                        job_id="job_to",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        suites=["ctest_all"],
+                        changed_files=["src/validation.cpp"],
+                    )
+            self.assertEqual(res_to["status"], "timed_out")
+            self.assertFalse(res_to["all_passed"])
+            self.assertTrue(res_to["suites"]["ctest_all"]["timed_out"])
+
+
+class TestDynamicJobManagerAndServer(unittest.TestCase):
+    def test_two_stage_warmup_busy_guard_and_ring_buffer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            stage2_gate = threading.Event()
+            stage2_entered = threading.Event()
+
+            class FakeRunner(DynamicRunner):
+                def warm_stage_primary(self, repo_url: str, sha: str) -> None:
+                    self.config.build_dir.mkdir(parents=True, exist_ok=True)
+
+                def warm_stage_fuzz(self) -> None:
+                    stage2_entered.set()
+                    stage2_gate.wait(timeout=5.0)
+
+                def run_job(self, **kwargs):
+                    return {
+                        "job_id": kwargs["job_id"],
+                        "status": "completed",
+                        "all_passed": True,
+                        "failure_summary": "",
+                        "repo_url": kwargs["repo_url"],
+                        "base_sha": kwargs["base_sha"],
+                        "head_sha": kwargs["head_sha"],
+                        "suites_requested": list(kwargs["suites"]),
+                        "patch_applied": False,
+                        "elapsed_s": 0.01,
+                        "error": "",
+                        "build": {"ran": True, "ok": True, "skipped_no_cpp_changes": False, "sanitizers": cfg.sanitizers, "targets": ["all"], "elapsed_s": 0.01, "ccache_hit_rate": "", "diff_warnings": [], "error_tail": ""},
+                        "fuzz_build": {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""},
+                        "suites": {},
+                    }
+
+            mgr = DynamicJobManager(cfg, gm, runner=FakeRunner(cfg, gm))
+            try:
+                with mock.patch.object(gm, "resolve_remote_head", return_value="a" * 40):
+                    mgr.start_warmup(async_=True)
+                    self.assertTrue(stage2_entered.wait(timeout=3.0))
+                    # Stage 1 is done so state=="ready", yet Stage 2 is active so _busy_or_warming MUST block clear_cache/warmup!
+                    st = mgr.status()
+                    self.assertEqual(st["state"], "ready")
+                    self.assertEqual(st["warmed_sha"], "a" * 40)
+                    with self.assertRaises(DynamicConflictError):
+                        mgr.clear_cache()
+                    with self.assertRaises(DynamicConflictError):
+                        mgr.start_warmup()
+                    stage2_gate.set()
+
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if mgr.status()["fuzz_warmed_sha"] == "a" * 40 and not mgr._busy_or_warming:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(mgr.status()["fuzz_warmed_sha"], "a" * 40)
+
+                cleared = mgr.clear_cache(clear_build=True, clear_fuzz_build=True, clear_ccache=True)
+                self.assertEqual(cleared["status"], "cleared")
+                self.assertEqual(mgr.status()["state"], "idle")
+
+                # Ring buffer keeps at most JOB_RING_BUFFER_SIZE (32) jobs
+                ids: list[str] = []
+                for idx in range(JOB_RING_BUFFER_SIZE + 5):
+                    q = mgr.submit_job(
+                        {
+                            "repo_url": "https://github.com/bitcoin/bitcoin.git",
+                            "base_sha": "a" * 40,
+                            "head_sha": "b" * 40,
+                            "pr_number": idx + 1,
+                            "has_prod_cpp_changes": False,
+                            "suites": ["ctest_all"],
+                            "changed_files": [],
+                            "candidate_tests": {},
+                            "patch_text": "",
+                        }
+                    )
+                    ids.append(q["job_id"])
+                self.assertIsNone(mgr.get_job(ids[0]))
+                self.assertIsNotNone(mgr.get_job(ids[-1]))
+            finally:
+                stage2_gate.set()
+                mgr.shutdown()
+
+    def test_http_endpoints_and_disabled_503(self) -> None:
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            secret = "test-worker-secret-token"
+            auth_hdr = {"Authorization": f"Bearer {secret}"}
+
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=secret,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                dynamic_enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            rag = RagEngine(
+                cfg.rag_index_dir,
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+            gm = GitCloneManager(cfg.clone_dir)
+
+            class InstantRunner(DynamicRunner):
+                def run_job(self, **kwargs):
+                    return {
+                        "job_id": kwargs["job_id"],
+                        "status": "completed",
+                        "all_passed": True,
+                        "failure_summary": "",
+                        "repo_url": kwargs["repo_url"],
+                        "base_sha": kwargs["base_sha"],
+                        "head_sha": kwargs["head_sha"],
+                        "suites_requested": list(kwargs["suites"]),
+                        "patch_applied": False,
+                        "elapsed_s": 0.1,
+                        "error": "",
+                        "build": {"ran": True, "ok": True, "skipped_no_cpp_changes": False, "sanitizers": cfg.to_dynamic_config().sanitizers, "targets": ["all"], "elapsed_s": 0.1, "ccache_hit_rate": "95.0%", "diff_warnings": [], "error_tail": ""},
+                        "fuzz_build": {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""},
+                        "suites": {},
+                    }
+
+            dm = DynamicJobManager(cfg.to_dynamic_config(), gm, runner=InstantRunner(cfg.to_dynamic_config(), gm))
+            server = build_server(cfg, git_manager=gm, rag_engine=rag, dynamic_manager=dm, start_rag=False)
+            port = server.server_address[1]
+            stop = threading.Event()
+            t = threading.Thread(target=serve_until_stopped, args=(server,), kwargs={"stop_event": stop, "install_signals": False}, daemon=True)
+            t.start()
+            try:
+                code, health = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
+                self.assertEqual(code, 200)
+                self.assertEqual(health["version"], "0.2.0")
+                self.assertEqual(health["status"], "ok")
+                self.assertTrue(health["dynamic"]["enabled"])
+                for s in DYNAMIC_SUITES:
+                    self.assertIn(s, health["suites_available"])
+
+                # Auth enforced
+                code, _ = _http_call(port, "POST", "/v1/dynamic/warmup")
+                self.assertEqual(code, 401)
+
+                # Bad patch_text with mismatched SHAs -> 400
+                code, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/jobs",
+                    headers=auth_hdr,
+                    body=json.dumps(
+                        {
+                            "base_sha": "a" * 40,
+                            "head_sha": "b" * 40,
+                            "suites": ["draft_compile_check"],
+                            "patch_text": "diff --git a/x b/x\n",
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(code, 400)
+
+                # Oversized patch_text > 1MB -> 413
+                code, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/jobs",
+                    headers=auth_hdr,
+                    body=json.dumps(
+                        {
+                            "base_sha": "a" * 40,
+                            "head_sha": "a" * 40,
+                            "suites": ["draft_compile_check"],
+                            "patch_text": "x" * (MAX_PATCH_BYTES + 10),
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(code, 413)
+
+                # Oversized body > 2MB -> 413 (repeated to verify zero TCP RST race on Windows/loopback)
+                oversized_body = b'{"pad":"' + (b"x" * (MAX_DYNAMIC_REQUEST_BYTES + 10)) + b'"}'
+                for _ in range(5):
+                    code, err_body = _http_call(
+                        port,
+                        "POST",
+                        "/v1/dynamic/jobs",
+                        headers=auth_hdr,
+                        body=oversized_body,
+                    )
+                    self.assertEqual(code, 413)
+                    self.assertIn("exceeds", err_body["error"])
+
+                # Valid job -> 202 and poll -> 200
+                code, queued = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/jobs",
+                    headers=auth_hdr,
+                    body=json.dumps(
+                        {
+                            "base_sha": "a" * 40,
+                            "head_sha": "b" * 40,
+                            "suites": ["ctest_all"],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(code, 202)
+                self.assertEqual(queued["status"], "queued")
+                job_id = queued["job_id"]
+
+                deadline = time.monotonic() + 3.0
+                job_data = {}
+                while time.monotonic() < deadline:
+                    code, job_data = _http_call(port, "GET", f"/v1/dynamic/jobs/{job_id}", headers=auth_hdr)
+                    self.assertEqual(code, 200)
+                    if job_data["status"] == "completed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(job_data["status"], "completed")
+                self.assertTrue(job_data["all_passed"])
+
+                # Unknown job -> 404
+                code, _ = _http_call(port, "GET", "/v1/dynamic/jobs/nonexistent", headers=auth_hdr)
+                self.assertEqual(code, 404)
+
+                # Clear cache -> 200
+                code, cleared = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/clear-cache",
+                    headers=auth_hdr,
+                    body=json.dumps({"clear_fuzz_corpora": False}).encode("utf-8"),
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(cleared["status"], "cleared")
+            finally:
+                stop.set()
+                t.join(timeout=5.0)
+
+            # Disabled worker -> 503 on dynamic endpoints & suites_available == ["static", "rag"]
+            cfg_off = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=secret,
+                clone_dir=root / "clone_off",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                dynamic_enabled=False,
+            )
+            srv_off = build_server(cfg_off, rag_engine=rag, start_rag=False)
+            port_off = srv_off.server_address[1]
+            stop_off = threading.Event()
+            t_off = threading.Thread(target=serve_until_stopped, args=(srv_off,), kwargs={"stop_event": stop_off, "install_signals": False}, daemon=True)
+            t_off.start()
+            try:
+                code, health_off = _http_call(port_off, "GET", "/v1/health", headers=auth_hdr)
+                self.assertEqual(code, 200)
+                self.assertEqual(health_off["suites_available"], ["static", "rag"])
+                self.assertEqual(health_off["dynamic"]["state"], "disabled")
+
+                for ep in ("/v1/dynamic/jobs", "/v1/dynamic/warmup", "/v1/dynamic/clear-cache"):
+                    code, _ = _http_call(port_off, "POST", ep, headers=auth_hdr, body=b"{}")
+                    self.assertEqual(code, 503)
+            finally:
+                stop_off.set()
+                t_off.join(timeout=5.0)
+
+    def test_parse_args_dynamic_flags(self) -> None:
+        cfg = parse_args(
+            [
+                "--no-dynamic-enabled",
+                "--build-jobs", "4",
+                "--link-jobs", "1",
+                "--ccache-max-gb", "25",
+                "--functional-jobs", "3",
+                "--flake-runs", "5",
+                "--unit-runs", "3",
+                "--no-fuzz-enabled",
+                "--fuzz-seconds", "15",
+                "--dynamic-timeout-s", "900",
+            ]
+        )
+        self.assertFalse(cfg.dynamic_enabled)
+        self.assertEqual(cfg.build_jobs, 4)
+        self.assertEqual(cfg.link_jobs, 1)
+        self.assertEqual(cfg.ccache_max_gb, 25)
+        self.assertEqual(cfg.functional_jobs, 3)
+        self.assertEqual(cfg.flake_runs, 5)
+        self.assertEqual(cfg.unit_runs, 3)
+        self.assertFalse(cfg.fuzz_enabled)
+        self.assertEqual(cfg.fuzz_seconds, 15)
+        self.assertEqual(cfg.dynamic_timeout_s, 900.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

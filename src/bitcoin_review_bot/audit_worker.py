@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import AuditWorkerConfig, resolve_secret
 from bitcoin_review_bot.http_client import get_json, post_json
-from bitcoin_review_bot.models import PreflightResult, WorkerAnalysisResult
+from bitcoin_review_bot.models import DynamicVerificationResult, PreflightResult, WorkerAnalysisResult
 
 _TRUNCATION_NOTICE = "\n... [truncated]"
 _HTTP_CODE_RE = re.compile(r"^HTTP\s+(\d{3}):\s*(.*)$", re.DOTALL)
@@ -58,6 +59,27 @@ def _as_str_list(val: Any) -> list[str]:
     if not isinstance(val, Sequence) or isinstance(val, (str, bytes, bytearray)):
         return []
     return [str(item) for item in val if item is not None and str(item).strip()]
+
+
+def _extract_candidate_test_ids(raw_entries: Any) -> tuple[str, ...]:
+    if not isinstance(raw_entries, Sequence) or isinstance(raw_entries, (str, bytes, bytearray)):
+        return ()
+    seen: dict[str, None] = {}
+    for item in raw_entries:
+        if isinstance(item, Mapping):
+            tid = str(item.get("test_id") or "").strip()
+        elif isinstance(item, str):
+            tid = item.strip()
+        else:
+            tid = ""
+        if tid and tid not in seen:
+            seen[tid] = None
+    return tuple(seen.keys())
+
+
+def _fence_for_text(text: str) -> str:
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 24_000) -> str:
@@ -227,6 +249,235 @@ def format_historical_bugs(data: Mapping[str, Any] | None, max_bytes: int = 16_0
     return _truncate_utf8("\n".join(lines).strip(), max_bytes)
 
 
+def format_dynamic_verification(
+    data: Mapping[str, Any] | None,
+    max_bytes: int = 16_000,
+) -> tuple[str, str]:
+    """Deterministically format worker dynamic verification output within max_bytes UTF-8.
+
+    Returns (markdown_block, one_line_summary).
+    """
+    if data is None or not isinstance(data, Mapping) or max_bytes <= 0:
+        return ("", "")
+
+    status = str(data.get("status") or "unknown").strip().lower()
+    all_passed = bool(data.get("all_passed", False))
+    failure_summary = str(data.get("failure_summary") or "").strip()
+    elapsed_s = _safe_float(data.get("elapsed_s", 0.0))
+    job_error = str(data.get("error") or "").strip()
+    patch_applied = bool(data.get("patch_applied", False))
+
+    lines: list[str] = [
+        (
+            f"Summary: status=`{status}`; all_passed=`{str(all_passed).lower()}`; "
+            f"elapsed={elapsed_s:.1f}s"
+            + ("; patch_applied=true" if patch_applied else "")
+        )
+    ]
+    if failure_summary:
+        lines.append(f"Failure summary: {failure_summary}")
+    if job_error:
+        lines.append(f"Error: {job_error}")
+
+    tail_cap = min(4096, max(512, max_bytes // 3))
+
+    def _append_tail(label: str, raw_tail: Any) -> None:
+        tail_txt = str(raw_tail or "").strip()
+        if not tail_txt:
+            return
+        bounded = _truncate_utf8(tail_txt, tail_cap)
+        fence = _fence_for_text(bounded)
+        lines.append(f"  - {label}:")
+        lines.append(f"    {fence}text")
+        for ln in bounded.splitlines():
+            lines.append(f"    {ln}")
+        lines.append(f"    {fence}")
+
+    build_map = data.get("build") if isinstance(data.get("build"), Mapping) else {}
+    build_ran = bool(build_map.get("ran", False))
+    build_ok = bool(build_map.get("ok", True))
+    skipped_no_cpp = bool(build_map.get("skipped_no_cpp_changes", False))
+    if build_ran:
+        sanitizers = str(build_map.get("sanitizers") or "")
+        targets = _as_str_list(build_map.get("targets"))
+        b_elapsed = _safe_float(build_map.get("elapsed_s", 0.0))
+        ccache_rate = str(build_map.get("ccache_hit_rate") or "").strip()
+        diff_warnings = _as_str_list(build_map.get("diff_warnings"))
+        b_status = "PASS" if build_ok else "FAIL"
+        meta_bits = [f"targets={','.join(targets) or 'all'}", f"elapsed={b_elapsed:.1f}s"]
+        if sanitizers:
+            meta_bits.append(f"sanitizers=`{sanitizers}`")
+        if ccache_rate:
+            meta_bits.append(f"ccache_hit={ccache_rate}")
+        lines.append(f"- **Build**: `{b_status}` ({'; '.join(meta_bits)})")
+        if diff_warnings:
+            lines.append(f"  - Diff compiler warnings ({len(diff_warnings)}):")
+            for warn in diff_warnings[:50]:
+                lines.append(f"    - `{warn}`")
+        if not build_ok:
+            _append_tail("Compile error tail", build_map.get("error_tail"))
+    elif skipped_no_cpp:
+        lines.append("- **Build**: skipped (no C++ changes; using warm binaries)")
+    elif build_map and not build_ok:
+        lines.append("- **Build**: `FAIL`")
+        _append_tail("Error tail", build_map.get("error_tail"))
+
+    fuzz_build_map = data.get("fuzz_build") if isinstance(data.get("fuzz_build"), Mapping) else {}
+    if bool(fuzz_build_map.get("ran", False)):
+        fb_ok = bool(fuzz_build_map.get("ok", False))
+        fb_elapsed = _safe_float(fuzz_build_map.get("elapsed_s", 0.0))
+        lines.append(f"- **Fuzz Build**: `{'PASS' if fb_ok else 'FAIL'}` ({fb_elapsed:.1f}s)")
+        if not fb_ok:
+            _append_tail("Fuzz build error tail", fuzz_build_map.get("error_tail"))
+
+    suites_map = data.get("suites") if isinstance(data.get("suites"), Mapping) else {}
+    summary_bits: list[str] = []
+
+    ctest = suites_map.get("ctest_all") if isinstance(suites_map.get("ctest_all"), Mapping) else None
+    if ctest and bool(ctest.get("ran", False)):
+        c_ok = bool(ctest.get("ok", False))
+        c_to = bool(ctest.get("timed_out", False))
+        c_tot = _safe_int(ctest.get("total", 0))
+        c_pass = _safe_int(ctest.get("passed", 0))
+        c_fail = _safe_int(ctest.get("failed", 0))
+        c_elapsed = _safe_float(ctest.get("elapsed_s", 0.0))
+        c_tag = "TIMED_OUT" if c_to else ("PASS" if c_ok else "FAIL")
+        lines.append(
+            f"- **ctest_all**: `{c_tag}` ({c_pass}/{c_tot} passed, {c_fail} failed, {c_elapsed:.1f}s)"
+        )
+        failed_tests = _as_str_list(ctest.get("failed_tests"))
+        if failed_tests:
+            lines.append("  - Failed tests: " + ", ".join(f"`{t}`" for t in failed_tests[:30]))
+        if not c_ok or c_to:
+            _append_tail("ctest_all failure tail", ctest.get("failure_tail"))
+        summary_bits.append(f"ctest {c_pass}/{c_tot}" + (" (TIMEOUT)" if c_to else ""))
+
+    unit_s = suites_map.get("unit_stress") if isinstance(suites_map.get("unit_stress"), Mapping) else None
+    if unit_s and bool(unit_s.get("ran", False)):
+        u_ok = bool(unit_s.get("ok", False))
+        u_to = bool(unit_s.get("timed_out", False))
+        u_runs = _safe_int(unit_s.get("runs_per_suite", 0))
+        u_elapsed = _safe_float(unit_s.get("elapsed_s", 0.0))
+        u_results = unit_s.get("results")
+        u_list = [r for r in u_results if isinstance(r, Mapping)] if isinstance(u_results, Sequence) and not isinstance(u_results, (str, bytes, bytearray)) else []
+        u_tag = "TIMED_OUT" if u_to else ("PASS" if u_ok else "FAIL")
+        lines.append(
+            f"- **unit_stress**: `{u_tag}` ({u_runs}x across {len(u_list)} suite(s), {u_elapsed:.1f}s)"
+        )
+        for item in u_list:
+            sname = str(item.get("suite") or "unknown")
+            iruns = _safe_int(item.get("runs", 0))
+            ipass = _safe_int(item.get("passed", 0))
+            ifail = _safe_int(item.get("failed", 0))
+            if ifail > 0 or not u_ok:
+                lines.append(f"  - `{sname}`: {ipass}/{iruns} passed, {ifail} failed")
+                _append_tail(f"`{sname}` failure tail", item.get("failure_tail"))
+        summary_bits.append(f"unit {u_runs}x ({len(u_list)} suites)" + (" (TIMEOUT)" if u_to else ""))
+
+    func_all = suites_map.get("functional_all") if isinstance(suites_map.get("functional_all"), Mapping) else None
+    if func_all and bool(func_all.get("ran", False)):
+        f_ok = bool(func_all.get("ok", False))
+        f_to = bool(func_all.get("timed_out", False))
+        f_tot = _safe_int(func_all.get("total", 0))
+        f_pass = _safe_int(func_all.get("passed", 0))
+        f_skip = _safe_int(func_all.get("skipped", 0))
+        f_fail = _safe_int(func_all.get("failed", 0))
+        f_elapsed = _safe_float(func_all.get("elapsed_s", 0.0))
+        f_tag = "TIMED_OUT" if f_to else ("PASS" if f_ok else "FAIL")
+        lines.append(
+            f"- **functional_all**: `{f_tag}` ({f_pass}/{f_tot} passed, {f_skip} skipped, {f_fail} failed, {f_elapsed:.1f}s)"
+        )
+        skipped_tests = _as_str_list(func_all.get("skipped_tests"))
+        if skipped_tests:
+            lines.append("  - Skipped tests: " + ", ".join(f"`{t}`" for t in skipped_tests[:30]))
+        raw_failed_res = func_all.get("failed_results")
+        if isinstance(raw_failed_res, Sequence) and not isinstance(raw_failed_res, (str, bytes, bytearray)):
+            for fr in list(raw_failed_res)[:25]:
+                if isinstance(fr, Mapping):
+                    tname = str(fr.get("test") or fr.get("name") or "unknown")
+                    tstat = str(fr.get("status") or "Failed")
+                    lines.append(f"  - Failed: `{tname}` ({tstat})")
+                elif fr is not None and str(fr).strip():
+                    lines.append(f"  - Failed: `{str(fr).strip()}`")
+        if not f_ok or f_to:
+            _append_tail("functional_all failure tail", func_all.get("failure_tail"))
+        skip_note = f" ({f_skip} skipped)" if f_skip > 0 else ""
+        summary_bits.append(f"func {f_pass}/{f_tot}{skip_note}" + (" (TIMEOUT)" if f_to else ""))
+
+    flake = suites_map.get("flake_stress") if isinstance(suites_map.get("flake_stress"), Mapping) else None
+    if flake and bool(flake.get("ran", False)):
+        fl_ok = bool(flake.get("ok", False))
+        fl_to = bool(flake.get("timed_out", False))
+        fl_runs = _safe_int(flake.get("runs_per_file", 0))
+        fl_elapsed = _safe_float(flake.get("elapsed_s", 0.0))
+        fl_results = flake.get("results")
+        fl_list = [r for r in fl_results if isinstance(r, Mapping)] if isinstance(fl_results, Sequence) and not isinstance(fl_results, (str, bytes, bytearray)) else []
+        fl_tag = "TIMED_OUT" if fl_to else ("PASS" if fl_ok else "FAIL")
+        lines.append(
+            f"- **flake_stress**: `{fl_tag}` ({fl_runs}x across {len(fl_list)} script(s), {fl_elapsed:.1f}s)"
+        )
+        for item in fl_list:
+            tname = str(item.get("test") or "unknown")
+            iruns = _safe_int(item.get("runs", 0))
+            ipass = _safe_int(item.get("passed", 0))
+            ifail = _safe_int(item.get("failed", 0))
+            iskip = _safe_int(item.get("skipped", 0))
+            skipped_all = bool(item.get("skipped_all", False))
+            warn_flag = " [WARNING: SKIPPED ALL]" if skipped_all else ""
+            lines.append(
+                f"  - `{tname}`: {ipass}/{iruns} passed, {ifail} failed, {iskip} skipped{warn_flag}"
+            )
+            if ifail > 0:
+                _append_tail(f"`{tname}` failure tail", item.get("failure_tail"))
+        if (not fl_ok or fl_to) and flake.get("failure_tail"):
+            _append_tail("flake_stress failure tail", flake.get("failure_tail"))
+        summary_bits.append(f"flake {fl_runs}x ({len(fl_list)} scripts)" + (" (TIMEOUT)" if fl_to else ""))
+
+    fuzz = suites_map.get("fuzz_smoke") if isinstance(suites_map.get("fuzz_smoke"), Mapping) else None
+    if fuzz and bool(fuzz.get("ran", False)):
+        fz_ok = bool(fuzz.get("ok", False))
+        fz_to = bool(fuzz.get("timed_out", False))
+        fz_secs = _safe_int(fuzz.get("seconds_per_target", 0))
+        fz_elapsed = _safe_float(fuzz.get("elapsed_s", 0.0))
+        fz_results = fuzz.get("results")
+        fz_list = [r for r in fz_results if isinstance(r, Mapping)] if isinstance(fz_results, Sequence) and not isinstance(fz_results, (str, bytes, bytearray)) else []
+        fz_tag = "TIMED_OUT" if fz_to else ("PASS" if fz_ok else "FAIL")
+        lines.append(
+            f"- **fuzz_smoke**: `{fz_tag}` ({fz_secs}s/target across {len(fz_list)} target(s), {fz_elapsed:.1f}s)"
+        )
+        for item in fz_list:
+            tgt = str(item.get("target") or "unknown")
+            tok = bool(item.get("ok", False))
+            seeded = bool(item.get("seeded_corpus", False))
+            runs = _safe_int(item.get("runs", 0))
+            telapsed = _safe_float(item.get("elapsed_s", 0.0))
+            lines.append(
+                f"  - `{tgt}`: `{'PASS' if tok else 'FAIL'}` (runs={runs:,}, seeded_corpus={str(seeded).lower()}, {telapsed:.1f}s)"
+            )
+            if not tok:
+                _append_tail(f"`{tgt}` fuzz tail", item.get("failure_tail"))
+        summary_bits.append(f"fuzz {len(fz_list)} targets" + (" (TIMEOUT)" if fz_to else ""))
+
+    if not summary_bits:
+        if build_ran:
+            summary_bits.append("build ok" if build_ok else "build FAILED")
+        elif skipped_no_cpp:
+            summary_bits.append("no C++ changes (skipped)")
+        else:
+            summary_bits.append(status)
+
+    if status == "timed_out":
+        one_line = f"TIMED OUT ({', '.join(summary_bits)}) in {elapsed_s:.1f}s"
+    elif not all_passed:
+        fail_note = f": {failure_summary}" if failure_summary else ""
+        one_line = f"FAILED ({', '.join(summary_bits)}) in {elapsed_s:.1f}s{fail_note}"
+    else:
+        one_line = f"{', '.join(summary_bits)} in {elapsed_s:.1f}s"
+
+    markdown_block = _truncate_utf8("\n".join(lines).strip(), max_bytes)
+    return (markdown_block, one_line)
+
+
 class AuditWorkerClient:
     """Stdlib-only client for the secret-less bitcoin-audit-worker HTTP JSON API."""
 
@@ -356,10 +607,25 @@ class AuditWorkerClient:
         rag_error = redact_secrets(str(rag.get("error") or ""), [token])
 
         if ready:
+            dyn_raw = data.get("dynamic")
+            if isinstance(dyn_raw, Mapping):
+                dyn_state = str(
+                    dyn_raw.get("state") or ("idle" if dyn_raw.get("enabled") else "disabled")
+                ).strip() or "unknown"
+                suites_avail = _as_str_list(data.get("suites_available"))
+                if suites_avail:
+                    summary = (
+                        f"ready ({records} bugs, {embedder}; "
+                        f"dynamic={dyn_state}; suites={','.join(suites_avail)})"
+                    )
+                else:
+                    summary = f"ready ({records} bugs, {embedder}; dynamic={dyn_state})"
+            else:
+                summary = f"ready ({records} bugs, {embedder})"
             return PreflightResult(
                 backend_name="audit_worker",
                 ok=True,
-                summary=f"ready ({records} bugs, {embedder})",
+                summary=summary,
             )
 
         if status == "indexing" or rag_state == "indexing":
@@ -438,9 +704,15 @@ class AuditWorkerClient:
             _safe_int(static_map.get("changed_prod_functions_count", 0)) if static_map else 0
         )
         candidate_tests_count = 0
+        candidate_unit_tests: tuple[str, ...] = ()
+        candidate_functional_tests: tuple[str, ...] = ()
+        candidate_fuzz_targets: tuple[str, ...] = ()
         if static_map:
             raw_candidates = static_map.get("candidate_tests")
             if isinstance(raw_candidates, Mapping):
+                candidate_unit_tests = _extract_candidate_test_ids(raw_candidates.get("unit"))
+                candidate_functional_tests = _extract_candidate_test_ids(raw_candidates.get("functional"))
+                candidate_fuzz_targets = _extract_candidate_test_ids(raw_candidates.get("fuzz"))
                 for cat in ("unit", "functional", "fuzz"):
                     cat_entries = raw_candidates.get(cat)
                     if isinstance(cat_entries, Sequence) and not isinstance(
@@ -465,4 +737,231 @@ class AuditWorkerClient:
             rag_matches_count=rag_matches_count,
             analysis_complete=analysis_complete,
             elapsed_s=elapsed_s,
+            candidate_functional_tests=candidate_functional_tests,
+            candidate_unit_tests=candidate_unit_tests,
+            candidate_fuzz_targets=candidate_fuzz_targets,
+        )
+
+    def run_dynamic_job(
+        self,
+        repo_url: str,
+        base_sha: str,
+        head_sha: str,
+        *,
+        pr_number: int | None = None,
+        has_prod_cpp_changes: bool = False,
+        suites: Sequence[str] | None = None,
+        changed_files: Sequence[str] = (),
+        candidate_functional_tests: Sequence[str] = (),
+        candidate_unit_tests: Sequence[str] = (),
+        candidate_fuzz_targets: Sequence[str] = (),
+        patch_text: str = "",
+    ) -> DynamicVerificationResult:
+        """Submit a POST /v1/dynamic/jobs verification job and poll until completion or deadline."""
+        if not self.config.url:
+            return DynamicVerificationResult(
+                ok=False,
+                ran=False,
+                all_passed=False,
+                build_ok=True,
+                error="audit_worker.url is not configured.",
+            )
+
+        token = ""
+        try:
+            post_headers, token = self._resolve_auth_headers(
+                base_headers={"Content-Type": "application/json", "Accept": "application/json"}
+            )
+            poll_headers, _ = self._resolve_auth_headers(
+                base_headers={"Accept": "application/json"}
+            )
+        except Exception as exc:
+            return DynamicVerificationResult(
+                ok=False,
+                ran=False,
+                all_passed=False,
+                build_ok=True,
+                error=redact_secrets(str(exc), [token]),
+            )
+
+        normalized_pr_number = (
+            pr_number
+            if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
+            else None
+        )
+        effective_suites = list(suites) if suites is not None else list(self.config.dynamic_suites)
+        payload: dict[str, Any] = {
+            "repo_url": repo_url,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "pr_number": normalized_pr_number,
+            "has_prod_cpp_changes": bool(has_prod_cpp_changes),
+            "suites": effective_suites,
+            "changed_files": list(changed_files),
+            "candidate_tests": {
+                "functional": list(candidate_functional_tests),
+                "unit": list(candidate_unit_tests),
+                "fuzz": list(candidate_fuzz_targets),
+            },
+            "patch_text": patch_text,
+        }
+
+        base_url = self.config.url.rstrip("/")
+        deadline = time.monotonic() + float(self.config.dynamic_timeout_s)
+
+        try:
+            submit_resp = post_json(
+                f"{base_url}/v1/dynamic/jobs",
+                post_headers,
+                payload,
+                provider_label="audit_worker",
+                timeout=30.0,
+                max_attempts=1,
+                deadline_monotonic=deadline,
+                allow_local_http=True,
+            )
+        except Exception as exc:
+            err_text = redact_secrets(str(exc), [token])
+            m = _HTTP_CODE_RE.match(err_text)
+            if m and int(m.group(1)) in (404, 503):
+                return DynamicVerificationResult(
+                    ok=True,
+                    ran=False,
+                    all_passed=True,
+                    build_ok=True,
+                    summary_line="dynamic verification not supported/disabled on worker",
+                )
+            return DynamicVerificationResult(
+                ok=False,
+                ran=False,
+                all_passed=False,
+                build_ok=True,
+                error=err_text,
+            )
+
+        job_id = str(submit_resp.get("job_id") or "").strip()
+        if not job_id:
+            return DynamicVerificationResult(
+                ok=False,
+                ran=False,
+                all_passed=False,
+                build_ok=True,
+                error="Audit worker /v1/dynamic/jobs response missing job_id.",
+            )
+
+        poll_url = f"{base_url}/v1/dynamic/jobs/{job_id}"
+        poll_interval = float(self.config.dynamic_poll_interval_s)
+
+        def _timeout_result() -> DynamicVerificationResult:
+            msg = (
+                f"Dynamic verification polling deadline exceeded after "
+                f"{float(self.config.dynamic_timeout_s):.0f}s (job {job_id})."
+            )
+            return DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=False,
+                build_ok=True,
+                failure_summary=msg,
+                markdown=f"Summary: status=`timed_out`; all_passed=`false`\nFailure summary: {msg}",
+                summary_line=f"TIMED OUT after {float(self.config.dynamic_timeout_s):.0f}s",
+                elapsed_s=float(self.config.dynamic_timeout_s),
+                error=msg,
+            )
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _timeout_result()
+            try:
+                job_data = get_json(
+                    poll_url,
+                    poll_headers,
+                    provider_label="audit_worker",
+                    timeout=30.0,
+                    max_attempts=1,
+                    deadline_monotonic=deadline,
+                    allow_local_http=True,
+                )
+            except TimeoutError:
+                return _timeout_result()
+            except Exception as exc:
+                err_text = redact_secrets(str(exc), [token])
+                if time.monotonic() >= deadline:
+                    return _timeout_result()
+                return DynamicVerificationResult(
+                    ok=False,
+                    ran=False,
+                    all_passed=False,
+                    build_ok=True,
+                    error=err_text,
+                )
+
+            status = str(job_data.get("status") or "").strip().lower()
+            if status in ("completed", "failed", "timed_out"):
+                break
+
+            remaining_after = deadline - time.monotonic()
+            if remaining_after <= 0:
+                return _timeout_result()
+            time.sleep(min(poll_interval, remaining_after))
+
+        build_map = job_data.get("build") if isinstance(job_data.get("build"), Mapping) else {}
+        build_ok = bool(build_map.get("ok", True))
+        compile_error = ""
+        if not build_ok:
+            raw_compile = str(
+                build_map.get("error_tail")
+                or job_data.get("error")
+                or job_data.get("failure_summary")
+                or ""
+            )
+            compile_error = redact_secrets(raw_compile, [token])
+
+        fuzz_build_map = (
+            job_data.get("fuzz_build") if isinstance(job_data.get("fuzz_build"), Mapping) else {}
+        )
+        fuzz_build_bad = bool(fuzz_build_map.get("ran", False)) and not bool(
+            fuzz_build_map.get("ok", False)
+        )
+        suites_map = job_data.get("suites") if isinstance(job_data.get("suites"), Mapping) else {}
+        any_suite_bad = any(
+            isinstance(s_obj, Mapping)
+            and bool(s_obj.get("ran", False))
+            and (not bool(s_obj.get("ok", False)) or bool(s_obj.get("timed_out", False)))
+            for s_obj in suites_map.values()
+        )
+        raw_all_passed = bool(job_data.get("all_passed", False))
+        all_passed = (
+            raw_all_passed
+            and (status == "completed")
+            and build_ok
+            and not fuzz_build_bad
+            and not any_suite_bad
+        )
+
+        failure_summary = redact_secrets(str(job_data.get("failure_summary") or "").strip(), [token])
+        job_err = redact_secrets(str(job_data.get("error") or "").strip(), [token])
+        if not all_passed and not failure_summary:
+            failure_summary = job_err or f"Dynamic verification {status}."
+
+        markdown_raw, summary_line_raw = format_dynamic_verification(
+            job_data,
+            max_bytes=self.config.max_dynamic_bytes,
+        )
+        markdown = redact_secrets(markdown_raw, [token])
+        summary_line = redact_secrets(summary_line_raw, [token])
+        elapsed_s = _safe_float(job_data.get("elapsed_s", 0.0))
+
+        return DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=all_passed,
+            build_ok=build_ok,
+            compile_error=compile_error,
+            failure_summary=failure_summary,
+            markdown=markdown,
+            summary_line=summary_line,
+            elapsed_s=elapsed_s,
+            error=job_err,
         )

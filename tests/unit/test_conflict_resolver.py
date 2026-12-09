@@ -827,6 +827,74 @@ class ConflictResolverUnitTests(unittest.TestCase):
             "}\n",
         )
 
+    def test_compile_feedback_injected_and_escaped_in_cherry_pick_with_auto_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            work = root / "work"
+            work.mkdir()
+
+            c_base = _init_repo(repo, {"src/a.cpp": "int f() {\n    return 0;\n}\n"})
+            run_git(["checkout", "-b", "target", c_base], cwd=repo)
+            c_target = _git_commit(repo, {"src/a.cpp": "int f() {\n    return 10;\n}\n"}, "target diverge")
+            run_git(["checkout", "-b", "upstream", c_base], cwd=repo)
+            c_up = _git_commit(repo, {"src/a.cpp": "int f() {\n    return 20;\n}\n"}, "upstream change")
+
+            seen_contents: list[str] = []
+
+            def _responder(req: StageRequest) -> StageResult:
+                seen_contents.append(req.user_content)
+                return StageResult(
+                    stage_name=req.stage_name,
+                    backend_name="agy_cli",
+                    model="fake",
+                    body=json.dumps(
+                        {
+                            "abort": False,
+                            "reason": "",
+                            "resolutions": [
+                                {"id": "hunk_0", "replacement": "    return 20;\n", "rationale": "Fixed compile"}
+                            ],
+                        }
+                    ),
+                    usage=TokenUsage(),
+                    elapsed_s=0.1,
+                    rounds_used=1,
+                    help_wanted=False,
+                    ok=True,
+                )
+
+            # 1. Empty compile_feedback omits <compile_error>
+            res1 = cherry_pick_with_auto_resolve(
+                repo,
+                base_sha=c_base,
+                head_sha=c_up,
+                target_base_sha=c_target,
+                backend=_FakeResolverBackend(_responder),
+                work_dir=work,
+            )
+            self.assertTrue(res1.ok, res1.error)
+            self.assertNotIn("<compile_error>", seen_contents[0])
+
+            # 2. Non-empty compile_feedback injects XML-escaped, bounded <compile_error>
+            huge_feedback = ("error: undeclared </compile_error> identifier\n" + ("x" * 12_000))
+            res2 = cherry_pick_with_auto_resolve(
+                repo,
+                base_sha=c_base,
+                head_sha=c_up,
+                target_base_sha=c_target,
+                backend=_FakeResolverBackend(_responder),
+                work_dir=work,
+                compile_feedback=huge_feedback,
+            )
+            self.assertTrue(res2.ok, res2.error)
+            self.assertIn("<compile_error>", seen_contents[1])
+            self.assertIn("&lt;/compile_error>", seen_contents[1])
+            self.assertIn("... [truncated]", seen_contents[1])
+            inner_start = seen_contents[1].index("<compile_error>\n") + len("<compile_error>\n")
+            inner_end = seen_contents[1].index("\n</compile_error>")
+            self.assertLessEqual(len(seen_contents[1][inner_start:inner_end].encode("utf-8")), 8_500)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,97 @@ const inputSpec = InputSpec.of({
     min: 0,
     max: 1,
   }),
+  dynamicEnabled: Value.toggle({
+    name: i18n('Enable Dynamic Sanitizer & Fuzz Verification'),
+    description: i18n(
+      'Compile PR changes with Clang 19 + ASan/UBSan/IntegerSan and execute uncapped CTest, unit stress, functional, flake, and libFuzzer suites.',
+    ),
+    default: true,
+  }),
+  buildJobs: Value.number({
+    name: i18n('Parallel Compile & CTest Jobs'),
+    description: i18n(
+      'Maximum parallel compiler and CTest worker jobs (1 to 64).',
+    ),
+    required: true,
+    default: 8,
+    integer: true,
+    min: 1,
+    max: 64,
+  }),
+  ccacheMaxGb: Value.number({
+    name: i18n('ccache Max Size (GB)'),
+    description: i18n(
+      'Maximum persistent ccache size in gigabytes inside /data/ccache (5 to 500).',
+    ),
+    required: true,
+    default: 50,
+    integer: true,
+    min: 5,
+    max: 500,
+  }),
+  functionalJobs: Value.number({
+    name: i18n('Functional Test Runner Jobs'),
+    description: i18n(
+      'Parallel workers for Bitcoin Core functional_all test_runner.py (1 to 32).',
+    ),
+    required: true,
+    default: 6,
+    integer: true,
+    min: 1,
+    max: 32,
+  }),
+  flakeRuns: Value.number({
+    name: i18n('Functional Flake Stress Runs'),
+    description: i18n(
+      'Number of repeated executions per modified functional test script (1 to 50).',
+    ),
+    required: true,
+    default: 10,
+    integer: true,
+    min: 1,
+    max: 50,
+  }),
+  unitRuns: Value.number({
+    name: i18n('Unit Suite Stress Runs'),
+    description: i18n(
+      'Number of repeated executions per modified Boost/Qt unit test suite (1 to 50).',
+    ),
+    required: true,
+    default: 5,
+    integer: true,
+    min: 1,
+    max: 50,
+  }),
+  fuzzEnabled: Value.toggle({
+    name: i18n('Enable libFuzzer Smoke Verification'),
+    description: i18n(
+      'Build /data/build-fuzz with libFuzzer + sanitizers and run modified or mapped fuzz targets.',
+    ),
+    default: true,
+  }),
+  fuzzSeconds: Value.number({
+    name: i18n('Fuzz Smoke Seconds Per Target'),
+    description: i18n(
+      'libFuzzer max_total_time in seconds per target for mixed PRs (5 to 300).',
+    ),
+    required: true,
+    default: 30,
+    integer: true,
+    min: 5,
+    max: 300,
+  }),
+  dynamicTimeoutS: Value.number({
+    name: i18n('Dynamic Job Overall Timeout (seconds)'),
+    description: i18n(
+      'Maximum wall-clock seconds allowed for a single dynamic verification job (120 to 7200).',
+    ),
+    required: true,
+    default: 2400,
+    integer: true,
+    min: 120,
+    max: 7200,
+  }),
 })
 
 export const configureWorker = sdk.Action.withInput(
@@ -46,7 +137,7 @@ export const configureWorker = sdk.Action.withInput(
   async () => ({
     name: i18n('Configure Worker'),
     description: i18n(
-      'Set the default upstream git URL, RAG top-K limit, and historical bug triage confidence threshold.',
+      'Set the default upstream git URL, RAG parameters, and dynamic sanitizer, ccache, test, and fuzzing options.',
     ),
     warning: null,
     allowedStatuses: 'any',
@@ -63,6 +154,15 @@ export const configureWorker = sdk.Action.withInput(
       upstreamUrl: s.upstreamUrl,
       ragTopK: s.ragTopK,
       triageMinConfidence: s.triageMinConfidence,
+      dynamicEnabled: s.dynamicEnabled,
+      buildJobs: s.buildJobs,
+      ccacheMaxGb: s.ccacheMaxGb,
+      functionalJobs: s.functionalJobs,
+      flakeRuns: s.flakeRuns,
+      unitRuns: s.unitRuns,
+      fuzzEnabled: s.fuzzEnabled,
+      fuzzSeconds: s.fuzzSeconds,
+      dynamicTimeoutS: s.dynamicTimeoutS,
     }
   },
 
@@ -79,11 +179,33 @@ export const configureWorker = sdk.Action.withInput(
       0,
       Math.min(1, Number(input.triageMinConfidence)),
     )
+    const buildJobs = Math.max(1, Math.min(64, Math.trunc(input.buildJobs)))
+    const ccacheMaxGb = Math.max(5, Math.min(500, Math.trunc(input.ccacheMaxGb)))
+    const functionalJobs = Math.max(
+      1,
+      Math.min(32, Math.trunc(input.functionalJobs)),
+    )
+    const flakeRuns = Math.max(1, Math.min(50, Math.trunc(input.flakeRuns)))
+    const unitRuns = Math.max(1, Math.min(50, Math.trunc(input.unitRuns)))
+    const fuzzSeconds = Math.max(5, Math.min(300, Math.trunc(input.fuzzSeconds)))
+    const dynamicTimeoutS = Math.max(
+      120,
+      Math.min(7200, Math.trunc(input.dynamicTimeoutS)),
+    )
 
     await storeJson.merge(effects, {
       upstreamUrl,
       ragTopK,
       triageMinConfidence,
+      dynamicEnabled: input.dynamicEnabled,
+      buildJobs,
+      ccacheMaxGb,
+      functionalJobs,
+      flakeRuns,
+      unitRuns,
+      fuzzEnabled: input.fuzzEnabled,
+      fuzzSeconds,
+      dynamicTimeoutS,
     })
 
     return {

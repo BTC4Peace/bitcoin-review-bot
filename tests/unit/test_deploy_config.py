@@ -47,6 +47,8 @@ class DeployAndConfigTests(unittest.TestCase):
             "conflictMaxFiles",
             "conflictMaxHunks",
             "conflictProtectedPaths",
+            "workerDynamicEnabled",
+            "workerDynamicTimeoutS",
         ):
             self.assertIn(needle, store_ts)
             self.assertIn(needle, cfg_bot)
@@ -58,15 +60,115 @@ class DeployAndConfigTests(unittest.TestCase):
             "conflict_max_files",
             "conflict_max_hunks",
             "conflict_protected_paths",
+            "dynamic_enabled",
+            "dynamic_timeout_s",
+            "dynamic_poll_interval_s",
+            "max_dynamic_bytes",
+            "dynamic_suites",
         ):
             self.assertIn(toml_key, builder_ts)
 
-        # Verify every single-quoted i18n('...') call in configureBot.ts exists in default.ts
+        # Verify every single-quoted i18n('...') call across deploy/startos/startos/**/*.ts exists in default.ts
         import re
 
-        for match in re.finditer(r"i18n\(\s*'([^']+)'", cfg_bot):
-            key = match.group(1)
-            self.assertIn(key, default_ts, f"Missing i18n key in default.ts: {key!r}")
+        for ts_path in startos_dir.rglob("*.ts"):
+            ts_text = ts_path.read_text(encoding="utf-8")
+            for match in re.finditer(r"i18n\(\s*'((?:[^'\\]|\\.)+)'", ts_text):
+                key = match.group(1).replace("\\'", "'")
+                self.assertIn(
+                    key,
+                    default_ts,
+                    f"Missing i18n key in default.ts from {ts_path.name}: {key!r}",
+                )
+
+        # Verify StartOS version bump & backward-compatible worker dependency range
+        current_ts = (startos_dir / "versions" / "current.ts").read_text(encoding="utf-8")
+        self.assertIn("0.3.0:0", current_ts)
+        deps_ts = (startos_dir / "dependencies.ts").read_text(encoding="utf-8")
+        self.assertIn(">=0.1.0:0", deps_ts)
+
+    def test_startos_worker_i18n_parity_and_phase2_dynamic_keys(self) -> None:
+        import re
+
+        worker_dir = _PROJECT_ROOT / "deploy" / "startos-worker" / "startos"
+        store_ts = (worker_dir / "fileModels" / "store.json.ts").read_text(encoding="utf-8")
+        cfg_worker_ts = (worker_dir / "actions" / "configureWorker.ts").read_text(encoding="utf-8")
+        main_ts = (worker_dir / "main.ts").read_text(encoding="utf-8")
+        default_ts = (worker_dir / "i18n" / "dictionaries" / "default.ts").read_text(encoding="utf-8")
+        current_ts = (worker_dir / "versions" / "current.ts").read_text(encoding="utf-8")
+
+        for key in (
+            "dynamicEnabled",
+            "buildJobs",
+            "ccacheMaxGb",
+            "functionalJobs",
+            "flakeRuns",
+            "unitRuns",
+            "fuzzEnabled",
+            "fuzzSeconds",
+            "dynamicTimeoutS",
+        ):
+            self.assertIn(key, store_ts)
+            self.assertIn(key, cfg_worker_ts)
+            self.assertIn(key, main_ts)
+
+        for env_var in (
+            "WORKER_DYNAMIC_ENABLED",
+            "WORKER_BUILD_JOBS",
+            "WORKER_CCACHE_MAX_GB",
+            "WORKER_CTEST_JOBS",
+            "WORKER_FUNCTIONAL_JOBS",
+            "WORKER_FLAKE_RUNS",
+            "WORKER_UNIT_RUNS",
+            "WORKER_FUZZ_ENABLED",
+            "WORKER_FUZZ_SECONDS",
+            "WORKER_DYNAMIC_TIMEOUT_S",
+        ):
+            self.assertIn(env_var, main_ts)
+
+        self.assertIn("0.2.0:0", current_ts)
+
+        dict_match = re.search(
+            r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",
+            default_ts,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(dict_match, "Could not locate `const dict = { ... } as const` in default.ts")
+        assert dict_match is not None
+
+        dict_entries: dict[str, int] = {}
+        ids_seen: list[int] = []
+        for entry_match in re.finditer(
+            r"'((?:[^'\\]|\\.)+)'\s*:\s*(\d+)\s*,?",
+            dict_match.group("body"),
+        ):
+            label = entry_match.group(1).replace("\\'", "'")
+            idx = int(entry_match.group(2))
+            self.assertNotIn(label, dict_entries, f"Duplicate i18n key in worker default.ts: {label!r}")
+            dict_entries[label] = idx
+            ids_seen.append(idx)
+
+        self.assertGreater(len(dict_entries), 0)
+        self.assertEqual(
+            len(set(ids_seen)),
+            len(ids_seen),
+            "Duplicate integer IDs found in worker default.ts",
+        )
+        self.assertEqual(
+            sorted(ids_seen),
+            list(range(len(ids_seen))),
+            "Worker default.ts i18n IDs must be sequential 0..N-1",
+        )
+
+        for ts_path in worker_dir.rglob("*.ts"):
+            ts_text = ts_path.read_text(encoding="utf-8")
+            for match in re.finditer(r"i18n\(\s*'((?:[^'\\]|\\.)+)'", ts_text):
+                key = match.group(1).replace("\\'", "'")
+                self.assertIn(
+                    key,
+                    dict_entries,
+                    f"Missing i18n key in worker default.ts from {ts_path.name}: {key!r}",
+                )
 
     def test_pyproject_and_readme_requirements(self) -> None:
         pyproject_path = _PROJECT_ROOT / "pyproject.toml"

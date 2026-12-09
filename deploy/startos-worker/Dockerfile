@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -9,10 +9,34 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        capnproto \
+        ccache \
+        clang \
+        cmake \
         curl \
+        fonts-dejavu-core \
         git \
         gosu \
+        libboost-dev \
+        libcapnp-dev \
+        libclang-rt-dev \
+        libevent-dev \
+        libqrencode-dev \
+        libsqlite3-dev \
+        libzmq3-dev \
+        lld \
+        llvm \
+        ninja-build \
+        pkg-config \
+        procps \
+        qt6-base-dev \
+        qt6-l10n-tools \
+        qt6-tools-dev \
+        util-linux \
     && rm -rf /var/lib/apt/lists/*
+
+# Install pyzmq and pycapnp using clang so functional ZMQ & IPC tests run without gcc/g++
+RUN CC=clang CXX=clang++ pip install --no-cache-dir pyzmq pycapnp
 
 # Install CPU-only PyTorch first to avoid pulling CUDA bloat
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
@@ -44,7 +68,7 @@ RUN pip install --no-cache-dir --no-deps /opt/audit-worker/app
 
 RUN groupadd --system --gid 1000 worker \
     && useradd --system --uid 1000 --gid worker --home-dir /data --shell /usr/sbin/nologin worker \
-    && mkdir -p /data/clone /data/rag_index /data/ccache /data/build /data/fuzz_corpora /run/worker-public \
+    && mkdir -p /data/clone /data/worktrees/dynamic /data/rag_index /data/ccache /data/build /data/build-fuzz /data/fuzz_corpora /data/tmp /run/worker-public \
     && chown -R worker:worker /data
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh

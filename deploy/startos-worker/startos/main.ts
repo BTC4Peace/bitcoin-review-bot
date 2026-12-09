@@ -31,6 +31,20 @@ export const main = sdk.setupMain(async ({ effects }) => {
     'bitcoin-audit-worker-sub',
   )
 
+  const buildJobs = Math.max(1, Math.min(64, Math.trunc(store.buildJobs)))
+  const ccacheMaxGb = Math.max(5, Math.min(500, Math.trunc(store.ccacheMaxGb)))
+  const functionalJobs = Math.max(
+    1,
+    Math.min(32, Math.trunc(store.functionalJobs)),
+  )
+  const flakeRuns = Math.max(1, Math.min(50, Math.trunc(store.flakeRuns)))
+  const unitRuns = Math.max(1, Math.min(50, Math.trunc(store.unitRuns)))
+  const fuzzSeconds = Math.max(5, Math.min(300, Math.trunc(store.fuzzSeconds)))
+  const dynamicTimeoutS = Math.max(
+    120,
+    Math.min(7200, Math.trunc(store.dynamicTimeoutS)),
+  )
+
   return sdk.Daemons.of(effects).addDaemon('worker-api', {
     subcontainer: workerSub,
     exec: {
@@ -49,6 +63,24 @@ export const main = sdk.setupMain(async ({ effects }) => {
           Math.max(1, Math.min(20, Math.trunc(store.ragTopK))),
         ),
         WORKER_TRIAGE_MIN_CONFIDENCE: String(store.triageMinConfidence),
+        WORKER_DYNAMIC_ENABLED: store.dynamicEnabled ? 'true' : 'false',
+        WORKER_WORKTREE_DIR: '/data/worktrees/dynamic',
+        WORKER_BUILD_DIR: '/data/build',
+        WORKER_FUZZ_BUILD_DIR: '/data/build-fuzz',
+        WORKER_CCACHE_DIR: '/data/ccache',
+        WORKER_FUZZ_CORPORA_DIR: '/data/fuzz_corpora',
+        WORKER_TMP_DIR: '/data/tmp',
+        WORKER_BUILD_JOBS: String(buildJobs),
+        WORKER_LINK_JOBS: '2',
+        WORKER_CCACHE_MAX_GB: String(ccacheMaxGb),
+        WORKER_CTEST_JOBS: String(buildJobs),
+        WORKER_UNIT_RUNS: String(unitRuns),
+        WORKER_FUNCTIONAL_JOBS: String(functionalJobs),
+        WORKER_FLAKE_RUNS: String(flakeRuns),
+        WORKER_FUZZ_ENABLED: store.fuzzEnabled ? 'true' : 'false',
+        WORKER_FUZZ_JOBS: '4',
+        WORKER_FUZZ_SECONDS: String(fuzzSeconds),
+        WORKER_DYNAMIC_TIMEOUT_S: String(dynamicTimeoutS),
         HF_HOME: '/opt/audit-worker/hf_cache',
         HF_HUB_OFFLINE: '1',
       },

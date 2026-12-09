@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from bitcoin_review_bot.cli import main
-from bitcoin_review_bot.config import ConfigError, DirectSyncConfig, load_config
+from bitcoin_review_bot.config import AuditWorkerConfig, ConfigError, DirectSyncConfig, load_config
 from bitcoin_review_bot.direct_sync import (
     _balance_details_tags,
     _call_pipeline_runner,
@@ -31,6 +31,9 @@ from bitcoin_review_bot.direct_sync import (
     _prepare_mirror_commit,
     _prune_expired_pending_audits,
     _publish_branch_and_pr,
+    _reconcile_auto_resolved_prs,
+    _reconcile_pending_conflicts,
+    _resolve_and_compile_check,
     _sanitize_commit_message_refs,
     _sanitize_upstream_pr_title,
     _save_pending_audit,
@@ -48,7 +51,7 @@ from bitcoin_review_bot.github_app import (
     sign_rs256_jwt,
 )
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
-from bitcoin_review_bot.models import PipelineResult
+from bitcoin_review_bot.models import DynamicVerificationResult, PipelineResult
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     TEST_HARNESS_SYSTEM_PROMPT,
@@ -3271,6 +3274,346 @@ class DirectSyncTests(unittest.TestCase):
         self.assertIn("````diff\n", note)
         self.assertIn("-+    // See https://github.com/google/oss-fuzz/pull/16707.\n", note)
         self.assertNotIn("`https://github.com/google/oss-fuzz/pull/16707`", note)
+
+    def test_p1_p2_vs_p3_dynamic_trust_gate_and_draft_compile_gate_retry_and_bailout(self) -> None:
+        from dataclasses import replace as dc_replace
+        from bitcoin_review_bot.backends.base import ReviewerBackend
+        from bitcoin_review_bot.models import StageRequest, StageResult, TokenUsage
+
+        class _SequencedResolver(ReviewerBackend):
+            def __init__(self, responses: list[str]) -> None:
+                self._responses = list(responses)
+                self.requests: list[StageRequest] = []
+
+            @property
+            def name(self) -> str:
+                return "agy_cli"
+
+            @property
+            def model(self) -> str:
+                return "fake-resolver"
+
+            def run_stage(self, req: StageRequest) -> StageResult:
+                self.requests.append(req)
+                body = self._responses.pop(0)
+                return StageResult(
+                    stage_name=req.stage_name,
+                    backend_name="agy_cli",
+                    model="fake-resolver",
+                    body=body,
+                    usage=TokenUsage(prompt=10, completion=10, total=20),
+                    elapsed_s=0.1,
+                    rounds_used=1,
+                    help_wanted=False,
+                    ok=True,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() {\n    return 0;\n}\n"}, "base")
+            c_prereq = _commit(clone_dir, {"src/a.cpp": "int f() {\n    int guard = 1;\n    return 0;\n}\n"}, "prereq")
+            run_git(["checkout", "-b", "pr_c", c_prereq], cwd=clone_dir)
+            _commit(clone_dir, {"src/a.cpp": "int f() {\n    int guard = 1;\n    return 2;\n}\n"}, "feat")
+            run_git(["checkout", "master"], cwd=clone_dir)
+            run_git(["merge", "--no-ff", "pr_c", "-m", "Merge bitcoin/bitcoin#38001: feat"], cwd=clone_dir)
+            c_conflict = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+            c_clean = _commit(clone_dir, {"doc/readme.md": "hello\n"}, "Merge bitcoin/bitcoin#38002: docs")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_clean], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+                pipeline=dc_replace(base_cfg.pipeline, conflict_resolver="agy_cli"),
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    auto_resolve_conflicts=True,
+                    review_target_prs=True,
+                    trusted_authors=("trusted_dev",),
+                    cleanup_fork_branches=False,
+                ),
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+
+            # --- Part A: Draft PR Compile Gate: fail compile -> 1 bounded retry -> pass -> returns (res, dyn_res) ---
+            class _SpyWorker:
+                def __init__(self, outcomes: list[DynamicVerificationResult]) -> None:
+                    self._outcomes = list(outcomes)
+                    self.calls: list[dict[str, object]] = []
+
+                def run_dynamic_job(self, repo_url: str, base_sha: str, head_sha: str, **kwargs):  # noqa: ANN001
+                    self.calls.append({"repo_url": repo_url, "base_sha": base_sha, "head_sha": head_sha, **kwargs})
+                    return self._outcomes.pop(0)
+
+            bad_json = json.dumps({"abort": False, "resolutions": [{"id": "hunk_0", "replacement": "    return undeclared_var;\n"}]})
+            good_json = json.dumps({"abort": False, "resolutions": [{"id": "hunk_0", "replacement": "    return 2;\n"}]})
+            spy_w1 = _SpyWorker(
+                [
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=False,
+                        build_ok=False,
+                        compile_error="error: use of undeclared identifier 'undeclared_var'",
+                    ),
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=True,
+                        build_ok=True,
+                        markdown="Draft compile + tests PASS",
+                        summary_line="ctest 10/10 in 12.0s",
+                    ),
+                ]
+            )
+            resolver1 = _SequencedResolver([bad_json, good_json])
+            with mock.patch("sys.stdout", io.StringIO()):
+                res1, dyn1 = _resolve_and_compile_check(
+                    cfg,
+                    cfg.direct_sync,
+                    base_sha=c_prereq,
+                    head_sha=c_conflict,
+                    target_base_sha=c0,
+                    resolver_backend=resolver1,
+                    worker_client=spy_w1,  # type: ignore[arg-type]
+                )
+            self.assertTrue(res1.ok)
+            self.assertIsNotNone(dyn1)
+            assert dyn1 is not None
+            self.assertTrue(dyn1.build_ok)
+            self.assertEqual(len(spy_w1.calls), 2)
+            self.assertEqual(spy_w1.calls[0]["repo_url"], "https://github.com/example-org/example-repo.git")
+            self.assertEqual(spy_w1.calls[0]["base_sha"], c0)
+            self.assertEqual(spy_w1.calls[0]["head_sha"], c0)
+            self.assertIn("draft_compile_check", spy_w1.calls[0]["suites"])  # type: ignore[operator]
+            self.assertEqual(len(resolver1.requests), 2)
+            self.assertNotIn("<compile_error>", resolver1.requests[0].user_content)
+            self.assertIn("<compile_error>", resolver1.requests[1].user_content)
+            self.assertIn("undeclared_var", resolver1.requests[1].user_content)
+
+            # --- Part B: Compile failure after retry #1 -> bails out cleanly (0 audit tokens) ---
+            spy_w2 = _SpyWorker(
+                [
+                    DynamicVerificationResult(ok=True, ran=True, all_passed=False, build_ok=False, compile_error="err1"),
+                    DynamicVerificationResult(ok=True, ran=True, all_passed=False, build_ok=False, compile_error="err2"),
+                ]
+            )
+            with mock.patch("sys.stdout", io.StringIO()):
+                res2, _ = _resolve_and_compile_check(
+                    cfg,
+                    cfg.direct_sync,
+                    base_sha=c_prereq,
+                    head_sha=c_conflict,
+                    target_base_sha=c0,
+                    resolver_backend=_SequencedResolver([bad_json, bad_json]),
+                    worker_client=spy_w2,  # type: ignore[arg-type]
+                )
+            self.assertFalse(res2.ok)
+            self.assertIn("failed compilation after 1 retry", res2.error.lower())
+            self.assertEqual(run_git(["status", "--porcelain"], cwd=clone_dir).stdout.strip(), "")
+
+            # --- Part C: Strict > 1 MB patch refusal (never truncates patch) ---
+            with mock.patch(
+                "bitcoin_review_bot.direct_sync.run_git",
+                side_effect=lambda args, **kw: subprocess.CompletedProcess(
+                    args,
+                    0,
+                    "a" * 1_100_000 if ("diff" in args and "--name-only" not in args) else "src/a.cpp\n",
+                    "",
+                ),
+            ):
+                spy_w3 = _SpyWorker([])
+                res3, dyn3 = _resolve_and_compile_check(
+                    cfg,
+                    cfg.direct_sync,
+                    base_sha=c_prereq,
+                    head_sha=c_conflict,
+                    target_base_sha=c0,
+                    resolver_backend=_SequencedResolver([good_json]),
+                    worker_client=spy_w3,  # type: ignore[arg-type]
+                )
+            self.assertFalse(res3.ok)
+            self.assertIsNone(dyn3)
+            self.assertIn("1 mb", res3.error.lower())
+            self.assertEqual(spy_w3.calls, [])
+
+            # --- Part D: Trust Gate across all 4 call sites (P1 upstream + auto-drop + pending vs P2 trusted vs P3 untrusted) ---
+            st_path = state_file_path(cfg.repository.work_dir)
+            save_direct_sync_state(st_path, {"last_seen_sha": c_conflict})
+
+            target_prs = [
+                {
+                    "number": 21,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Trusted PR",
+                    "html_url": "https://github.com/example-org/example-repo/pull/21",
+                    "user": {"login": "trusted_dev", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "t-branch", "sha": "1" * 40, "user": {"login": "trusted_dev"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                {
+                    "number": 22,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Untrusted needs-audit PR",
+                    "html_url": "https://github.com/example-org/example-repo/pull/22",
+                    "user": {"login": "stranger", "type": "User"},
+                    "labels": [{"name": "needs-audit"}],
+                    "head": {"ref": "u-branch", "sha": "2" * 40, "user": {"login": "stranger"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+            ]
+
+            seen_allow_dynamic: list[tuple[int, object, object]] = []
+
+            def _capture_dyn_pipeline(cfg_arg, pr_arg, **kwargs):  # noqa: ANN001
+                seen_allow_dynamic.append(
+                    (pr_arg.number, kwargs.get("allow_dynamic"), kwargs.get("dynamic_result_override"))
+                )
+                return PipelineResult(pr_number=pr_arg.number, final_markdown="OK\nTriage: routine", ok=True)
+
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_clean, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=target_prs),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", return_value="https://github.com/o/r/pull/99"),
+                mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"])),
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels"),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_cycle = run_direct_sync_cycle(
+                    cfg,
+                    max_prs=5,
+                    pipeline_runner=_capture_dyn_pipeline,
+                    worker_client=mock.MagicMock(),
+                )
+
+            self.assertTrue(ok_cycle)
+            # P1 upstream (pr=0) -> True; P2 trusted (#21) -> True; P3 needs-audit (#22) -> False!
+            self.assertEqual(
+                [(num, allow) for num, allow, _ in seen_allow_dynamic],
+                [(0, True), (21, True), (22, False)],
+            )
+
+            # Verify _reconcile_auto_resolved_prs passes allow_dynamic=True
+            seen_allow_dynamic.clear()
+            auto_state = {
+                "auto_resolved_prs": {
+                    "77": {
+                        "upstream_base_sha": c_prereq,
+                        "upstream_head_sha": c_conflict,
+                        "mirror_branch": "mirror/pr-77",
+                        "bot_pushed_sha": "9" * 40,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "Auto PR",
+                    }
+                }
+            }
+            real_run_git = run_git
+
+            def _skip_push_git(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_skip_push_git),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c0,
+                    target_base_sha=c_prereq,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=mock.MagicMock(
+                        _rest_request=mock.MagicMock(
+                            return_value=(200, json.dumps({"state": "open", "draft": True, "head": {"sha": "9" * 40}}))
+                        )
+                    ),
+                    state=auto_state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_capture_dyn_pipeline,
+                    worker_client=mock.MagicMock(),
+                )
+            self.assertEqual([(num, allow) for num, allow, _ in seen_allow_dynamic], [(77, True)])
+
+            # Verify _reconcile_pending_conflicts uses _resolve_and_compile_check & passes allow_dynamic=True + dynamic_result_override
+            seen_allow_dynamic.clear()
+            pending_state = {
+                "conflicts": [c_conflict],
+                "pending_conflicts": {
+                    c_conflict: {
+                        "upstream_base_sha": c_prereq,
+                        "pr_title": "Pending PR",
+                        "conflict_files": ["src/a.cpp"],
+                        "reason": "prior bailout",
+                        "recorded_at": "2026-12-01T00:00:00Z",
+                    }
+                },
+            }
+            dyn_pass = DynamicVerificationResult(ok=True, ran=True, all_passed=True, build_ok=True, summary_line="ok")
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync._find_existing_target_pr", return_value=""),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", return_value="https://github.com/o/r/pull/88"),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                _reconcile_pending_conflicts(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_prereq,
+                    target_base_sha=c0,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=mock.MagicMock(),
+                    recent_target_prs=[],
+                    fork_owner="example-user",
+                    state=pending_state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_capture_dyn_pipeline,
+                    resolver_backend_override=_SequencedResolver([good_json]),
+                    worker_client=_SpyWorker([dyn_pass]),  # type: ignore[arg-type]
+                )
+            self.assertEqual(len(seen_allow_dynamic), 1)
+            self.assertEqual(seen_allow_dynamic[0][1], True)
+            self.assertIs(seen_allow_dynamic[0][2], dyn_pass)
 
 
 if __name__ == "__main__":

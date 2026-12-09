@@ -16,14 +16,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import BotConfig, ConfigError, DirectSyncConfig, resolve_secret
-from bitcoin_review_bot.conflict_resolver import ConflictResolution, cherry_pick_with_auto_resolve
+from bitcoin_review_bot.conflict_resolver import (
+    ConflictResolution,
+    _cleanup_clone,
+    cherry_pick_with_auto_resolve,
+)
 from bitcoin_review_bot.git_ops import isolated_git_env, run_git
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
-from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
+from bitcoin_review_bot.models import DynamicVerificationResult, PipelineResult, PullRequestInfo
 from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipeline
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_SYNTHESIZER_PROMPT,
@@ -527,6 +532,190 @@ def _normalize_auto_resolved_prs(raw_map: Any) -> dict[str, dict[str, Any]]:
 
 _CONFLICT_TRACKER_MARKER = "<!-- review-bot-conflict-tracker -->"
 _CONFLICT_TRACKER_TITLE = "[Sync] Upstream merges awaiting manual rebase"
+_MAX_DRAFT_PATCH_BYTES = 1_048_576
+
+
+def _resolve_worker_client(
+    cfg: BotConfig,
+    worker_client: AuditWorkerClient | None,
+) -> AuditWorkerClient | None:
+    if worker_client is not None:
+        return worker_client
+    if cfg.audit_worker is not None and cfg.audit_worker.url and cfg.audit_worker.dynamic_enabled:
+        return AuditWorkerClient(cfg.audit_worker)
+    return None
+
+
+def _resolve_and_compile_check(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    base_sha: str,
+    head_sha: str,
+    target_base_sha: str,
+    resolver_backend: ReviewerBackend,
+    worker_client: AuditWorkerClient | None = None,
+    secrets: Sequence[str] = (),
+    pr_number: int | None = None,
+) -> tuple[ConflictResolution, DynamicVerificationResult | None]:
+    """Auto-resolve cherry-pick conflicts and run Draft PR compile gate (+1 bounded retry) when enabled."""
+    resolution = cherry_pick_with_auto_resolve(
+        cfg.repository.clone_dir,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        target_base_sha=target_base_sha,
+        backend=resolver_backend,
+        work_dir=cfg.repository.work_dir,
+        max_files=ds.conflict_max_files,
+        max_hunks=ds.conflict_max_hunks,
+        protected_paths=ds.conflict_protected_paths,
+        sanitize_msg_fn=_sanitize_commit_message_refs,
+    )
+    if (
+        not resolution.ok
+        or resolution.empty
+        or not resolution.resolved_head_sha
+        or cfg.audit_worker is None
+        or not cfg.audit_worker.url
+        or not cfg.audit_worker.dynamic_enabled
+        or "draft_compile_check" not in cfg.audit_worker.dynamic_suites
+    ):
+        return resolution, None
+
+    effective_worker = _resolve_worker_client(cfg, worker_client)
+    if effective_worker is None:
+        return resolution, None
+
+    aw_cfg = cfg.audit_worker
+    compile_suites = tuple(dict.fromkeys(["draft_compile_check", *aw_cfg.dynamic_suites]))
+    target_repo_url = ds.target_url or f"https://github.com/{ds.target_repo}.git"
+
+    def _run_draft_compile(
+        res_obj: ConflictResolution,
+    ) -> tuple[DynamicVerificationResult | None, ConflictResolution | None]:
+        changed_out = run_git(
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-only",
+                f"{target_base_sha}..{res_obj.resolved_head_sha}",
+            ],
+            cwd=cfg.repository.clone_dir,
+        ).stdout
+        changed_files = [ln.strip() for ln in changed_out.splitlines() if ln.strip()]
+        patch_text = run_git(
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                f"{target_base_sha}..{res_obj.resolved_head_sha}",
+            ],
+            cwd=cfg.repository.clone_dir,
+        ).stdout
+        if len(patch_text.encode("utf-8", errors="replace")) > _MAX_DRAFT_PATCH_BYTES:
+            _cleanup_clone(cfg.repository.clone_dir)
+            return None, ConflictResolution(
+                ok=False,
+                conflict_files=res_obj.conflict_files,
+                error=(
+                    "Auto-resolved Draft PR patch exceeds 1 MB draft_compile_check limit; "
+                    "refusing without truncation."
+                ),
+                usage=res_obj.usage,
+                elapsed_s=res_obj.elapsed_s,
+            )
+
+        has_prod_cpp = any(
+            f.startswith("src/")
+            and f.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"))
+            and not f.startswith(("src/test/", "src/wallet/test/", "src/qt/test/"))
+            for f in changed_files
+        )
+        try:
+            dyn_res = effective_worker.run_dynamic_job(
+                repo_url=target_repo_url,
+                base_sha=target_base_sha,
+                head_sha=target_base_sha,
+                pr_number=pr_number,
+                has_prod_cpp_changes=has_prod_cpp,
+                suites=compile_suites,
+                changed_files=changed_files,
+                patch_text=patch_text,
+            )
+        except Exception as exc:
+            dyn_res = DynamicVerificationResult(
+                ok=False,
+                ran=False,
+                all_passed=False,
+                build_ok=True,
+                error=redact_secrets(str(exc), secrets),
+            )
+        return dyn_res, None
+
+    dyn_res, oversize_err = _run_draft_compile(resolution)
+    if oversize_err is not None:
+        return oversize_err, None
+    assert dyn_res is not None
+
+    if dyn_res.ran and not dyn_res.build_ok:
+        feedback = dyn_res.compile_error or dyn_res.failure_summary or "Compilation failed on Draft PR patch."
+        _log_info(
+            f"[Draft Compile Gate] {head_sha[:12]} failed compilation; retrying conflict resolution once with compiler feedback...",
+            secrets,
+        )
+        retry_res = cherry_pick_with_auto_resolve(
+            cfg.repository.clone_dir,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            target_base_sha=target_base_sha,
+            backend=resolver_backend,
+            work_dir=cfg.repository.work_dir,
+            max_files=ds.conflict_max_files,
+            max_hunks=ds.conflict_max_hunks,
+            protected_paths=ds.conflict_protected_paths,
+            sanitize_msg_fn=_sanitize_commit_message_refs,
+            compile_feedback=feedback,
+        )
+        if retry_res.ok and retry_res.empty:
+            return retry_res, None
+        if not retry_res.ok or not retry_res.resolved_head_sha:
+            _cleanup_clone(cfg.repository.clone_dir)
+            return (
+                ConflictResolution(
+                    ok=False,
+                    conflict_files=retry_res.conflict_files or resolution.conflict_files,
+                    error=retry_res.error or f"Draft PR compile-feedback retry failed: {feedback[:400]}",
+                    usage=retry_res.usage,
+                    elapsed_s=retry_res.elapsed_s,
+                ),
+                dyn_res,
+            )
+
+        dyn_res_retry, oversize_retry_err = _run_draft_compile(retry_res)
+        if oversize_retry_err is not None:
+            return oversize_retry_err, None
+        assert dyn_res_retry is not None
+        if dyn_res_retry.ran and not dyn_res_retry.build_ok:
+            _cleanup_clone(cfg.repository.clone_dir)
+            err_tail = (
+                dyn_res_retry.compile_error
+                or dyn_res_retry.failure_summary
+                or "Compilation failed after 1 retry."
+            )[:600]
+            return (
+                ConflictResolution(
+                    ok=False,
+                    conflict_files=retry_res.conflict_files,
+                    error=f"Draft PR failed compilation after 1 retry: {err_tail}",
+                    usage=retry_res.usage,
+                    elapsed_s=retry_res.elapsed_s,
+                ),
+                dyn_res_retry,
+            )
+        return retry_res, dyn_res_retry
+
+    return resolution, dyn_res
 
 
 def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
@@ -2182,6 +2371,7 @@ def _reconcile_auto_resolved_prs(
     dry_run: bool,
     secrets: Sequence[str],
     pipeline_runner: Callable[..., PipelineResult],
+    worker_client: AuditWorkerClient | None = None,
 ) -> tuple[int, int, bool, bool]:
     """Auto-drop synthetic conflict resolutions on open Draft PRs once master advances cleanly.
 
@@ -2364,6 +2554,10 @@ def _reconcile_auto_resolved_prs(
             is_cross_repository=False,
         )
         try:
+            effective_worker = _resolve_worker_client(cfg, worker_client)
+            extra_worker_kw: dict[str, Any] = (
+                {"worker_client": effective_worker} if effective_worker is not None else {}
+            )
             audit_res = _call_pipeline_runner(
                 pipeline_runner,
                 cfg,
@@ -2373,6 +2567,8 @@ def _reconcile_auto_resolved_prs(
                 repo_url=ds.upstream_url,
                 worker_base_sha=up_base,
                 worker_head_sha=up_head,
+                allow_dynamic=True,
+                **extra_worker_kw,
             )
         except Exception as exc:
             _log_err(f"Auto-drop: audit pipeline error for PR #{pr_num}: {_format_exc(exc)}", secrets)
@@ -2620,6 +2816,7 @@ def _reconcile_pending_conflicts(
     secrets: Sequence[str],
     pipeline_runner: Callable[..., PipelineResult],
     resolver_backend_override: ReviewerBackend | None = None,
+    worker_client: AuditWorkerClient | None = None,
 ) -> tuple[int, int, bool, bool, bool]:
     """Retry previously skipped conflicts whenever target_base_sha advances on their conflicted files.
 
@@ -2718,6 +2915,8 @@ def _reconcile_pending_conflicts(
         conflict_pr_body_note = ""
         effective_audit_base = up_base
         effective_audit_head = sha
+        dyn_res_override: DynamicVerificationResult | None = None
+        effective_worker = _resolve_worker_client(cfg, worker_client)
 
         if mode == "conflict":
             detected_files = sorted({ln.strip() for ln in cherry_msg.splitlines() if ln.strip()})
@@ -2766,17 +2965,15 @@ def _reconcile_pending_conflicts(
                 f"[Pending conflict] Retrying AI conflict resolution for {short_sha} on updated {ds.target_base} ({target_base_sha[:12]})...",
                 secrets,
             )
-            resolution = cherry_pick_with_auto_resolve(
-                cfg.repository.clone_dir,
+            resolution, dyn_res_override = _resolve_and_compile_check(
+                cfg,
+                ds,
                 base_sha=up_base,
                 head_sha=sha,
                 target_base_sha=target_base_sha,
-                backend=resolver_backend,
-                work_dir=cfg.repository.work_dir,
-                max_files=ds.conflict_max_files,
-                max_hunks=ds.conflict_max_hunks,
-                protected_paths=ds.conflict_protected_paths,
-                sanitize_msg_fn=_sanitize_commit_message_refs,
+                resolver_backend=resolver_backend,
+                worker_client=effective_worker,
+                secrets=secrets,
             )
             if resolution.ok and resolution.empty:
                 _remove_conflict(sha)
@@ -2850,6 +3047,9 @@ def _reconcile_pending_conflicts(
             is_cross_repository=False,
         )
         try:
+            extra_worker_kw: dict[str, Any] = (
+                {"worker_client": effective_worker} if effective_worker is not None else {}
+            )
             audit_res = _call_pipeline_runner(
                 pipeline_runner,
                 cfg,
@@ -2860,6 +3060,9 @@ def _reconcile_pending_conflicts(
                 conflict_resolution=conflict_audit_context,
                 worker_base_sha=up_base,
                 worker_head_sha=sha,
+                allow_dynamic=True,
+                dynamic_result_override=dyn_res_override,
+                **extra_worker_kw,
             )
         except Exception as exc:
             _log_err(f"[Pending conflict] Audit pipeline error for {short_sha}: {_format_exc(exc)}", secrets)
@@ -2954,6 +3157,7 @@ def run_direct_sync_cycle(
     secrets: Sequence[str] = (),
     pipeline_runner: Callable[..., PipelineResult] = run_review_pipeline,
     resolver_backend_override: ReviewerBackend | None = None,
+    worker_client: AuditWorkerClient | None = None,
 ) -> bool:
     """Sync upstream bitcoin/bitcoin merges -> audit locally -> open PRs directly on target_repo."""
     if cfg.direct_sync is None:
@@ -3094,6 +3298,7 @@ def run_direct_sync_cycle(
     all_ok = True
     processed_new = 0
     preflight_blocked = False
+    effective_worker = _resolve_worker_client(cfg, worker_client)
 
     if dry_run:
         active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
@@ -3131,6 +3336,7 @@ def run_direct_sync_cycle(
             dry_run=dry_run,
             secrets=all_secrets,
             pipeline_runner=pipeline_runner,
+            worker_client=effective_worker,
         )
         if drop_preflight_blocked:
             preflight_blocked = True
@@ -3162,6 +3368,7 @@ def run_direct_sync_cycle(
             secrets=all_secrets,
             pipeline_runner=pipeline_runner,
             resolver_backend_override=resolver_backend_override,
+            worker_client=effective_worker,
         )
         if pending_preflight_blocked:
             preflight_blocked = True
@@ -3339,6 +3546,7 @@ def run_direct_sync_cycle(
             conflict_pr_body_note = ""
             effective_audit_base = base_sha
             effective_audit_head = sha
+            dyn_res_override: DynamicVerificationResult | None = None
 
             if mode == "conflict":
                 resolver_name = cfg.pipeline.conflict_resolver
@@ -3440,17 +3648,15 @@ def run_direct_sync_cycle(
                         f"via {resolver_backend.name}...",
                         all_secrets,
                     )
-                    resolution = cherry_pick_with_auto_resolve(
-                        cfg.repository.clone_dir,
+                    resolution, dyn_res_override = _resolve_and_compile_check(
+                        cfg,
+                        ds,
                         base_sha=base_sha,
                         head_sha=sha,
                         target_base_sha=target_base_sha,
-                        backend=resolver_backend,
-                        work_dir=cfg.repository.work_dir,
-                        max_files=ds.conflict_max_files,
-                        max_hunks=ds.conflict_max_hunks,
-                        protected_paths=ds.conflict_protected_paths,
-                        sanitize_msg_fn=_sanitize_commit_message_refs,
+                        resolver_backend=resolver_backend,
+                        worker_client=effective_worker,
+                        secrets=all_secrets,
                     )
                     if resolution.ok and resolution.empty:
                         _log_info(
@@ -3563,6 +3769,9 @@ def run_direct_sync_cycle(
                     is_cross_repository=False,
                 )
                 try:
+                    extra_worker_kw = (
+                        {"worker_client": effective_worker} if effective_worker is not None else {}
+                    )
                     result = _call_pipeline_runner(
                         pipeline_runner,
                         cfg,
@@ -3573,6 +3782,9 @@ def run_direct_sync_cycle(
                         conflict_resolution=conflict_audit_context,
                         worker_base_sha=base_sha,
                         worker_head_sha=sha,
+                        allow_dynamic=True,
+                        dynamic_result_override=dyn_res_override,
+                        **extra_worker_kw,
                     )
                 except Exception as exc:
                     _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
@@ -3867,6 +4079,9 @@ def run_direct_sync_cycle(
                         rest_client=rest_client,
                     )
                     try:
+                        extra_worker_kw = (
+                            {"worker_client": effective_worker} if effective_worker is not None else {}
+                        )
                         result = _call_pipeline_runner(
                             pipeline_runner,
                             cfg,
@@ -3877,6 +4092,8 @@ def run_direct_sync_cycle(
                             ci_status=ci_status,
                             test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                             repo_url=ds.target_url,
+                            allow_dynamic=(tier == 2),
+                            **extra_worker_kw,
                         )
                     except Exception as exc:
                         _log_err(f"Review pipeline error for {ds.target_repo}#{pr_num}: {exc}", all_secrets)

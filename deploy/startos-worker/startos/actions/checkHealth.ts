@@ -16,7 +16,7 @@ export const checkHealth = sdk.Action.withoutInput(
   async () => ({
     name: i18n('Check Worker Health & Index'),
     description: i18n(
-      'Query live /v1/health status including RAG index readiness, indexed bug count, embedder model, and clone status.',
+      'Query live /v1/health status including RAG index readiness, dynamic sanitizer/fuzz build state, ccache usage, advertised suites, and clone status.',
     ),
     warning: null,
     allowedStatuses: 'only-running',

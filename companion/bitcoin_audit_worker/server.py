@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -19,6 +20,14 @@ from pathlib import Path
 from typing import Any
 
 from bitcoin_audit_worker import __version__
+from bitcoin_audit_worker.dynamic_runner import (
+    DYNAMIC_SUITES,
+    MAX_PATCH_BYTES,
+    DynamicConfig,
+    DynamicConflictError,
+    DynamicDisabledError,
+    DynamicJobManager,
+)
 from bitcoin_audit_worker.git_sync import (
     GitCloneManager,
     GitSyncError,
@@ -34,6 +43,7 @@ from bitcoin_audit_worker.rag_engine import (
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 
 MAX_REQUEST_BYTES = 65_536
+MAX_DYNAMIC_REQUEST_BYTES = 2_097_152
 SUPPORTED_SUITES = ("static", "rag")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
@@ -109,10 +119,51 @@ class WorkerConfig:
     rag_top_k: int = DEFAULT_RAG_TOP_K
     triage_min_confidence: float = DEFAULT_TRIAGE_MIN_CONFIDENCE
     allow_local_repos: bool = False
+    dynamic_enabled: bool = True
+    worktree_dir: Path = Path("/data/worktrees/dynamic")
+    build_dir: Path = Path("/data/build")
+    fuzz_build_dir: Path = Path("/data/build-fuzz")
+    ccache_dir: Path = Path("/data/ccache")
+    fuzz_corpora_dir: Path = Path("/data/fuzz_corpora")
+    tmp_dir: Path = Path("/data/tmp")
+    ccache_max_gb: int = 50
+    build_jobs: int = 8
+    link_jobs: int = 2
+    ctest_jobs: int = 8
+    unit_runs: int = 5
+    functional_jobs: int = 6
+    flake_runs: int = 10
+    fuzz_enabled: bool = True
+    fuzz_jobs: int = 4
+    fuzz_seconds: int = 30
+    dynamic_timeout_s: float = 2400.0
+
+    def to_dynamic_config(self) -> DynamicConfig:
+        return DynamicConfig(
+            enabled=self.dynamic_enabled,
+            worktree_dir=self.worktree_dir,
+            build_dir=self.build_dir,
+            fuzz_build_dir=self.fuzz_build_dir,
+            ccache_dir=self.ccache_dir,
+            fuzz_corpora_dir=self.fuzz_corpora_dir,
+            tmp_dir=self.tmp_dir,
+            ccache_max_gb=self.ccache_max_gb,
+            build_jobs=self.build_jobs,
+            link_jobs=self.link_jobs,
+            ctest_jobs=self.ctest_jobs,
+            unit_runs=self.unit_runs,
+            functional_jobs=self.functional_jobs,
+            flake_runs=self.flake_runs,
+            fuzz_enabled=self.fuzz_enabled,
+            fuzz_jobs=self.fuzz_jobs,
+            fuzz_seconds_per_target=self.fuzz_seconds,
+            overall_timeout_s=self.dynamic_timeout_s,
+            warmup_repo_url=self.default_repo_url,
+        )
 
 
 class WorkerHTTPServer(ThreadingHTTPServer):
-    """Threaded HTTP server holding shared git, static, and RAG components."""
+    """Threaded HTTP server holding shared git, static, RAG, and dynamic components."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -126,11 +177,17 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         git_manager: GitCloneManager,
         static_analyzer: StaticAnalyzer,
         rag_engine: RagEngine,
+        dynamic_manager: DynamicJobManager | None = None,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
         self.static_analyzer = static_analyzer
         self.rag_engine = rag_engine
+        self.dynamic_manager = dynamic_manager or DynamicJobManager(
+            config.to_dynamic_config(),
+            git_manager,
+            static_analyzer=static_analyzer,
+        )
         self.trusted_proxy_ips = self._build_trusted_ips(config.gateway_ip)
         super().__init__(server_address, RequestHandlerClass)
 
@@ -160,8 +217,44 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         token = self.server.current_auth_token()
         logger.info("%s - %s", self.address_string(), redact_secret(msg, token))
 
+    def _drain_and_half_close(self, unread_hint: int = 0) -> None:
+        self.close_connection = True
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+        max_drain = 4_194_304
+        target = min(unread_hint, max_drain) if unread_hint > 0 else max_drain
+        prev_timeout: float | None = None
+        timeout_changed = False
+        try:
+            prev_timeout = self.connection.gettimeout()
+            self.connection.settimeout(0.1)
+            timeout_changed = True
+            deadline = time.monotonic() + 0.3
+            drained = 0
+            while drained < target and time.monotonic() < deadline:
+                chunk = self.connection.recv(min(65_536, target - drained))
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        finally:
+            if timeout_changed:
+                try:
+                    self.connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
     def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
         body = (json.dumps(payload) + "\n").encode("utf-8")
+        self.close_connection = True
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -169,6 +262,21 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+        if status_code == 413 or (
+            status_code >= 400 and not getattr(self, "_body_consumed", False)
+        ):
+            raw_len = self.headers.get("Content-Length")
+            hint = 0
+            if raw_len is not None:
+                try:
+                    parsed = int(raw_len.strip())
+                    if parsed > 0:
+                        hint = parsed
+                except ValueError:
+                    pass
+            if status_code == 413 or hint > 0:
+                self._drain_and_half_close(unread_hint=hint)
 
     def _check_auth(self) -> bool:
         expected = self.server.current_auth_token()
@@ -202,10 +310,17 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _read_bounded_body(self, *, allow_empty: bool = False) -> tuple[bytes | None, int | None, dict[str, Any] | None]:
+    def _read_bounded_body(
+        self,
+        *,
+        allow_empty: bool = False,
+        max_bytes: int = MAX_REQUEST_BYTES,
+    ) -> tuple[bytes | None, int | None, dict[str, Any] | None]:
+        self._body_consumed = False
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
             if allow_empty:
+                self._body_consumed = True
                 return b"", None, None
             return None, 400, {"error": "Missing Content-Length header"}
         try:
@@ -214,24 +329,33 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return None, 400, {"error": "Invalid Content-Length header"}
         if content_length < 0:
             return None, 400, {"error": "Invalid Content-Length header"}
-        if content_length > MAX_REQUEST_BYTES:
-            return None, 413, {"error": f"Request body exceeds {MAX_REQUEST_BYTES} byte limit"}
+        if content_length > max_bytes:
+            return None, 413, {"error": f"Request body exceeds {max_bytes} byte limit"}
         if content_length == 0:
+            self._body_consumed = True
             return b"", None, None
 
-        raw = self.rfile.read(min(content_length, MAX_REQUEST_BYTES + 1))
-        if len(raw) > MAX_REQUEST_BYTES:
-            return None, 413, {"error": f"Request body exceeds {MAX_REQUEST_BYTES} byte limit"}
+        raw = self.rfile.read(min(content_length, max_bytes + 1))
+        if len(raw) > max_bytes:
+            return None, 413, {"error": f"Request body exceeds {max_bytes} byte limit"}
+        self._body_consumed = True
         return raw, None, None
 
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_auth():
             return
         path = self.path.split("?", 1)[0]
-        if path != "/v1/health":
-            self._send_json(404, {"error": "not found"})
+        if path == "/v1/health":
+            self._handle_health()
             return
+        if path.startswith("/v1/dynamic/jobs/"):
+            job_id = path[len("/v1/dynamic/jobs/"):]
+            if job_id and "/" not in job_id:
+                self._handle_get_dynamic_job(job_id)
+                return
+        self._send_json(404, {"error": "not found"})
 
+    def _handle_health(self) -> None:
         rag_status = self.server.rag_engine.status()
         rag_state = rag_status.get("state", "idle")
         ready = rag_state == "ready"
@@ -245,17 +369,30 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             overall_status = "indexing"
             code = 503
 
+        dyn_status = self.server.dynamic_manager.status()
+        suites_avail = list(SUPPORTED_SUITES)
+        if dyn_status.get("enabled"):
+            suites_avail.extend(DYNAMIC_SUITES)
+
         payload = {
             "status": overall_status,
             "ready": ready,
             "version": __version__,
-            "suites_available": list(SUPPORTED_SUITES),
+            "suites_available": suites_avail,
             "rag": rag_status,
             "clone": {
                 "present": self.server.git_manager.has_clone(),
             },
+            "dynamic": dyn_status,
         }
         self._send_json(code, payload)
+
+    def _handle_get_dynamic_job(self, job_id: str) -> None:
+        job = self.server.dynamic_manager.get_job(job_id)
+        if job is None:
+            self._send_json(404, {"error": "Dynamic job not found"})
+            return
+        self._send_json(200, job)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_auth():
@@ -267,7 +404,223 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/reindex":
             self._handle_reindex()
             return
+        if path == "/v1/dynamic/jobs":
+            self._handle_submit_dynamic_job()
+            return
+        if path == "/v1/dynamic/warmup":
+            self._handle_dynamic_warmup()
+            return
+        if path == "/v1/dynamic/clear-cache":
+            self._handle_dynamic_clear_cache()
+            return
         self._send_json(404, {"error": "not found"})
+
+    def _handle_dynamic_warmup(self) -> None:
+        _raw, err_code, err_body = self._read_bounded_body(allow_empty=True)
+        if err_code is not None and err_body is not None:
+            self._send_json(err_code, err_body)
+            return
+        try:
+            res = self.server.dynamic_manager.start_warmup(async_=True)
+        except DynamicDisabledError as exc:
+            self._send_json(503, {"error": str(exc)})
+            return
+        except DynamicConflictError as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        self._send_json(202, res)
+
+    def _handle_dynamic_clear_cache(self) -> None:
+        raw, err_code, err_body = self._read_bounded_body(allow_empty=True)
+        if err_code is not None and err_body is not None:
+            self._send_json(err_code, err_body)
+            return
+
+        clear_build = True
+        clear_fuzz_build = True
+        clear_ccache = True
+        clear_fuzz_corpora = False
+        if raw:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Malformed JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Request JSON must be an object"})
+                return
+            for key, default in (
+                ("clear_build", True),
+                ("clear_fuzz_build", True),
+                ("clear_ccache", True),
+                ("clear_fuzz_corpora", False),
+            ):
+                if key in body:
+                    if not isinstance(body[key], bool):
+                        self._send_json(400, {"error": f"{key!r} must be a boolean"})
+                        return
+            clear_build = body.get("clear_build", True)
+            clear_fuzz_build = body.get("clear_fuzz_build", True)
+            clear_ccache = body.get("clear_ccache", True)
+            clear_fuzz_corpora = body.get("clear_fuzz_corpora", False)
+
+        try:
+            res = self.server.dynamic_manager.clear_cache(
+                clear_build=clear_build,
+                clear_fuzz_build=clear_fuzz_build,
+                clear_ccache=clear_ccache,
+                clear_fuzz_corpora=clear_fuzz_corpora,
+            )
+        except DynamicDisabledError as exc:
+            self._send_json(503, {"error": str(exc)})
+            return
+        except DynamicConflictError as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        self._send_json(200, res)
+
+    def _handle_submit_dynamic_job(self) -> None:
+        if not self.server.config.dynamic_enabled:
+            self._send_json(503, {"error": "Dynamic verification is disabled on this worker."})
+            return
+
+        raw, err_code, err_body = self._read_bounded_body(
+            allow_empty=False,
+            max_bytes=MAX_DYNAMIC_REQUEST_BYTES,
+        )
+        if err_code is not None and err_body is not None:
+            self._send_json(err_code, err_body)
+            return
+
+        try:
+            body = json.loads((raw or b"").decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "Malformed JSON body"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "Request JSON must be an object"})
+            return
+
+        allow_local = self.server.config.allow_local_repos
+        raw_repo_url = body.get("repo_url")
+        if raw_repo_url is None:
+            raw_repo_url = self.server.config.default_repo_url
+        try:
+            repo_url = validate_repo_url(raw_repo_url, allow_local_repos=allow_local)
+            base_sha = validate_sha(body.get("base_sha", ""), "base_sha")
+            head_sha = validate_sha(body.get("head_sha", ""), "head_sha")
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        pr_number = body.get("pr_number")
+        if pr_number is not None:
+            if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+                self._send_json(400, {"error": "pr_number must be a positive integer or null"})
+                return
+
+        has_prod_cpp_changes = body.get("has_prod_cpp_changes", False)
+        if not isinstance(has_prod_cpp_changes, bool):
+            self._send_json(400, {"error": "has_prod_cpp_changes must be a boolean"})
+            return
+
+        raw_suites = body.get("suites")
+        if (
+            not isinstance(raw_suites, list)
+            or not raw_suites
+            or not all(isinstance(s, str) for s in raw_suites)
+        ):
+            self._send_json(
+                400,
+                {
+                    "error": "suites must be a non-empty list of strings",
+                    "supported_suites": list(DYNAMIC_SUITES),
+                },
+            )
+            return
+        unsupported = [s for s in raw_suites if s not in DYNAMIC_SUITES]
+        if unsupported:
+            self._send_json(
+                400,
+                {
+                    "error": f"Unsupported dynamic suite(s): {', '.join(unsupported)}",
+                    "supported_suites": list(DYNAMIC_SUITES),
+                },
+            )
+            return
+        suites = list(dict.fromkeys(raw_suites))
+
+        changed_files: list[str] | None
+        if "changed_files" not in body or body["changed_files"] is None:
+            changed_files = None
+        else:
+            raw_cf = body["changed_files"]
+            if not isinstance(raw_cf, list) or not all(isinstance(p, str) for p in raw_cf):
+                self._send_json(400, {"error": "changed_files must be a list of strings"})
+                return
+            changed_files = list(raw_cf)
+
+        candidate_tests: dict[str, list[str]] = {}
+        raw_ct = body.get("candidate_tests")
+        if raw_ct is not None:
+            if not isinstance(raw_ct, dict):
+                self._send_json(400, {"error": "candidate_tests must be an object"})
+                return
+            for cat in ("functional", "unit", "fuzz"):
+                if cat in raw_ct and raw_ct[cat] is not None:
+                    raw_items = raw_ct[cat]
+                    if not isinstance(raw_items, list):
+                        self._send_json(400, {"error": f"candidate_tests.{cat} must be a list"})
+                        return
+                    norm_items: list[str] = []
+                    for item in raw_items:
+                        if isinstance(item, str):
+                            val = item.strip()
+                        elif isinstance(item, dict):
+                            raw_tid = item.get("test_id")
+                            if not isinstance(raw_tid, str):
+                                self._send_json(400, {"error": f"candidate_tests.{cat} items must be strings or objects with 'test_id'"})
+                                return
+                            val = raw_tid.strip()
+                        else:
+                            self._send_json(400, {"error": f"candidate_tests.{cat} items must be strings or objects with 'test_id'"})
+                            return
+                        if val:
+                            norm_items.append(val)
+                    candidate_tests[cat] = norm_items
+
+        patch_text = body.get("patch_text", "")
+        if patch_text is None:
+            patch_text = ""
+        if not isinstance(patch_text, str):
+            self._send_json(400, {"error": "patch_text must be a string"})
+            return
+        if len(patch_text.encode("utf-8")) > MAX_PATCH_BYTES:
+            self._send_json(413, {"error": f"patch_text exceeds {MAX_PATCH_BYTES} byte limit"})
+            return
+        if patch_text and base_sha != head_sha:
+            self._send_json(400, {"error": "base_sha and head_sha must match when patch_text is non-empty"})
+            return
+
+        try:
+            queued = self.server.dynamic_manager.submit_job(
+                {
+                    "repo_url": repo_url,
+                    "base_sha": base_sha,
+                    "head_sha": head_sha,
+                    "pr_number": pr_number,
+                    "has_prod_cpp_changes": has_prod_cpp_changes,
+                    "suites": suites,
+                    "changed_files": changed_files,
+                    "candidate_tests": candidate_tests,
+                    "patch_text": patch_text,
+                }
+            )
+        except DynamicDisabledError as exc:
+            self._send_json(503, {"error": str(exc)})
+            return
+
+        self._send_json(202, queued)
 
     def _handle_reindex(self) -> None:
         raw, err_code, err_body = self._read_bounded_body(allow_empty=True)
@@ -463,10 +816,12 @@ def build_server(
     git_manager: GitCloneManager | None = None,
     static_analyzer: StaticAnalyzer | None = None,
     rag_engine: RagEngine | None = None,
+    dynamic_manager: DynamicJobManager | None = None,
     start_rag: bool = True,
     async_rag_start: bool = True,
+    start_dynamic_warmup: bool = False,
 ) -> WorkerHTTPServer:
-    """Construct WorkerHTTPServer and optionally initialize background RAG indexing."""
+    """Construct WorkerHTTPServer and optionally initialize background RAG/dynamic warmup."""
     gm = git_manager or GitCloneManager(
         config.clone_dir,
         default_repo_url=config.default_repo_url,
@@ -482,6 +837,17 @@ def build_server(
     if start_rag:
         re_engine.start(async_=async_rag_start)
 
+    dm = dynamic_manager or DynamicJobManager(
+        config.to_dynamic_config(),
+        gm,
+        static_analyzer=sa,
+    )
+    if start_dynamic_warmup and config.dynamic_enabled:
+        try:
+            dm.start_warmup(async_=True)
+        except (DynamicDisabledError, DynamicConflictError):
+            pass
+
     return WorkerHTTPServer(
         (config.host, config.port),
         WorkerRequestHandler,
@@ -489,6 +855,7 @@ def build_server(
         git_manager=gm,
         static_analyzer=sa,
         rag_engine=re_engine,
+        dynamic_manager=dm,
     )
 
 
@@ -527,6 +894,8 @@ def serve_until_stopped(
                 break
             time.sleep(0.1)
     finally:
+        if hasattr(server, "dynamic_manager") and server.dynamic_manager is not None:
+            server.dynamic_manager.shutdown()
         server.shutdown()
         server.server_close()
         serve_thread.join(timeout=5.0)
@@ -597,6 +966,90 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         action="store_true",
         default=_env_bool("WORKER_ALLOW_LOCAL_REPOS", False),
     )
+    parser.add_argument(
+        "--dynamic-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WORKER_DYNAMIC_ENABLED", True),
+    )
+    parser.add_argument(
+        "--worktree-dir",
+        default=os.environ.get("WORKER_WORKTREE_DIR", "/data/worktrees/dynamic"),
+    )
+    parser.add_argument(
+        "--build-dir",
+        default=os.environ.get("WORKER_BUILD_DIR", "/data/build"),
+    )
+    parser.add_argument(
+        "--fuzz-build-dir",
+        default=os.environ.get("WORKER_FUZZ_BUILD_DIR", "/data/build-fuzz"),
+    )
+    parser.add_argument(
+        "--ccache-dir",
+        default=os.environ.get("WORKER_CCACHE_DIR", "/data/ccache"),
+    )
+    parser.add_argument(
+        "--fuzz-corpora-dir",
+        default=os.environ.get("WORKER_FUZZ_CORPORA_DIR", "/data/fuzz_corpora"),
+    )
+    parser.add_argument(
+        "--tmp-dir",
+        default=os.environ.get("WORKER_TMP_DIR", "/data/tmp"),
+    )
+    parser.add_argument(
+        "--build-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_BUILD_JOBS", "8")),
+    )
+    parser.add_argument(
+        "--link-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_LINK_JOBS", "2")),
+    )
+    parser.add_argument(
+        "--ccache-max-gb",
+        type=int,
+        default=int(os.environ.get("WORKER_CCACHE_MAX_GB", "50")),
+    )
+    parser.add_argument(
+        "--ctest-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_CTEST_JOBS", "8")),
+    )
+    parser.add_argument(
+        "--unit-runs",
+        type=int,
+        default=int(os.environ.get("WORKER_UNIT_RUNS", "5")),
+    )
+    parser.add_argument(
+        "--functional-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_FUNCTIONAL_JOBS", "6")),
+    )
+    parser.add_argument(
+        "--flake-runs",
+        type=int,
+        default=int(os.environ.get("WORKER_FLAKE_RUNS", "10")),
+    )
+    parser.add_argument(
+        "--fuzz-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WORKER_FUZZ_ENABLED", True),
+    )
+    parser.add_argument(
+        "--fuzz-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_FUZZ_JOBS", "4")),
+    )
+    parser.add_argument(
+        "--fuzz-seconds",
+        type=int,
+        default=int(os.environ.get("WORKER_FUZZ_SECONDS", "30")),
+    )
+    parser.add_argument(
+        "--dynamic-timeout-s",
+        type=float,
+        default=float(os.environ.get("WORKER_DYNAMIC_TIMEOUT_S", "2400.0")),
+    )
     ns = parser.parse_args(list(argv) if argv is not None else None)
     return WorkerConfig(
         host=ns.host,
@@ -613,6 +1066,24 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         rag_top_k=max(1, min(ns.rag_top_k, 20)),
         triage_min_confidence=ns.triage_min_confidence,
         allow_local_repos=bool(ns.allow_local_repos),
+        dynamic_enabled=bool(ns.dynamic_enabled),
+        worktree_dir=Path(ns.worktree_dir),
+        build_dir=Path(ns.build_dir),
+        fuzz_build_dir=Path(ns.fuzz_build_dir),
+        ccache_dir=Path(ns.ccache_dir),
+        fuzz_corpora_dir=Path(ns.fuzz_corpora_dir),
+        tmp_dir=Path(ns.tmp_dir),
+        ccache_max_gb=max(1, ns.ccache_max_gb),
+        build_jobs=max(1, ns.build_jobs),
+        link_jobs=max(1, ns.link_jobs),
+        ctest_jobs=max(1, ns.ctest_jobs),
+        unit_runs=max(1, ns.unit_runs),
+        functional_jobs=max(1, ns.functional_jobs),
+        flake_runs=max(1, ns.flake_runs),
+        fuzz_enabled=bool(ns.fuzz_enabled),
+        fuzz_jobs=max(1, ns.fuzz_jobs),
+        fuzz_seconds=max(5, ns.fuzz_seconds),
+        dynamic_timeout_s=max(60.0, ns.dynamic_timeout_s),
     )
 
 
@@ -622,7 +1093,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     config = parse_args(argv)
-    server = build_server(config, start_rag=True, async_rag_start=True)
+    server = build_server(
+        config,
+        start_rag=True,
+        async_rag_start=True,
+        start_dynamic_warmup=config.dynamic_enabled,
+    )
     logger.info(
         "Listening on %s:%d (auth_mode=%s, embedder=%s)",
         config.host,
