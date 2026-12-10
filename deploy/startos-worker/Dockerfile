@@ -1,5 +1,5 @@
 # Stage 1: Build pinned brunoerg/bcore-mutation CLI binary
-FROM rust:1.85-slim-trixie AS mutation-builder
+FROM rust:slim-trixie AS mutation-builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -43,7 +43,7 @@ RUN apt-get update \
         -DLIBCXX_HARDENING_MODE=debug \
         -DLIBCXX_INCLUDE_TESTS=OFF \
         -DCMAKE_INSTALL_PREFIX=/opt/tsan-libcxx \
-    && cmake --build /tmp/tsan-build -- cxx cxxabi \
+    && cmake --build /tmp/tsan-build \
     && cmake --install /tmp/tsan-build \
     && rm -rf /tmp/llvm-project /tmp/tsan-build
 
