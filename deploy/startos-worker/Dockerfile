@@ -30,7 +30,7 @@ RUN apt-get update \
     && git clone --depth=1 --branch llvmorg-19.1.7 --filter=blob:none --sparse \
         https://github.com/llvm/llvm-project.git /tmp/llvm-project \
     && git -C /tmp/llvm-project sparse-checkout init --cone \
-    && git -C /tmp/llvm-project sparse-checkout set cmake runtimes libcxx libcxxabi libunwind llvm/cmake third-party \
+    && git -C /tmp/llvm-project sparse-checkout set cmake runtimes libcxx libcxxabi libunwind llvm/cmake llvm/utils/llvm-lit third-party \
     && cmake -G Ninja -S /tmp/llvm-project/runtimes -B /tmp/tsan-build \
         -DCMAKE_BUILD_TYPE=Release \
         -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
@@ -39,9 +39,12 @@ RUN apt-get update \
         -DCMAKE_CXX_COMPILER=clang++ \
         -DLLVM_TARGETS_TO_BUILD=Native \
         -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
+        -DLLVM_INCLUDE_TESTS=OFF \
         -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+        -DLIBCXXABI_INCLUDE_TESTS=OFF \
         -DLIBCXX_HARDENING_MODE=debug \
         -DLIBCXX_INCLUDE_TESTS=OFF \
+        -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
         -DCMAKE_INSTALL_PREFIX=/opt/tsan-libcxx \
     && cmake --build /tmp/tsan-build \
     && cmake --install /tmp/tsan-build \
