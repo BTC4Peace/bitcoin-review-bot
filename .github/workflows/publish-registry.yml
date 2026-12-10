@@ -1,0 +1,151 @@
+name: Publish to StartOS Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to run (show-pubkey prints your Ed25519 public key for StartOS Registry setup)'
+        required: true
+        default: 'publish-both'
+        type: choice
+        options:
+          - show-pubkey
+          - publish-both
+          - publish-bot
+          - publish-worker
+
+permissions:
+  contents: write
+
+jobs:
+  publish-registry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup StartOS CLI
+        uses: Start9Labs/start-technologies/.github/actions/setup-build-env@master
+        with:
+          start-cli-channel: release
+
+      - name: Load signing key and display Ed25519 public key
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.STARTOS_DEV_KEY }}" ]; then
+            echo "::error::STARTOS_DEV_KEY secret is required."
+            exit 1
+          fi
+          mkdir -p ~/.startos
+          printf '%s' "${{ secrets.STARTOS_DEV_KEY }}" > ~/.startos/id.key.pem
+          chmod 600 ~/.startos/id.key.pem
+          PUBKEY=$(start-cli pubkey 2>/dev/null || openssl pkey -in ~/.startos/id.key.pem -pubout)
+          echo "=== StartOS Signing Public Key (Ed25519) ==="
+          echo "$PUBKEY"
+          {
+            echo "### StartOS Signing Public Key (Ed25519)"
+            echo "Copy this public key into **StartOS Registry → Add Administrator** (and **System → Trusted Keys** if prompted):"
+            echo '```pem'
+            echo "$PUBKEY"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish existing GitHub Release packages to StartOS Registry
+        if: inputs.action != 'show-pubkey'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STARTOS_REGISTRY_URL: ${{ secrets.STARTOS_REGISTRY_URL }}
+          ACTION: ${{ inputs.action }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${STARTOS_REGISTRY_URL:-}" ]; then
+            echo "::error::STARTOS_REGISTRY_URL repository secret is not set. Add your StartOS Registry Web API URL (e.g. http://<id>.onion or https://...) in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          PROXY_ARGS=()
+          if [[ "$STARTOS_REGISTRY_URL" == *".onion"* ]]; then
+            echo "Detected .onion registry URL; bootstrapping local Tor daemon..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tor >/dev/null
+            tor --RunAsDaemon 1 --SocksPort 127.0.0.1:9050 --Log "notice file /tmp/tor.log"
+            for i in $(seq 1 45); do
+              if grep -q "Bootstrapped 100%" /tmp/tor.log 2>/dev/null; then
+                echo "Tor bootstrapped in ${i}s."
+                break
+              fi
+              sleep 1
+            done
+            PROXY_ARGS=(--proxy socks5h://127.0.0.1:9050)
+            export ALL_PROXY=socks5h://127.0.0.1:9050
+          fi
+
+          publish_one() {
+            local pkg_name="$1"
+            local version_file="$2"
+            local tag_prefix="$3"
+            local latest_asset="$4"
+
+            local pkg_ver safe_ver ver_tag ver_file ver_url
+            pkg_ver=$(sed -nE "s/.*version:[[:space:]]*'([^']+)'.*/\1/p" "$version_file" | head -n1)
+            safe_ver="${pkg_ver//:/-}"
+            ver_tag="${tag_prefix}-v${safe_ver}"
+            ver_file="${pkg_name}_${safe_ver}_x86_64.s9pk"
+            ver_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${ver_tag}/${ver_file}"
+
+            echo "==> Preparing ${pkg_name} ${pkg_ver} (${ver_tag})..."
+            rm -rf "/tmp/reg_${pkg_name}"
+            mkdir -p "/tmp/reg_${pkg_name}"
+
+            # Prefer already-published immutable versioned release; otherwise promote from rolling latest release
+            if gh release download "${ver_tag}" -p "${ver_file}" -D "/tmp/reg_${pkg_name}" 2>/dev/null; then
+              echo "Downloaded immutable asset ${ver_file} from ${ver_tag}."
+            else
+              echo "Promoting ${latest_asset} from 'latest' release to immutable tag ${ver_tag}..."
+              gh release download latest -p "${latest_asset}" -D "/tmp/reg_${pkg_name}"
+              mv "/tmp/reg_${pkg_name}/${latest_asset}" "/tmp/reg_${pkg_name}/${ver_file}"
+              sha256sum "/tmp/reg_${pkg_name}/${ver_file}" \
+                | awk -v f="${ver_file}" '{print $1 "  " f}' \
+                > "/tmp/reg_${pkg_name}/${ver_file}.sha256"
+              if ! gh release view "${ver_tag}" >/dev/null 2>&1; then
+                gh release create "${ver_tag}" \
+                  --title "${pkg_name} ${pkg_ver}" \
+                  --notes "Signed StartOS package for ${pkg_name} ${pkg_ver}." \
+                  --latest=false || true
+              fi
+              gh release upload "${ver_tag}" \
+                "/tmp/reg_${pkg_name}/${ver_file}" \
+                "/tmp/reg_${pkg_name}/${ver_file}.sha256" \
+                --clobber
+            fi
+
+            local ok=0
+            for attempt in 1 2 3; do
+              echo "Registering ${pkg_name} ${pkg_ver} in StartOS Registry (attempt ${attempt}/3)..."
+              if start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
+                registry package add "/tmp/reg_${pkg_name}/${ver_file}" --url "$ver_url"; then
+                ok=1
+                break
+              fi
+              sleep 10
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::Failed to register ${pkg_name} ${pkg_ver} in StartOS Registry after 3 attempts."
+              exit 1
+            fi
+            echo "- Registered **${pkg_name} \`${pkg_ver}\`** -> ${ver_url}" >> "$GITHUB_STEP_SUMMARY"
+            rm -rf "/tmp/reg_${pkg_name}"
+          }
+
+          if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-worker" ]; then
+            publish_one "bitcoin-audit-worker" "deploy/startos-worker/startos/versions/current.ts" "worker" "bitcoin-audit-worker_x86_64.s9pk"
+          fi
+          if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-bot" ]; then
+            publish_one "bitcoin-review-bot" "deploy/startos/startos/versions/current.ts" "bot" "bitcoin-review-bot_x86_64.s9pk"
+          fi
+
+          echo "==> Verifying registry index..."
+          start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" registry package index || true

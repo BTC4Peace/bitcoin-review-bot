@@ -45,11 +45,18 @@ jobs:
           if [ -n "${{ secrets.STARTOS_DEV_KEY }}" ]; then
             mkdir -p ~/.startos
             printf '%s' "${{ secrets.STARTOS_DEV_KEY }}" > ~/.startos/id.key.pem
+            chmod 600 ~/.startos/id.key.pem
           else
             start-cli init-key
           fi
           mkdir -p deploy/startos-worker/.startos
           cp ~/.startos/id.key.pem deploy/startos-worker/.startos/build.key.pem
+          {
+            echo "### StartOS Signing Public Key (Ed25519)"
+            echo '```pem'
+            start-cli pubkey 2>/dev/null || openssl pkey -in ~/.startos/id.key.pem -pubout
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install StartOS SDK dependencies
         working-directory: deploy/startos-worker
@@ -73,15 +80,40 @@ jobs:
           path: deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk
           retention-days: 14
 
-      - name: Publish worker s9pk to rolling latest GitHub Release
+      - name: Publish worker s9pk to GitHub Releases (versioned + latest)
+        id: publish_release
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
+          set -euo pipefail
+          PKG_VERSION=$(sed -nE "s/.*version:[[:space:]]*'([^']+)'.*/\1/p" deploy/startos-worker/startos/versions/current.ts | head -n1)
+          SAFE_VERSION="${PKG_VERSION//:/-}"
+          VER_TAG="worker-v${SAFE_VERSION}"
+          VER_FILE="bitcoin-audit-worker_${SAFE_VERSION}_x86_64.s9pk"
+          cp deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk "deploy/startos-worker/${VER_FILE}"
+
           sha256sum deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk \
             | awk '{print $1 "  bitcoin-audit-worker_x86_64.s9pk"}' \
             > deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk.sha256
+          sha256sum "deploy/startos-worker/${VER_FILE}" \
+            | awk -v f="${VER_FILE}" '{print $1 "  " f}' \
+            > "deploy/startos-worker/${VER_FILE}.sha256"
+
+          # 1. Immutable versioned release (used by StartOS Registry so checksums never drift)
+          if ! gh release view "${VER_TAG}" >/dev/null 2>&1; then
+            gh release create "${VER_TAG}" \
+              --title "bitcoin-audit-worker ${PKG_VERSION}" \
+              --notes "Signed StartOS package for bitcoin-audit-worker ${PKG_VERSION}." \
+              --latest=false || true
+          fi
+          gh release upload "${VER_TAG}" \
+            "deploy/startos-worker/${VER_FILE}" \
+            "deploy/startos-worker/${VER_FILE}.sha256" \
+            --clobber
+
+          # 2. Rolling latest release (convenience direct URLs)
           if ! gh release view latest >/dev/null 2>&1; then
             gh release create latest \
               --title "Latest StartOS Packages" \
@@ -92,3 +124,52 @@ jobs:
             deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk \
             deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk.sha256 \
             --clobber
+
+          echo "pkg_version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ver_file=deploy/startos-worker/${VER_FILE}" >> "$GITHUB_OUTPUT"
+          echo "ver_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${VER_TAG}/${VER_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Register worker package in custom StartOS Registry
+        if: github.ref == 'refs/heads/main'
+        env:
+          STARTOS_REGISTRY_URL: ${{ secrets.STARTOS_REGISTRY_URL }}
+          VER_FILE: ${{ steps.publish_release.outputs.ver_file }}
+          VER_URL: ${{ steps.publish_release.outputs.ver_url }}
+          PKG_VERSION: ${{ steps.publish_release.outputs.pkg_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${STARTOS_REGISTRY_URL:-}" ]; then
+            echo "STARTOS_REGISTRY_URL secret not configured; skipping StartOS Registry registration."
+            exit 0
+          fi
+          PROXY_ARGS=()
+          if [[ "$STARTOS_REGISTRY_URL" == *".onion"* ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tor >/dev/null
+            tor --RunAsDaemon 1 --SocksPort 127.0.0.1:9050 --Log "notice file /tmp/tor.log"
+            for i in $(seq 1 30); do
+              if grep -q "Bootstrapped 100%" /tmp/tor.log 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            PROXY_ARGS=(--proxy socks5h://127.0.0.1:9050)
+            export ALL_PROXY=socks5h://127.0.0.1:9050
+          fi
+
+          ok=0
+          for attempt in 1 2 3; do
+            echo "Registering bitcoin-audit-worker ${PKG_VERSION} in StartOS Registry (attempt ${attempt}/3)..."
+            if start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
+              registry package add "$VER_FILE" --url "$VER_URL"; then
+              ok=1
+              break
+            fi
+            sleep 10
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::Failed to register bitcoin-audit-worker ${PKG_VERSION} in StartOS Registry after 3 attempts. Re-run 'Publish to StartOS Registry' workflow once your server is reachable."
+            exit 1
+          fi
+          echo "Registered bitcoin-audit-worker ${PKG_VERSION} -> ${VER_URL}" >> "$GITHUB_STEP_SUMMARY"
