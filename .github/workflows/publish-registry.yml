@@ -72,7 +72,16 @@ jobs:
             done
             PROXY_ARGS=(--proxy socks5h://127.0.0.1:9055)
             PROXY_ENV=(ALL_PROXY=socks5h://127.0.0.1:9055)
+            echo "==> Probing .onion reachability over Tor SOCKS5..."
+            HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 45 --socks5-hostname 127.0.0.1:9055 "$STARTOS_REGISTRY_URL" || true)
+            echo "Tor HTTP probe status: ${HTTP_CODE:-timeout/unreachable}"
           fi
+
+          echo "==> Checking start-cli registry subcommand help & connection..."
+          start-cli registry package add --help || true
+          timeout 60 env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" registry info < /dev/null || {
+            echo "::warning::start-cli registry info probe returned non-zero (rc=$?); continuing to package add..."
+          }
 
           publish_one() {
             local pkg_name="$1"
@@ -116,11 +125,12 @@ jobs:
             local ok=0
             for attempt in 1 2 3; do
               echo "Registering ${pkg_name} ${pkg_ver} in StartOS Registry (attempt ${attempt}/3)..."
-              if env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
-                registry package add "/tmp/reg_${pkg_name}/${ver_file}" --url "$ver_url"; then
+              if timeout 180 env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
+                registry package add "/tmp/reg_${pkg_name}/${ver_file}" --url "$ver_url" < /dev/null; then
                 ok=1
                 break
               fi
+              echo "Attempt ${attempt} exited with rc=$?."
               sleep 10
             done
             if [ "$ok" -ne 1 ]; then
@@ -131,12 +141,12 @@ jobs:
             rm -rf "/tmp/reg_${pkg_name}"
           }
 
-          if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-worker" ]; then
-            publish_one "bitcoin-audit-worker" "deploy/startos-worker/startos/versions/current.ts" "worker" "bitcoin-audit-worker_x86_64.s9pk"
-          fi
           if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-bot" ]; then
             publish_one "bitcoin-review-bot" "deploy/startos/startos/versions/current.ts" "bot" "bitcoin-review-bot_x86_64.s9pk"
           fi
+          if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-worker" ]; then
+            publish_one "bitcoin-audit-worker" "deploy/startos-worker/startos/versions/current.ts" "worker" "bitcoin-audit-worker_x86_64.s9pk"
+          fi
 
           echo "==> Verifying registry index..."
-          env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" registry package index || true
+          timeout 60 env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" registry package index < /dev/null || true
