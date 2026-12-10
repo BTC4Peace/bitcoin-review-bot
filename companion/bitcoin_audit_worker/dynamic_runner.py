@@ -106,7 +106,7 @@ class DynamicConfig:
     unit_timeout_s: float = 300.0
     functional_jobs: int = 6
     functional_timeout_factor: int = 2
-    functional_timeout_s: float = 1800.0
+    functional_timeout_s: float = 2700.0
     flake_runs: int = 10
     flake_jobs: int = 4
     flake_timeout_s: float = 600.0
@@ -1456,6 +1456,27 @@ class DynamicRunner:
                             failed_results.append({"test": test_name, "status": status_val})
 
             total = passed + skipped + failed
+            if total == 0 and out:
+                # Fallback when test_runner.py timed out before writing results.csv:
+                # parse progress lines like "445/507 - wallet_sendall.py passed, 12 s".
+                reported_total = 0
+                for m in re.finditer(
+                    r"(?m)^\s*(\d+)/(\d+)\s+-\s+(.+?)\s+(passed|skipped|failed)\b",
+                    out,
+                    re.IGNORECASE,
+                ):
+                    reported_total = max(reported_total, int(m.group(2)))
+                    test_name = m.group(3).strip()
+                    status_low = m.group(4).lower()
+                    if status_low == "passed":
+                        passed += 1
+                    elif status_low == "skipped":
+                        skipped += 1
+                        skipped_tests.append(test_name)
+                    else:
+                        failed += 1
+                        failed_results.append({"test": test_name, "status": m.group(4)})
+                total = max(reported_total, passed + skipped + failed)
             ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0)
             return (
                 {
@@ -2154,7 +2175,7 @@ class DynamicRunner:
             and self.config.clang_tidy_enabled
             and change_class in ("fuzz_only", "unit_only", "full")
         )
-        if want_tidy and not any_timeout:
+        if want_tidy and self._remaining_s(deadline) > 0:
             tidy_res, _tidy_to = tsan_matrix_runner.run_clang_tidy(
                 wt,
                 norm_changed,
@@ -2179,25 +2200,25 @@ class DynamicRunner:
             "full",
         )
 
-        if want_ctest and not any_timeout:
+        if want_ctest and self._remaining_s(deadline) > 0:
             ctest_res, ctest_to = self._run_ctest_all(wt, deadline)
             suite_results["ctest_all"] = ctest_res
             if ctest_to:
                 any_timeout = True
 
-        if want_unit and not any_timeout:
+        if want_unit and self._remaining_s(deadline) > 0:
             unit_res, unit_to = self._run_unit_stress(wt, norm_changed, deadline)
             suite_results["unit_stress"] = unit_res
             if unit_to:
                 any_timeout = True
 
-        if want_func and not any_timeout:
+        if want_func and self._remaining_s(deadline) > 0:
             func_res, func_to = self._run_functional_all(wt, job_id, deadline)
             suite_results["functional_all"] = func_res
             if func_to:
                 any_timeout = True
 
-        if want_flake and not any_timeout:
+        if want_flake and self._remaining_s(deadline) > 0:
             flake_res, flake_to = self._run_flake_stress(wt, norm_changed, job_id, deadline)
             suite_results["flake_stress"] = flake_res
             if flake_to:
@@ -2209,7 +2230,7 @@ class DynamicRunner:
             and self.config.tsan_enabled
             and change_class in ("unit_only", "full")
         )
-        if want_tsan and not any_timeout:
+        if want_tsan and self._remaining_s(deadline) > 0:
             tsan_res, tsan_to = tsan_matrix_runner.run_tsan_verify(
                 wt,
                 norm_changed,
@@ -2231,7 +2252,7 @@ class DynamicRunner:
         want_fuzz = "fuzz_smoke" in requested_set and change_class in ("fuzz_only", "full")
         valid_fuzz_targets = list(fuzz_targets)
 
-        if want_fuzz and not any_timeout:
+        if want_fuzz and self._remaining_s(deadline) > 0:
             fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
                 wt,
                 fuzz_targets,
@@ -2253,7 +2274,7 @@ class DynamicRunner:
             and bool(valid_fuzz_targets)
             and change_class in ("fuzz_only", "full")
         )
-        if want_valgrind and not any_timeout:
+        if want_valgrind and self._remaining_s(deadline) > 0:
             vg_res, vg_to = fuzz_deep_runner.run_valgrind_fuzz(
                 wt,
                 valid_fuzz_targets,
@@ -2280,14 +2301,14 @@ class DynamicRunner:
             and self.config.mutation_enabled
             and change_class == "full"
         )
-        if (want_fuzz_cov or want_mutation) and not any_timeout:
+        if (want_fuzz_cov or want_mutation) and self._remaining_s(deadline) > 0:
             changed_lines_by_file = mutation_runner.extract_diff_changed_lines(
                 wt,
                 base_sha,
                 effective_head,
             )
 
-        if want_fuzz_cov and changed_lines_by_file and not any_timeout:
+        if want_fuzz_cov and changed_lines_by_file and self._remaining_s(deadline) > 0:
             fc_res, cov_covered_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
                 wt,
                 valid_fuzz_targets,
@@ -2300,7 +2321,7 @@ class DynamicRunner:
             suite_results["fuzz_coverage"] = fc_res
 
         # 8. mutation_test (advisory; consumes diff-filtered LCOV from step 7)
-        if want_mutation and not any_timeout:
+        if want_mutation and self._remaining_s(deadline) > 0:
             mut_res, _mut_to = mutation_runner.run_mutation_test(
                 wt,
                 repo_url=repo_url,

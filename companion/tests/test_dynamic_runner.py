@@ -1185,6 +1185,120 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         self.assertFalse(cfg.fuzz_coverage_enabled)
         self.assertFalse(cfg.idle_fuzz_enabled)
 
+    def test_functional_timeout_parses_stdout_progress_and_does_not_skip_downstream_suites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                overall_timeout_s=4800.0,
+                functional_timeout_s=2700.0,
+                tsan_enabled=True,
+                compile_matrix_enabled=False,
+                clang_tidy_enabled=False,
+                mutation_enabled=False,
+                fuzz_enabled=False,
+                valgrind_fuzz_enabled=False,
+                fuzz_coverage_enabled=False,
+            )
+            runner = DynamicRunner(cfg, gm)
+            (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin" / "bitcoind").write_text("", encoding="utf-8")
+            (cfg.build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "test" / "functional" / "test_runner.py").write_text(
+                "BASE_SCRIPTS = ['wallet_send.py']\nEXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            (cfg.build_dir / "test" / "functional" / "wallet_send.py").write_text("", encoding="utf-8")
+            (cfg.build_dir / "test" / "config.ini").write_text("[environment]\n", encoding="utf-8")
+
+            # Verify WorkerConfig.to_dynamic_config() scales functional_timeout_s cleanly
+            wcfg_default = WorkerConfig(dynamic_timeout_s=3600.0)
+            self.assertEqual(wcfg_default.to_dynamic_config().functional_timeout_s, 2700.0)
+            wcfg_large = WorkerConfig(dynamic_timeout_s=5000.0)
+            self.assertEqual(wcfg_large.to_dynamic_config().functional_timeout_s, 3000.0)
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if any("test_runner.py" in str(x) for x in cmd_list):
+                    if "--extended" in cmd_list:
+                        # Timed out before results.csv was written; stdout contains progress lines.
+                        stdout = (
+                            "1/507 - wallet_balance.py passed, 8 s\n"
+                            "2/507 - interface_usdt_coinselection.py skipped\n"
+                            "3/507 - wallet_send.py passed, 11 s\n"
+                        )
+                        return -1, stdout, True, 2700.0
+                    # flake_stress run succeeds and writes results.csv
+                    res_arg = next(a for a in cmd_list if str(a).startswith("--resultsfile="))
+                    Path(str(res_arg).split("=", 1)[1]).write_text(
+                        "test,status,duration(seconds)\nwallet_send.py,Passed,1.0\nALL,Passed,1.0\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "wallet_send.py passed\n", False, 1.0
+                if cmd_list and Path(cmd_list[0]).name == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 10\n", False, 1.0
+                return 0, "", False, 0.05
+
+            tsan_called = {"ran": False}
+
+            def fake_tsan(wt, changed, cands, dcfg, *, job_id, deadline):
+                tsan_called["ran"] = True
+                return (
+                    {
+                        "ran": True,
+                        "ok": True,
+                        "ctest_passed": 5,
+                        "ctest_total": 5,
+                        "ctest_failed": 0,
+                        "func_passed": 1,
+                        "func_total": 1,
+                        "func_failed": 0,
+                        "failed_tests": [],
+                        "elapsed_s": 2.0,
+                        "timed_out": False,
+                        "failure_tail": "",
+                    },
+                    False,
+                )
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_tsan_verify", side_effect=fake_tsan),
+                ):
+                    res = runner.run_job(
+                        job_id="func_to_no_cascade",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        suites=["ctest_all", "functional_all", "flake_stress", "tsan_verify"],
+                        changed_files=["src/validation.cpp", "test/functional/wallet_send.py"],
+                        has_prod_cpp_changes=True,
+                    )
+
+            # Overall job MUST still be timed_out / not all_passed (anti-faulty-PR gate preserved)
+            self.assertEqual(res["status"], "timed_out")
+            self.assertFalse(res["all_passed"])
+            # functional_all parsed stdout fallback progress accurately
+            func_res = res["suites"]["functional_all"]
+            self.assertTrue(func_res["timed_out"])
+            self.assertEqual(func_res["passed"], 2)
+            self.assertEqual(func_res["skipped"], 1)
+            self.assertEqual(func_res["total"], 507)
+            self.assertEqual(func_res["skipped_tests"], ["interface_usdt_coinselection.py"])
+            # Downstream independent suites STILL ran because overall deadline remained
+            self.assertTrue(tsan_called["ran"])
+            self.assertTrue(res["suites"]["tsan_verify"]["ran"])
+            self.assertTrue(res["suites"]["tsan_verify"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

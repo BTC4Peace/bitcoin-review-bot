@@ -3,6 +3,10 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.4.0:2
+
+- Hardened leaked tool-call markup guard in `providers/base.py` (following PR #67): broadened detection/stripping to cover DeepSeek native `<｜tool▁calls▁begin｜>`/`<｜tool▁call▁begin｜>`/`<｜tool▁sep｜>` special tokens, `<tool_calls>`, `<function_call>`, and bare `<invoke name=...>`/`<parameter name=...>` tags, and triggered the bounded no-tools retry whenever leaked markup leaves only a short tool-intent preamble without Markdown review headings.
+
 ## 0.4.0:1
 
 - Added **Actions → Re-Review Target PR** (`re-review-pr`) StartOS action (and `queue-rereview` / `sync-upstream --rereview-pr` CLI support) to enqueue any specific open pull request on `target_repo` for immediate Priority-0 re-review on the next sync cycle—with toggles for dynamic verification and collapsing previous bot review comments, while leaving PR labels untouched.

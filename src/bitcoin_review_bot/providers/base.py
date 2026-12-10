@@ -21,21 +21,47 @@ MAX_ALLOWED_TOOL_ROUNDS = 20
 MAX_TOOL_CALLS_PER_ROUND = 10
 
 _LEAKED_TOOL_MARKUP_DETECT_RE = re.compile(
-    r"<\s*/?\s*(?:[\uff5c|]DSML[\uff5c|]|tool_call\b|function_calls\b)",
+    r"<\s*/?\s*(?:"
+    r"[\uff5c|]DSML[\uff5c|]"
+    r"|[\uff5c|]tool[\u2581_](?:calls?[\u2581_](?:begin|end)|sep)[\uff5c|]"
+    r"|tool_calls?\b"
+    r"|function_calls?\b"
+    r"|invoke\s+name\s*="
+    r"|parameter\s+name\s*="
+    r")",
     re.IGNORECASE,
 )
 _LEAKED_TOOL_BLOCKS_RE = re.compile(
     r"<\s*[\uff5c|]DSML[\uff5c|]function_calls\b[^>]*>.*?<\s*/\s*[\uff5c|]DSML[\uff5c|]function_calls\s*>"
     r"|<\s*[\uff5c|]DSML[\uff5c|]invoke\b[^>]*>.*?<\s*/\s*[\uff5c|]DSML[\uff5c|]invoke\s*>"
-    r"|<\s*tool_call\b[^>]*>.*?<\s*/\s*tool_call\s*>"
-    r"|<\s*function_calls\b[^>]*>.*?<\s*/\s*function_calls\s*>"
-    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|][^>]*|tool_call\b[^>]*|function_calls\b[^>]*)>"
+    r"|<\s*[\uff5c|]tool[\u2581_]calls[\u2581_]begin[\uff5c|]\s*>.*?<\s*[\uff5c|]tool[\u2581_]calls[\u2581_]end[\uff5c|]\s*>"
+    r"|<\s*[\uff5c|]tool[\u2581_]call[\u2581_]begin[\uff5c|]\s*>.*?<\s*[\uff5c|]tool[\u2581_]call[\u2581_]end[\uff5c|]\s*>"
+    r"|<\s*tool_calls?\b[^>]*>.*?<\s*/\s*tool_calls?\s*>"
+    r"|<\s*function_calls?\b[^>]*>.*?<\s*/\s*function_calls?\s*>"
+    r"|<\s*invoke\s+name\s*=[^>]*>.*?<\s*/\s*invoke\s*>"
+    r"|<\s*parameter\s+name\s*=[^>]*>.*?<\s*/\s*parameter\s*>"
+    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|][^>]*|tool_calls?\b[^>]*|function_calls?\b[^>]*|invoke\b[^>]*|parameter\b[^>]*)>"
     r"|<\s*[\uff5c|]DSML[\uff5c|][^>]*(?:>.*$|$)"
-    r"|<\s*tool_call\b[^>]*(?:>.*$|$)"
-    r"|<\s*function_calls\b[^>]*(?:>.*$|$)"
-    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|]|tool_call\b|function_calls\b)[^>]*$",
+    r"|<\s*[\uff5c|]tool[\u2581_](?:calls?[\u2581_](?:begin|end)|sep)[\uff5c|][^>]*(?:>.*$|$)"
+    r"|<\s*tool_calls?\b[^>]*(?:>.*$|$)"
+    r"|<\s*function_calls?\b[^>]*(?:>.*$|$)"
+    r"|<\s*invoke\s+name\s*=[^>]*(?:>.*$|$)"
+    r"|<\s*parameter\s+name\s*=[^>]*(?:>.*$|$)"
+    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|]|tool_calls?\b|function_calls?\b|invoke\b|parameter\b)[^>]*$",
     re.IGNORECASE | re.DOTALL,
 )
+_REVIEW_HEADING_RE = re.compile(r"(?m)^#{1,3}\s+\S")
+
+
+def _looks_like_leaked_stub(cleaned_text: str) -> bool:
+    """Return True when post-strip text is empty or only a short tool-intent preamble without review structure."""
+    if not cleaned_text:
+        return True
+    if cleaned_text.startswith("{"):
+        return False
+    if _REVIEW_HEADING_RE.search(cleaned_text):
+        return False
+    return len(cleaned_text) < 300
 
 
 def has_leaked_tool_markup(text: str) -> bool:
@@ -215,7 +241,7 @@ def run_provider_stage(
         cleaned_text = strip_leaked_tool_markup(raw_text) if leaked else raw_text
         final_content = sanitize_markdown(cleaned_text).strip()
 
-        if leaked and not final_content:
+        if leaked and _looks_like_leaked_stub(final_content):
             remaining_retry = hard_deadline - clock()
             if remaining_retry > 0:
                 print(
@@ -224,7 +250,8 @@ def run_provider_stage(
                 )
                 provider.append_final_nudge(
                     "Tools are disabled for this final response. Do NOT emit XML, DSML, "
-                    "<tool_call>, or <function_calls> tags. Emit your complete Markdown review directly now."
+                    "<tool_call>, <function_calls>, <invoke>, or special tool-call tokens. "
+                    "Emit your complete Markdown review directly now."
                 )
                 retry_turn = provider.call_turn(
                     allow_tools=False,
@@ -240,7 +267,7 @@ def run_provider_stage(
                     strip_leaked_tool_markup(retry_turn.text) if retry_leaked else retry_turn.text
                 )
                 final_content = sanitize_markdown(retry_cleaned).strip()
-                if not final_content:
+                if not final_content or (retry_leaked and _looks_like_leaked_stub(final_content)):
                     if retry_leaked:
                         raise RuntimeError(
                             f"{stage_label} emitted leaked tool-call XML without final review."

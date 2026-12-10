@@ -396,6 +396,68 @@ class ProvidersTests(unittest.TestCase):
             self.assertEqual(res_mix.text, "## Summary\nActual findings.\n\nTriage: routine")
             self.assertNotIn("DSML", res_mix.text)
 
+        # 4. Broadened DeepSeek native tool tokens + bare <invoke name=...> + preamble stub retry
+        ds_native = (
+            "<\uff5ctool\u2581calls\u2581begin\uff5c><\uff5ctool\u2581call\u2581begin\uff5c>function"
+            "<\uff5ctool\u2581sep\uff5c>read_file\n```json\n{}\n```<\uff5ctool\u2581call\u2581end\uff5c>"
+            "<\uff5ctool\u2581calls\u2581end\uff5c>"
+        )
+        bare_invoke = '<invoke name="read_file"><parameter name="path">test/functional/wallet_send.py</parameter></invoke>'
+        for extra_raw in (ds_native, bare_invoke, "<tool_calls>x</tool_calls>", "<function_call>y</function_call>"):
+            self.assertTrue(has_leaked_tool_markup(extra_raw), msg=extra_raw)
+            self.assertEqual(strip_leaked_tool_markup(extra_raw), "", msg=extra_raw)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            repo2 = Path(tmp2)
+            # Short preamble before leaked markup triggers retry instead of passing stub to Judge
+            prov_preamble = _ScriptedProvider(
+                [
+                    TurnResult(
+                        text=f"Let me check test/functional/wallet_send.py next.\n{bare_invoke}",
+                        usage=TokenUsage(api_calls=1),
+                        model="deepseek-v4-pro",
+                    ),
+                    TurnResult(
+                        text="## 1. Summary\nVerified wallet_send.py.\n\nTriage: routine",
+                        usage=TokenUsage(api_calls=1),
+                        model="deepseek-v4-pro",
+                    ),
+                ]
+            )
+            res_pre = run_provider_stage(
+                prov_preamble,
+                repo_root=repo2,
+                system_prompt="s",
+                user_content="u",
+                stage_label="Audit A",
+            )
+            self.assertEqual(res_pre.rounds_used, 2)
+            self.assertEqual(prov_preamble.allow_tools_history, [True, False])
+            self.assertIn("Verified wallet_send.py", res_pre.text)
+
+            # Persistent preamble + leaked markup on retry fails cleanly
+            prov_pre_fail = _ScriptedProvider(
+                [
+                    TurnResult(
+                        text=f"Checking wallet_send.py.\n{ds_native}",
+                        usage=TokenUsage(api_calls=1),
+                    ),
+                    TurnResult(
+                        text=f"Still checking.\n{bare_invoke}",
+                        usage=TokenUsage(api_calls=1),
+                    ),
+                ]
+            )
+            with self.assertRaises(RuntimeError) as ctx_pre_fail:
+                run_provider_stage(
+                    prov_pre_fail,
+                    repo_root=repo2,
+                    system_prompt="s",
+                    user_content="u",
+                    stage_label="Audit A",
+                )
+            self.assertIn("leaked tool-call XML", str(ctx_pre_fail.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

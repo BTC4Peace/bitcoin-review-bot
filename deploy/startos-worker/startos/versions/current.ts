@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:0',
+  version: '0.3.0:1',
   releaseNotes: {
     en_US:
-      'Add Phase 3 deep dynamic assurance and Ephyra-ready sandbox: diff-scoped bcore-mutation + llvm-cov diff coverage, true ThreadSanitizer with pre-built instrumented LLVM 19 libc++, 2-stage deep/idle libfuzzer-nosan + ASan replay + fuzz_dicts + crash auto-minimization + Valgrind MSan-class replay, diff-scoped clang-tidy, secondary compile matrix (ENABLE_WALLET=OFF + GCC), 2-tier priority queue with /v1/dynamic/eval-harness, private local crash storage (/data/fuzz_crashes/), and Phase 2 DWARF -O1 -g -fno-omit-frame-pointer + nested subsystem regex fixes.',
+      'Raise functional_all default timeout from 1800s to 2700s (scaling with dynamicTimeoutS * 0.6), parse test_runner.py stdout progress when results.csv is absent on timeout so partial pass/total counts are reported accurately, and prevent a per-suite timeout from short-circuiting unrelated downstream Phase 3 suites while overall job budget remains.',
   },
   migrations: {
     up: async () => {},

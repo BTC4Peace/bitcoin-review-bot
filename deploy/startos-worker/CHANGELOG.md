@@ -3,6 +3,12 @@
 All notable changes to the `bitcoin-audit-worker` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<worker_version>:<pkg_rev>`).
 
+## 0.3.0:1
+
+- Raised `functional_all` per-suite timeout default from `1800s` to `2700s` (and scaled it to `max(2700s, dynamicTimeoutS * 0.6)` in `server.py`) so full `--extended` sanitizer runs have sufficient headroom when `dynamicTimeoutS` is increased.
+- Added stdout progress fallback parsing in `_run_functional_all` so timed-out runs report actual partial `passed/total` counts (e.g., `445/507`) when `test_runner.py` exits before writing `results.csv`.
+- Stopped per-suite timeouts from short-circuiting unrelated downstream Phase 3 suites (`flake_stress`, `tsan_verify`, `fuzz_smoke`, `valgrind_fuzz`, `fuzz_coverage`, `mutation_test`) while overall job budget remains, while still marking the overall job `timed_out` whenever any hard-gating suite times out.
+
 ## 0.3.0:0
 
 - Added Phase 3 Deep Dynamic Assurance & Ephyra-Ready Sandbox (`bitcoin-audit-worker 0.3.0`):

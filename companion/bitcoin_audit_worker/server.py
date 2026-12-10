@@ -189,6 +189,7 @@ class WorkerConfig:
             ctest_jobs=self.ctest_jobs,
             unit_runs=self.unit_runs,
             functional_jobs=self.functional_jobs,
+            functional_timeout_s=max(2700.0, float(self.dynamic_timeout_s) * 0.6),
             flake_runs=self.flake_runs,
             fuzz_enabled=self.fuzz_enabled,
             fuzz_jobs=self.fuzz_jobs,
