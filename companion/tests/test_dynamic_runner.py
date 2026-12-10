@@ -1427,6 +1427,155 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(res_missing["build"]["ran"])
             self.assertFalse(res_missing["build"]["skipped_no_cpp_changes"])
 
+    def test_subprocess_on_line_streaming_timeout_dry_run_health_and_quiet_poll_logs(self) -> None:
+        import urllib.request
+        from bitcoin_audit_worker.server import WorkerRequestHandler, build_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. _run_subprocess with on_line streams lines in order and handles timeout cleanly
+            streamed: list[str] = []
+            rc, out, timed_out, _el = _run_subprocess(
+                [sys.executable, "-u", "-c", "print('1/2 - a.py passed, 1 s'); print('2/2 - b.py passed, 2 s')"],
+                cwd=root,
+                timeout_s=10.0,
+                on_line=streamed.append,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(timed_out)
+            self.assertEqual(len(streamed), 2)
+            self.assertIn("1/2 - a.py passed", out)
+
+            streamed_to: list[str] = []
+            rc_to, out_to, to_flag, _el_to = _run_subprocess(
+                [sys.executable, "-u", "-c", "import time; print('1/10 - early.py passed, 1 s', flush=True); time.sleep(10)"],
+                cwd=root,
+                timeout_s=0.4,
+                on_line=streamed_to.append,
+            )
+            self.assertTrue(to_flag)
+            self.assertNotEqual(rc_to, 0)
+            self.assertTrue(any("early.py" in ln for ln in streamed_to))
+            self.assertIn("early.py", out_to)
+
+            # 2. HTTP 200 poll endpoints match quiet regex; POST and 404/500 stay at INFO
+            self.assertIsNotNone(WorkerRequestHandler._QUIET_POLL_RE.match('"GET /v1/health HTTP/1.1" 200 -'))
+            self.assertIsNotNone(
+                WorkerRequestHandler._QUIET_POLL_RE.match(
+                    '"GET /v1/dynamic/jobs/d771b6016a1941cb911d3ae43fbe28da HTTP/1.1" 200 -'
+                )
+            )
+            self.assertIsNone(WorkerRequestHandler._QUIET_POLL_RE.match('"POST /v1/dynamic/dry-run HTTP/1.1" 202 -'))
+            self.assertIsNone(WorkerRequestHandler._QUIET_POLL_RE.match('"GET /v1/health HTTP/1.1" 500 -'))
+
+            # 3. End-to-end POST /v1/dynamic/dry-run + /v1/health last_completed_job suite timings
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            secret = "dry-run-secret"
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=secret,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                default_repo_url=upstream.as_uri(),
+                allow_local_repos=True,
+                dynamic_enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                fuzz_enabled=False,
+                tsan_enabled=False,
+                clang_tidy_enabled=False,
+                compile_matrix_enabled=False,
+                valgrind_fuzz_enabled=False,
+                fuzz_coverage_enabled=False,
+                mutation_enabled=False,
+                idle_fuzz_enabled=False,
+            )
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, on_line=None):
+                cmd_list = list(cmd)
+                if any("test_runner.py" in str(x) for x in cmd_list):
+                    if on_line is not None:
+                        on_line("1/1 - wallet_send.py passed, 1 s\n")
+                    res_arg = next(a for a in cmd_list if str(a).startswith("--resultsfile="))
+                    Path(str(res_arg).split("=", 1)[1]).write_text(
+                        "test,status,duration(seconds)\nwallet_send.py,Passed,1.0\nALL,Passed,1.0\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "1/1 - wallet_send.py passed, 1 s\n", False, 1.0
+                if cmd_list and Path(cmd_list[0]).name == "ctest":
+                    if on_line is not None:
+                        on_line("1/2 Test #1: wallet_tests .... Passed 0.5 sec\n")
+                    return 0, "100% tests passed, 0 tests failed out of 2\n", False, 0.5
+                return 0, "", False, 0.05
+
+            fake_mod = _make_fake_mutant_rag()
+            rag = RagEngine(
+                cfg.rag_index_dir,
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+            ):
+                srv = build_server(cfg, rag_engine=rag, start_rag=False, start_dynamic_warmup=False)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+                    hdr = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+                    with mock.patch.object(srv.git_manager, "resolve_remote_head", return_value=head_sha):
+                        req = urllib.request.Request(
+                            f"{base_url}/v1/dynamic/dry-run",
+                            data=json.dumps({"mode": "full", "repo_url": upstream.as_uri()}).encode("utf-8"),
+                            headers=hdr,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            self.assertEqual(resp.status, 202)
+                            dry_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(dry_body["mode"], "full")
+                    self.assertEqual(dry_body["head_sha"], head_sha)
+                    self.assertIn("job_id", dry_body)
+
+                    # Poll until done and verify /v1/health reports last_completed_job with suite timings
+                    deadline_t = time.monotonic() + 15.0
+                    health_body: dict[str, Any] = {}
+                    while time.monotonic() < deadline_t:
+                        hreq = urllib.request.Request(f"{base_url}/v1/health", headers=hdr, method="GET")
+                        with urllib.request.urlopen(hreq, timeout=10) as hresp:
+                            health_body = json.loads(hresp.read().decode("utf-8"))
+                        last_done = health_body.get("dynamic", {}).get("last_completed_job")
+                        if isinstance(last_done, dict) and last_done.get("job_id") == dry_body["job_id"]:
+                            break
+                        time.sleep(0.1)
+
+                    last_done = health_body["dynamic"]["last_completed_job"]
+                    self.assertIsNotNone(last_done)
+                    self.assertTrue(last_done["dry_run"])
+                    self.assertEqual(last_done["status"], "completed")
+                    self.assertTrue(last_done["all_passed"])
+                    self.assertIn("ctest_all", last_done["suite_timings"])
+                    self.assertIn("functional_all", last_done["suite_timings"])
+                    self.assertEqual(last_done["suite_timings"]["functional_all"]["passed"], 1)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    srv.dynamic_manager.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

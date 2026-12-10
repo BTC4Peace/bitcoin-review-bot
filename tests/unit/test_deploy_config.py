@@ -217,6 +217,9 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/fuzz/idle", fuzz_action_ts)
         self.assertIn("/v1/dynamic/fuzz/crashes", fuzz_action_ts)
         self.assertIn("fuzzStatusAndCrashes", actions_index_ts)
+        dry_run_action_ts = (worker_dir / "actions" / "runDynamicDryRun.ts").read_text(encoding="utf-8")
+        self.assertIn("/v1/dynamic/dry-run", dry_run_action_ts)
+        self.assertIn("runDynamicDryRun", actions_index_ts)
 
         self.assertIn("0.3.0:2", current_ts)
 

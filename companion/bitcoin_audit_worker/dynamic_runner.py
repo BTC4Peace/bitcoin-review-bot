@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import csv
 import hashlib
+import inspect
 import logging
 import os
 import re
@@ -16,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -253,8 +254,9 @@ def _run_subprocess(
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
     low_priority: bool = False,
+    on_line: Callable[[str], None] | None = None,
 ) -> tuple[int, str, bool, float]:
-    """Run a subprocess with cross-platform process-group timeout termination."""
+    """Run a subprocess with cross-platform process-group timeout termination and optional line streaming."""
     actual_cmd = _wrap_low_priority(cmd) if low_priority else list(cmd)
     started = time.monotonic()
     popen_kwargs: dict[str, Any] = {
@@ -266,17 +268,87 @@ def _run_subprocess(
         "encoding": "utf-8",
         "errors": "replace",
     }
+    if on_line is not None:
+        popen_kwargs["bufsize"] = 1
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(actual_cmd, **popen_kwargs)
+
+    if on_line is not None:
+        chunks: list[str] = []
+
+        def _drain_stdout() -> None:
+            stream = proc.stdout
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    chunks.append(line)
+                    try:
+                        on_line(line)
+                    except Exception:
+                        pass
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        reader = threading.Thread(target=_drain_stdout, name="subproc-stdout-drain", daemon=True)
+        reader.start()
+        try:
+            proc.wait(timeout=max(0.1, timeout_s))
+            reader.join(timeout=5.0)
+            elapsed = round(time.monotonic() - started, 3)
+            rc = proc.returncode if proc.returncode is not None else 0
+            return rc, "".join(chunks), False, elapsed
+        except subprocess.TimeoutExpired:
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=3.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=3.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+            reader.join(timeout=3.0)
+            elapsed = round(time.monotonic() - started, 3)
+            return -1, "".join(chunks), True, elapsed
+
     try:
         stdout, _ = proc.communicate(timeout=max(0.1, timeout_s))
         elapsed = round(time.monotonic() - started, 3)
         rc = proc.returncode if proc.returncode is not None else 0
         return rc, stdout or "", False, elapsed
     except subprocess.TimeoutExpired as exc:
-        chunks: list[str] = []
+        chunks = []
         partial = getattr(exc, "stdout", None) or getattr(exc, "output", None)
         if isinstance(partial, bytes):
             chunks.append(partial.decode("utf-8", errors="replace"))
@@ -326,6 +398,51 @@ def _run_subprocess(
 
         elapsed = round(time.monotonic() - started, 3)
         return -1, "".join(chunks), True, elapsed
+
+
+def _call_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = False,
+    on_line: Callable[[str], None] | None = None,
+) -> tuple[int, str, bool, float]:
+    """Invoke _run_subprocess, forwarding on_line only when the target callable accepts it."""
+    if on_line is not None:
+        try:
+            se = getattr(_run_subprocess, "side_effect", None)
+            target_fn = se if callable(se) else _run_subprocess
+            params = inspect.signature(target_fn).parameters
+            accepts_on_line = "on_line" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_on_line = False
+        if accepts_on_line:
+            return _run_subprocess(
+                cmd,
+                cwd=cwd,
+                env=env,
+                timeout_s=timeout_s,
+                low_priority=low_priority,
+                on_line=on_line,
+            )
+    return _run_subprocess(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+_CTEST_PROGRESS_RE = re.compile(r"^\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(\S+)")
+_FUNC_PROGRESS_RE = re.compile(
+    r"^\s*(\d+)/(\d+)\s+-\s+(.+?)\s+(passed|skipped|failed)\b",
+    re.IGNORECASE,
+)
 
 
 def parse_test_runner_scripts(test_runner_path: Path) -> tuple[list[str], list[str]]:
@@ -1252,7 +1369,14 @@ class DynamicRunner:
         )
         self._build_optional_tree(self.config.gcc_build_dir, cmd, label="gcc", deadline=deadline)
 
-    def _run_ctest_all(self, worktree_dir: Path, deadline: float) -> tuple[dict[str, Any], bool]:
+    def _run_ctest_all(
+        self,
+        worktree_dir: Path,
+        deadline: float,
+        *,
+        job_tag: str = "",
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         rem = self._remaining_s(deadline)
         if rem <= 0:
             return (
@@ -1278,11 +1402,34 @@ class DynamicRunner:
             "--no-tests=error",
             f"-j{self.config.ctest_jobs}",
         ]
-        rc, out, timed_out, elapsed = _run_subprocess(
+        started = time.monotonic()
+        last_log_t = started
+        last_log_idx = 0
+
+        def _on_ctest_line(line: str) -> None:
+            nonlocal last_log_t, last_log_idx
+            m_prog = _CTEST_PROGRESS_RE.match(line)
+            if not m_prog:
+                return
+            idx = int(m_prog.group(1))
+            tot = int(m_prog.group(2))
+            elapsed_now = int(time.monotonic() - started)
+            detail = f"{idx}/{tot} ({elapsed_now}s)"
+            if progress_cb is not None:
+                progress_cb(detail)
+            now = time.monotonic()
+            if idx == 1 or (idx - last_log_idx) >= 50 or (now - last_log_t) >= 60.0 or idx == tot:
+                last_log_t = now
+                last_log_idx = idx
+                prefix = f"[job {job_tag}] " if job_tag else ""
+                logger.info("%sctest_all: %s", prefix, detail)
+
+        rc, out, timed_out, elapsed = _call_subprocess(
             cmd,
             cwd=worktree_dir,
             env=env,
             timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem)),
+            on_line=_on_ctest_line,
         )
         total = 0
         passed = 0
@@ -1481,6 +1628,8 @@ class DynamicRunner:
         worktree_dir: Path,
         job_id: str,
         deadline: float,
+        *,
+        progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         rem = self._remaining_s(deadline)
         if rem <= 0:
@@ -1506,6 +1655,7 @@ class DynamicRunner:
         csv_path = tmp_job_dir / "results.csv"
         runner_path = self.config.build_dir / "test" / "functional" / "test_runner.py"
         env = build_sanitizer_env(worktree_dir, self.config)
+        env["PYTHONUNBUFFERED"] = "1"
         cmd = [
             sys.executable,
             str(runner_path),
@@ -1516,12 +1666,53 @@ class DynamicRunner:
             "--combinedlogslen=25",
             f"--resultsfile={csv_path}",
         ]
+        started = time.monotonic()
+        last_log_t = started
+        last_log_count = 0
+        stream_stats = {"passed": 0, "skipped": 0, "failed": 0, "total": 0}
+        job_tag = job_id[:8]
+
+        def _on_func_line(line: str) -> None:
+            nonlocal last_log_t, last_log_count
+            m_prog = _FUNC_PROGRESS_RE.match(line)
+            if not m_prog:
+                return
+            done_idx = int(m_prog.group(1))
+            tot = int(m_prog.group(2))
+            test_name = m_prog.group(3).strip()
+            status_low = m_prog.group(4).lower()
+            stream_stats["total"] = max(stream_stats["total"], tot)
+            if status_low == "passed":
+                stream_stats["passed"] += 1
+            elif status_low == "skipped":
+                stream_stats["skipped"] += 1
+            else:
+                stream_stats["failed"] += 1
+            elapsed_now = int(time.monotonic() - started)
+            detail = (
+                f"{done_idx}/{tot} "
+                f"({stream_stats['passed']} passed, {stream_stats['skipped']} skipped, "
+                f"{stream_stats['failed']} failed, {elapsed_now}s)"
+            )
+            if progress_cb is not None:
+                progress_cb(detail)
+            now = time.monotonic()
+            if status_low == "failed":
+                logger.warning("[job %s] functional_all FAILED: %s (%s)", job_tag, test_name, detail)
+                last_log_t = now
+                last_log_count = done_idx
+            elif done_idx == 1 or (done_idx - last_log_count) >= 25 or (now - last_log_t) >= 60.0 or done_idx == tot:
+                last_log_t = now
+                last_log_count = done_idx
+                logger.info("[job %s] functional_all: %s", job_tag, detail)
+
         try:
-            rc, out, timed_out, elapsed = _run_subprocess(
+            rc, out, timed_out, elapsed = _call_subprocess(
                 cmd,
                 cwd=worktree_dir,
                 env=env,
                 timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
+                on_line=_on_func_line,
             )
             passed = 0
             skipped = 0
@@ -1966,11 +2157,39 @@ class DynamicRunner:
         candidate_tests: Mapping[str, Any] | None = None,
         patch_text: str = "",
         priority: str = "high",
+        dry_run: bool = False,
+        progress_cb: Callable[[str, str, str, dict[str, Any] | None], None] | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
         deadline = started + self.config.overall_timeout_s
         suites_requested = list(dict.fromkeys(suites))
         is_draft_compile = "draft_compile_check" in suites_requested or bool(patch_text)
+        job_tag = job_id[:8]
+
+        def _notify(event: str, suite_name: str, detail: str = "", meta: dict[str, Any] | None = None) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(event, suite_name, detail, meta)
+                except Exception:
+                    pass
+
+        def _suite_status_label(res: Mapping[str, Any]) -> str:
+            if res.get("timed_out"):
+                return "TIMEOUT"
+            return "OK" if res.get("ok") else "FAIL"
+
+        def _log_suite_done(name: str, res: Mapping[str, Any], detail: str = "") -> None:
+            st = _suite_status_label(res)
+            el = float(res.get("elapsed_s", 0.0) or 0.0)
+            rem_s = max(0, int(self._remaining_s(deadline)))
+            extra = f"{detail}, " if detail else ""
+            logger.info("[job %s] %s -> %s (%s%.1fs, rem=%ds)", job_tag, name, st, extra, el, rem_s)
+            _notify(
+                "suite_done",
+                name,
+                detail,
+                {"status": st.lower(), "elapsed_s": round(el, 1), "detail": detail},
+            )
 
         build: dict[str, Any] = {
             "ran": False,
@@ -2010,9 +2229,29 @@ class DynamicRunner:
                     suites=suite_results,
                 )
             )
+            elapsed_total = round(time.monotonic() - started, 3)
+            timing_bits: list[str] = []
+            if build.get("ran"):
+                timing_bits.append(f"build={build.get('elapsed_s', 0):.0f}s")
+            elif build.get("skipped_no_cpp_changes"):
+                timing_bits.append("build=skip")
+            for sname, sres in suite_results.items():
+                if sres.get("ran"):
+                    timing_bits.append(f"{sname}={sres.get('elapsed_s', 0):.0f}s")
+            timings_str = " ".join(timing_bits)
+            logger.info(
+                "[job %s] DONE status=%s all_passed=%s elapsed=%.1fs/%.0fs%s",
+                job_tag,
+                status,
+                all_passed,
+                elapsed_total,
+                self.config.overall_timeout_s,
+                f" ({timings_str})" if timings_str else "",
+            )
             return {
                 "job_id": job_id,
-                "job_type": "pr_audit",
+                "job_type": "dry_run" if dry_run else "pr_audit",
+                "dry_run": dry_run,
                 "priority": priority,
                 "status": status,
                 "all_passed": all_passed,
@@ -2022,7 +2261,7 @@ class DynamicRunner:
                 "head_sha": head_sha,
                 "suites_requested": suites_requested,
                 "patch_applied": patch_applied,
-                "elapsed_s": round(time.monotonic() - started, 3),
+                "elapsed_s": elapsed_total,
                 "error": error,
                 "build": build,
                 "fuzz_build": fuzz_build,
@@ -2185,6 +2424,17 @@ class DynamicRunner:
         else:
             requested_set = set(suites_requested)
 
+        logger.info(
+            "[job %s] START%s head=%s class=%s suites=%d timeout=%.0fs (func_cap=%.0fs)",
+            job_tag,
+            " [dry-run]" if dry_run else "",
+            effective_head[:12],
+            change_class,
+            len(requested_set),
+            self.config.overall_timeout_s,
+            self.config.functional_timeout_s,
+        )
+
         # 1. Primary Build / Fast-path Symlink Guard (requires matching C++ tree stamp)
         warm_ready = self._has_warm_binaries_for_worktree(wt)
         build_timed_out = False
@@ -2192,6 +2442,8 @@ class DynamicRunner:
             build["ran"] = False
             build["ok"] = True
             build["skipped_no_cpp_changes"] = True
+            logger.info("[job %s] primary build -> SKIPPED (warm C++ tree stamp match)", job_tag)
+            _notify("suite_done", "build", "skipped (warm stamp match)", {"status": "skipped", "elapsed_s": 0.0})
             ref_ok, ref_timed_out, ref_err = self._symlink_refresh_if_needed(wt, norm_changed, deadline)
             if not ref_ok:
                 build["ok"] = False
@@ -2205,10 +2457,13 @@ class DynamicRunner:
                 and not warm_ready
             ):
                 logger.info(
-                    "Primary warm binaries do not match worktree C++ tree stamp; "
-                    "running incremental primary rebuild before functional tests."
+                    "[job %s] Primary warm binaries do not match worktree C++ tree stamp; "
+                    "running incremental primary rebuild before functional tests.",
+                    job_tag,
                 )
             targets = ["fuzz"] if (not is_draft_compile and change_class == "fuzz_only") else ["all"]
+            _notify("suite_start", "build", f"targets={','.join(targets)}")
+            logger.info("[job %s] primary build -> starting (targets=%s, jobs=%d)...", job_tag, ",".join(targets), self.config.build_jobs)
             build_res, build_timed_out = self._run_primary_build(
                 wt,
                 norm_changed,
@@ -2216,6 +2471,8 @@ class DynamicRunner:
                 deadline=deadline,
             )
             build.update(build_res)
+            cc_note = f"ccache={build.get('ccache_hit_rate')}" if build.get("ccache_hit_rate") else ""
+            _log_suite_done("build", {**build, "timed_out": build_timed_out}, cc_note)
             if build_timed_out and not is_draft_compile:
                 return _finalize("timed_out")
             if not build["ok"] and not is_draft_compile:
@@ -2240,15 +2497,19 @@ class DynamicRunner:
 
         nw_to = False
         if want_nowallet and not any_timeout:
+            _notify("suite_start", "nowallet_compile", "building ENABLE_WALLET=OFF")
             nw_res, nw_to = tsan_matrix_runner.run_nowallet_compile(wt, self.config, deadline=deadline)
             suite_results["nowallet_compile"] = nw_res
+            _log_suite_done("nowallet_compile", nw_res)
             if nw_to:
                 any_timeout = True
 
         gcc_to = False
         if want_gcc and not any_timeout:
+            _notify("suite_start", "gcc_compile", "building with GCC")
             gcc_res, gcc_to = tsan_matrix_runner.run_gcc_compile(wt, self.config, deadline=deadline)
             suite_results["gcc_compile"] = gcc_res
+            _log_suite_done("gcc_compile", gcc_res)
             if gcc_to:
                 any_timeout = True
 
@@ -2280,6 +2541,7 @@ class DynamicRunner:
             and change_class in ("fuzz_only", "unit_only", "full")
         )
         if want_tidy and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "clang_tidy", "scanning diff")
             tidy_res, _tidy_to = tsan_matrix_runner.run_clang_tidy(
                 wt,
                 norm_changed,
@@ -2289,6 +2551,7 @@ class DynamicRunner:
                 deadline=deadline,
             )
             suite_results["clang_tidy"] = tidy_res
+            _log_suite_done("clang_tidy", tidy_res, f"{len(tidy_res.get('warnings', []))} warn")
 
         # 4. CTest -> unit_stress -> functional_all -> flake_stress
         want_ctest = "ctest_all" in requested_set and (
@@ -2305,26 +2568,59 @@ class DynamicRunner:
         )
 
         if want_ctest and self._remaining_s(deadline) > 0:
-            ctest_res, ctest_to = self._run_ctest_all(wt, deadline)
+            _notify("suite_start", "ctest_all", f"jobs={self.config.ctest_jobs}")
+            logger.info("[job %s] ctest_all -> starting (jobs=%d)...", job_tag, self.config.ctest_jobs)
+            ctest_res, ctest_to = self._run_ctest_all(
+                wt,
+                deadline,
+                job_tag=job_tag,
+                progress_cb=lambda d: _notify("suite_progress", "ctest_all", d),
+            )
             suite_results["ctest_all"] = ctest_res
+            _log_suite_done("ctest_all", ctest_res, f"{ctest_res.get('passed', 0)}/{ctest_res.get('total', 0)} passed")
             if ctest_to:
                 any_timeout = True
 
         if want_unit and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "unit_stress", f"runs={self.config.unit_runs}")
             unit_res, unit_to = self._run_unit_stress(wt, norm_changed, deadline)
             suite_results["unit_stress"] = unit_res
+            if unit_res.get("ran"):
+                _log_suite_done("unit_stress", unit_res, f"{len(unit_res.get('results', []))} suite(s)")
             if unit_to:
                 any_timeout = True
 
         if want_func and self._remaining_s(deadline) > 0:
-            func_res, func_to = self._run_functional_all(wt, job_id, deadline)
+            func_cap = min(self.config.functional_timeout_s, max(1.0, self._remaining_s(deadline)))
+            _notify("suite_start", "functional_all", f"jobs={self.config.functional_jobs}, cap={int(func_cap)}s")
+            logger.info(
+                "[job %s] functional_all -> starting (jobs=%d, timeout=%.0fs)...",
+                job_tag,
+                self.config.functional_jobs,
+                func_cap,
+            )
+            func_res, func_to = self._run_functional_all(
+                wt,
+                job_id,
+                deadline,
+                progress_cb=lambda d: _notify("suite_progress", "functional_all", d),
+            )
             suite_results["functional_all"] = func_res
+            _log_suite_done(
+                "functional_all",
+                func_res,
+                f"{func_res.get('passed', 0)}/{func_res.get('total', 0)} passed, "
+                f"{func_res.get('skipped', 0)} skipped, {func_res.get('failed', 0)} failed",
+            )
             if func_to:
                 any_timeout = True
 
         if want_flake and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "flake_stress", f"runs={self.config.flake_runs}")
             flake_res, flake_to = self._run_flake_stress(wt, norm_changed, job_id, deadline)
             suite_results["flake_stress"] = flake_res
+            if flake_res.get("ran"):
+                _log_suite_done("flake_stress", flake_res, f"{len(flake_res.get('results', []))} script(s)")
             if flake_to:
                 any_timeout = True
 
@@ -2335,6 +2631,8 @@ class DynamicRunner:
             and change_class in ("unit_only", "full")
         )
         if want_tsan and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "tsan_verify", "building & running TSan targets")
+            logger.info("[job %s] tsan_verify -> starting...", job_tag)
             tsan_res, tsan_to = tsan_matrix_runner.run_tsan_verify(
                 wt,
                 norm_changed,
@@ -2344,6 +2642,13 @@ class DynamicRunner:
                 deadline=deadline,
             )
             suite_results["tsan_verify"] = tsan_res
+            if tsan_res.get("ran"):
+                _log_suite_done(
+                    "tsan_verify",
+                    tsan_res,
+                    f"ctest {tsan_res.get('ctest_passed', 0)}/{tsan_res.get('ctest_total', 0)}, "
+                    f"func {tsan_res.get('func_passed', 0)}/{tsan_res.get('func_total', 0)}",
+                )
             if tsan_to:
                 any_timeout = True
 
@@ -2357,6 +2662,8 @@ class DynamicRunner:
         valid_fuzz_targets = list(fuzz_targets)
 
         if want_fuzz and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "fuzz_smoke", f"{len(fuzz_targets)} candidate target(s)")
+            logger.info("[job %s] fuzz_smoke -> starting (%d target(s), %ds/target)...", job_tag, len(fuzz_targets), fuzz_secs)
             fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
                 wt,
                 fuzz_targets,
@@ -2369,6 +2676,8 @@ class DynamicRunner:
             suite_results["fuzz_smoke"] = fs_res
             if valid_from_smoke:
                 valid_fuzz_targets = valid_from_smoke
+            if fs_res.get("ran"):
+                _log_suite_done("fuzz_smoke", fs_res, f"{len(fs_res.get('results', []))} target(s)")
             if fuzz_to:
                 any_timeout = True
 
@@ -2379,6 +2688,8 @@ class DynamicRunner:
             and change_class in ("fuzz_only", "full")
         )
         if want_valgrind and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "valgrind_fuzz", f"{len(valid_fuzz_targets)} target(s)")
+            logger.info("[job %s] valgrind_fuzz -> starting (%d target(s))...", job_tag, len(valid_fuzz_targets))
             vg_res, vg_to = fuzz_deep_runner.run_valgrind_fuzz(
                 wt,
                 valid_fuzz_targets,
@@ -2388,6 +2699,8 @@ class DynamicRunner:
                 corpora_lock=self._corpora_lock,
             )
             suite_results["valgrind_fuzz"] = vg_res
+            if vg_res.get("ran"):
+                _log_suite_done("valgrind_fuzz", vg_res, f"{len(vg_res.get('results', []))} target(s)")
             if vg_to:
                 any_timeout = True
 
@@ -2413,6 +2726,8 @@ class DynamicRunner:
             )
 
         if want_fuzz_cov and changed_lines_by_file and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "fuzz_coverage", f"{len(valid_fuzz_targets)} target(s)")
+            logger.info("[job %s] fuzz_coverage -> starting...", job_tag)
             fc_res, cov_covered_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
                 wt,
                 valid_fuzz_targets,
@@ -2423,9 +2738,13 @@ class DynamicRunner:
                 corpora_lock=self._corpora_lock,
             )
             suite_results["fuzz_coverage"] = fc_res
+            if fc_res.get("ran"):
+                _log_suite_done("fuzz_coverage", fc_res)
 
         # 8. mutation_test (advisory; consumes diff-filtered LCOV from step 7)
         if want_mutation and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "mutation_test", "running diff-scoped mutants")
+            logger.info("[job %s] mutation_test -> starting...", job_tag)
             mut_res, _mut_to = mutation_runner.run_mutation_test(
                 wt,
                 repo_url=repo_url,
@@ -2442,6 +2761,13 @@ class DynamicRunner:
                 deadline=deadline,
             )
             suite_results["mutation_test"] = mut_res
+            if mut_res.get("ran"):
+                _log_suite_done(
+                    "mutation_test",
+                    mut_res,
+                    f"killed={mut_res.get('killed', 0)}/{mut_res.get('mutants_tested', 0)} "
+                    f"survived={mut_res.get('survived', 0)}",
+                )
 
         if any_timeout:
             return _finalize("timed_out")
@@ -2484,6 +2810,9 @@ class DynamicJobManager:
         self._valgrind_warmed_sha = ""
         self._last_error = ""
         self._active_job_id = ""
+        self._active_job_started = 0.0
+        self._active_job_progress: dict[str, Any] | None = None
+        self._last_completed_job: dict[str, Any] | None = None
         self._busy_or_warming = False
         self._warming_active = False
         self._high_queue: deque[tuple[str, dict[str, Any]]] = deque()
@@ -2525,6 +2854,15 @@ class DynamicJobManager:
     def status(self) -> dict[str, Any]:
         idle_st = self.idle_fuzzer.status()
         with self._lock:
+            active_prog: dict[str, Any] | None = None
+            if self._active_job_progress is not None:
+                active_prog = dict(self._active_job_progress)
+                active_prog["completed_suites"] = dict(self._active_job_progress.get("completed_suites") or {})
+                if self._active_job_started > 0.0:
+                    active_prog["elapsed_s"] = round(max(0.0, time.monotonic() - self._active_job_started), 1)
+            last_done = dict(self._last_completed_job) if self._last_completed_job is not None else None
+            if last_done is not None and isinstance(last_done.get("suite_timings"), dict):
+                last_done["suite_timings"] = dict(last_done["suite_timings"])
             return {
                 "enabled": self.config.enabled,
                 "state": self._state,
@@ -2536,7 +2874,11 @@ class DynamicJobManager:
                 "gcc_warmed_sha": self._gcc_warmed_sha,
                 "sanitizers": self.config.sanitizers,
                 "ccache_size_mb": _ccache_size_mb(self.config.ccache_dir) if self.config.enabled else 0.0,
+                "overall_timeout_s": self.config.overall_timeout_s,
+                "functional_timeout_s": self.config.functional_timeout_s,
                 "active_job_id": self._active_job_id,
+                "active_job_progress": active_prog,
+                "last_completed_job": last_done,
                 "queued_jobs": len(self._high_queue) + len(self._low_queue),
                 "idle_fuzzer": idle_st,
                 "last_error": self._last_error,
@@ -2554,13 +2896,27 @@ class DynamicJobManager:
             self._last_error = ""
 
         def _do_warmup() -> None:
+            warmup_started = time.monotonic()
             self.idle_fuzzer.pause_and_wait()
+            optional_stages: list[tuple[bool, str, Any, str]] = [
+                (self.config.fuzz_enabled, "Fuzz", self.runner.warm_stage_fuzz, "_fuzz_warmed_sha"),
+                (self.config.fuzz_enabled, "Fuzz-nosan", self.runner.warm_stage_fuzz_nosan, "_fuzz_nosan_warmed_sha"),
+                (self.config.valgrind_fuzz_enabled, "Valgrind", self.runner.warm_stage_valgrind, "_valgrind_warmed_sha"),
+                (self.config.tsan_enabled, "TSan", self.runner.warm_stage_tsan, "_tsan_warmed_sha"),
+                (self.config.compile_matrix_enabled, "No-wallet", self.runner.warm_stage_nowallet, "_nowallet_warmed_sha"),
+                (self.config.compile_matrix_enabled, "GCC", self.runner.warm_stage_gcc, "_gcc_warmed_sha"),
+            ]
+            enabled_optional = [(lbl, fn, attr) for flag, lbl, fn, attr in optional_stages if flag]
+            total_stages = 1 + len(enabled_optional)
             try:
                 sha = self.git_manager.resolve_remote_head(
                     self.config.warmup_repo_url,
                     self.config.warmup_branch,
                 )
+                t0 = time.monotonic()
+                logger.info("[warmup] Stage 1/%d: primary (ASan/UBSan) @ %s...", total_stages, sha[:12])
                 self.runner.warm_stage_primary(self.config.warmup_repo_url, sha)
+                logger.info("[warmup] Stage 1/%d: primary DONE (%.1fs)", total_stages, time.monotonic() - t0)
                 with self._lock:
                     self._warmed_sha = sha
                     if not self._active_job_id:
@@ -2575,20 +2931,13 @@ class DynamicJobManager:
                     self._cond.notify_all()
                 return
 
-            optional_stages: list[tuple[bool, str, Any, str]] = [
-                (self.config.fuzz_enabled, "Fuzz", self.runner.warm_stage_fuzz, "_fuzz_warmed_sha"),
-                (self.config.fuzz_enabled, "Fuzz-nosan", self.runner.warm_stage_fuzz_nosan, "_fuzz_nosan_warmed_sha"),
-                (self.config.valgrind_fuzz_enabled, "Valgrind", self.runner.warm_stage_valgrind, "_valgrind_warmed_sha"),
-                (self.config.tsan_enabled, "TSan", self.runner.warm_stage_tsan, "_tsan_warmed_sha"),
-                (self.config.compile_matrix_enabled, "No-wallet", self.runner.warm_stage_nowallet, "_nowallet_warmed_sha"),
-                (self.config.compile_matrix_enabled, "GCC", self.runner.warm_stage_gcc, "_gcc_warmed_sha"),
-            ]
             try:
-                for enabled_flag, label, fn, attr in optional_stages:
-                    if not enabled_flag:
-                        continue
+                for idx, (label, fn, attr) in enumerate(enabled_optional, start=2):
+                    t_stage = time.monotonic()
+                    logger.info("[warmup] Stage %d/%d: %s...", idx, total_stages, label)
                     try:
                         fn()
+                        logger.info("[warmup] Stage %d/%d: %s DONE (%.1fs)", idx, total_stages, label, time.monotonic() - t_stage)
                         with self._lock:
                             setattr(self, attr, sha)
                     except Exception as exc:
@@ -2596,6 +2945,12 @@ class DynamicJobManager:
                         with self._lock:
                             self._last_error = f"{label} warm-up failed: {exc}"
             finally:
+                logger.info(
+                    "[warmup] Finished %d-stage warm-up in %.1fs (ccache=%.1f MB)",
+                    total_stages,
+                    time.monotonic() - warmup_started,
+                    _ccache_size_mb(self.config.ccache_dir),
+                )
                 can_resume_idle = False
                 with self._lock:
                     self._warming_active = False
@@ -2852,6 +3207,202 @@ class DynamicJobManager:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
 
+    def submit_dry_run_job(
+        self,
+        *,
+        repo_url: str = "",
+        commit_sha: str = "",
+        mode: str = "full",
+    ) -> dict[str, Any]:
+        """Resolve an upstream commit (or latest C++ merge) and enqueue a zero-LLM dry-run benchmark job."""
+        if not self.config.enabled:
+            raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
+        target_repo = (repo_url or self.config.warmup_repo_url).strip()
+        clean_mode = (mode or "full").strip().lower()
+        if clean_mode not in ("full", "auto"):
+            raise ValueError("mode must be 'full' or 'auto'")
+
+        # Ensure upstream clone is present and synced with latest refs
+        clone_dir = self.git_manager.clone_dir
+        try:
+            head_remote = self.git_manager.resolve_remote_head(target_repo, self.config.warmup_branch)
+        except Exception:
+            if not self.git_manager.has_clone():
+                raise
+            with self.git_manager.clone_lock():
+                head_remote = run_git(["rev-parse", "HEAD"], cwd=clone_dir, timeout_s=30.0).stdout.strip().lower()
+
+        cleaned_sha = commit_sha.strip()
+        if cleaned_sha and not re.fullmatch(r"[0-9a-fA-F]{7,40}", cleaned_sha):
+            raise ValueError("commit_sha must be a 7-40 character hexadecimal SHA")
+
+        if cleaned_sha and len(cleaned_sha) == 40:
+            self.git_manager.sync_and_checkout(target_repo, cleaned_sha.lower(), cleaned_sha.lower())
+        else:
+            self.git_manager.sync_and_checkout(target_repo, head_remote, head_remote)
+
+        with self.git_manager.clone_lock():
+            if cleaned_sha:
+                res_proc = run_git(
+                    ["rev-parse", f"{cleaned_sha}^{{commit}}"],
+                    cwd=clone_dir,
+                    timeout_s=30.0,
+                    check=False,
+                )
+                if res_proc.returncode != 0:
+                    raise ValueError(f"commit_sha {cleaned_sha!r} was not found in upstream repository")
+                head_sha = res_proc.stdout.strip().lower()
+            else:
+                head_sha = head_remote
+                if clean_mode == "full":
+                    # Walk recent merge commits (or commits) to find one that touches C++ so full Row-6 runs realistically
+                    log_proc = run_git(
+                        ["log", "--first-parent", "--merges", "-n", "25", "--format=%H", head_remote],
+                        cwd=clone_dir,
+                        timeout_s=30.0,
+                        check=False,
+                    )
+                    candidates_sha = [ln.strip().lower() for ln in (log_proc.stdout or "").splitlines() if ln.strip()]
+                    if not candidates_sha:
+                        log_proc2 = run_git(
+                            ["log", "-n", "25", "--format=%H", head_remote],
+                            cwd=clone_dir,
+                            timeout_s=30.0,
+                            check=False,
+                        )
+                        candidates_sha = [ln.strip().lower() for ln in (log_proc2.stdout or "").splitlines() if ln.strip()]
+                    for cand in candidates_sha:
+                        p_check = run_git(["rev-parse", f"{cand}^1"], cwd=clone_dir, timeout_s=15.0, check=False)
+                        if p_check.returncode != 0:
+                            continue
+                        parent = p_check.stdout.strip().lower()
+                        d_proc = run_git(["diff", "--name-only", f"{parent}..{cand}"], cwd=clone_dir, timeout_s=30.0, check=False)
+                        files = [_normalize_rel_path(x) for x in (d_proc.stdout or "").splitlines() if _normalize_rel_path(x)]
+                        if any(
+                            p.startswith("src/")
+                            and p.endswith((".cpp", ".h", ".hpp", ".cc", ".c"))
+                            and "/test/" not in p
+                            for p in files
+                        ):
+                            head_sha = cand
+                            break
+
+            parent_proc = run_git(["rev-parse", f"{head_sha}^1"], cwd=clone_dir, timeout_s=15.0, check=False)
+            base_sha = parent_proc.stdout.strip().lower() if parent_proc.returncode == 0 else head_sha
+
+            diff_proc = run_git(["diff", "--name-only", f"{base_sha}..{head_sha}"], cwd=clone_dir, timeout_s=30.0, check=False)
+            changed_files = [_normalize_rel_path(x) for x in (diff_proc.stdout or "").splitlines() if _normalize_rel_path(x)]
+
+            has_prod_cpp = any(
+                p.startswith("src/")
+                and p.endswith((".cpp", ".h", ".hpp", ".cc", ".c"))
+                and "/test/" not in p
+                for p in changed_files
+            )
+            candidate_tests: dict[str, list[str]] = {"unit": [], "functional": [], "fuzz": []}
+            if self.runner.static_analyzer is not None and base_sha != head_sha:
+                try:
+                    sa = self.runner.static_analyzer.analyze(clone_dir, base_sha, head_sha)
+                    if isinstance(sa.get("has_prod_cpp_changes"), bool):
+                        has_prod_cpp = has_prod_cpp or sa["has_prod_cpp_changes"]
+                    cands = sa.get("candidate_tests")
+                    if isinstance(cands, Mapping):
+                        for cat in ("unit", "functional", "fuzz"):
+                            candidate_tests[cat] = _normalize_candidate_list(cands.get(cat))
+                except Exception as exc:
+                    logger.warning("Dry-run static analysis failed (continuing with diff files): %s", exc)
+
+        enabled_suites: list[str] = ["ctest_all", "unit_stress", "functional_all", "flake_stress"]
+        if self.config.fuzz_enabled:
+            enabled_suites.append("fuzz_smoke")
+        if self.config.valgrind_fuzz_enabled:
+            enabled_suites.append("valgrind_fuzz")
+        if self.config.fuzz_coverage_enabled:
+            enabled_suites.append("fuzz_coverage")
+        if self.config.tsan_enabled:
+            enabled_suites.append("tsan_verify")
+        if self.config.clang_tidy_enabled:
+            enabled_suites.append("clang_tidy")
+        if self.config.compile_matrix_enabled:
+            enabled_suites.extend(("nowallet_compile", "gcc_compile"))
+        if self.config.mutation_enabled:
+            enabled_suites.append("mutation_test")
+
+        if clean_mode == "full":
+            has_prod_cpp = True
+
+        queued = self.submit_job(
+            {
+                "repo_url": target_repo,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "has_prod_cpp_changes": has_prod_cpp,
+                "suites": enabled_suites,
+                "changed_files": changed_files,
+                "candidate_tests": candidate_tests,
+                "priority": "high",
+                "dry_run": True,
+            }
+        )
+        return {
+            **queued,
+            "mode": clean_mode,
+            "repo_url": target_repo,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "changed_files_count": len(changed_files),
+            "suites": enabled_suites,
+            "overall_timeout_s": self.config.overall_timeout_s,
+            "functional_timeout_s": self.config.functional_timeout_s,
+        }
+
+    def _summarize_completed_job(self, result: Mapping[str, Any]) -> dict[str, Any]:
+        timings: dict[str, dict[str, Any]] = {}
+        b = result.get("build")
+        if isinstance(b, Mapping):
+            if b.get("ran"):
+                timings["build"] = {
+                    "status": "ok" if b.get("ok") else "fail",
+                    "elapsed_s": round(float(b.get("elapsed_s", 0.0) or 0.0), 1),
+                }
+            elif b.get("skipped_no_cpp_changes"):
+                timings["build"] = {"status": "skipped", "elapsed_s": 0.0}
+        suites_map = result.get("suites")
+        if isinstance(suites_map, Mapping):
+            for sname, sres in suites_map.items():
+                if not isinstance(sres, Mapping) or not sres.get("ran"):
+                    continue
+                st = "timeout" if sres.get("timed_out") else ("ok" if sres.get("ok") else "fail")
+                entry: dict[str, Any] = {
+                    "status": st,
+                    "elapsed_s": round(float(sres.get("elapsed_s", 0.0) or 0.0), 1),
+                }
+                if sname == "ctest_all":
+                    entry["passed"] = int(sres.get("passed", 0) or 0)
+                    entry["total"] = int(sres.get("total", 0) or 0)
+                elif sname == "functional_all":
+                    entry["passed"] = int(sres.get("passed", 0) or 0)
+                    entry["skipped"] = int(sres.get("skipped", 0) or 0)
+                    entry["failed"] = int(sres.get("failed", 0) or 0)
+                    entry["total"] = int(sres.get("total", 0) or 0)
+                elif sname == "mutation_test":
+                    entry["killed"] = int(sres.get("killed", 0) or 0)
+                    entry["survived"] = int(sres.get("survived", 0) or 0)
+                    entry["tested"] = int(sres.get("mutants_tested", 0) or 0)
+                timings[sname] = entry
+        return {
+            "job_id": str(result.get("job_id") or ""),
+            "job_type": str(result.get("job_type") or "pr_audit"),
+            "dry_run": bool(result.get("dry_run", False)),
+            "head_sha": str(result.get("head_sha") or ""),
+            "status": str(result.get("status") or ""),
+            "all_passed": bool(result.get("all_passed", False)),
+            "failure_summary": str(result.get("failure_summary") or ""),
+            "elapsed_s": round(float(result.get("elapsed_s", 0.0) or 0.0), 1),
+            "overall_timeout_s": self.config.overall_timeout_s,
+            "suite_timings": timings,
+        }
+
     def _worker_loop(self) -> None:
         while True:
             with self._lock:
@@ -2864,11 +3415,38 @@ class DynamicJobManager:
                 else:
                     job_id, params = self._low_queue.popleft()
                 self._active_job_id = job_id
+                self._active_job_started = time.monotonic()
+                self._active_job_progress = {
+                    "job_id": job_id,
+                    "head_sha": str(params.get("head_sha") or "")[:12],
+                    "dry_run": bool(params.get("dry_run", False)),
+                    "current_suite": "preparing_worktree",
+                    "current_detail": "",
+                    "elapsed_s": 0.0,
+                    "overall_timeout_s": self.config.overall_timeout_s,
+                    "completed_suites": {},
+                }
                 self._busy_or_warming = True
                 self._state = "busy"
                 existing = self._jobs.get(job_id)
                 if existing is not None:
                     existing["status"] = "running"
+
+            def _on_progress(event: str, suite_name: str, detail: str, meta: dict[str, Any] | None) -> None:
+                with self._lock:
+                    if self._active_job_progress is None or self._active_job_id != job_id:
+                        return
+                    if event == "suite_start":
+                        self._active_job_progress["current_suite"] = suite_name
+                        self._active_job_progress["current_detail"] = detail
+                    elif event == "suite_progress":
+                        self._active_job_progress["current_suite"] = suite_name
+                        self._active_job_progress["current_detail"] = detail
+                    elif event == "suite_done":
+                        completed_map = self._active_job_progress.setdefault("completed_suites", {})
+                        completed_map[suite_name] = dict(meta) if isinstance(meta, Mapping) else {"detail": detail}
+                        if self._active_job_progress.get("current_suite") == suite_name:
+                            self._active_job_progress["current_detail"] = detail
 
             self.idle_fuzzer.pause_and_wait()
             job_kind = params.get("_job_kind", "pr_audit")
@@ -2906,7 +3484,7 @@ class DynamicJobManager:
                     result.setdefault("suites", _default_suites_payload(self.config))
                 else:
                     run_params = {k: v for k, v in params.items() if k != "_job_kind"}
-                    result = self.runner.run_job(job_id=job_id, **run_params)
+                    result = self.runner.run_job(job_id=job_id, progress_cb=_on_progress, **run_params)
             except Exception as exc:
                 logger.exception("Unhandled error in dynamic job %s: %s", job_id, exc)
                 result = {
@@ -2946,7 +3524,10 @@ class DynamicJobManager:
             can_resume_idle = False
             with self._lock:
                 self._store_job_locked(job_id, result)
+                self._last_completed_job = self._summarize_completed_job(result)
                 self._active_job_id = ""
+                self._active_job_started = 0.0
+                self._active_job_progress = None
                 if not result.get("all_passed") and result.get("error"):
                     self._last_error = str(result["error"])[:300]
                 self._busy_or_warming = self._warming_active or bool(self._high_queue or self._low_queue)

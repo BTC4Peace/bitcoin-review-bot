@@ -110,6 +110,18 @@ const dict = {
   'Dependent services such as Bitcoin Review Bot must be restarted to load the new Bearer token.': 91,
   'Worker API Key Rotated': 92,
   'Generated a new Bearer token and updated public/credentials.json atomically. Restart dependent services if already running.': 93,
+
+  // runDynamicDryRun
+  'Dry-Run Suite Mode': 94,
+  'Choose whether to benchmark all enabled Phase 3 suites or only suites triggered by the commit diff.': 95,
+  'Full Phase 3 Benchmark (All Enabled Suites)': 96,
+  'Auto (Diff-Scoped Suites Only)': 97,
+  'Commit SHA (optional)': 98,
+  'Optional upstream commit SHA to benchmark (7-40 hex chars). Leave blank to auto-pick the latest upstream C++ merge commit.': 99,
+  'Run Dynamic Dry-Run': 100,
+  'Queue a zero-LLM dynamic test benchmark directly on the worker via POST /v1/dynamic/dry-run to verify suite completion and wall-clock timings within your configured timeouts.': 101,
+  'Dynamic Dry-Run Queued': 102,
+  'Queued zero-LLM dynamic dry-run via /v1/dynamic/dry-run. Watch worker logs or Check Worker Health & Index for live progress and per-suite timings.': 103,
 } as const
 
 /**

@@ -7,6 +7,8 @@ Versioning follows StartOS Extended Versioning (`<worker_version>:<pkg_rev>`).
 
 - Added a C++/CMake source-tree fingerprint stamp (`/data/build/.built_cpp_tree_sha`, computed over `src/`, `cmake/`, `CMakeLists.txt`, `CMakePresets.json`, plus any patched/untracked changes) written after successful `targets=["all"]` primary builds and cleared on failed primary builds.
 - Guarded the pure-Python (`functional_only` / `framework_or_util`) primary build-skip fast path so warm binaries are reused only when their C++ tree stamp matches the target worktree; otherwise an incremental `ccache` rebuild runs first, preventing stale-binary mismatches across consecutive PRs on different base commits.
+- Added **Actions → Run Dynamic Dry-Run** (`POST /v1/dynamic/dry-run`) to queue a zero-LLM dynamic test benchmark (`full` or `auto` mode, optional commit SHA or latest upstream C++ merge) directly on the worker.
+- Improved worker log readability and live progress visibility: silenced repetitive HTTP `200` poll logs (`GET /v1/health`, `GET /v1/dynamic/jobs/...`, `GET /v1/dynamic/fuzz/crashes`) to `DEBUG`, added an `on_line` streaming callback to `_run_subprocess` for live `ctest_all`/`functional_all` progress logs (`PYTHONUNBUFFERED=1`), added `[warmup]` and `[job ...]` per-suite timing logs, and exposed `active_job_progress` and `last_completed_job` per-suite timings in `GET /v1/health`.
 
 ## 0.3.0:1
 

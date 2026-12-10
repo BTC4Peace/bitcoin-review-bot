@@ -258,10 +258,18 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
     server: WorkerHTTPServer
     protocol_version = "HTTP/1.1"
 
+    _QUIET_POLL_RE = re.compile(
+        r'^"GET\s+(?:/v1/health|/v1/dynamic/jobs/[0-9a-fA-F-]+|/v1/dynamic/fuzz/crashes)(?:\?[^"]*)?\s+HTTP/[0-9.]+"\s+200\b'
+    )
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         msg = format % args if args else format
         token = self.server.current_auth_token()
-        logger.info("%s - %s", self.address_string(), redact_secret(msg, token))
+        redacted = redact_secret(msg, token)
+        if self._QUIET_POLL_RE.match(msg.strip()):
+            logger.debug("%s - %s", self.address_string(), redacted)
+            return
+        logger.info("%s - %s", self.address_string(), redacted)
 
     def _drain_and_half_close(self, unread_hint: int = 0) -> None:
         self.close_connection = True
@@ -471,6 +479,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/dynamic/warmup":
             self._handle_dynamic_warmup()
             return
+        if path == "/v1/dynamic/dry-run":
+            self._handle_dynamic_dry_run()
+            return
         if path == "/v1/dynamic/clear-cache":
             self._handle_dynamic_clear_cache()
             return
@@ -647,6 +658,70 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
         except DynamicConflictError as exc:
             self._send_json(409, {"error": redact_secret(str(exc), token)})
+            return
+        self._send_json(202, res)
+
+    def _handle_dynamic_dry_run(self) -> None:
+        raw, err_code, err_body = self._read_bounded_body(allow_empty=True)
+        if err_code is not None and err_body is not None:
+            self._send_json(err_code, err_body)
+            return
+
+        commit_sha = ""
+        mode = "full"
+        repo_url = self.server.config.default_repo_url
+        if raw:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Malformed JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Request JSON must be an object"})
+                return
+            raw_sha = body.get("commit_sha")
+            if raw_sha is not None:
+                if not isinstance(raw_sha, str):
+                    self._send_json(400, {"error": "commit_sha must be a string"})
+                    return
+                commit_sha = raw_sha.strip()
+            raw_mode = body.get("mode")
+            if raw_mode is not None:
+                if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("full", "auto"):
+                    self._send_json(400, {"error": "mode must be 'full' or 'auto'"})
+                    return
+                mode = raw_mode.strip().lower()
+            raw_repo = body.get("repo_url")
+            if raw_repo is not None:
+                if not isinstance(raw_repo, str) or not raw_repo.strip():
+                    self._send_json(400, {"error": "repo_url must be a non-empty string"})
+                    return
+                repo_url = raw_repo.strip()
+                try:
+                    repo_url = validate_repo_url(repo_url, allow_local_repos=self.server.config.allow_local_repos)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+
+        token = self.server.current_auth_token()
+        try:
+            res = self.server.dynamic_manager.submit_dry_run_job(
+                repo_url=repo_url,
+                commit_sha=commit_sha,
+                mode=mode,
+            )
+        except DynamicDisabledError as exc:
+            self._send_json(503, {"error": redact_secret(str(exc), token)})
+            return
+        except DynamicConflictError as exc:
+            self._send_json(409, {"error": redact_secret(str(exc), token)})
+            return
+        except ValueError as exc:
+            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            return
+        except Exception as exc:
+            logger.exception("Dynamic dry-run submission failed: %s", exc)
+            self._send_json(500, {"error": redact_secret(str(exc), token)})
             return
         self._send_json(202, res)
 
