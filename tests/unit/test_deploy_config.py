@@ -116,9 +116,11 @@ class DeployAndConfigTests(unittest.TestCase):
                     f"Missing i18n key in default.ts from {ts_path.name}: {key!r}",
                 )
 
-        # Verify StartOS version bump & backward-compatible worker dependency range
+        # Verify StartOS version bump, Re-Review action registration & backward-compatible worker dependency range
         current_ts = (startos_dir / "versions" / "current.ts").read_text(encoding="utf-8")
-        self.assertIn("0.4.0:0", current_ts)
+        self.assertIn("0.4.0:1", current_ts)
+        actions_index_ts = (startos_dir / "actions" / "index.ts").read_text(encoding="utf-8")
+        self.assertIn("reReviewPr", actions_index_ts)
         deps_ts = (startos_dir / "dependencies.ts").read_text(encoding="utf-8")
         self.assertIn(">=0.1.0:0", deps_ts)
 

@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.4.0:0',
+  version: '0.4.0:1',
   releaseNotes: {
     en_US:
-      'Add Phase 3 Deep Dynamic Assurance & Ephyra-ready integration: backwards-compatible suites_available negotiation (>=0.1.0:0), <mutation_testing> and <fuzz_coverage> formatting and prompts, TSan/Valgrind/clang-tidy/nowallet_compile/gcc_compile reporting with advisory vs hard-gating semantics, Draft PR nowallet/gcc compile-feedback retry, nested subsystem test/fuzz regex fix (PR #65), and DeepSeek leaked DSML/tool-call XML guard (PR #66).',
+      'Add Re-Review Target PR StartOS action (and queue-rereview / sync-upstream --rereview-pr CLI support) for immediate Priority-0 re-review of a specific open target-repo PR with optional dynamic verification and prior-comment collapsing without modifying PR labels; also enable dynamic verification and prior-comment collapsing on bot-opened PRs labeled needs-audit.',
   },
   migrations: {
     up: async () => {},

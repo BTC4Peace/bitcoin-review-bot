@@ -140,6 +140,20 @@ const dict = {
   'Run Phase 3 dynamic verification (ASan/UBSan, TSan, Valgrind, bcore-mutation, llvm-cov, clang-tidy, nowallet/gcc compile matrix, CTest, functional/flake suites, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.': 118,
   'Dynamic Verification Timeout (seconds)': 119,
   'Overall wall-clock polling deadline for companion worker dynamic verification jobs.': 120,
+
+  // Manual PR re-review action (0.4.0:1)
+  'Pull Request Number': 121,
+  'Open pull request number on your configured target repository to re-review on the next sync cycle.': 122,
+  'Run Dynamic Verification': 123,
+  'Run full Phase 2/3 dynamic verification and fuzzing on this PR. Only enable for PRs you trust.': 124,
+  'Collapse Previous Review Comment': 125,
+  'Collapse the bot previous review comments on this PR once the new review is posted.': 126,
+  'Re-Review Target PR': 127,
+  'Queue a specific open pull request on your target repository for immediate Priority-0 re-review on the next sync cycle (leaves PR labels unchanged).': 128,
+  'Configure Pipeline & Sync before queueing a PR re-review.': 129,
+  'Pull request number must be a positive integer.': 130,
+  'PR Re-Review Queued': 131,
+  'Queued PR for Priority-0 re-review on the next sync cycle (PR labels will not be modified).': 132,
 } as const
 
 /**

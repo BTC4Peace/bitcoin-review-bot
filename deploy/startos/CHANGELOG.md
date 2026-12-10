@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.4.0:1
+
+- Added **Actions → Re-Review Target PR** (`re-review-pr`) StartOS action (and `queue-rereview` / `sync-upstream --rereview-pr` CLI support) to enqueue any specific open pull request on `target_repo` for immediate Priority-0 re-review on the next sync cycle—with toggles for dynamic verification and collapsing previous bot review comments, while leaving PR labels untouched.
+- Routed bot-opened upstream PRs labeled `needs-audit` as Tier 2 (`bot-re-audit`) with dynamic verification and prior-comment collapsing enabled.
+
 ## 0.4.0:0
 
 - Added **Phase 3 Deep Dynamic Assurance** integration with `bitcoin-audit-worker` (`>=0.1.0:0` rolling compatibility preserved via `suites_available` negotiation and `400 supported_suites` cache/retry fallback):

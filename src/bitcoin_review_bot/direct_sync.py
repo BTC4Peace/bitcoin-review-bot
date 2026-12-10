@@ -263,6 +263,106 @@ def state_file_path(work_dir: Path) -> Path:
     return Path(work_dir) / "direct_sync_state.json"
 
 
+def manual_rereview_queue_path(work_dir: Path) -> Path:
+    return Path(work_dir) / "manual_rereview_queue.json"
+
+
+def load_manual_rereview_queue(work_dir: Path) -> list[dict[str, Any]]:
+    """Load manually queued PR re-review requests (resilient to missing/corrupt files)."""
+    qpath = manual_rereview_queue_path(work_dir)
+    if not qpath.is_file():
+        return []
+    try:
+        raw = json.loads(qpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = raw.get("requests") if isinstance(raw, Mapping) else raw
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        pr_num = item.get("pr_number")
+        if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
+            continue
+        if pr_num in seen:
+            continue
+        seen.add(pr_num)
+        result.append(
+            {
+                "pr_number": pr_num,
+                "allow_dynamic": bool(item.get("allow_dynamic", True)),
+                "collapse_prior": bool(item.get("collapse_prior", True)),
+                "requested_at": str(item.get("requested_at") or ""),
+            }
+        )
+    return result
+
+
+def save_manual_rereview_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
+    """Atomically persist the manual re-review queue (removing file when empty)."""
+    qpath = manual_rereview_queue_path(work_dir)
+    normalized: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in requests:
+        pr_num = item.get("pr_number")
+        if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0 or pr_num in seen:
+            continue
+        seen.add(pr_num)
+        normalized.append(
+            {
+                "pr_number": pr_num,
+                "allow_dynamic": bool(item.get("allow_dynamic", True)),
+                "collapse_prior": bool(item.get("collapse_prior", True)),
+                "requested_at": str(item.get("requested_at") or ""),
+            }
+        )
+    if not normalized:
+        try:
+            qpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"requests": normalized}, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(qpath.parent), prefix=".manual_rereview_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, qpath)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def enqueue_manual_rereview(
+    work_dir: Path,
+    pr_number: int,
+    *,
+    allow_dynamic: bool = True,
+    collapse_prior: bool = True,
+) -> dict[str, Any]:
+    """Queue a specific target-repo PR number for Priority-0 re-review without label changes."""
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        raise ValueError(f"pr_number must be a positive integer (got {pr_number!r}).")
+    existing = [req for req in load_manual_rereview_queue(work_dir) if req["pr_number"] != pr_number]
+    entry: dict[str, Any] = {
+        "pr_number": pr_number,
+        "allow_dynamic": bool(allow_dynamic),
+        "collapse_prior": bool(collapse_prior),
+        "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    existing.append(entry)
+    save_manual_rereview_queue(work_dir, existing)
+    return entry
+
+
 def pending_audits_dir(work_dir: Path) -> Path:
     return Path(work_dir) / _PENDING_AUDITS_DIRNAME
 
@@ -1485,7 +1585,9 @@ def _select_target_pr_queue(
         pr_rec = pr_reviews.get(str(pr_num))
         last_head_sha = str(pr_rec.get("last_head_sha") or "") if isinstance(pr_rec, Mapping) else ""
 
-        if is_trusted:
+        if is_bot and has_needs_audit:
+            candidates.append((2, pr_num, "bot-re-audit", dict(pr)))
+        elif is_trusted:
             if has_needs_audit:
                 eligible = True
             elif pr_rec is not None:
@@ -1853,6 +1955,26 @@ def _inspect_existing_target_pr_review_comments(
     return already_at_head, has_any_prior, matched_cid
 
 
+def _fetch_target_pr_by_number(
+    rest_client: GitHubClient,
+    token: str,
+    target_repo: str,
+    pr_number: int,
+) -> dict[str, Any] | None:
+    """Fetch a single PR object from target_repo by number (returns None on 404)."""
+    status, raw = rest_client._rest_request(
+        "GET",
+        f"/repos/{target_repo}/pulls/{pr_number}",
+        token,
+        retry=True,
+        accept_statuses=frozenset({200, 404}),
+    )
+    if status == 404 or not raw:
+        return None
+    data = json.loads(raw)
+    return dict(data) if isinstance(data, Mapping) else None
+
+
 def _post_target_pr_review_and_labels(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -1866,6 +1988,7 @@ def _post_target_pr_review_and_labels(
     head_sha: str = "",
     prior_comment_id: int | None = None,
     collapse_prior: bool = False,
+    update_labels: bool = True,
     secrets: Sequence[str] = (),
 ) -> int | None:
     marker = _format_review_comment_marker(pr_number, head_sha)
@@ -1901,52 +2024,53 @@ def _post_target_pr_review_and_labels(
             ):
                 bot_user_id = uid
 
-    add_names: list[str] = []
-    if cfg.repository.reviewed_label:
-        add_names.append(cfg.repository.reviewed_label)
-    if (
-        help_wanted
-        and cfg.repository.help_wanted_label
-        and cfg.repository.help_wanted_label.lower() not in {n.lower() for n in add_names}
-    ):
-        add_names.append(cfg.repository.help_wanted_label)
+    if update_labels:
+        add_names: list[str] = []
+        if cfg.repository.reviewed_label:
+            add_names.append(cfg.repository.reviewed_label)
+        if (
+            help_wanted
+            and cfg.repository.help_wanted_label
+            and cfg.repository.help_wanted_label.lower() not in {n.lower() for n in add_names}
+        ):
+            add_names.append(cfg.repository.help_wanted_label)
 
-    for lbl_name in add_names:
-        color, desc = _DEFAULT_LABEL_STYLES.get(lbl_name.lower(), ("ededed", ""))
-        try:
-            _ensure_label_rest(
-                rest_client,
-                app_token,
-                ds.target_repo,
-                {"name": lbl_name, "color": color, "description": desc},
-            )
-        except GitHubClientError:
-            pass
+        for lbl_name in add_names:
+            color, desc = _DEFAULT_LABEL_STYLES.get(lbl_name.lower(), ("ededed", ""))
+            try:
+                _ensure_label_rest(
+                    rest_client,
+                    app_token,
+                    ds.target_repo,
+                    {"name": lbl_name, "color": color, "description": desc},
+                )
+            except GitHubClientError:
+                pass
 
-    if add_names:
-        try:
-            rest_client._rest_request(
-                "POST",
-                f"/repos/{ds.target_repo}/issues/{pr_number}/labels",
-                app_token,
-                payload={"labels": add_names},
-                retry=True,
-            )
-        except GitHubClientError:
-            pass
+        if add_names:
+            try:
+                rest_client._rest_request(
+                    "POST",
+                    f"/repos/{ds.target_repo}/issues/{pr_number}/labels",
+                    app_token,
+                    payload={"labels": add_names},
+                    retry=True,
+                )
+            except GitHubClientError:
+                pass
 
-    if remove_queue_label and cfg.repository.queue_label.lower() not in {n.lower() for n in add_names}:
-        encoded_q = quote(cfg.repository.queue_label, safe="")
-        try:
-            rest_client._rest_request(
-                "DELETE",
-                f"/repos/{ds.target_repo}/issues/{pr_number}/labels/{encoded_q}",
-                app_token,
-                retry=False,
-                accept_statuses=frozenset({200, 204, 404}),
-            )
-        except GitHubClientError:
-            pass
+        if remove_queue_label and cfg.repository.queue_label.lower() not in {n.lower() for n in add_names}:
+            encoded_q = quote(cfg.repository.queue_label, safe="")
+            try:
+                rest_client._rest_request(
+                    "DELETE",
+                    f"/repos/{ds.target_repo}/issues/{pr_number}/labels/{encoded_q}",
+                    app_token,
+                    retry=False,
+                    accept_statuses=frozenset({200, 204, 404}),
+                )
+            except GitHubClientError:
+                pass
 
     has_prior_id = (
         isinstance(prior_comment_id, int)
@@ -3212,11 +3336,12 @@ def run_direct_sync_cycle(
     if not dry_run:
         _prune_expired_pending_audits(cfg.repository.work_dir)
 
+    manual_requests = load_manual_rereview_queue(cfg.repository.work_dir)
     daily = _normalize_daily_reviews(state.get("daily_reviews"))
     state["daily_reviews"] = daily
     daily_count = int(daily["count"])
     has_pending = (not dry_run) and _has_pending_audits(cfg.repository.work_dir)
-    if daily_count >= ds.max_reviews_per_day and not has_pending:
+    if daily_count >= ds.max_reviews_per_day and not has_pending and not manual_requests:
         _log_info(
             f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
             f"skipping reviews until tomorrow.",
@@ -3248,7 +3373,12 @@ def run_direct_sync_cycle(
             f"(cap: {limit} new audit(s)/run, daily: {daily_count}/{ds.max_reviews_per_day}).",
             all_secrets,
         )
-    elif not ds.review_target_prs and not has_auto_resolved_to_check and not has_pending_conflicts_to_check:
+    elif (
+        not ds.review_target_prs
+        and not has_auto_resolved_to_check
+        and not has_pending_conflicts_to_check
+        and not manual_requests
+    ):
         if not dry_run and state.get("last_target_base_sha") != target_base_sha:
             state["last_target_base_sha"] = target_base_sha
             save_direct_sync_state(state_path, state)
@@ -3319,6 +3449,204 @@ def run_direct_sync_cycle(
 
     conflicts_changed = False
     try:
+        # --- Priority 0: Operator-queued manual PR re-reviews (never modifies PR labels) ---
+        if manual_requests:
+            pr_reviews_p0 = _normalize_pr_reviews(state.get("pr_reviews"))
+            state["pr_reviews"] = pr_reviews_p0
+            completed_or_dropped_p0: set[int] = set()
+            for req in manual_requests:
+                pr_num = int(req["pr_number"])
+                req_allow_dynamic = bool(req.get("allow_dynamic", True))
+                req_collapse_prior = bool(req.get("collapse_prior", True))
+                if dry_run:
+                    _log_info(
+                        f"[dry-run] [P0 manual-rereview] Would re-review {ds.target_repo}#{pr_num} "
+                        f"(allow_dynamic={req_allow_dynamic}, collapse_prior={req_collapse_prior}, update_labels=False).",
+                        all_secrets,
+                    )
+                    continue
+
+                if preflight_blocked:
+                    continue
+
+                try:
+                    pr_obj = _fetch_target_pr_by_number(rest_client, read_token, ds.target_repo, pr_num)
+                except Exception as exc:
+                    _log_err(
+                        f"[P0 manual-rereview] Failed to fetch {ds.target_repo}#{pr_num}: {_format_exc(exc)}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    continue
+
+                if pr_obj is None:
+                    _log_info(
+                        f"[P0 manual-rereview] {ds.target_repo}#{pr_num} not found (404); dropping from queue.",
+                        all_secrets,
+                    )
+                    completed_or_dropped_p0.add(pr_num)
+                    continue
+
+                pr_state = str(pr_obj.get("state") or "").strip().lower()
+                if pr_state != "open":
+                    _log_info(
+                        f"[P0 manual-rereview] {ds.target_repo}#{pr_num} is {pr_state or 'not open'}; dropping from queue.",
+                        all_secrets,
+                    )
+                    completed_or_dropped_p0.add(pr_num)
+                    continue
+
+                head = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+                base = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
+                head_sha = str(head.get("sha") or "").strip()
+                base_sha = str(base.get("sha") or "").strip()
+                head_ref = str(head.get("ref") or f"pr-{pr_num}").strip()
+                base_ref = str(base.get("ref") or ds.target_base).strip()
+                pr_title_str = str(pr_obj.get("title") or f"PR #{pr_num}")
+                pr_body_str = pr_obj.get("body") if isinstance(pr_obj.get("body"), str) else ""
+                pr_html_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+                if not _SHA40_RE.fullmatch(head_sha) or not _SHA40_RE.fullmatch(base_sha):
+                    _log_err(
+                        f"[P0 manual-rereview] {ds.target_repo}#{pr_num} has invalid head/base SHA; dropping from queue.",
+                        all_secrets,
+                    )
+                    completed_or_dropped_p0.add(pr_num)
+                    all_ok = False
+                    continue
+
+                _log_info(
+                    f"[P0 manual-rereview] Re-reviewing {ds.target_repo}#{pr_num} "
+                    f"(head={head_sha[:12]}, allow_dynamic={req_allow_dynamic}, collapse_prior={req_collapse_prior}): {pr_title_str}",
+                    all_secrets,
+                )
+                try:
+                    diff_base, resolved_head = _checkout_target_pr_for_review(
+                        cfg.repository.clone_dir,
+                        target_url=ds.target_url,
+                        pr_number=pr_num,
+                        base_ref=base_ref,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                    )
+                except Exception as exc:
+                    _log_err(
+                        f"[P0 manual-rereview] Failed to fetch/checkout {ds.target_repo}#{pr_num}: {_format_exc(exc)}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    continue
+
+                pr_info = PullRequestInfo(
+                    number=pr_num,
+                    title=pr_title_str,
+                    url=pr_html_url,
+                    base_ref=base_ref,
+                    head_ref=head_ref,
+                    base_sha=diff_base,
+                    head_sha=resolved_head,
+                    is_cross_repository=True,
+                    body=pr_body_str,
+                )
+                ci_status = _fetch_pr_ci_status(
+                    read_token,
+                    ds.target_repo,
+                    resolved_head,
+                    rest_client=rest_client,
+                )
+                try:
+                    extra_worker_kw = (
+                        {"worker_client": effective_worker} if effective_worker is not None else {}
+                    )
+                    result = _call_pipeline_runner(
+                        pipeline_runner,
+                        cfg,
+                        pr_info,
+                        sync_clone=False,
+                        system_prompt=PRE_MERGE_SYSTEM_PROMPT,
+                        synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+                        ci_status=ci_status,
+                        test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+                        repo_url=ds.target_url,
+                        allow_dynamic=req_allow_dynamic,
+                        **extra_worker_kw,
+                    )
+                except Exception as exc:
+                    _log_err(
+                        f"[P0 manual-rereview] Review pipeline error for {ds.target_repo}#{pr_num}: {exc}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    continue
+
+                if not result.ok or not result.final_markdown.strip():
+                    _log_err(
+                        f"[P0 manual-rereview] Review pipeline failed for {ds.target_repo}#{pr_num}: "
+                        f"{result.error or 'empty review output'}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    if result.preflight_failed:
+                        preflight_blocked = True
+                    else:
+                        completed_or_dropped_p0.add(pr_num)
+                    continue
+
+                pr_key = str(pr_num)
+                pr_rec = pr_reviews_p0.get(pr_key, {"count": 0, "last_head_sha": ""})
+                pr_count = int(pr_rec.get("count", 0)) if isinstance(pr_rec, Mapping) else 0
+                prior_cid = pr_rec.get("last_comment_id") if isinstance(pr_rec, Mapping) else None
+                valid_prior_cid = (
+                    prior_cid
+                    if req_collapse_prior and isinstance(prior_cid, int) and not isinstance(prior_cid, bool) and prior_cid > 0
+                    else None
+                )
+                tok = _get_app_token()
+                try:
+                    posted_cid = _post_target_pr_review_and_labels(
+                        cfg,
+                        ds,
+                        app_token=tok,
+                        rest_client=rest_client,
+                        pr_number=pr_num,
+                        audit_markdown=result.final_markdown,
+                        help_wanted=bool(result.help_wanted),
+                        remove_queue_label=False,
+                        head_sha=resolved_head,
+                        prior_comment_id=valid_prior_cid,
+                        collapse_prior=req_collapse_prior,
+                        update_labels=False,
+                        secrets=all_secrets,
+                    )
+                except Exception as exc:
+                    _log_err(
+                        f"[P0 manual-rereview] Failed to post review on {ds.target_repo}#{pr_num}: {_format_exc(exc)}",
+                        all_secrets,
+                    )
+                    all_ok = False
+                    continue
+
+                completed_or_dropped_p0.add(pr_num)
+                daily_count = _increment_daily_review_count(state)
+                pr_entry: dict[str, Any] = {"count": pr_count + 1, "last_head_sha": resolved_head}
+                if isinstance(posted_cid, int) and not isinstance(posted_cid, bool) and posted_cid > 0:
+                    pr_entry["last_comment_id"] = posted_cid
+                pr_reviews_p0[pr_key] = pr_entry
+                state["pr_reviews"] = pr_reviews_p0
+                save_direct_sync_state(state_path, state)
+                processed_new += 1
+                _log_info(
+                    f"[P0 manual-rereview] Posted review on {ds.target_repo}#{pr_num} "
+                    f"(labels unchanged, collapse_prior={req_collapse_prior}): {pr_html_url}",
+                    all_secrets,
+                )
+
+            if not dry_run and completed_or_dropped_p0:
+                latest_disk_queue = load_manual_rereview_queue(cfg.repository.work_dir)
+                still_pending = [
+                    item for item in latest_disk_queue if int(item["pr_number"]) not in completed_or_dropped_p0
+                ]
+                save_manual_rereview_queue(cfg.repository.work_dir, still_pending)
+
         # --- Auto-dropper: check open auto-resolved Draft PRs when target_base_sha advances ---
         daily_count, processed_new, drop_preflight_blocked, drop_deferred = _reconcile_auto_resolved_prs(
             cfg,
@@ -4153,7 +4481,7 @@ def run_direct_sync_cycle(
                             if isinstance(prior_comment_id, int) and not isinstance(prior_comment_id, bool)
                             else None
                         ),
-                        collapse_prior=(pr_count > 0 or has_audited or has_prior_review_comment),
+                        collapse_prior=(pr_count > 0 or has_audited or has_prior_review_comment or has_needs_audit),
                         secrets=all_secrets,
                     )
                 except Exception as exc:

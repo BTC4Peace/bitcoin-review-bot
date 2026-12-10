@@ -22,7 +22,10 @@ from bitcoin_review_bot.config import (
     load_config,
     resolve_secret,
 )
-from bitcoin_review_bot.direct_sync import run_direct_sync_cycle
+from bitcoin_review_bot.direct_sync import (
+    enqueue_manual_rereview,
+    run_direct_sync_cycle,
+)
 from bitcoin_review_bot.github_client import (
     CrossRepositoryError,
     GitHubClientError,
@@ -532,7 +535,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Inspect pending upstream merges and cherry-pick status without auditing or pushing.",
     )
+    sync_up.add_argument(
+        "--rereview-pr",
+        type=int,
+        action="append",
+        default=None,
+        metavar="N",
+        help="Queue a specific target-repo PR number for Priority-0 re-review (labels untouched) before syncing.",
+    )
+    sync_up.add_argument(
+        "--no-dynamic",
+        action="store_true",
+        help="With --rereview-pr, skip Phase 2/3 dynamic verification for the queued PR(s).",
+    )
+    sync_up.add_argument(
+        "--no-collapse-prior",
+        action="store_true",
+        help="With --rereview-pr, leave previous bot review comments expanded.",
+    )
     _add_role_override_args(sync_up, default=argparse.SUPPRESS)
+    queue_rr = subparsers.add_parser(
+        "queue-rereview",
+        help="Enqueue a specific target-repo PR number for Priority-0 re-review on the next sync-upstream cycle (no labels modified).",
+    )
+    queue_rr.add_argument(
+        "pr_number",
+        type=int,
+        help="Target-repo pull request number to re-review.",
+    )
+    queue_rr.add_argument(
+        "--no-dynamic",
+        action="store_true",
+        help="Skip Phase 2/3 dynamic verification for this re-review.",
+    )
+    queue_rr.add_argument(
+        "--no-collapse-prior",
+        action="store_true",
+        help="Leave previous bot review comments expanded.",
+    )
     check_credits = subparsers.add_parser(
         "check-credits",
         help="Print live AI credit/quota status for configured LLM backends (zero tokens spent).",
@@ -582,6 +622,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         _log_stderr(f"Configuration error: {exc}")
         return 2
 
+    if args.command == "queue-rereview":
+        try:
+            entry = enqueue_manual_rereview(
+                cfg.repository.work_dir,
+                int(args.pr_number),
+                allow_dynamic=not bool(args.no_dynamic),
+                collapse_prior=not bool(args.no_collapse_prior),
+            )
+        except (ValueError, OSError) as exc:
+            _log_stderr(f"Failed to queue re-review: {exc}")
+            return 2
+        target_label = cfg.direct_sync.target_repo if cfg.direct_sync else cfg.repository.owner_repo
+        _log_info(
+            f"Queued {target_label}#{entry['pr_number']} for Priority-0 re-review "
+            f"(allow_dynamic={entry['allow_dynamic']}, collapse_prior={entry['collapse_prior']}, update_labels=False)."
+        )
+        return 0
+
     if args.command == "check-credits":
         secrets = _collect_known_secrets(cfg, "")
         overall_ok, results = run_preflight_checks(
@@ -608,6 +666,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "review-pr":
         return _cmd_review_pr(cfg, args.pr_number, secrets=secrets)
     if args.command == "sync-upstream":
+        if args.rereview_pr:
+            for pr_num in args.rereview_pr:
+                try:
+                    enqueue_manual_rereview(
+                        cfg.repository.work_dir,
+                        int(pr_num),
+                        allow_dynamic=not bool(args.no_dynamic),
+                        collapse_prior=not bool(args.no_collapse_prior),
+                    )
+                except (ValueError, OSError) as exc:
+                    _log_stderr(f"Invalid --rereview-pr value {pr_num!r}: {exc}", secrets)
+                    return 2
         if args.interval is not None:
             return _cmd_sync_upstream_loop(
                 cfg,

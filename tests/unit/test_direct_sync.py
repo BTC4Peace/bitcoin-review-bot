@@ -3646,6 +3646,168 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(seen_allow_dynamic[0][1], True)
             self.assertIs(seen_allow_dynamic[0][2], dyn_pass)
 
+    def test_manual_rereview_queue_runs_p0_collapses_prior_and_never_touches_labels(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            _select_target_pr_queue,
+            enqueue_manual_rereview,
+            load_manual_rereview_queue,
+            manual_rereview_queue_path,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            clone_dir = root / "clone"
+            pem_path = root / "app.pem"
+            work_dir.mkdir()
+            clone_dir.mkdir()
+            pem_path.write_text("dummy-pem", encoding="utf-8")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-repo.git",
+                pem_path=pem_path,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+
+            # 1. Queue deduplication, CLI `queue-rereview`, and persistence
+            from bitcoin_review_bot.cli import main as cli_main
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc = cli_main(["--config", str(cfg_path), "queue-rereview", "67", "--no-dynamic", "--no-collapse-prior"])
+            self.assertEqual(rc, 0)
+            enqueue_manual_rereview(work_dir, 67, allow_dynamic=True, collapse_prior=True)
+            enqueue_manual_rereview(work_dir, 99, allow_dynamic=True, collapse_prior=True)
+            queued = load_manual_rereview_queue(work_dir)
+            self.assertEqual([q["pr_number"] for q in queued], [67, 99])
+            self.assertTrue(queued[0]["allow_dynamic"])
+            self.assertTrue(queued[0]["collapse_prior"])
+
+            # 2. Bot-opened PR labeled needs-audit routes as Tier 2 (allow_dynamic=True)
+            bot_pr_cands = _select_target_pr_queue(
+                cfg,
+                cfg.direct_sync,
+                [
+                    {
+                        "number": 67,
+                        "state": "open",
+                        "draft": False,
+                        "user": {"login": "review-bot[bot]", "type": "Bot"},
+                        "labels": [{"name": "needs-audit"}],
+                        "head": {"sha": "a" * 40, "ref": "mirror/pr-1"},
+                        "base": {"sha": "b" * 40, "ref": "master"},
+                        "author_association": "NONE",
+                    }
+                ],
+                {},
+            )
+            self.assertEqual(len(bot_pr_cands), 1)
+            self.assertEqual(bot_pr_cands[0][0], 2)
+            self.assertEqual(bot_pr_cands[0][1], "bot-re-audit")
+
+            # 3. Full Priority-0 run_direct_sync_cycle execution:
+            #    - PR #67 open -> re-reviewed with allow_dynamic=True, collapses prior bot comment, ZERO label requests
+            #    - PR #99 closed -> cleanly dropped from queue
+            base_sha = "1" * 40
+            head_sha = "2" * 40
+            rest_calls: list[tuple[str, str, Any]] = []
+
+            def _fake_rest(method: str, path: str, token: str, **kwargs: Any) -> tuple[int, str]:
+                rest_calls.append((method, path, kwargs.get("payload")))
+                if method == "GET" and path.endswith("/pulls/67"):
+                    return (
+                        200,
+                        json.dumps(
+                            {
+                                "number": 67,
+                                "state": "open",
+                                "title": "[Review] Merge upstream PR 35433",
+                                "html_url": f"https://github.com/{cfg.direct_sync.target_repo}/pull/67",
+                                "body": "PR body",
+                                "head": {"sha": head_sha, "ref": "mirror/pr-5f17fe5bb50c"},
+                                "base": {"sha": base_sha, "ref": "master"},
+                            }
+                        ),
+                    )
+                if method == "GET" and path.endswith("/pulls/99"):
+                    return (200, json.dumps({"number": 99, "state": "closed"}))
+                if method == "POST" and path.endswith("/issues/67/comments"):
+                    return (
+                        201,
+                        json.dumps({"id": 7777, "user": {"id": 4242, "type": "Bot"}}),
+                    )
+                if method == "GET" and "/issues/67/comments" in path:
+                    return (
+                        200,
+                        json.dumps(
+                            [
+                                {
+                                    "id": 6666,
+                                    "issue_url": f"https://api.github.com/repos/{cfg.direct_sync.target_repo}/issues/67",
+                                    "user": {"id": 4242, "type": "Bot"},
+                                    "body": "<summary>📊 Token Usage & Review Stats</summary>\nOld review",
+                                }
+                            ]
+                        ),
+                    )
+                if method == "PATCH" and path.endswith("/issues/comments/6666"):
+                    return (200, json.dumps({"id": 6666}))
+                if method == "GET" and "/pulls?" in path:
+                    return (200, "[]")
+                if method == "GET" and "/check-runs" in path:
+                    return (200, json.dumps({"check_runs": []}))
+                return (200, "{}")
+
+            seen_calls: list[tuple[int, bool]] = []
+
+            def _fake_pipeline(c: Any, pr: Any, **kwargs: Any) -> PipelineResult:
+                seen_calls.append((pr.number, bool(kwargs.get("allow_dynamic"))))
+                return PipelineResult(
+                    pr_number=pr.number,
+                    final_markdown="Fresh Phase 3 review body",
+                    help_wanted=True,
+                    ok=True,
+                )
+
+            fake_client = mock.MagicMock()
+            fake_client._rest_request.side_effect = _fake_rest
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.resolve_secret", return_value="ghp_test"),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(base_sha, base_sha)),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.run_git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, "", ""),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient", return_value=fake_client),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_app", None)),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._checkout_target_pr_for_review",
+                    return_value=(base_sha, head_sha),
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+
+            self.assertTrue(ok)
+            self.assertEqual(seen_calls, [(67, True)])
+            # Posted new review comment
+            self.assertTrue(any(m == "POST" and p.endswith("/issues/67/comments") for m, p, _ in rest_calls))
+            # Collapsed prior bot review comment (6666)
+            patch_calls = [(p, body) for m, p, body in rest_calls if m == "PATCH" and p.endswith("/issues/comments/6666")]
+            self.assertEqual(len(patch_calls), 1)
+            self.assertIn("<!-- review-bot-superseded -->", str(patch_calls[0][1]))
+            # NEVER touched any labels endpoint (even though help_wanted=True and reviewed_label="audited")
+            label_calls = [p for _, p, _ in rest_calls if "/labels" in p]
+            self.assertEqual(label_calls, [], f"Expected zero label API calls, got: {label_calls}")
+            # Queue file cleared after processing #67 and dropping closed #99
+            self.assertEqual(load_manual_rereview_queue(work_dir), [])
+            self.assertFalse(manual_rereview_queue_path(work_dir).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

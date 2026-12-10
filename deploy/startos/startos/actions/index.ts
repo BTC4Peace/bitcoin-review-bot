@@ -5,6 +5,7 @@ import { importSyncState } from './importSyncState'
 import { exportSyncState } from './exportSyncState'
 import { checkCredits } from './checkCredits'
 import { runDryRun } from './runDryRun'
+import { reReviewPr } from './reReviewPr'
 
 export const actions = sdk.Actions.of()
   .addAction(configureCredentials)
@@ -13,3 +14,4 @@ export const actions = sdk.Actions.of()
   .addAction(exportSyncState)
   .addAction(checkCredits)
   .addAction(runDryRun)
+  .addAction(reReviewPr)
