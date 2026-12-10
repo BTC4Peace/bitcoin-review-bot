@@ -51,12 +51,6 @@ jobs:
           fi
           mkdir -p deploy/startos-worker/.startos
           cp ~/.startos/id.key.pem deploy/startos-worker/.startos/build.key.pem
-          {
-            echo "### StartOS Signing Public Key (Ed25519)"
-            echo '```pem'
-            start-cli pubkey 2>/dev/null || openssl pkey -in ~/.startos/id.key.pem -pubout
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install StartOS SDK dependencies
         working-directory: deploy/startos-worker

@@ -4,12 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: 'Action to run (show-pubkey prints your Ed25519 public key for StartOS Registry setup)'
+        description: 'Packages to publish to your custom StartOS Registry'
         required: true
         default: 'publish-both'
         type: choice
         options:
-          - show-pubkey
           - publish-both
           - publish-bot
           - publish-worker
@@ -30,7 +29,7 @@ jobs:
         with:
           start-cli-channel: release
 
-      - name: Load signing key and display Ed25519 public key
+      - name: Load signing key
         shell: bash
         run: |
           set -euo pipefail
@@ -41,19 +40,8 @@ jobs:
           mkdir -p ~/.startos
           printf '%s' "${{ secrets.STARTOS_DEV_KEY }}" > ~/.startos/id.key.pem
           chmod 600 ~/.startos/id.key.pem
-          PUBKEY=$(start-cli pubkey 2>/dev/null || openssl pkey -in ~/.startos/id.key.pem -pubout)
-          echo "=== StartOS Signing Public Key (Ed25519) ==="
-          echo "$PUBKEY"
-          {
-            echo "### StartOS Signing Public Key (Ed25519)"
-            echo "Copy this public key into **StartOS Registry → Add Administrator** (and **System → Trusted Keys** if prompted):"
-            echo '```pem'
-            echo "$PUBKEY"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish existing GitHub Release packages to StartOS Registry
-        if: inputs.action != 'show-pubkey'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STARTOS_REGISTRY_URL: ${{ secrets.STARTOS_REGISTRY_URL }}
