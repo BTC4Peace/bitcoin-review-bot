@@ -9,7 +9,7 @@ on:
       - '.github/workflows/build-worker-s9pk.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-worker-s9pk:
@@ -72,3 +72,23 @@ jobs:
           name: bitcoin-audit-worker-startos-x86_64
           path: deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk
           retention-days: 14
+
+      - name: Publish worker s9pk to rolling latest GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          sha256sum deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk \
+            | awk '{print $1 "  bitcoin-audit-worker_x86_64.s9pk"}' \
+            > deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk.sha256
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --title "Latest StartOS Packages" \
+              --notes "Rolling signed StartOS (.s9pk) builds for bitcoin-review-bot and bitcoin-audit-worker." \
+              --latest || true
+          fi
+          gh release upload latest \
+            deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk \
+            deploy/startos-worker/bitcoin-audit-worker_x86_64.s9pk.sha256 \
+            --clobber

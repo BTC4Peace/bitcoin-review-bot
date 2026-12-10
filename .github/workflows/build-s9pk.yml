@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-s9pk:
@@ -50,3 +50,23 @@ jobs:
           name: bitcoin-review-bot-startos-x86_64
           path: deploy/startos/bitcoin-review-bot_x86_64.s9pk
           retention-days: 14
+
+      - name: Publish s9pk to rolling latest GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          sha256sum deploy/startos/bitcoin-review-bot_x86_64.s9pk \
+            | awk '{print $1 "  bitcoin-review-bot_x86_64.s9pk"}' \
+            > deploy/startos/bitcoin-review-bot_x86_64.s9pk.sha256
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --title "Latest StartOS Packages" \
+              --notes "Rolling signed StartOS (.s9pk) builds for bitcoin-review-bot and bitcoin-audit-worker." \
+              --latest || true
+          fi
+          gh release upload latest \
+            deploy/startos/bitcoin-review-bot_x86_64.s9pk \
+            deploy/startos/bitcoin-review-bot_x86_64.s9pk.sha256 \
+            --clobber
