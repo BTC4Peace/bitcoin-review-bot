@@ -159,8 +159,8 @@ jobs:
           ok=0
           for attempt in 1 2 3; do
             echo "Registering bitcoin-audit-worker ${PKG_VERSION} in StartOS Registry (attempt ${attempt}/3)..."
-            if env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
-              registry package add "$VER_FILE" --url "$VER_URL"; then
+            if timeout 900 env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
+              registry package add "$VER_FILE" --url "$VER_URL" < /dev/null; then
               ok=1
               break
             fi
