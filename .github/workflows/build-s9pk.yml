@@ -116,24 +116,28 @@ jobs:
             exit 0
           fi
           PROXY_ARGS=()
+          PROXY_ENV=()
           if [[ "$STARTOS_REGISTRY_URL" == *".onion"* ]]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq tor >/dev/null
-            tor --RunAsDaemon 1 --SocksPort 127.0.0.1:9050 --Log "notice file /tmp/tor.log"
-            for i in $(seq 1 30); do
+            mkdir -p /tmp/tor-data
+            chmod 700 /tmp/tor-data
+            tor --RunAsDaemon 1 --SocksPort 127.0.0.1:9055 --DataDirectory /tmp/tor-data --Log "notice file /tmp/tor.log"
+            for i in $(seq 1 45); do
               if grep -q "Bootstrapped 100%" /tmp/tor.log 2>/dev/null; then
+                echo "Tor bootstrapped in ${i}s."
                 break
               fi
               sleep 1
             done
-            PROXY_ARGS=(--proxy socks5h://127.0.0.1:9050)
-            export ALL_PROXY=socks5h://127.0.0.1:9050
+            PROXY_ARGS=(--proxy socks5h://127.0.0.1:9055)
+            PROXY_ENV=(ALL_PROXY=socks5h://127.0.0.1:9055)
           fi
 
           ok=0
           for attempt in 1 2 3; do
             echo "Registering bitcoin-review-bot ${PKG_VERSION} in StartOS Registry (attempt ${attempt}/3)..."
-            if start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
+            if env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
               registry package add "$VER_FILE" --url "$VER_URL"; then
               ok=1
               break
