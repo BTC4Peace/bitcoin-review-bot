@@ -2,11 +2,6 @@ name: Build Worker StartOS s9pk
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'companion/**'
-      - 'deploy/startos-worker/**'
-      - '.github/workflows/build-worker-s9pk.yml'
 
 permissions:
   contents: write
