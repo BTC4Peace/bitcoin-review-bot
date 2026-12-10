@@ -3400,6 +3400,8 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(spy_w1.calls[0]["base_sha"], c0)
             self.assertEqual(spy_w1.calls[0]["head_sha"], c0)
             self.assertIn("draft_compile_check", spy_w1.calls[0]["suites"])  # type: ignore[operator]
+            self.assertIn("nowallet_compile", spy_w1.calls[0]["suites"])  # type: ignore[operator]
+            self.assertIn("gcc_compile", spy_w1.calls[0]["suites"])  # type: ignore[operator]
             self.assertEqual(len(resolver1.requests), 2)
             self.assertNotIn("<compile_error>", resolver1.requests[0].user_content)
             self.assertIn("<compile_error>", resolver1.requests[1].user_content)
@@ -3450,6 +3452,35 @@ class DirectSyncTests(unittest.TestCase):
             self.assertIsNone(dyn3)
             self.assertIn("1 mb", res3.error.lower())
             self.assertEqual(spy_w3.calls, [])
+
+            # --- Part C2: Nested subsystem /test/ files do not set has_prod_cpp_changes=True ---
+            with mock.patch(
+                "bitcoin_review_bot.direct_sync.run_git",
+                side_effect=lambda args, **kw: subprocess.CompletedProcess(
+                    args,
+                    0,
+                    "diff --git a/src/ipc/test/ipc_tests.cpp b/src/ipc/test/ipc_tests.cpp\n+x\n"
+                    if ("diff" in args and "--name-only" not in args)
+                    else "src/ipc/test/ipc_tests.cpp\nsrc/kernel/test/chain_tests.cpp\n",
+                    "",
+                ),
+            ):
+                spy_w_nested = _SpyWorker(
+                    [DynamicVerificationResult(ok=True, ran=True, all_passed=True, build_ok=True)]
+                )
+                res_nested, dyn_nested = _resolve_and_compile_check(
+                    cfg,
+                    cfg.direct_sync,
+                    base_sha=c_prereq,
+                    head_sha=c_conflict,
+                    target_base_sha=c0,
+                    resolver_backend=_SequencedResolver([good_json]),
+                    worker_client=spy_w_nested,  # type: ignore[arg-type]
+                )
+            self.assertTrue(res_nested.ok)
+            self.assertIsNotNone(dyn_nested)
+            self.assertEqual(len(spy_w_nested.calls), 1)
+            self.assertFalse(spy_w_nested.calls[0]["has_prod_cpp_changes"])
 
             # --- Part D: Trust Gate across all 4 call sites (P1 upstream + auto-drop + pending vs P2 trusted vs P3 untrusted) ---
             st_path = state_file_path(cfg.repository.work_dir)

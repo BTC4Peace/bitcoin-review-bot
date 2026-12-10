@@ -62,7 +62,7 @@ const inputSpec = InputSpec.of({
       'Maximum persistent ccache size in gigabytes inside /data/ccache (5 to 500).',
     ),
     required: true,
-    default: 50,
+    default: 80,
     integer: true,
     min: 5,
     max: 500,
@@ -113,10 +113,21 @@ const inputSpec = InputSpec.of({
       'libFuzzer max_total_time in seconds per target for mixed PRs (5 to 300).',
     ),
     required: true,
-    default: 30,
+    default: 60,
     integer: true,
     min: 5,
     max: 300,
+  }),
+  fuzzDeepSeconds: Value.number({
+    name: i18n('Deep Fuzz Seconds Per Target'),
+    description: i18n(
+      'libFuzzer max_total_time in seconds per target for high-risk subsystems and fuzz-only PRs (5 to 600).',
+    ),
+    required: true,
+    default: 180,
+    integer: true,
+    min: 5,
+    max: 600,
   }),
   dynamicTimeoutS: Value.number({
     name: i18n('Dynamic Job Overall Timeout (seconds)'),
@@ -124,10 +135,59 @@ const inputSpec = InputSpec.of({
       'Maximum wall-clock seconds allowed for a single dynamic verification job (120 to 7200).',
     ),
     required: true,
-    default: 2400,
+    default: 3600,
     integer: true,
     min: 120,
     max: 7200,
+  }),
+  mutationEnabled: Value.toggle({
+    name: i18n('Enable Diff-Scoped C++ Mutation Testing'),
+    description: i18n(
+      'Run coverage-guided bcore-mutation testing across changed production C++ hunks (advisory).',
+    ),
+    default: true,
+  }),
+  tsanEnabled: Value.toggle({
+    name: i18n('Enable True ThreadSanitizer (TSan)'),
+    description: i18n(
+      'Compile and run ctest + concurrency functional tests against pre-built instrumented libc++ (/opt/tsan-libcxx).',
+    ),
+    default: true,
+  }),
+  clangTidyEnabled: Value.toggle({
+    name: i18n('Enable Diff-Scoped clang-tidy'),
+    description: i18n(
+      'Run clang-tidy strictly on changed C++ diff hunks using compile_commands.json (advisory).',
+    ),
+    default: true,
+  }),
+  compileMatrixEnabled: Value.toggle({
+    name: i18n('Enable Secondary Compile Matrix (No-Wallet & GCC)'),
+    description: i18n(
+      'Verify ENABLE_WALLET=OFF and GCC/g++ native-linker builds alongside the primary Clang ASan/UBSan build.',
+    ),
+    default: true,
+  }),
+  valgrindFuzzEnabled: Value.toggle({
+    name: i18n('Enable Valgrind Fuzz Seed Replay'),
+    description: i18n(
+      'Replay mapped fuzz target corpora under Valgrind in /data/build-valgrind for MSan-class uninitialized read detection.',
+    ),
+    default: true,
+  }),
+  fuzzCoverageEnabled: Value.toggle({
+    name: i18n('Enable LLVM Diff Fuzz Coverage'),
+    description: i18n(
+      'Collect source-based llvm-cov diff coverage over changed lines to guide mutation testing and report uncovered hunks.',
+    ),
+    default: true,
+  }),
+  idleFuzzEnabled: Value.toggle({
+    name: i18n('Enable Preemptible Idle-Time Master Fuzzer'),
+    description: i18n(
+      'Run low-priority libfuzzer-nosan exploration + ASan replay on master when idle; crashes are stored strictly locally in /data/fuzz_crashes/.',
+    ),
+    default: true,
   }),
 })
 
@@ -162,7 +222,15 @@ export const configureWorker = sdk.Action.withInput(
       unitRuns: s.unitRuns,
       fuzzEnabled: s.fuzzEnabled,
       fuzzSeconds: s.fuzzSeconds,
+      fuzzDeepSeconds: s.fuzzDeepSeconds,
       dynamicTimeoutS: s.dynamicTimeoutS,
+      mutationEnabled: s.mutationEnabled,
+      tsanEnabled: s.tsanEnabled,
+      clangTidyEnabled: s.clangTidyEnabled,
+      compileMatrixEnabled: s.compileMatrixEnabled,
+      valgrindFuzzEnabled: s.valgrindFuzzEnabled,
+      fuzzCoverageEnabled: s.fuzzCoverageEnabled,
+      idleFuzzEnabled: s.idleFuzzEnabled,
     }
   },
 
@@ -188,6 +256,10 @@ export const configureWorker = sdk.Action.withInput(
     const flakeRuns = Math.max(1, Math.min(50, Math.trunc(input.flakeRuns)))
     const unitRuns = Math.max(1, Math.min(50, Math.trunc(input.unitRuns)))
     const fuzzSeconds = Math.max(5, Math.min(300, Math.trunc(input.fuzzSeconds)))
+    const fuzzDeepSeconds = Math.max(
+      5,
+      Math.min(600, Math.trunc(input.fuzzDeepSeconds)),
+    )
     const dynamicTimeoutS = Math.max(
       120,
       Math.min(7200, Math.trunc(input.dynamicTimeoutS)),
@@ -205,7 +277,15 @@ export const configureWorker = sdk.Action.withInput(
       unitRuns,
       fuzzEnabled: input.fuzzEnabled,
       fuzzSeconds,
+      fuzzDeepSeconds,
       dynamicTimeoutS,
+      mutationEnabled: input.mutationEnabled,
+      tsanEnabled: input.tsanEnabled,
+      clangTidyEnabled: input.clangTidyEnabled,
+      compileMatrixEnabled: input.compileMatrixEnabled,
+      valgrindFuzzEnabled: input.valgrindFuzzEnabled,
+      fuzzCoverageEnabled: input.fuzzCoverageEnabled,
+      idleFuzzEnabled: input.idleFuzzEnabled,
     })
 
     return {

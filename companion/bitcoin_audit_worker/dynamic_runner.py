@@ -1,4 +1,4 @@
-"""Dynamic build, sanitizer test, and parallel libFuzzer runner for bitcoin-audit-worker."""
+"""Dynamic build, sanitizer test, mutation, TSan, Valgrind, and deep/idle fuzz runner."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, tsan_matrix_runner
 from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, isolated_git_env, run_git
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 
@@ -33,7 +34,15 @@ DYNAMIC_SUITES = (
     "flake_stress",
     "fuzz_smoke",
     "draft_compile_check",
+    "mutation_test",
+    "tsan_verify",
+    "clang_tidy",
+    "nowallet_compile",
+    "gcc_compile",
+    "valgrind_fuzz",
+    "fuzz_coverage",
 )
+ADVISORY_DYNAMIC_SUITES = frozenset({"mutation_test", "fuzz_coverage", "clang_tidy"})
 MAX_TAIL_BYTES = 8_192
 MAX_DIFF_WARNINGS = 50
 MAX_PATCH_BYTES = 1_048_576
@@ -54,8 +63,8 @@ _CTEST_FAILED_LINE_RE = re.compile(r"^\s*\d+\s*-\s*([^\s(]+)")
 _DIAG_LINE_RE = re.compile(r"^(.*?):(\d+):(?:\d+:)?\s*warning:\s*(.*)$", re.IGNORECASE)
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
-_PURE_FUZZ_CPP_RE = re.compile(r"^src/test/fuzz/[^/]+\.cpp$")
-_PURE_UNIT_CPP_RE = re.compile(r"^src/(?:test|wallet/test|qt/test)/[^/]+_tests\.cpp$")
+_PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
+_PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
 _QT_UNIT_CPP_RE = re.compile(r"^src/qt/test/[^/]+_tests\.cpp$")
 _QT_LOCALE_TS_RE = re.compile(r"^src/qt/locale/.+\.ts$")
 
@@ -77,7 +86,17 @@ class DynamicConfig:
     ccache_dir: Path = Path("/data/ccache")
     fuzz_corpora_dir: Path = Path("/data/fuzz_corpora")
     tmp_dir: Path = Path("/data/tmp")
-    ccache_max_gb: int = 50
+    tsan_build_dir: Path = Path("/data/build-tsan")
+    tsan_libcxx_dir: Path = Path("/opt/tsan-libcxx")
+    nowallet_build_dir: Path = Path("/data/build-nowallet")
+    gcc_build_dir: Path = Path("/data/build-gcc")
+    fuzz_nosan_build_dir: Path = Path("/data/build-fuzz-nosan")
+    valgrind_build_dir: Path = Path("/data/build-valgrind")
+    cov_build_dir: Path = Path("/data/build-cov")
+    fuzz_discovered_dir: Path = Path("/data/fuzz_discovered")
+    fuzz_crashes_dir: Path = Path("/data/fuzz_crashes")
+    mutation_dir: Path = Path("/data/mutation")
+    ccache_max_gb: int = 80
     build_jobs: int = 8
     link_jobs: int = 2
     sanitizers: str = DEFAULT_SANITIZERS
@@ -93,14 +112,58 @@ class DynamicConfig:
     flake_timeout_s: float = 600.0
     fuzz_enabled: bool = True
     fuzz_jobs: int = 4
-    fuzz_seconds_per_target: int = 30
-    fuzz_pure_seconds_per_target: int = 60
+    fuzz_seconds_per_target: int = 60
+    fuzz_pure_seconds_per_target: int = 180
+    fuzz_deep_seconds: int = 180
     fuzz_rss_limit_mb: int = 8000
-    fuzz_timeout_s: float = 600.0
+    fuzz_timeout_s: float = 900.0
     qa_assets_url: str = "https://github.com/bitcoin-core/qa-assets.git"
-    overall_timeout_s: float = 2400.0
+    overall_timeout_s: float = 3600.0
     warmup_repo_url: str = "https://github.com/bitcoin/bitcoin.git"
     warmup_branch: str = "master"
+    mutation_enabled: bool = True
+    tsan_enabled: bool = True
+    clang_tidy_enabled: bool = True
+    compile_matrix_enabled: bool = True
+    valgrind_fuzz_enabled: bool = True
+    fuzz_coverage_enabled: bool = True
+    idle_fuzz_enabled: bool = True
+    tsan_timeout_s: float = 1200.0
+    clang_tidy_timeout_s: float = 120.0
+    compile_matrix_timeout_s: float = 600.0
+    valgrind_timeout_s: float = 300.0
+    mutation_timeout_s: float = 900.0
+    mutation_mutant_timeout_s: float = 30.0
+    mutation_max_high_risk: int = 100
+    mutation_max_normal: int = 50
+
+    def __post_init__(self) -> None:
+        anchor: Path | None = None
+        if self.tmp_dir != Path("/data/tmp"):
+            anchor = self.tmp_dir.parent
+        elif self.build_dir != Path("/data/build"):
+            anchor = self.build_dir.parent
+        if anchor is None:
+            return
+        for attr, default_sub in (
+            ("worktree_dir", Path("worktrees") / "dynamic"),
+            ("build_dir", Path("build")),
+            ("fuzz_build_dir", Path("build-fuzz")),
+            ("ccache_dir", Path("ccache")),
+            ("fuzz_corpora_dir", Path("fuzz_corpora")),
+            ("tmp_dir", Path("tmp")),
+            ("tsan_build_dir", Path("build-tsan")),
+            ("nowallet_build_dir", Path("build-nowallet")),
+            ("gcc_build_dir", Path("build-gcc")),
+            ("fuzz_nosan_build_dir", Path("build-fuzz-nosan")),
+            ("valgrind_build_dir", Path("build-valgrind")),
+            ("cov_build_dir", Path("build-cov")),
+            ("fuzz_discovered_dir", Path("fuzz_discovered")),
+            ("fuzz_crashes_dir", Path("fuzz_crashes")),
+            ("mutation_dir", Path("mutation")),
+        ):
+            if getattr(self, attr) == Path("/data") / default_sub:
+                object.__setattr__(self, attr, anchor / default_sub)
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -449,8 +512,9 @@ def build_primary_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-ftrivial-auto-var-init=pattern",
         "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=pattern",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g1",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g1",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DSANITIZERS={config.sanitizers}",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DDEBUG_LOCKCONTENTION -DRPC_DOC_CHECK -DABORT_ON_FAILED_ASSUME",
         f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
@@ -491,8 +555,8 @@ def build_fuzz_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-ftrivial-auto-var-init=pattern",
         "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=pattern",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g1",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g1",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
         "-DBUILD_FOR_FUZZING=ON",
         "-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DABORT_ON_FAILED_ASSUME",
@@ -562,7 +626,6 @@ def _query_ccache_hit_rate(env: Mapping[str, str], cwd: Path) -> str:
     if proc.returncode != 0:
         return ""
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    # ccache 4.x: "Hits: 123 / 130 (94.62 %)" or older "cache hit rate ... 94.62%"
     m = re.search(r"Hits:\s*\d+\s*/\s*\d+\s*\(([\d.]+)\s*%\)", text)
     if m:
         return f"{float(m.group(1)):.1f}%"
@@ -650,6 +713,82 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "seconds_per_target": fuzz_secs,
             "elapsed_s": 0.0,
             "timed_out": False,
+            "nondeterminism_ok": True,
+            "results": [],
+        },
+        "mutation_test": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "total_mutants": 0,
+            "killed": 0,
+            "survived": 0,
+            "timeout": 0,
+            "unviable": 0,
+            "mutation_score": 1.0,
+            "coverage_guided": False,
+            "survivors": [],
+            "error": "",
+        },
+        "fuzz_coverage": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "changed_lines_total": 0,
+            "changed_lines_covered": 0,
+            "coverage_pct": 0.0,
+            "uncovered_hunks": [],
+            "error": "",
+        },
+        "tsan_verify": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "build_ok": True,
+            "build_elapsed_s": 0.0,
+            "ctest_total": 0,
+            "ctest_passed": 0,
+            "ctest_failed": 0,
+            "functional_total": 0,
+            "functional_passed": 0,
+            "functional_failed": 0,
+            "failed_tests": [],
+            "failure_tail": "",
+        },
+        "clang_tidy": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "files_checked": 0,
+            "warning_count": 0,
+            "diagnostics": [],
+            "error": "",
+        },
+        "nowallet_compile": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "ccache_hit_rate": "",
+            "error_tail": "",
+        },
+        "gcc_compile": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "ccache_hit_rate": "",
+            "error_tail": "",
+        },
+        "valgrind_fuzz": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
             "results": [],
         },
     }
@@ -668,7 +807,9 @@ def _compute_all_passed(
         return False
     if fuzz_build.get("ran") and not bool(fuzz_build.get("ok", False)):
         return False
-    for suite_res in suites.values():
+    for name, suite_res in suites.items():
+        if name in ADVISORY_DYNAMIC_SUITES:
+            continue
         if suite_res.get("ran"):
             if not bool(suite_res.get("ok", False)) or bool(suite_res.get("timed_out", False)):
                 return False
@@ -689,6 +830,8 @@ def _build_failure_summary(
     if fuzz_build.get("ran") and not fuzz_build.get("ok", True):
         parts.append("fuzz build failed")
     for name, res in suites.items():
+        if name in ADVISORY_DYNAMIC_SUITES:
+            continue
         if not res.get("ran"):
             continue
         if res.get("timed_out"):
@@ -703,7 +846,7 @@ def _build_failure_summary(
 
 
 class DynamicRunner:
-    """Executes dynamic CMake builds, sanitizer suites, and libFuzzer smoke tests."""
+    """Executes dynamic CMake builds, sanitizer suites, mutation, TSan, Valgrind, and fuzzing."""
 
     def __init__(
         self,
@@ -927,6 +1070,31 @@ class DynamicRunner:
             return False, timed_out, _tail_utf8(out, MAX_TAIL_BYTES)
         return True, False, ""
 
+    def _build_optional_tree(
+        self,
+        build_dir: Path,
+        cfg_cmd: list[str],
+        *,
+        label: str,
+        deadline: float,
+    ) -> None:
+        wt = self.config.worktree_dir
+        build_dir.mkdir(parents=True, exist_ok=True)
+        self.config.ccache_dir.mkdir(parents=True, exist_ok=True)
+        env = build_sanitizer_env(wt, self.config)
+        rem = self._remaining_s(deadline)
+        if rem <= 0:
+            raise RuntimeError(f"{label} warm-up timeout exceeded before configure")
+        rc, out, to, _ = _run_subprocess(cfg_cmd, cwd=wt, env=env, timeout_s=max(1.0, rem), low_priority=True)
+        if to or rc != 0:
+            raise RuntimeError(out or f"{label} warm-up configure failed")
+        rem = self._remaining_s(deadline)
+        if rem <= 0:
+            raise RuntimeError(f"{label} warm-up timeout exceeded before build")
+        rc, b_out, to, _ = _run_subprocess(["cmake", "--build", str(build_dir)], cwd=wt, env=env, timeout_s=max(1.0, rem), low_priority=True)
+        if to or rc != 0:
+            raise RuntimeError(b_out or f"{label} warm-up build failed")
+
     def warm_stage_primary(self, repo_url: str, sha: str) -> None:
         wt = self.git_manager.prepare_worktree(
             repo_url,
@@ -944,6 +1112,51 @@ class DynamicRunner:
         fuzz_res, timed_out = self._run_fuzz_build(self.config.worktree_dir, deadline=deadline)
         if timed_out or not fuzz_res["ok"]:
             raise RuntimeError(fuzz_res.get("error_tail") or "Fuzz warm-up build failed")
+
+    def warm_stage_fuzz_nosan(self) -> None:
+        deadline = time.monotonic() + self.config.overall_timeout_s
+        cmd = fuzz_deep_runner.build_fuzz_nosan_cmake_configure_cmd(
+            self.config.worktree_dir,
+            self.config.fuzz_nosan_build_dir,
+            self.config,
+        )
+        self._build_optional_tree(self.config.fuzz_nosan_build_dir, cmd, label="fuzz-nosan", deadline=deadline)
+
+    def warm_stage_valgrind(self) -> None:
+        deadline = time.monotonic() + self.config.overall_timeout_s
+        cmd = fuzz_deep_runner.build_valgrind_cmake_configure_cmd(
+            self.config.worktree_dir,
+            self.config.valgrind_build_dir,
+            self.config,
+        )
+        self._build_optional_tree(self.config.valgrind_build_dir, cmd, label="valgrind", deadline=deadline)
+
+    def warm_stage_tsan(self) -> None:
+        deadline = time.monotonic() + self.config.overall_timeout_s
+        cmd = tsan_matrix_runner.build_tsan_cmake_configure_cmd(
+            self.config.worktree_dir,
+            self.config.tsan_build_dir,
+            self.config,
+        )
+        self._build_optional_tree(self.config.tsan_build_dir, cmd, label="tsan", deadline=deadline)
+
+    def warm_stage_nowallet(self) -> None:
+        deadline = time.monotonic() + self.config.overall_timeout_s
+        cmd = tsan_matrix_runner.build_nowallet_cmake_configure_cmd(
+            self.config.worktree_dir,
+            self.config.nowallet_build_dir,
+            self.config,
+        )
+        self._build_optional_tree(self.config.nowallet_build_dir, cmd, label="nowallet", deadline=deadline)
+
+    def warm_stage_gcc(self) -> None:
+        deadline = time.monotonic() + self.config.overall_timeout_s
+        cmd = tsan_matrix_runner.build_gcc_cmake_configure_cmd(
+            self.config.worktree_dir,
+            self.config.gcc_build_dir,
+            self.config,
+        )
+        self._build_optional_tree(self.config.gcc_build_dir, cmd, label="gcc", deadline=deadline)
 
     def _run_ctest_all(self, worktree_dir: Path, deadline: float) -> tuple[dict[str, Any], bool]:
         rem = self._remaining_s(deadline)
@@ -1434,51 +1647,12 @@ class DynamicRunner:
             _remove_tree(tmp_job_dir)
 
     def _ensure_seed_corpus(self, target: str) -> Path | None:
-        nested_dir = self.config.fuzz_corpora_dir / "fuzz_corpora" / target
-        direct_dir = self.config.fuzz_corpora_dir / target
-        if nested_dir.is_dir() and any(nested_dir.iterdir()):
-            return nested_dir
-        if direct_dir.is_dir() and any(direct_dir.iterdir()):
-            return direct_dir
-
-        with self._corpora_lock:
-            if nested_dir.is_dir() and any(nested_dir.iterdir()):
-                return nested_dir
-            if direct_dir.is_dir() and any(direct_dir.iterdir()):
-                return direct_dir
-            try:
-                self.config.fuzz_corpora_dir.mkdir(parents=True, exist_ok=True)
-                if not (self.config.fuzz_corpora_dir / ".git").exists():
-                    run_git(
-                        [
-                            "clone",
-                            "--depth=1",
-                            "--filter=blob:none",
-                            "--sparse",
-                            "--",
-                            self.config.qa_assets_url,
-                            str(self.config.fuzz_corpora_dir),
-                        ],
-                        cwd=self.config.fuzz_corpora_dir.parent,
-                        timeout_s=60.0,
-                    )
-                    run_git(
-                        ["sparse-checkout", "init", "--cone"],
-                        cwd=self.config.fuzz_corpora_dir,
-                        timeout_s=30.0,
-                    )
-                run_git(
-                    ["sparse-checkout", "add", f"fuzz_corpora/{target}"],
-                    cwd=self.config.fuzz_corpora_dir,
-                    timeout_s=60.0,
-                )
-            except Exception as exc:
-                logger.debug("qa-assets sparse fetch failed for %s (using offline fallback): %s", target, exc)
-                return None
-
-            if nested_dir.is_dir() and any(nested_dir.iterdir()):
-                return nested_dir
-            return None
+        seed_dir, _ = fuzz_deep_runner.ensure_fuzz_corpus_and_dicts(
+            target,
+            self.config,
+            self._corpora_lock,
+        )
+        return seed_dir
 
     def _collect_fuzz_targets(
         self,
@@ -1509,9 +1683,10 @@ class DynamicRunner:
         targets: Sequence[str],
         *,
         seconds_per_target: int,
+        head_sha: str,
         job_id: str,
         deadline: float,
-    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    ) -> tuple[dict[str, Any], dict[str, Any], bool, list[str]]:
         if not self.config.fuzz_enabled or not targets:
             return (
                 {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""},
@@ -1521,9 +1696,11 @@ class DynamicRunner:
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": False,
+                    "nondeterminism_ok": True,
                     "results": [],
                 },
                 False,
+                [],
             )
 
         fuzz_build, build_timed_out = self._run_fuzz_build(worktree_dir, deadline=deadline)
@@ -1536,9 +1713,11 @@ class DynamicRunner:
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": False,
+                    "nondeterminism_ok": True,
                     "results": [],
                 },
                 build_timed_out,
+                [],
             )
 
         fuzz_bin = _resolve_binary(self.config.fuzz_build_dir / "bin" / "fuzz")
@@ -1556,9 +1735,11 @@ class DynamicRunner:
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": True,
+                    "nondeterminism_ok": True,
                     "results": [],
                 },
                 True,
+                [],
             )
 
         rc, list_out, list_timed_out, _ = _run_subprocess(
@@ -1576,19 +1757,25 @@ class DynamicRunner:
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": True,
+                    "nondeterminism_ok": True,
                     "results": [
                         {
                             "target": t,
                             "ok": False,
                             "seeded_corpus": False,
+                            "used_dict": False,
+                            "replay_runs": 0,
                             "runs": 0,
+                            "new_seeds_merged": 0,
                             "elapsed_s": 0.0,
                             "failure_tail": _tail_utf8(list_out or "PRINT_ALL_FUZZ_TARGETS_AND_ABORT timed out", MAX_TAIL_BYTES),
+                            "minimized_reproducer": fuzz_deep_runner._default_minimized_reproducer(),
                         }
                         for t in targets
                     ],
                 },
                 True,
+                [],
             )
         if rc != 0:
             return (
@@ -1599,18 +1786,24 @@ class DynamicRunner:
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": False,
+                    "nondeterminism_ok": True,
                     "results": [
                         {
                             "target": targets[0],
                             "ok": False,
                             "seeded_corpus": False,
+                            "used_dict": False,
+                            "replay_runs": 0,
                             "runs": 0,
+                            "new_seeds_merged": 0,
                             "elapsed_s": 0.0,
                             "failure_tail": _tail_utf8(list_out, MAX_TAIL_BYTES),
+                            "minimized_reproducer": fuzz_deep_runner._default_minimized_reproducer(),
                         }
                     ],
                 },
                 False,
+                [],
             )
 
         available = {line.strip() for line in list_out.splitlines() if line.strip()}
@@ -1624,94 +1817,25 @@ class DynamicRunner:
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": False,
+                    "nondeterminism_ok": True,
                     "results": [],
                 },
                 False,
+                [],
             )
 
-        tmp_job_dir = self.config.tmp_dir / f"{job_id}_fuzz"
-        tmp_job_dir.mkdir(parents=True, exist_ok=True)
-        started = time.monotonic()
-
-        def _exec_target(target: str) -> tuple[dict[str, Any], bool]:
-            t_rem = self._remaining_s(deadline)
-            if t_rem <= 0:
-                return (
-                    {
-                        "target": target,
-                        "ok": False,
-                        "seeded_corpus": False,
-                        "runs": 0,
-                        "elapsed_s": 0.0,
-                        "failure_tail": "overall timeout exceeded before fuzz target",
-                    },
-                    True,
-                )
-            seed_dir = self._ensure_seed_corpus(target)
-            work_corpus = tmp_job_dir / "work" / target
-            work_corpus.mkdir(parents=True, exist_ok=True)
-            art_dir = tmp_job_dir / "artifacts" / target
-            art_dir.mkdir(parents=True, exist_ok=True)
-            t_env = dict(env)
-            t_env["FUZZ"] = target
-            cmd = [
-                str(fuzz_bin),
-                f"-max_total_time={seconds_per_target}",
-                f"-rss_limit_mb={self.config.fuzz_rss_limit_mb}",
-                "-reload=0",
-                f"-artifact_prefix={art_dir}/",
-                str(work_corpus),
-            ]
-            if seed_dir is not None:
-                cmd.append(str(seed_dir))
-
-            t_rc, t_out, t_timed_out, t_elapsed = _run_subprocess(
-                cmd,
-                cwd=worktree_dir,
-                env=t_env,
-                timeout_s=min(self.config.fuzz_timeout_s, max(1.0, t_rem)),
-            )
-            runs = 0
-            done_matches = _LIBFUZZER_DONE_RE.findall(t_out)
-            if done_matches:
-                runs = int(done_matches[-1])
-            else:
-                stat_m = _LIBFUZZER_STAT_RE.search(t_out)
-                if stat_m:
-                    runs = int(stat_m.group(1))
-            t_ok = (not t_timed_out) and (t_rc == 0)
-            return (
-                {
-                    "target": target,
-                    "ok": t_ok,
-                    "seeded_corpus": seed_dir is not None,
-                    "runs": runs,
-                    "elapsed_s": t_elapsed,
-                    "failure_tail": "" if t_ok else _tail_utf8(t_out, MAX_TAIL_BYTES),
-                },
-                t_timed_out,
-            )
-
-        try:
-            with ThreadPoolExecutor(max_workers=max(1, self.config.fuzz_jobs)) as pool:
-                outcomes = list(pool.map(_exec_target, valid_targets))
-            results = [item[0] for item in outcomes]
-            any_timeout = any(item[1] for item in outcomes)
-            ok = (not any_timeout) and all(r["ok"] for r in results)
-            return (
-                fuzz_build,
-                {
-                    "ran": True,
-                    "ok": ok,
-                    "seconds_per_target": seconds_per_target,
-                    "elapsed_s": round(time.monotonic() - started, 3),
-                    "timed_out": any_timeout,
-                    "results": results,
-                },
-                any_timeout,
-            )
-        finally:
-            _remove_tree(tmp_job_dir)
+        fs_res, fuzz_to = fuzz_deep_runner.run_deep_fuzz(
+            worktree_dir,
+            valid_targets,
+            seconds_per_target=seconds_per_target,
+            head_sha=head_sha,
+            fuzz_bin=fuzz_bin,
+            config=self.config,
+            job_id=job_id,
+            deadline=deadline,
+            corpora_lock=self._corpora_lock,
+        )
+        return fuzz_build, fs_res, fuzz_to, valid_targets
 
     def run_job(
         self,
@@ -1726,6 +1850,7 @@ class DynamicRunner:
         changed_files: Sequence[str] | None = None,
         candidate_tests: Mapping[str, Any] | None = None,
         patch_text: str = "",
+        priority: str = "high",
     ) -> dict[str, Any]:
         started = time.monotonic()
         deadline = started + self.config.overall_timeout_s
@@ -1772,6 +1897,8 @@ class DynamicRunner:
             )
             return {
                 "job_id": job_id,
+                "job_type": "pr_audit",
+                "priority": priority,
                 "status": status,
                 "all_passed": all_passed,
                 "failure_summary": failure_summary,
@@ -1884,15 +2011,16 @@ class DynamicRunner:
                         has_prod_cpp_changes = has_prod_cpp_changes or sa_res["has_prod_cpp_changes"]
                     sa_cands = sa_res.get("candidate_tests")
                     if isinstance(sa_cands, Mapping):
-                        merged_fuzz = list(
-                            dict.fromkeys(
-                                [
-                                    *_normalize_candidate_list(effective_candidates.get("fuzz")),
-                                    *_normalize_candidate_list(sa_cands.get("fuzz")),
-                                ]
+                        for cat in ("unit", "functional", "fuzz"):
+                            merged_cat = list(
+                                dict.fromkeys(
+                                    [
+                                        *_normalize_candidate_list(effective_candidates.get(cat)),
+                                        *_normalize_candidate_list(sa_cands.get(cat)),
+                                    ]
+                                )
                             )
-                        )
-                        effective_candidates["fuzz"] = merged_fuzz
+                            effective_candidates[cat] = merged_cat
                 except Exception as exc:
                     logger.debug("StaticAnalyzer enrichment on patched worktree skipped: %s", exc)
         elif not norm_changed and base_sha != head_sha:
@@ -1910,26 +2038,41 @@ class DynamicRunner:
             except Exception as exc:
                 logger.debug("git diff --name-only fallback failed: %s", exc)
 
-        # Effective classification for skip matrix (for draft_compile_check, compile is forced first,
-        # then post-compile suite dispatch follows the patched diff class).
         change_class = classify_changed_files(
             norm_changed,
             has_prod_cpp_changes=has_prod_cpp_changes,
             draft_compile_check=False,
             has_patch=False,
         )
-        suite_results["fuzz_smoke"]["seconds_per_target"] = (
-            self.config.fuzz_pure_seconds_per_target
-            if change_class == "fuzz_only" and not is_draft_compile
+        is_high_risk_pr = any(mutation_runner.is_high_risk_cpp_path(p) for p in norm_changed)
+        fuzz_secs = (
+            self.config.fuzz_deep_seconds
+            if (change_class == "fuzz_only" and not is_draft_compile) or is_high_risk_pr
             else self.config.fuzz_seconds_per_target
         )
+        suite_results["fuzz_smoke"]["seconds_per_target"] = fuzz_secs
 
         if not is_draft_compile and change_class in ("empty", "docs"):
             build["skipped_no_cpp_changes"] = True
             return _finalize("completed")
 
+        # Determine requested suite set per SPEC 3.4
+        if suites_requested == ["draft_compile_check"]:
+            requested_set = {
+                "ctest_all",
+                "unit_stress",
+                "functional_all",
+                "flake_stress",
+                "fuzz_smoke",
+            }
+            if self.config.compile_matrix_enabled:
+                requested_set |= {"nowallet_compile", "gcc_compile"}
+        else:
+            requested_set = set(suites_requested)
+
         # 1. Primary Build / Fast-path Symlink Guard
         warm_ready = self._has_warm_binaries()
+        build_timed_out = False
         if not is_draft_compile and change_class in ("functional_only", "framework_or_util") and warm_ready:
             build["ran"] = False
             build["ok"] = True
@@ -1948,17 +2091,81 @@ class DynamicRunner:
                 deadline=deadline,
             )
             build.update(build_res)
-            if build_timed_out:
+            if build_timed_out and not is_draft_compile:
                 return _finalize("timed_out")
-            if not build["ok"]:
+            if not build["ok"] and not is_draft_compile:
                 return _finalize("failed")
 
-        # Determine which suites are enabled by request + skip matrix.
-        if suites_requested == ["draft_compile_check"]:
-            requested_set = {"ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke"}
-        else:
-            requested_set = set(suites_requested)
+        # 2. Secondary Compile Matrix (nowallet_compile & gcc_compile) — runs immediately after primary build
+        want_nowallet = (
+            "nowallet_compile" in requested_set
+            and self.config.compile_matrix_enabled
+            and (is_draft_compile or change_class == "full")
+        )
+        want_gcc = (
+            "gcc_compile" in requested_set
+            and self.config.compile_matrix_enabled
+            and (is_draft_compile or change_class == "full")
+        )
+        any_timeout = bool(build_timed_out)
+        if is_draft_compile and not build["ok"]:
+            # Draft primary build failed/timed out already
+            build["error_tail"] = _tail_utf8(f"[primary]\n{build.get('error_tail', '')}".strip(), MAX_TAIL_BYTES)
+            return _finalize("timed_out" if build_timed_out else "failed")
 
+        nw_to = False
+        if want_nowallet and not any_timeout:
+            nw_res, nw_to = tsan_matrix_runner.run_nowallet_compile(wt, self.config, deadline=deadline)
+            suite_results["nowallet_compile"] = nw_res
+            if nw_to:
+                any_timeout = True
+
+        gcc_to = False
+        if want_gcc and not any_timeout:
+            gcc_res, gcc_to = tsan_matrix_runner.run_gcc_compile(wt, self.config, deadline=deadline)
+            suite_results["gcc_compile"] = gcc_res
+            if gcc_to:
+                any_timeout = True
+
+        if is_draft_compile:
+            draft_compile_failures: list[str] = []
+            if not build["ok"]:
+                draft_compile_failures.append(f"[primary]\n{build.get('error_tail', '')}")
+            if suite_results["nowallet_compile"]["ran"] and (
+                not suite_results["nowallet_compile"]["ok"] or suite_results["nowallet_compile"]["timed_out"]
+            ):
+                draft_compile_failures.append(
+                    f"[nowallet_compile]\n{suite_results['nowallet_compile'].get('error_tail', '')}"
+                )
+            if suite_results["gcc_compile"]["ran"] and (
+                not suite_results["gcc_compile"]["ok"] or suite_results["gcc_compile"]["timed_out"]
+            ):
+                draft_compile_failures.append(
+                    f"[gcc_compile]\n{suite_results['gcc_compile'].get('error_tail', '')}"
+                )
+            if draft_compile_failures:
+                build["ok"] = False
+                build["error_tail"] = _tail_utf8("\n\n".join(draft_compile_failures), MAX_TAIL_BYTES)
+                return _finalize("timed_out" if (any_timeout or nw_to or gcc_to) else "failed")
+
+        # 3. Diff-scoped clang-tidy (advisory; reads fresh compile_commands.json)
+        want_tidy = (
+            "clang_tidy" in requested_set
+            and self.config.clang_tidy_enabled
+            and change_class in ("fuzz_only", "unit_only", "full")
+        )
+        if want_tidy and not any_timeout:
+            tidy_res, _tidy_to = tsan_matrix_runner.run_clang_tidy(
+                wt,
+                norm_changed,
+                base_sha,
+                effective_head,
+                self.config,
+                deadline=deadline,
+            )
+            suite_results["clang_tidy"] = tidy_res
+
+        # 4. CTest -> unit_stress -> functional_all -> flake_stress
         want_ctest = "ctest_all" in requested_set and (
             change_class in ("unit_only", "full")
             or (change_class == "framework_or_util" and any(p.startswith("test/util/") for p in norm_changed))
@@ -1971,11 +2178,8 @@ class DynamicRunner:
             "framework_or_util",
             "full",
         )
-        want_fuzz = "fuzz_smoke" in requested_set and change_class in ("fuzz_only", "full")
 
-        any_timeout = False
-
-        if want_ctest:
+        if want_ctest and not any_timeout:
             ctest_res, ctest_to = self._run_ctest_all(wt, deadline)
             suite_results["ctest_all"] = ctest_res
             if ctest_to:
@@ -1999,37 +2203,135 @@ class DynamicRunner:
             if flake_to:
                 any_timeout = True
 
-        if want_fuzz and not any_timeout:
-            targets = self._collect_fuzz_targets(wt, norm_changed, effective_candidates)
-            secs = (
-                self.config.fuzz_pure_seconds_per_target
-                if change_class == "fuzz_only" and not is_draft_compile
-                else self.config.fuzz_seconds_per_target
-            )
-            fb_res, fs_res, fuzz_to = self._run_fuzz_smoke(
+        # 5. True ThreadSanitizer (TSan) verification (hard-gating)
+        want_tsan = (
+            "tsan_verify" in requested_set
+            and self.config.tsan_enabled
+            and change_class in ("unit_only", "full")
+        )
+        if want_tsan and not any_timeout:
+            tsan_res, tsan_to = tsan_matrix_runner.run_tsan_verify(
                 wt,
-                targets,
-                seconds_per_target=secs,
+                norm_changed,
+                effective_candidates,
+                self.config,
+                job_id=job_id,
+                deadline=deadline,
+            )
+            suite_results["tsan_verify"] = tsan_res
+            if tsan_to:
+                any_timeout = True
+
+        # 6. fuzz_smoke -> valgrind_fuzz (hard-gating)
+        fuzz_targets = (
+            self._collect_fuzz_targets(wt, norm_changed, effective_candidates)
+            if change_class in ("fuzz_only", "full")
+            else []
+        )
+        want_fuzz = "fuzz_smoke" in requested_set and change_class in ("fuzz_only", "full")
+        valid_fuzz_targets = list(fuzz_targets)
+
+        if want_fuzz and not any_timeout:
+            fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
+                wt,
+                fuzz_targets,
+                seconds_per_target=fuzz_secs,
+                head_sha=effective_head,
                 job_id=job_id,
                 deadline=deadline,
             )
             fuzz_build.update(fb_res)
             suite_results["fuzz_smoke"] = fs_res
+            if valid_from_smoke:
+                valid_fuzz_targets = valid_from_smoke
             if fuzz_to:
                 any_timeout = True
+
+        want_valgrind = (
+            "valgrind_fuzz" in requested_set
+            and self.config.valgrind_fuzz_enabled
+            and bool(valid_fuzz_targets)
+            and change_class in ("fuzz_only", "full")
+        )
+        if want_valgrind and not any_timeout:
+            vg_res, vg_to = fuzz_deep_runner.run_valgrind_fuzz(
+                wt,
+                valid_fuzz_targets,
+                self.config,
+                job_id=job_id,
+                deadline=deadline,
+                corpora_lock=self._corpora_lock,
+            )
+            suite_results["valgrind_fuzz"] = vg_res
+            if vg_to:
+                any_timeout = True
+
+        # 7. fuzz_coverage (advisory; generates llvm-cov coverage map before mutation_test)
+        cov_covered_lines: dict[str, set[int]] = {}
+        changed_lines_by_file: dict[str, set[int]] = {}
+        want_fuzz_cov = (
+            "fuzz_coverage" in requested_set
+            and self.config.fuzz_coverage_enabled
+            and bool(valid_fuzz_targets)
+            and change_class in ("fuzz_only", "full")
+        )
+        want_mutation = (
+            "mutation_test" in requested_set
+            and self.config.mutation_enabled
+            and change_class == "full"
+        )
+        if (want_fuzz_cov or want_mutation) and not any_timeout:
+            changed_lines_by_file = mutation_runner.extract_diff_changed_lines(
+                wt,
+                base_sha,
+                effective_head,
+            )
+
+        if want_fuzz_cov and changed_lines_by_file and not any_timeout:
+            fc_res, cov_covered_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
+                wt,
+                valid_fuzz_targets,
+                changed_lines_by_file,
+                self.config,
+                job_id=job_id,
+                deadline=deadline,
+                corpora_lock=self._corpora_lock,
+            )
+            suite_results["fuzz_coverage"] = fc_res
+
+        # 8. mutation_test (advisory; consumes diff-filtered LCOV from step 7)
+        if want_mutation and not any_timeout:
+            mut_res, _mut_to = mutation_runner.run_mutation_test(
+                wt,
+                repo_url=repo_url,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                pr_number=pr_number,
+                patch_text=patch_text,
+                effective_head_sha=effective_head,
+                candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
+                cov_covered_lines=cov_covered_lines or None,
+                config=self.config,
+                git_manager=self.git_manager,
+                job_id=job_id,
+                deadline=deadline,
+            )
+            suite_results["mutation_test"] = mut_res
 
         if any_timeout:
             return _finalize("timed_out")
         if fuzz_build["ran"] and not fuzz_build["ok"]:
             return _finalize("failed")
-        for sres in suite_results.values():
+        for sname, sres in suite_results.items():
+            if sname in ADVISORY_DYNAMIC_SUITES:
+                continue
             if sres["ran"] and not sres["ok"]:
                 return _finalize("failed")
         return _finalize("completed")
 
 
 class DynamicJobManager:
-    """Single-slot FIFO dynamic job queue and two-stage warm-up coordinator."""
+    """2-tier priority queue, 7-stage warm-up coordinator, and idle-fuzzer supervisor."""
 
     def __init__(
         self,
@@ -2050,13 +2352,26 @@ class DynamicJobManager:
         self._state = "idle" if config.enabled else "disabled"
         self._warmed_sha = ""
         self._fuzz_warmed_sha = ""
+        self._fuzz_nosan_warmed_sha = ""
+        self._tsan_warmed_sha = ""
+        self._nowallet_warmed_sha = ""
+        self._gcc_warmed_sha = ""
+        self._valgrind_warmed_sha = ""
         self._last_error = ""
         self._active_job_id = ""
         self._busy_or_warming = False
         self._warming_active = False
-        self._queue: deque[tuple[str, dict[str, Any]]] = deque()
+        self._high_queue: deque[tuple[str, dict[str, Any]]] = deque()
+        self._low_queue: deque[tuple[str, dict[str, Any]]] = deque()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._stop = False
+
+        self.idle_fuzzer = fuzz_deep_runner.IdleFuzzerController(
+            config,
+            corpora_lock=self.runner._corpora_lock,
+            can_run_fn=self._can_run_idle_fuzzer,
+        )
+
         self._worker_thread: threading.Thread | None = None
         if config.enabled:
             self._worker_thread = threading.Thread(
@@ -2066,17 +2381,39 @@ class DynamicJobManager:
             )
             self._worker_thread.start()
 
+    def _can_run_idle_fuzzer(self) -> tuple[bool, str, str]:
+        with self._lock:
+            can_run = (
+                self.config.enabled
+                and self.config.fuzz_enabled
+                and self.config.idle_fuzz_enabled
+                and self._state == "ready"
+                and not self._warming_active
+                and not self._active_job_id
+                and not self._high_queue
+                and not self._low_queue
+                and bool(self._fuzz_warmed_sha)
+                and bool(self._fuzz_nosan_warmed_sha)
+            )
+            return can_run, self._fuzz_warmed_sha, self._fuzz_nosan_warmed_sha
+
     def status(self) -> dict[str, Any]:
+        idle_st = self.idle_fuzzer.status()
         with self._lock:
             return {
                 "enabled": self.config.enabled,
                 "state": self._state,
                 "warmed_sha": self._warmed_sha,
                 "fuzz_warmed_sha": self._fuzz_warmed_sha,
+                "fuzz_nosan_warmed_sha": self._fuzz_nosan_warmed_sha,
+                "tsan_warmed_sha": self._tsan_warmed_sha,
+                "nowallet_warmed_sha": self._nowallet_warmed_sha,
+                "gcc_warmed_sha": self._gcc_warmed_sha,
                 "sanitizers": self.config.sanitizers,
                 "ccache_size_mb": _ccache_size_mb(self.config.ccache_dir) if self.config.enabled else 0.0,
                 "active_job_id": self._active_job_id,
-                "queued_jobs": len(self._queue),
+                "queued_jobs": len(self._high_queue) + len(self._low_queue),
+                "idle_fuzzer": idle_st,
                 "last_error": self._last_error,
             }
 
@@ -2084,7 +2421,7 @@ class DynamicJobManager:
         with self._lock:
             if not self.config.enabled:
                 raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
-            if self._busy_or_warming or self._active_job_id or self._queue:
+            if self._busy_or_warming or self._active_job_id or self._high_queue or self._low_queue:
                 raise DynamicConflictError("Worker is already warming up or executing a dynamic job.")
             self._busy_or_warming = True
             self._warming_active = True
@@ -2092,6 +2429,7 @@ class DynamicJobManager:
             self._last_error = ""
 
         def _do_warmup() -> None:
+            self.idle_fuzzer.pause_and_wait()
             try:
                 sha = self.git_manager.resolve_remote_head(
                     self.config.warmup_repo_url,
@@ -2108,24 +2446,44 @@ class DynamicJobManager:
                     self._state = "error"
                     self._last_error = str(exc)
                     self._warming_active = False
-                    self._busy_or_warming = bool(self._active_job_id or self._queue)
+                    self._busy_or_warming = bool(self._active_job_id or self._high_queue or self._low_queue)
                     self._cond.notify_all()
                 return
 
-            if self.config.fuzz_enabled:
-                try:
-                    self.runner.warm_stage_fuzz()
-                    with self._lock:
-                        self._fuzz_warmed_sha = sha
-                except Exception as exc:
-                    logger.warning("Dynamic fuzz warm-up failed (primary remains ready): %s", exc)
-                    with self._lock:
-                        self._last_error = f"Fuzz warm-up failed: {exc}"
-
-            with self._lock:
-                self._warming_active = False
-                self._busy_or_warming = bool(self._active_job_id or self._queue)
-                self._cond.notify_all()
+            optional_stages: list[tuple[bool, str, Any, str]] = [
+                (self.config.fuzz_enabled, "Fuzz", self.runner.warm_stage_fuzz, "_fuzz_warmed_sha"),
+                (self.config.fuzz_enabled, "Fuzz-nosan", self.runner.warm_stage_fuzz_nosan, "_fuzz_nosan_warmed_sha"),
+                (self.config.valgrind_fuzz_enabled, "Valgrind", self.runner.warm_stage_valgrind, "_valgrind_warmed_sha"),
+                (self.config.tsan_enabled, "TSan", self.runner.warm_stage_tsan, "_tsan_warmed_sha"),
+                (self.config.compile_matrix_enabled, "No-wallet", self.runner.warm_stage_nowallet, "_nowallet_warmed_sha"),
+                (self.config.compile_matrix_enabled, "GCC", self.runner.warm_stage_gcc, "_gcc_warmed_sha"),
+            ]
+            try:
+                for enabled_flag, label, fn, attr in optional_stages:
+                    if not enabled_flag:
+                        continue
+                    try:
+                        fn()
+                        with self._lock:
+                            setattr(self, attr, sha)
+                    except Exception as exc:
+                        logger.warning("Dynamic %s warm-up failed (primary remains ready): %s", label, exc)
+                        with self._lock:
+                            self._last_error = f"{label} warm-up failed: {exc}"
+            finally:
+                can_resume_idle = False
+                with self._lock:
+                    self._warming_active = False
+                    self._busy_or_warming = bool(self._active_job_id or self._high_queue or self._low_queue)
+                    can_resume_idle = (
+                        self._state == "ready"
+                        and not self._busy_or_warming
+                        and bool(self._fuzz_warmed_sha)
+                        and bool(self._fuzz_nosan_warmed_sha)
+                    )
+                    self._cond.notify_all()
+                if can_resume_idle:
+                    self.idle_fuzzer.resume()
 
         if async_:
             threading.Thread(target=_do_warmup, name="dynamic-warmup", daemon=True).start()
@@ -2140,11 +2498,24 @@ class DynamicJobManager:
         clear_fuzz_build: bool = True,
         clear_ccache: bool = True,
         clear_fuzz_corpora: bool = False,
+        clear_tsan_build: bool = False,
+        clear_nowallet_build: bool = False,
+        clear_gcc_build: bool = False,
+        clear_fuzz_nosan_build: bool = False,
+        clear_valgrind_build: bool = False,
+        clear_cov_build: bool = False,
+        clear_fuzz_discovered: bool = False,
+        clear_mutation: bool = False,
     ) -> dict[str, Any]:
+        if not self.config.enabled:
+            raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
+        # Pause idle fuzzer first so idle fuzzing never causes a spurious 409 Conflict
+        self.idle_fuzzer.pause_and_wait()
+        can_resume_idle = False
         with self._lock:
             if not self.config.enabled:
                 raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
-            if self._busy_or_warming or self._active_job_id or self._queue:
+            if self._busy_or_warming or self._active_job_id or self._high_queue or self._low_queue:
                 raise DynamicConflictError("Cannot clear cache while warming up or running a dynamic job.")
 
             if clear_build:
@@ -2161,10 +2532,47 @@ class DynamicJobManager:
             if clear_fuzz_corpora:
                 _remove_tree(self.config.fuzz_corpora_dir)
                 self.config.fuzz_corpora_dir.mkdir(parents=True, exist_ok=True)
+            if clear_tsan_build:
+                _remove_tree(self.config.tsan_build_dir)
+                self.config.tsan_build_dir.mkdir(parents=True, exist_ok=True)
+                self._tsan_warmed_sha = ""
+            if clear_nowallet_build:
+                _remove_tree(self.config.nowallet_build_dir)
+                self.config.nowallet_build_dir.mkdir(parents=True, exist_ok=True)
+                self._nowallet_warmed_sha = ""
+            if clear_gcc_build:
+                _remove_tree(self.config.gcc_build_dir)
+                self.config.gcc_build_dir.mkdir(parents=True, exist_ok=True)
+                self._gcc_warmed_sha = ""
+            if clear_fuzz_nosan_build:
+                _remove_tree(self.config.fuzz_nosan_build_dir)
+                self.config.fuzz_nosan_build_dir.mkdir(parents=True, exist_ok=True)
+                self._fuzz_nosan_warmed_sha = ""
+            if clear_valgrind_build:
+                _remove_tree(self.config.valgrind_build_dir)
+                self.config.valgrind_build_dir.mkdir(parents=True, exist_ok=True)
+                self._valgrind_warmed_sha = ""
+            if clear_cov_build:
+                _remove_tree(self.config.cov_build_dir)
+                self.config.cov_build_dir.mkdir(parents=True, exist_ok=True)
+            if clear_fuzz_discovered:
+                _remove_tree(self.config.fuzz_discovered_dir)
+                self.config.fuzz_discovered_dir.mkdir(parents=True, exist_ok=True)
+            if clear_mutation:
+                _remove_tree(self.config.mutation_dir)
+                self.config.mutation_dir.mkdir(parents=True, exist_ok=True)
 
             if clear_build and not self._warmed_sha:
                 self._state = "idle"
             self._last_error = ""
+            can_resume_idle = (
+                self._state == "ready"
+                and bool(self._fuzz_warmed_sha)
+                and bool(self._fuzz_nosan_warmed_sha)
+            )
+
+        if can_resume_idle:
+            self.idle_fuzzer.resume()
 
         return {
             "status": "cleared",
@@ -2172,22 +2580,38 @@ class DynamicJobManager:
             "cleared_fuzz_build": bool(clear_fuzz_build),
             "cleared_ccache": bool(clear_ccache),
             "cleared_fuzz_corpora": bool(clear_fuzz_corpora),
+            "cleared_tsan_build": bool(clear_tsan_build),
+            "cleared_nowallet_build": bool(clear_nowallet_build),
+            "cleared_gcc_build": bool(clear_gcc_build),
+            "cleared_fuzz_nosan_build": bool(clear_fuzz_nosan_build),
+            "cleared_valgrind_build": bool(clear_valgrind_build),
+            "cleared_cov_build": bool(clear_cov_build),
+            "cleared_fuzz_discovered": bool(clear_fuzz_discovered),
+            "cleared_mutation": bool(clear_mutation),
         }
 
     def submit_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        priority = str(params.get("priority", "high") or "high").lower()
+        if priority not in ("high", "low"):
+            priority = "high"
+        job_params = dict(params)
+        job_params["priority"] = priority
+
         with self._lock:
             if not self.config.enabled:
                 raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
             job_id = uuid.uuid4().hex
             initial_record: dict[str, Any] = {
                 "job_id": job_id,
+                "job_type": "pr_audit",
+                "priority": priority,
                 "status": "queued",
                 "all_passed": False,
                 "failure_summary": "",
-                "repo_url": params["repo_url"],
-                "base_sha": params["base_sha"],
-                "head_sha": params["head_sha"],
-                "suites_requested": list(params["suites"]),
+                "repo_url": job_params["repo_url"],
+                "base_sha": job_params["base_sha"],
+                "head_sha": job_params["head_sha"],
+                "suites_requested": list(job_params["suites"]),
                 "patch_applied": False,
                 "elapsed_s": 0.0,
                 "error": "",
@@ -2211,10 +2635,78 @@ class DynamicJobManager:
                 "suites": _default_suites_payload(self.config),
             }
             self._store_job_locked(job_id, initial_record)
-            self._queue.append((job_id, params))
+            if priority == "high":
+                self._high_queue.append((job_id, job_params))
+            else:
+                self._low_queue.append((job_id, job_params))
             self._busy_or_warming = True
             self._cond.notify_all()
-            return {"job_id": job_id, "status": "queued"}
+            return {"job_id": job_id, "status": "queued", "priority": priority}
+
+    def submit_eval_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if not self.config.enabled:
+                raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
+            job_id = uuid.uuid4().hex
+            eval_params = dict(params)
+            eval_params["_job_kind"] = "eval_harness"
+            initial_record: dict[str, Any] = {
+                "job_id": job_id,
+                "job_type": "eval_harness",
+                "priority": "low",
+                "status": "queued",
+                "all_passed": False,
+                "failure_summary": "",
+                "repo_url": eval_params["repo_url"],
+                "base_sha": eval_params["head_sha"],
+                "head_sha": eval_params["head_sha"],
+                "suites_requested": [],
+                "patch_applied": False,
+                "elapsed_s": 0.0,
+                "error": "",
+                "eval_result": {
+                    "mode": eval_params["mode"],
+                    "target": eval_params["target"],
+                    "ok": True,
+                    "crashed": False,
+                    "coverage_delta": {
+                        "lines_added": 0,
+                        "branches_added": 0,
+                        "coverage_pct_before": 0.0,
+                        "coverage_pct_after": 0.0,
+                    },
+                    "failure_tail": "",
+                    "elapsed_s": 0.0,
+                },
+                "build": {
+                    "ran": False,
+                    "ok": True,
+                    "skipped_no_cpp_changes": False,
+                    "sanitizers": self.config.sanitizers,
+                    "targets": ["all"],
+                    "elapsed_s": 0.0,
+                    "ccache_hit_rate": "",
+                    "diff_warnings": [],
+                    "error_tail": "",
+                },
+                "fuzz_build": {
+                    "ran": False,
+                    "ok": True,
+                    "elapsed_s": 0.0,
+                    "error_tail": "",
+                },
+                "suites": _default_suites_payload(self.config),
+            }
+            self._store_job_locked(job_id, initial_record)
+            self._low_queue.append((job_id, eval_params))
+            self._busy_or_warming = True
+            self._cond.notify_all()
+            return {
+                "job_id": job_id,
+                "status": "queued",
+                "priority": "low",
+                "job_type": "eval_harness",
+            }
 
     def _store_job_locked(self, job_id: str, record: dict[str, Any]) -> None:
         self._jobs[job_id] = record
@@ -2228,6 +2720,7 @@ class DynamicJobManager:
             return dict(job) if job is not None else None
 
     def shutdown(self) -> None:
+        self.idle_fuzzer.shutdown()
         with self._lock:
             self._stop = True
             self._cond.notify_all()
@@ -2237,11 +2730,14 @@ class DynamicJobManager:
     def _worker_loop(self) -> None:
         while True:
             with self._lock:
-                while not self._stop and (self._warming_active or not self._queue):
+                while not self._stop and (self._warming_active or (not self._high_queue and not self._low_queue)):
                     self._cond.wait(timeout=0.5)
                 if self._stop:
                     return
-                job_id, params = self._queue.popleft()
+                if self._high_queue:
+                    job_id, params = self._high_queue.popleft()
+                else:
+                    job_id, params = self._low_queue.popleft()
                 self._active_job_id = job_id
                 self._busy_or_warming = True
                 self._state = "busy"
@@ -2249,19 +2745,56 @@ class DynamicJobManager:
                 if existing is not None:
                     existing["status"] = "running"
 
+            self.idle_fuzzer.pause_and_wait()
+            job_kind = params.get("_job_kind", "pr_audit")
             try:
-                result = self.runner.run_job(job_id=job_id, **params)
+                if job_kind == "eval_harness":
+                    result = fuzz_deep_runner.run_eval_harness(
+                        job_id=job_id,
+                        repo_url=params["repo_url"],
+                        head_sha=params["head_sha"],
+                        mode=params["mode"],
+                        target=params["target"],
+                        timeout_s=params["timeout_s"],
+                        payload_bytes=params["payload_bytes"],
+                        seed_blobs=params.get("seed_blobs"),
+                        config=self.config,
+                        git_manager=self.git_manager,
+                    )
+                    result.setdefault("build", {
+                        "ran": False,
+                        "ok": True,
+                        "skipped_no_cpp_changes": False,
+                        "sanitizers": self.config.sanitizers,
+                        "targets": ["all"],
+                        "elapsed_s": 0.0,
+                        "ccache_hit_rate": "",
+                        "diff_warnings": [],
+                        "error_tail": "",
+                    })
+                    result.setdefault("fuzz_build", {
+                        "ran": False,
+                        "ok": True,
+                        "elapsed_s": 0.0,
+                        "error_tail": "",
+                    })
+                    result.setdefault("suites", _default_suites_payload(self.config))
+                else:
+                    run_params = {k: v for k, v in params.items() if k != "_job_kind"}
+                    result = self.runner.run_job(job_id=job_id, **run_params)
             except Exception as exc:
                 logger.exception("Unhandled error in dynamic job %s: %s", job_id, exc)
                 result = {
                     "job_id": job_id,
+                    "job_type": job_kind,
+                    "priority": params.get("priority", "high"),
                     "status": "failed",
                     "all_passed": False,
                     "failure_summary": str(exc)[:200],
                     "repo_url": params["repo_url"],
-                    "base_sha": params["base_sha"],
+                    "base_sha": params.get("base_sha", params.get("head_sha", "")),
                     "head_sha": params["head_sha"],
-                    "suites_requested": list(params["suites"]),
+                    "suites_requested": list(params.get("suites", [])),
                     "patch_applied": False,
                     "elapsed_s": 0.0,
                     "error": str(exc),
@@ -2285,16 +2818,24 @@ class DynamicJobManager:
                     "suites": _default_suites_payload(self.config),
                 }
 
+            can_resume_idle = False
             with self._lock:
                 self._store_job_locked(job_id, result)
                 self._active_job_id = ""
                 if not result.get("all_passed") and result.get("error"):
                     self._last_error = str(result["error"])[:300]
-                self._busy_or_warming = self._warming_active or bool(self._queue)
+                self._busy_or_warming = self._warming_active or bool(self._high_queue or self._low_queue)
                 if not self._busy_or_warming:
                     self._state = (
                         "ready"
                         if (self._warmed_sha or self.runner._has_warm_binaries())
                         else "idle"
                     )
+                    can_resume_idle = (
+                        self._state == "ready"
+                        and bool(self._fuzz_warmed_sha)
+                        and bool(self._fuzz_nosan_warmed_sha)
+                    )
                 self._cond.notify_all()
+            if can_resume_idle:
+                self.idle_fuzzer.resume()

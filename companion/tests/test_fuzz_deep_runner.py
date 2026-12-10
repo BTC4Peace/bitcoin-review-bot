@@ -1,0 +1,412 @@
+"""Unit tests for deep 2-stage fuzzing, Valgrind replay, LLVM diff coverage, idle fuzzer, and eval sandbox."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_audit_worker.dynamic_runner import DynamicConfig
+from bitcoin_audit_worker.fuzz_deep_runner import (
+    IdleFuzzerController,
+    build_cov_cmake_configure_cmd,
+    build_fuzz_nosan_cmake_configure_cmd,
+    build_valgrind_cmake_configure_cmd,
+    list_private_crashes,
+    normalize_cov_path,
+    run_deep_fuzz,
+    run_eval_harness,
+    run_fuzz_coverage,
+    run_valgrind_fuzz,
+)
+from bitcoin_audit_worker.git_sync import GitCloneManager
+
+try:
+    from test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+except ImportError:
+    from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+
+
+class TestFuzzDeepRunner(unittest.TestCase):
+    def test_cmake_cmds_and_cov_path_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(worktree_dir=root / "wt", build_dir=root / "build", tmp_dir=root / "tmp")
+            nosan = build_fuzz_nosan_cmake_configure_cmd(cfg.worktree_dir, cfg.fuzz_nosan_build_dir, cfg)
+            self.assertIn("-DBUILD_FOR_FUZZING=ON", nosan)
+            self.assertIn("-DSANITIZERS=fuzzer", nosan)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", nosan)
+
+            vg = build_valgrind_cmake_configure_cmd(cfg.worktree_dir, cfg.valgrind_build_dir, cfg)
+            self.assertIn("-DBUILD_FOR_FUZZING=ON", vg)
+            self.assertIn("-DBUILD_GUI=OFF", vg)
+            self.assertIn("-DWITH_USDT=OFF", vg)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", vg)
+            self.assertFalse(any(a.startswith("-DSANITIZERS=") for a in vg))
+            self.assertFalse(any("-g1" in a for a in vg))
+
+            cov = build_cov_cmake_configure_cmd(cfg.worktree_dir, cfg.cov_build_dir, cfg)
+            self.assertIn("-DCMAKE_C_FLAGS=-fprofile-instr-generate -fcoverage-mapping", cov)
+            self.assertIn("-DCMAKE_CXX_FLAGS=-fprofile-instr-generate -fcoverage-mapping", cov)
+
+            self.assertEqual(
+                normalize_cov_path("/data/worktrees/dynamic/src/txmempool.cpp", Path("/data/worktrees/dynamic")),
+                "src/txmempool.cpp",
+            )
+            self.assertEqual(
+                normalize_cov_path("C:\\build\\wt\\src\\consensus\\tx_verify.cpp", Path("C:/build/wt")),
+                "src/consensus/tx_verify.cpp",
+            )
+            self.assertEqual(
+                normalize_cov_path("/any/prefix/src/script/interpreter.cpp"),
+                "src/script/interpreter.cpp",
+            )
+            # Case-insensitive drive-letter stripping must not match an outer /src/
+            self.assertEqual(
+                normalize_cov_path("c:\\src\\wt\\src\\txmempool.cpp", Path("C:\\src\\wt")),
+                "src/txmempool.cpp",
+            )
+
+    def test_two_stage_deep_fuzz_addrman_dict_merge_and_nondet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin" / "fuzz").write_text("", encoding="utf-8")
+
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "addrman"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "seed_a").write_bytes(b"seedA")
+            dicts_dir = cfg.fuzz_corpora_dir / "fuzz_dicts"
+            dicts_dir.mkdir(parents=True, exist_ok=True)
+            (dicts_dir / "addrman.dict").write_text('k="v"\n', encoding="utf-8")
+
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / "fuzz"
+            calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                calls.append((cmd_list, dict(env) if env else None))
+                if "-max_total_time=180" in cmd_list:
+                    # Simulate discovering a new seed in work_corpus
+                    work_dir = next(Path(a) for a in cmd_list if "work" in a and not a.startswith("-"))
+                    (work_dir / "new_seed").write_bytes(b"xyz")
+                    return 0, "Done 5000 runs in 2 second(s)\n", False, 1.0
+                if "-merge=1" in cmd_list:
+                    disc_dir = Path(cmd_list[cmd_list.index("-prefer_small=1") + 1])
+                    (disc_dir / "merged_seed").write_bytes(b"xyz")
+                    return 0, "", False, 0.1
+                if "-runs=1" in cmd_list:
+                    return 0, "Done 10 runs in 0 second(s)\n", False, 0.1
+                return 0, "", False, 0.05
+
+            lock = threading.Lock()
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                res, to = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["addrman"],
+                    seconds_per_target=180,
+                    head_sha="a" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fz1",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=lock,
+                )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["nondeterminism_ok"])
+            r0 = res["results"][0]
+            self.assertEqual(r0["target"], "addrman")
+            self.assertTrue(r0["seeded_corpus"])
+            self.assertTrue(r0["used_dict"])
+            self.assertEqual(r0["replay_runs"], 10)
+            self.assertEqual(r0["runs"], 5000)
+            self.assertEqual(r0["new_seeds_merged"], 1)
+
+            # Verify Stage A ran BEFORE Stage B and passed --checkaddrman=5
+            stage_a_idx = next(i for i, (c, e) in enumerate(calls) if "-runs=1" in c and not (e or {}).get("FUZZ_NONDETERMINISM"))
+            stage_b_idx = next(i for i, (c, _) in enumerate(calls) if "-max_total_time=180" in c)
+            self.assertLess(stage_a_idx, stage_b_idx)
+            self.assertIn("--checkaddrman=5", calls[stage_a_idx][0])
+            self.assertIn("-max_len=65536", calls[stage_b_idx][0])
+            self.assertIn("-rss_limit_mb=8000", calls[stage_b_idx][0])
+            self.assertIn("-reload=0", calls[stage_b_idx][0])
+            self.assertTrue(any(a.startswith("-dict=") for a in calls[stage_b_idx][0]))
+            self.assertTrue(any((e or {}).get("FUZZ_NONDETERMINISM") == "1" for _, e in calls))
+
+    def test_crash_reproduce_minimize_and_private_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / "fuzz"
+
+            def fake_crash(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if "-max_total_time=60" in cmd_list:
+                    art_arg = next(a for a in cmd_list if a.startswith("-artifact_prefix="))
+                    art_dir = Path(art_arg.split("=", 1)[1])
+                    (art_dir / "crash-deadbeef").write_bytes(b"BIG_CRASH_PAYLOAD")
+                    return 77, "==1==ERROR: AddressSanitizer: SEGV\n", False, 0.2
+                if "-minimize_crash=1" in cmd_list:
+                    exact_arg = next(a for a in cmd_list if a.startswith("-exact_artifact_path="))
+                    Path(exact_arg.split("=", 1)[1]).write_bytes(b"MIN")
+                    return 0, "", False, 0.1
+                # Single-artifact reproduction
+                return 77, "reproduced", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_crash):
+                res, _ = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    seconds_per_target=60,
+                    head_sha="b" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fz_crash",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(res["ok"])
+            min_rep = res["results"][0]["minimized_reproducer"]
+            self.assertTrue(min_rep["reproduced"])
+            self.assertEqual(min_rep["size_bytes"], 3)
+            self.assertEqual(base64.b64decode(min_rep["base64_payload"]), b"MIN")
+            self.assertIn("FUZZ=tx_pool", min_rep["repro_command"])
+
+            crashes = list_private_crashes(cfg.fuzz_crashes_dir)
+            self.assertEqual(crashes["count"], 1)
+            self.assertEqual(crashes["crashes"][0]["target"], "tx_pool")
+            self.assertEqual(crashes["crashes"][0]["commit_sha"], "b" * 40)
+
+    def test_valgrind_fuzz_and_llvm_cov_diff_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            for i in range(70):
+                (seed_dir / f"s_{i}").write_bytes(b"x" * (i + 1))
+
+            # Valgrind test: cap at 64 smallest seeds, fail on valgrind error
+            def fake_vg(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False, 0.05
+                if cmd_list[0] == "valgrind":
+                    self.assertIn("--error-exitcode=1", cmd_list)
+                    self.assertIn("--leak-check=no", cmd_list)
+                    return 1, "==123== Conditional jump or move depends on uninitialised value(s)\n", False, 0.2
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg):
+                vg_res, vg_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg1",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vg_to)
+            self.assertTrue(vg_res["ran"])
+            self.assertFalse(vg_res["ok"])
+            self.assertEqual(vg_res["results"][0]["seeds_checked"], 64)
+            self.assertIn("uninitialised value", vg_res["results"][0]["failure_tail"])
+
+            # llvm-cov diff coverage test
+            def fake_cov(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.1
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    out_p = Path(cmd_list[cmd_list.index("-o") + 1])
+                    out_p.write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    cov_payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{cfg.worktree_dir}/src/txmempool.cpp",
+                                        "segments": [
+                                            [10, 1, 5, True, True, False],
+                                            [11, 1, 0, True, True, False],
+                                            [12, 1, 2, True, True, False],
+                                        ],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(cov_payload), False, 0.05
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov):
+                cov_res, cov_map, cov_to = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10, 11, 12}},
+                    cfg,
+                    job_id="cov1",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(cov_to)
+            self.assertTrue(cov_res["ran"])
+            self.assertTrue(cov_res["ok"])
+            self.assertEqual(cov_res["changed_lines_total"], 3)
+            self.assertEqual(cov_res["changed_lines_covered"], 2)
+            self.assertEqual(cov_res["coverage_pct"], 66.7)
+            self.assertEqual(cov_res["uncovered_hunks"], [{"file": "src/txmempool.cpp", "lines": [11]}])
+            self.assertEqual(cov_map, {"src/txmempool.cpp": {10, 12}})
+
+    def test_idle_fuzzer_controller_preempt_and_eval_harness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            # Test IdleFuzzerController fast preemption (< 5s)
+            ready_flag = {"ready": True}
+            ctrl = IdleFuzzerController(
+                cfg,
+                can_run_fn=lambda: (ready_flag["ready"], "a" * 40, "a" * 40),
+            )
+            try:
+                t0 = time.monotonic()
+                st = ctrl.pause_and_wait(timeout_s=5.0)
+                self.assertLess(time.monotonic() - t0, 5.0)
+                self.assertIn(st["state"], ("idle", "preempted"))
+
+                st_manual = ctrl.pause_and_wait(timeout_s=5.0, manual=True)
+                self.assertEqual(st_manual["state"], "idle")
+                ctrl.resume(clear_manual=True)
+            finally:
+                ctrl.shutdown()
+
+            # Regression: _run_preemptible replaces leading nice -n 10 without stripping -n or 10 inside command args
+            ctrl2 = IdleFuzzerController(cfg, can_run_fn=lambda: (False, "", ""))
+            try:
+                captured_cmds: list[list[str]] = []
+
+                class _FakePopen:
+                    def __init__(self, cmd, **_kw):
+                        captured_cmds.append(list(cmd))
+                        self.pid = 999
+                        self.returncode = 0
+
+                    def poll(self):
+                        return 0
+
+                    def communicate(self, timeout=None):
+                        return ("", None)
+
+                with mock.patch("bitcoin_audit_worker.fuzz_deep_runner.os.name", "posix"), \
+                     mock.patch("bitcoin_audit_worker.dynamic_runner.os.name", "posix"), \
+                     mock.patch("bitcoin_audit_worker.fuzz_deep_runner.shutil.which", return_value="/usr/bin/nice"), \
+                     mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("nice", "ionice") else None), \
+                     mock.patch("bitcoin_audit_worker.fuzz_deep_runner.subprocess.Popen", side_effect=_FakePopen):
+                    ctrl2._run_preemptible(
+                        ["fuzz", "-n", "10", "-runs=10"],
+                        cwd=root,
+                        env={},
+                        timeout_s=5.0,
+                    )
+                self.assertEqual(
+                    captured_cmds[0],
+                    ["nice", "-n", "19", "ionice", "-c", "3", "fuzz", "-n", "10", "-runs=10"],
+                )
+            finally:
+                ctrl2.shutdown()
+
+            # Test eval_harness functional_script & fuzz_inputs
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                script = b"import os\nassert 'BUILD_DIR' in os.environ\nprint('eval ok')\n"
+                eval_res = run_eval_harness(
+                    job_id="eval1",
+                    repo_url=upstream.as_uri(),
+                    head_sha=head_sha,
+                    mode="functional_script",
+                    target="mempool_limit",
+                    timeout_s=30.0,
+                    payload_bytes=script,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(eval_res["status"], "completed")
+            self.assertTrue(eval_res["all_passed"])
+            self.assertTrue(eval_res["eval_result"]["ok"])
+            self.assertFalse(eval_res["eval_result"]["crashed"])
+            # Isolated eval worktree must be cleaned up
+            self.assertFalse((cfg.tmp_dir / "eval1_eval").exists())
+
+            # fuzz_inputs fallback when /data/build-cov absent
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", return_value=(1, "==1==ERROR: AddressSanitizer: crash\n", False, 0.1)):
+                fuzz_eval = run_eval_harness(
+                    job_id="eval2",
+                    repo_url=upstream.as_uri(),
+                    head_sha=head_sha,
+                    mode="fuzz_inputs",
+                    target="tx_pool",
+                    timeout_s=30.0,
+                    payload_bytes=b"abc",
+                    seed_blobs=[b"seed1", b"seed2"],
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(fuzz_eval["status"], "completed")
+            self.assertFalse(fuzz_eval["all_passed"])
+            self.assertTrue(fuzz_eval["eval_result"]["crashed"])
+            self.assertEqual(fuzz_eval["eval_result"]["coverage_delta"]["lines_added"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

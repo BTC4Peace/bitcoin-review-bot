@@ -17,7 +17,9 @@ from bitcoin_review_bot.providers.base import (
     BaseProvider,
     ToolCall,
     TurnResult,
+    has_leaked_tool_markup,
     run_provider_stage,
+    strip_leaked_tool_markup,
 )
 from bitcoin_review_bot.providers.gemini import GeminiProvider
 from bitcoin_review_bot.providers.openai_compat import OpenAICompatProvider
@@ -294,6 +296,105 @@ class ProvidersTests(unittest.TestCase):
             prov_empty = _ScriptedProvider([TurnResult(text="   \n  ")])
             with self.assertRaises(RuntimeError):
                 run_provider_stage(prov_empty, repo_root=repo, system_prompt="s", user_content="u")
+
+    def test_dsml_and_leaked_tool_markup_guard(self) -> None:
+        dsml_fullwidth = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"read_file\">\n</｜DSML｜invoke>\n</｜DSML｜function_calls>"
+        dsml_ascii = "<|DSML|function_calls><|DSML|invoke name=\"grep_code\">abc</|DSML|function_calls>"
+        tool_call_xml = "<tool_call>{\"name\": \"read_file\"}</tool_call>"
+        func_calls_unclosed = "<function_calls><invoke name=\"list_dir\">truncated"
+        dsml_trunc_no_gt = "<｜DSML｜function_calls"
+        tool_call_trunc_no_gt = "<tool_call name=\"x\""
+        func_calls_trunc_no_gt = "<function_calls"
+        closing_trunc_no_gt = "</tool_call"
+
+        for raw in (
+            dsml_fullwidth,
+            dsml_ascii,
+            tool_call_xml,
+            func_calls_unclosed,
+            dsml_trunc_no_gt,
+            tool_call_trunc_no_gt,
+            func_calls_trunc_no_gt,
+            closing_trunc_no_gt,
+        ):
+            self.assertTrue(has_leaked_tool_markup(raw), msg=raw)
+            self.assertEqual(strip_leaked_tool_markup(raw), "", msg=raw)
+
+        self.assertFalse(has_leaked_tool_markup("## Summary\nClean review.\nTriage: routine"))
+        mixed = "Keep this review.\n<｜DSML｜function_calls>leaked\nTriage: routine"
+        self.assertTrue(has_leaked_tool_markup(mixed))
+        self.assertEqual(strip_leaked_tool_markup(mixed), "Keep this review.")
+        self.assertEqual(strip_leaked_tool_markup("Review body\n<tool_call"), "Review body")
+        self.assertEqual(strip_leaked_tool_markup("Review body\n<｜DSML｜function_calls"), "Review body")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # 1. Leaked DSML triggers 1 bounded retry (allow_tools=False) and recovers cleanly
+            prov_recover = _ScriptedProvider(
+                [
+                    TurnResult(
+                        text=dsml_fullwidth,
+                        usage=TokenUsage(prompt=10, completion=5, total=15, api_calls=1),
+                        model="deepseek-chat",
+                    ),
+                    TurnResult(
+                        text="## Summary\nRecovered audit.\nTriage: routine",
+                        usage=TokenUsage(prompt=20, completion=10, total=30, api_calls=1),
+                        model="deepseek-chat",
+                    ),
+                ]
+            )
+            res_rec = run_provider_stage(
+                prov_recover,
+                repo_root=repo,
+                system_prompt="s",
+                user_content="u",
+                stage_label="Audit A",
+            )
+            self.assertEqual(res_rec.text, "## Summary\nRecovered audit.\nTriage: routine")
+            self.assertEqual(res_rec.rounds_used, 2)
+            self.assertEqual(res_rec.usage.api_calls, 2)
+            self.assertEqual(prov_recover.allow_tools_history, [True, False])
+            self.assertEqual(len(prov_recover.nudges), 1)
+            self.assertIn("Tools are disabled", prov_recover.nudges[0])
+
+            # 2. Persistent leaked DSML after bounded retry fails cleanly with RuntimeError
+            prov_fail = _ScriptedProvider(
+                [
+                    TurnResult(text=dsml_fullwidth, usage=TokenUsage(api_calls=1)),
+                    TurnResult(text=tool_call_xml, usage=TokenUsage(api_calls=1)),
+                ]
+            )
+            with self.assertRaises(RuntimeError) as ctx_fail:
+                run_provider_stage(
+                    prov_fail,
+                    repo_root=repo,
+                    system_prompt="s",
+                    user_content="u",
+                    stage_label="Audit A",
+                )
+            self.assertIn("leaked tool-call XML", str(ctx_fail.exception))
+            self.assertEqual(prov_fail.allow_tools_history, [True, False])
+
+            # 3. Mixed Markdown + leaked DSML strips XML without wasting a retry
+            prov_mixed = _ScriptedProvider(
+                [
+                    TurnResult(
+                        text="## Summary\nActual findings.\n\nTriage: routine\n<｜DSML｜function_calls>junk",
+                        usage=TokenUsage(api_calls=1),
+                    )
+                ]
+            )
+            res_mix = run_provider_stage(
+                prov_mixed,
+                repo_root=repo,
+                system_prompt="s",
+                user_content="u",
+                stage_label="Audit A",
+            )
+            self.assertEqual(res_mix.rounds_used, 1)
+            self.assertEqual(res_mix.text, "## Summary\nActual findings.\n\nTriage: routine")
+            self.assertNotIn("DSML", res_mix.text)
 
 
 if __name__ == "__main__":

@@ -150,9 +150,11 @@ use_g1_credits = false
 # max_rag_bytes = 16000
 # rag_top_k = 5
 # suites = ["static", "rag"]
-# Optional Mode B dynamic sanitizer, functional, flake, fuzz, and Draft PR compile verification:
+# Optional Mode B / Phase 3 dynamic sanitizer, TSan, Valgrind, mutation, coverage, and Draft PR compile verification:
 # dynamic_enabled = false
-# dynamic_timeout_s = 2400.0
+# dynamic_timeout_s = 3600.0
 # dynamic_poll_interval_s = 5.0
-# max_dynamic_bytes = 16000
-# dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check"]
+# max_dynamic_bytes = 20000
+# max_mutation_bytes = 12000
+# max_coverage_bytes = 8000
+# dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check", "mutation_test", "tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "valgrind_fuzz", "fuzz_coverage"]

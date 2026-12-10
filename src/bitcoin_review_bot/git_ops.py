@@ -14,7 +14,7 @@ from bitcoin_review_bot.models import DiffPayload
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|static_analysis|historical_bugs|ci_status|conflict_resolution|dynamic_verification|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk)\b)",
+    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|static_analysis|historical_bugs|ci_status|conflict_resolution|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk)\b)",
     re.IGNORECASE,
 )
 MAX_PR_BODY_BYTES = 16_000
@@ -380,6 +380,10 @@ def format_audit_user_content(payload: DiffPayload) -> str:
         out += f"\n<conflict_resolution>\n{escape_tags(payload.conflict_resolution)}\n</conflict_resolution>\n"
     if payload.dynamic_verification:
         out += f"\n<dynamic_verification>\n{escape_tags(payload.dynamic_verification)}\n</dynamic_verification>\n"
+    if payload.mutation_testing:
+        out += f"\n<mutation_testing>\n{escape_tags(payload.mutation_testing)}\n</mutation_testing>\n"
+    if payload.fuzz_coverage:
+        out += f"\n<fuzz_coverage>\n{escape_tags(payload.fuzz_coverage)}\n</fuzz_coverage>\n"
     return out
 
 

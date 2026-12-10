@@ -9,9 +9,12 @@ from pathlib import Path
 from unittest import mock
 
 from bitcoin_review_bot.audit_worker import (
+    ADVISORY_DYNAMIC_SUITES,
     AuditWorkerClient,
     format_dynamic_verification,
+    format_fuzz_coverage,
     format_historical_bugs,
+    format_mutation_testing,
     format_static_analysis,
 )
 from bitcoin_review_bot.config import AuditWorkerConfig
@@ -541,6 +544,298 @@ class AuditWorkerClientTests(unittest.TestCase):
             self.assertTrue(dl_res.ran)
             self.assertFalse(dl_res.all_passed)
             self.assertIn("deadline exceeded", dl_res.failure_summary.lower())
+
+    def test_phase3_formatters_suite_negotiation_and_advisory_gating(self) -> None:
+        self.assertEqual(ADVISORY_DYNAMIC_SUITES, frozenset({"mutation_test", "fuzz_coverage", "clang_tidy"}))
+        self.assertEqual(format_mutation_testing(None), "")
+        self.assertEqual(format_mutation_testing({"ran": False}), "")
+        self.assertEqual(format_fuzz_coverage(None), "")
+        self.assertEqual(format_fuzz_coverage({"ran": False}), "")
+
+        phase3_job = {
+            "job_id": "p3-job",
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 420.5,
+            "build": {"ran": True, "ok": True, "elapsed_s": 30.0},
+            "suites": {
+                "fuzz_smoke": {
+                    "ran": True,
+                    "ok": False,
+                    "seconds_per_target": 180,
+                    "elapsed_s": 190.0,
+                    "nondeterminism_ok": False,
+                    "results": [
+                        {
+                            "target": "tx_pool",
+                            "ok": False,
+                            "seeded_corpus": True,
+                            "used_dict": True,
+                            "replay_runs": 640,
+                            "runs": 12000,
+                            "new_seeds_merged": 3,
+                            "elapsed_s": 190.0,
+                            "failure_tail": "AddressSanitizer: heap-buffer-overflow",
+                            "minimized_reproducer": {
+                                "reproduced": True,
+                                "artifact_path": "/data/fuzz_crashes/c1.bin",
+                                "size_bytes": 12,
+                                "repro_command": "FUZZ=tx_pool fuzz /data/fuzz_crashes/c1.bin",
+                                "base64_payload": "QUJDRA==",
+                            },
+                        }
+                    ],
+                },
+                "tsan_verify": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "elapsed_s": 95.0,
+                    "build_ok": True,
+                    "ctest_total": 100,
+                    "ctest_passed": 99,
+                    "ctest_failed": 1,
+                    "functional_total": 4,
+                    "functional_passed": 4,
+                    "functional_failed": 0,
+                    "failed_tests": ["mempool_tests"],
+                    "failure_tail": "WARNING: ThreadSanitizer: data race",
+                },
+                "nowallet_compile": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 18.2,
+                    "ccache_hit_rate": "97.0%",
+                    "error_tail": "",
+                },
+                "gcc_compile": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "elapsed_s": 22.1,
+                    "ccache_hit_rate": "95.0%",
+                    "error_tail": "error: missing include",
+                },
+                "valgrind_fuzz": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 55.0,
+                    "results": [{"target": "tx_pool", "ok": True, "seeds_checked": 64, "elapsed_s": 55.0}],
+                },
+                "clang_tidy": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "elapsed_s": 7.5,
+                    "files_checked": 1,
+                    "warning_count": 1,
+                    "diagnostics": [
+                        {
+                            "file": "src/txmempool.cpp",
+                            "line": 425,
+                            "column": 9,
+                            "check": "bugprone-use-after-move",
+                            "message": "moved-from variable used",
+                        }
+                    ],
+                },
+                "mutation_test": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "elapsed_s": 110.0,
+                    "total_mutants": 20,
+                    "killed": 17,
+                    "survived": 2,
+                    "timeout": 1,
+                    "unviable": 0,
+                    "mutation_score": 0.895,
+                    "coverage_guided": True,
+                    "survivors": [
+                        {
+                            "id": 17,
+                            "file_path": "src/txmempool.cpp",
+                            "operator": "RelationalOperator",
+                            "diff": "-if (a < b)\n+if (a <= b)",
+                            "command_to_test": "test_bitcoin --run_test=mempool_tests",
+                        }
+                    ],
+                },
+                "fuzz_coverage": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": True,
+                    "elapsed_s": 25.0,
+                    "changed_lines_total": 40,
+                    "changed_lines_covered": 32,
+                    "coverage_pct": 80.0,
+                    "uncovered_hunks": [{"file": "src/txmempool.cpp", "lines": [418, 419]}],
+                },
+            },
+        }
+        dyn_md, dyn_sum = format_dynamic_verification(phase3_job, max_bytes=20_000)
+        self.assertIn("nondeterminism_ok=false", dyn_md)
+        self.assertIn("used_dict=true", dyn_md)
+        self.assertIn("replay_runs=640", dyn_md)
+        self.assertIn("new_seeds_merged=3", dyn_md)
+        self.assertIn("Minimized reproducer: reproduced=true, size=12B", dyn_md)
+        self.assertIn("Base64 payload: `QUJDRA==`", dyn_md)
+        self.assertIn("**tsan_verify**: `FAIL`", dyn_md)
+        self.assertIn("ThreadSanitizer: data race", dyn_md)
+        self.assertIn("**nowallet_compile**: `PASS`", dyn_md)
+        self.assertIn("**gcc_compile**: `FAIL`", dyn_md)
+        self.assertIn("**valgrind_fuzz**: `PASS`", dyn_md)
+        self.assertIn("**clang_tidy** (advisory)", dyn_md)
+        self.assertIn("bugprone-use-after-move", dyn_md)
+        self.assertIn("tsan ctest 99/100", dyn_sum)
+
+        mut_md = format_mutation_testing(phase3_job, max_bytes=12_000)
+        self.assertIn("score=89.5%", mut_md)
+        self.assertIn("Mutant #17", mut_md)
+        self.assertIn("RelationalOperator", mut_md)
+        self.assertIn("test_bitcoin --run_test=mempool_tests", mut_md)
+        self.assertLessEqual(len(format_mutation_testing(phase3_job, max_bytes=120).encode("utf-8")), 120)
+
+        cov_md = format_fuzz_coverage(phase3_job, max_bytes=8_000)
+        self.assertIn("coverage=32/40 (80.0%)", cov_md)
+        self.assertIn("`src/txmempool.cpp`: lines 418, 419", cov_md)
+        self.assertLessEqual(len(format_fuzz_coverage(phase3_job, max_bytes=100).encode("utf-8")), 100)
+
+        # Suite negotiation: 0.1.0 worker (suites_available=["static","rag"]) short-circuits without POST
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "p3-secret-token"
+            tok_path.write_text(json.dumps({"apiKey": secret}), encoding="utf-8")
+            cfg = AuditWorkerConfig(
+                url="http://127.0.0.1:8787",
+                token_file=tok_path,
+                dynamic_enabled=True,
+                dynamic_poll_interval_s=0.01,
+            )
+
+            c_010 = AuditWorkerClient(cfg)
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "ready": True,
+                    "status": "ok",
+                    "suites_available": ["static", "rag"],
+                    "rag": {"records": 10, "embedder": "bge"},
+                },
+            ):
+                h_010 = c_010.check_health()
+            self.assertTrue(h_010.ok)
+            with mock.patch("bitcoin_review_bot.audit_worker.post_json") as post_010:
+                res_010 = c_010.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            post_010.assert_not_called()
+            self.assertTrue(res_010.ok)
+            self.assertFalse(res_010.ran)
+            self.assertTrue(res_010.all_passed)
+
+            # 0.2.0 worker without prior check_health -> 400 supported_suites caches & retries once
+            c_400 = AuditWorkerClient(cfg)
+            err_400 = RuntimeError(
+                'HTTP 400: {"error": "Unsupported dynamic suite(s)", "supported_suites": ["ctest_all", "functional_all"]}'
+            )
+            with (
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.post_json",
+                    side_effect=[err_400, {"job_id": "j-retry", "status": "queued"}],
+                ) as p_400,
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j-retry",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 4.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {
+                            "ctest_all": {"ran": True, "ok": True, "total": 5, "passed": 5, "failed": 0},
+                            "mutation_test": {
+                                "ran": True,
+                                "ok": False,
+                                "timed_out": True,
+                                "survived": 1,
+                                "survivors": [
+                                    {
+                                        "id": 1,
+                                        "file_path": "src/a.cpp",
+                                        "operator": "Op",
+                                        "diff": f"+{secret}",
+                                    }
+                                ],
+                            },
+                            "fuzz_coverage": {
+                                "ran": True,
+                                "ok": False,
+                                "timed_out": True,
+                                "changed_lines_total": 10,
+                                "changed_lines_covered": 7,
+                                "coverage_pct": 70.0,
+                                "uncovered_hunks": [{"file": "src/a.cpp", "lines": [1, 2, 3]}],
+                            },
+                            "clang_tidy": {"ran": True, "ok": False, "timed_out": True, "files_checked": 1, "warning_count": 1},
+                        },
+                    },
+                ),
+            ):
+                res_400 = c_400.run_dynamic_job(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    suites=["ctest_all", "mutation_test", "tsan_verify"],
+                )
+            self.assertEqual(p_400.call_count, 2)
+            self.assertEqual(p_400.call_args_list[1].args[2]["suites"], ["ctest_all"])
+            # Advisory suite ok=False/timed_out=True must NEVER fail all_passed
+            self.assertTrue(res_400.ok)
+            self.assertTrue(res_400.ran)
+            self.assertTrue(res_400.all_passed)
+            self.assertEqual(res_400.survivors_count, 1)
+            self.assertEqual(res_400.uncovered_lines_count, 3)
+            self.assertNotIn(secret, res_400.mutation_markdown)
+            self.assertIn("[REDACTED]", res_400.mutation_markdown)
+            self.assertIn("coverage=7/10 (70.0%)", res_400.coverage_markdown)
+
+            # Subsequent call uses cached _suites_available directly without 400
+            with mock.patch("bitcoin_review_bot.audit_worker.post_json") as p_cached:
+                res_empty_inter = c_400.run_dynamic_job(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    suites=["mutation_test", "tsan_verify"],
+                )
+            p_cached.assert_not_called()
+            self.assertTrue(res_empty_inter.ok)
+            self.assertFalse(res_empty_inter.ran)
+            self.assertTrue(res_empty_inter.all_passed)
+
+            # Hard-gating failure on tsan_verify forces all_passed=False even if raw all_passed=True
+            c_tsan = AuditWorkerClient(cfg)
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j-tsan", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j-tsan",
+                        "status": "completed",
+                        "all_passed": True,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {"tsan_verify": {"ran": True, "ok": False, "timed_out": False}},
+                    },
+                ),
+            ):
+                res_tsan = c_tsan.run_dynamic_job(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    suites=["tsan_verify"],
+                )
+            self.assertTrue(res_tsan.ran)
+            self.assertFalse(res_tsan.all_passed)
 
 
 if __name__ == "__main__":

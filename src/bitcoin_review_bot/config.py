@@ -122,6 +122,8 @@ _AUDIT_WORKER_KEYS = frozenset(
         "dynamic_timeout_s",
         "dynamic_poll_interval_s",
         "max_dynamic_bytes",
+        "max_mutation_bytes",
+        "max_coverage_bytes",
         "dynamic_suites",
     }
 )
@@ -134,6 +136,13 @@ _ALLOWED_DYNAMIC_SUITES = frozenset(
         "flake_stress",
         "fuzz_smoke",
         "draft_compile_check",
+        "mutation_test",
+        "tsan_verify",
+        "clang_tidy",
+        "nowallet_compile",
+        "gcc_compile",
+        "valgrind_fuzz",
+        "fuzz_coverage",
     }
 )
 _DEFAULT_DYNAMIC_SUITES: tuple[str, ...] = (
@@ -143,6 +152,13 @@ _DEFAULT_DYNAMIC_SUITES: tuple[str, ...] = (
     "flake_stress",
     "fuzz_smoke",
     "draft_compile_check",
+    "mutation_test",
+    "tsan_verify",
+    "clang_tidy",
+    "nowallet_compile",
+    "gcc_compile",
+    "valgrind_fuzz",
+    "fuzz_coverage",
 )
 
 
@@ -247,9 +263,11 @@ class AuditWorkerConfig:
     rag_top_k: int = 5
     suites: tuple[str, ...] = ("static", "rag")
     dynamic_enabled: bool = False
-    dynamic_timeout_s: float = 2400.0
+    dynamic_timeout_s: float = 3600.0
     dynamic_poll_interval_s: float = 5.0
-    max_dynamic_bytes: int = 16_000
+    max_dynamic_bytes: int = 20_000
+    max_mutation_bytes: int = 12_000
+    max_coverage_bytes: int = 8_000
     dynamic_suites: tuple[str, ...] = _DEFAULT_DYNAMIC_SUITES
 
 
@@ -1016,7 +1034,7 @@ def load_config(path: Path) -> BotConfig:
             "audit_worker.dynamic_enabled",
         )
         dynamic_timeout_s = _as_positive_float(
-            aw_tbl.get("dynamic_timeout_s", 2400.0),
+            aw_tbl.get("dynamic_timeout_s", 3600.0),
             "audit_worker.dynamic_timeout_s",
         )
         dynamic_poll_interval_s = _as_positive_float(
@@ -1024,8 +1042,16 @@ def load_config(path: Path) -> BotConfig:
             "audit_worker.dynamic_poll_interval_s",
         )
         max_dynamic_bytes = _as_positive_int(
-            aw_tbl.get("max_dynamic_bytes", 16_000),
+            aw_tbl.get("max_dynamic_bytes", 20_000),
             "audit_worker.max_dynamic_bytes",
+        )
+        max_mutation_bytes = _as_positive_int(
+            aw_tbl.get("max_mutation_bytes", 12_000),
+            "audit_worker.max_mutation_bytes",
+        )
+        max_coverage_bytes = _as_positive_int(
+            aw_tbl.get("max_coverage_bytes", 8_000),
+            "audit_worker.max_coverage_bytes",
         )
         if "dynamic_suites" in aw_tbl:
             raw_dyn_suites = _as_str_tuple(
@@ -1064,6 +1090,8 @@ def load_config(path: Path) -> BotConfig:
             dynamic_timeout_s=dynamic_timeout_s,
             dynamic_poll_interval_s=dynamic_poll_interval_s,
             max_dynamic_bytes=max_dynamic_bytes,
+            max_mutation_bytes=max_mutation_bytes,
+            max_coverage_bytes=max_coverage_bytes,
             dynamic_suites=dynamic_suites,
         )
 

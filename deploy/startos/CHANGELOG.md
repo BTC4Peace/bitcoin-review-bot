@@ -3,6 +3,15 @@
 All notable changes to the `bitcoin-review-bot` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<bot_version>:<pkg_rev>`).
 
+## 0.4.0:0
+
+- Added **Phase 3 Deep Dynamic Assurance** integration with `bitcoin-audit-worker` (`>=0.1.0:0` rolling compatibility preserved via `suites_available` negotiation and `400 supported_suites` cache/retry fallback):
+  - Added `<mutation_testing>` (`max_mutation_bytes = 12000`) and `<fuzz_coverage>` (`max_coverage_bytes = 8000`) formatters, XML boundary escaping, and updated all 6 audit/judge/test-auditor prompts to verify surviving mutants (filtering equivalent mutants) and 0-hit changed lines.
+  - Extended `format_dynamic_verification` (`max_dynamic_bytes = 20000`) for `tsan_verify`, `nowallet_compile`, `gcc_compile`, `clang_tidy`, `valgrind_fuzz`, and `fuzz_smoke` `nondeterminism_ok` + `minimized_reproducer`, enforcing hard-gating vs advisory (`mutation_test`, `fuzz_coverage`, `clang_tidy`) semantics on `all_passed`.
+  - Updated the Strict Skip Matrix (`select_dynamic_suites`) for all 13 suites, wired `Test & Harness Auditor` to run on `<mutation_testing>` / `<fuzz_coverage>` findings as well as test-file edits, and wired `nowallet_compile` + `gcc_compile` into the Draft PR compile gate.
+  - Bundled Phase 2 live-run fixes: nested subsystem test/fuzz regexes (`src/<subsys>/test/...`, PR #65) in `pipeline.py` and `direct_sync.py`, and DeepSeek final-round leaked DSML/tool-call XML detector/stripper with 1 bounded retry (`providers/base.py`, PR #66).
+  - Updated `workerDynamicTimeoutS` default to `3600` seconds and emitted Phase 3 `dynamic_suites` + byte caps in `configBuilder.ts`.
+
 ## 0.3.0:0
 
 - Added **Mode B (Zero-Compromise Dynamic Verification & Fuzzing)** integration with `bitcoin-audit-worker` (`>=0.2.0:0`, backwards-compatible with `0.1.0:x` via `404`/`503` handling):

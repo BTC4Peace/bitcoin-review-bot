@@ -363,6 +363,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(worker_res.candidate_unit_tests, ())
         self.assertEqual(worker_res.candidate_fuzz_targets, ())
         self.assertEqual(payload_src.dynamic_verification, "")
+        self.assertEqual(payload_src.mutation_testing, "")
+        self.assertEqual(payload_src.fuzz_coverage, "")
 
         dyn_res = DynamicVerificationResult(ok=True)
         self.assertTrue(dyn_res.ok)
@@ -370,6 +372,10 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(dyn_res.all_passed)
         self.assertTrue(dyn_res.build_ok)
         self.assertEqual(dyn_res.compile_error, "")
+        self.assertEqual(dyn_res.mutation_markdown, "")
+        self.assertEqual(dyn_res.coverage_markdown, "")
+        self.assertEqual(dyn_res.survivors_count, 0)
+        self.assertEqual(dyn_res.uncovered_lines_count, 0)
 
     def test_audit_worker_and_test_auditor_config_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,12 +391,28 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg_dis.audit_worker.rag_top_k, 5)
             self.assertFalse(cfg_dis.audit_worker.fail_open)
             self.assertFalse(cfg_dis.audit_worker.dynamic_enabled)
-            self.assertEqual(cfg_dis.audit_worker.dynamic_timeout_s, 2400.0)
+            self.assertEqual(cfg_dis.audit_worker.dynamic_timeout_s, 3600.0)
             self.assertEqual(cfg_dis.audit_worker.dynamic_poll_interval_s, 5.0)
-            self.assertEqual(cfg_dis.audit_worker.max_dynamic_bytes, 16_000)
+            self.assertEqual(cfg_dis.audit_worker.max_dynamic_bytes, 20_000)
+            self.assertEqual(cfg_dis.audit_worker.max_mutation_bytes, 12_000)
+            self.assertEqual(cfg_dis.audit_worker.max_coverage_bytes, 8_000)
             self.assertEqual(
                 cfg_dis.audit_worker.dynamic_suites,
-                ("ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check"),
+                (
+                    "ctest_all",
+                    "unit_stress",
+                    "functional_all",
+                    "flake_stress",
+                    "fuzz_smoke",
+                    "draft_compile_check",
+                    "mutation_test",
+                    "tsan_verify",
+                    "clang_tidy",
+                    "nowallet_compile",
+                    "gcc_compile",
+                    "valgrind_fuzz",
+                    "fuzz_coverage",
+                ),
             )
 
             # Valid [audit_worker] with local/StartOS bridge URLs & test_auditor
@@ -424,7 +446,9 @@ dynamic_enabled = true
 dynamic_timeout_s = 1800.0
 dynamic_poll_interval_s = 2.5
 max_dynamic_bytes = 12000
-dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "ctest_all"]
+max_mutation_bytes = 10000
+max_coverage_bytes = 6000
+dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "mutation_test", "ctest_all"]
 """
                     )
                     cfg_ok = load_config(_write_toml(root, toml_ok, "aw_ok.toml"))
@@ -445,7 +469,9 @@ dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "ctest_all"]
                     self.assertEqual(cfg_ok.audit_worker.dynamic_timeout_s, 1800.0)
                     self.assertEqual(cfg_ok.audit_worker.dynamic_poll_interval_s, 2.5)
                     self.assertEqual(cfg_ok.audit_worker.max_dynamic_bytes, 12_000)
-                    self.assertEqual(cfg_ok.audit_worker.dynamic_suites, ("ctest_all", "fuzz_smoke"))
+                    self.assertEqual(cfg_ok.audit_worker.max_mutation_bytes, 10_000)
+                    self.assertEqual(cfg_ok.audit_worker.max_coverage_bytes, 6_000)
+                    self.assertEqual(cfg_ok.audit_worker.dynamic_suites, ("ctest_all", "fuzz_smoke", "mutation_test"))
 
             # Invalid cases
             bad_cases = [
@@ -467,6 +493,8 @@ dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "ctest_all"]
                 ("dyn_timeout_bool", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_timeout_s = true\n'),
                 ("dyn_poll_zero", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_poll_interval_s = 0\n'),
                 ("dyn_bytes_bool", _BASE_VALID_TOML + '\n[audit_worker]\nmax_dynamic_bytes = false\n'),
+                ("mut_bytes_zero", _BASE_VALID_TOML + '\n[audit_worker]\nmax_mutation_bytes = 0\n'),
+                ("cov_bytes_bool", _BASE_VALID_TOML + '\n[audit_worker]\nmax_coverage_bytes = true\n'),
                 ("dyn_suites_empty", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_suites = []\n'),
                 ("dyn_suites_unknown", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_suites = ["ctest_all", "bogus"]\n'),
             ]

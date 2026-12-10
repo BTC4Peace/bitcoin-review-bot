@@ -1139,6 +1139,85 @@ class PipelineTests(unittest.TestCase):
             ("ctest_all",),
         )
 
+        # Phase 3 13-suite Strict Skip Matrix + PR #65 nested subsystem regexes
+        all_p3 = (
+            "ctest_all",
+            "unit_stress",
+            "functional_all",
+            "flake_stress",
+            "fuzz_smoke",
+            "draft_compile_check",
+            "mutation_test",
+            "tsan_verify",
+            "clang_tidy",
+            "nowallet_compile",
+            "gcc_compile",
+            "valgrind_fuzz",
+            "fuzz_coverage",
+        )
+        # Nested fuzz target classifies as Row 4
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/ipc/test/fuzz/ipc.cpp"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_p3,
+            ),
+            ("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "clang_tidy"),
+        )
+        # Nested unit tests classify as Row 5
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/ipc/test/ipc_tests.cpp", "src/kernel/test/chain_tests.cpp"],
+                has_prod_cpp_changes=False,
+                candidate_fuzz_targets=(),
+                configured_suites=all_p3,
+            ),
+            ("ctest_all", "unit_stress", "tsan_verify", "clang_tidy"),
+        )
+        # Fuzz util/headers & qt non-_tests.cpp still classify as Row 6
+        for row6_file in (
+            "src/test/fuzz/util/mempool.cpp",
+            "src/test/fuzz/util/foo_tests.cpp",
+            "src/test/util/tx_tests.cpp",
+            "src/qt/test/wallettests.cpp",
+        ):
+            self.assertIn(
+                "mutation_test",
+                select_dynamic_suites([row6_file], has_prod_cpp_changes=False, configured_suites=all_p3),
+                msg=row6_file,
+            )
+        # Row 6 with prod C++ changes enables all Phase 3 suites
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/txmempool.cpp", "src/ipc/test/fuzz/ipc.cpp"],
+                has_prod_cpp_changes=True,
+                candidate_fuzz_targets=(),
+                configured_suites=all_p3,
+            ),
+            (
+                "ctest_all",
+                "functional_all",
+                "fuzz_smoke",
+                "valgrind_fuzz",
+                "fuzz_coverage",
+                "tsan_verify",
+                "clang_tidy",
+                "nowallet_compile",
+                "gcc_compile",
+                "mutation_test",
+            ),
+        )
+        # Docs / standalone py skip all C++ Phase 3 suites
+        self.assertEqual(
+            select_dynamic_suites(["doc/notes.md"], has_prod_cpp_changes=False, configured_suites=all_p3),
+            (),
+        )
+        self.assertEqual(
+            select_dynamic_suites(["test/functional/p2p.py"], has_prod_cpp_changes=False, configured_suites=all_p3),
+            ("flake_stress",),
+        )
+
     def test_pipeline_dynamic_gate_failure_timeout_unavailable_and_allow_dynamic_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1317,6 +1396,49 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(res_ovr.help_wanted)
             self.assertIn("> ❌ **Dynamic Verification Failed:** fuzz_smoke crash in tx_pool", res_ovr.banner)
             self.assertIn("*Dynamic verification: FAILED (fuzz 1 targets) in 35.0s*", res_ovr.final_markdown)
+
+            # 5. Phase 3: mutation_testing & fuzz_coverage trigger test_auditor even when touches_tests=False
+            p3_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                build_ok=True,
+                markdown="Dynamic PASS",
+                summary_line="ctest 10/10 in 12.0s",
+                mutation_markdown="Summary: score=85.0%; survived=2\n- Mutant #1",
+                coverage_markdown="Summary: coverage=18/20 (90.0%)\n- src/txmempool.cpp: lines 10, 11",
+                survivors_count=2,
+                uncovered_lines_count=2,
+            )
+            cfg_test_aud = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+            stub_a_p3 = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A P3")])
+            stub_b_p3 = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B P3"),
+                    _stage_ok("Test Auditor", "agy_cli", "TEST P3 MUTATION\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", "JUDGE P3\nTriage: routine"),
+                ],
+            )
+            res_p3 = run_review_pipeline(
+                cfg_test_aud,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_p3, "agy_cli": stub_b_p3},
+                sync_clone=False,
+                worker_client=_DynWorker(p3_dyn),  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_p3.ok)
+            self.assertFalse(res_p3.help_wanted)
+            self.assertIsNotNone(res_p3.test_auditor)
+            self.assertIn("<mutation_testing>", stub_a_p3.requests[0].user_content)
+            self.assertIn("<fuzz_coverage>", stub_a_p3.requests[0].user_content)
+            self.assertIn("*Deep assurance: 2 surviving mutant(s), 2 uncovered changed line(s).*", res_p3.final_markdown)
 
 
 if __name__ == "__main__":

@@ -135,9 +135,9 @@ const dict = {
   'Conflict Protected Paths (comma-separated)': 115,
   'Never auto-resolve conflicts in files matching these path prefixes or exact paths.': 116,
 
-  // Mode B dynamic verification (0.3.0:0)
+  // Mode B / Phase 3 dynamic verification (0.3.0:0 - 0.4.0:0)
   'Dynamic Sanitizer & Fuzz Verification': 117,
-  'Run Mode B dynamic verification (Clang ASan/UBSan build, 100% CTest, all functional tests, flake stress, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.': 118,
+  'Run Phase 3 dynamic verification (ASan/UBSan, TSan, Valgrind, bcore-mutation, llvm-cov, clang-tidy, nowallet/gcc compile matrix, CTest, functional/flake suites, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.': 118,
   'Dynamic Verification Timeout (seconds)': 119,
   'Overall wall-clock polling deadline for companion worker dynamic verification jobs.': 120,
 } as const

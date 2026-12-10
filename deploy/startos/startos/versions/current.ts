@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:0',
+  version: '0.4.0:0',
   releaseNotes: {
     en_US:
-      'Add Mode B zero-compromise dynamic verification & fuzzing integration: Strict Skip Matrix suite selection, Clang ASan/UBSan + 100% CTest + 308 functional/extended + 10x flake + parallel libFuzzer reporting in <dynamic_verification>, deterministic help-wanted gate on failures or timeouts, shared Draft PR compile gate with 1 bounded compiler-feedback retry, and P1/P2 vs P3 trust gating.',
+      'Add Phase 3 Deep Dynamic Assurance & Ephyra-ready integration: backwards-compatible suites_available negotiation (>=0.1.0:0), <mutation_testing> and <fuzz_coverage> formatting and prompts, TSan/Valgrind/clang-tidy/nowallet_compile/gcc_compile reporting with advisory vs hard-gating semantics, Draft PR nowallet/gcc compile-feedback retry, nested subsystem test/fuzz regex fix (PR #65), and DeepSeek leaked DSML/tool-call XML guard (PR #66).',
   },
   migrations: {
     up: async () => {},

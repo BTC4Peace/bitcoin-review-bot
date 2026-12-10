@@ -4,6 +4,7 @@ import { checkHealth } from './checkHealth'
 import { rebuildIndex } from './rebuildIndex'
 import { warmUpBuild } from './warmUpBuild'
 import { clearBuildCache } from './clearBuildCache'
+import { fuzzStatusAndCrashes } from './fuzzStatusAndCrashes'
 import { rotateApiKey } from './rotateApiKey'
 
 export const actions = sdk.Actions.of()
@@ -12,4 +13,5 @@ export const actions = sdk.Actions.of()
   .addAction(rebuildIndex)
   .addAction(warmUpBuild)
   .addAction(clearBuildCache)
+  .addAction(fuzzStatusAndCrashes)
   .addAction(rotateApiKey)

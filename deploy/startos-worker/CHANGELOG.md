@@ -3,6 +3,15 @@
 All notable changes to the `bitcoin-audit-worker` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<worker_version>:<pkg_rev>`).
 
+## 0.3.0:0
+
+- Added Phase 3 Deep Dynamic Assurance & Ephyra-Ready Sandbox (`bitcoin-audit-worker 0.3.0`):
+  - Multi-stage Docker build bundling `brunoerg/bcore-mutation` (`6b14252e8d7e0d6edb4b2fbdc694e43102d2509b`), pre-built TSan-instrumented LLVM 19 `libc++`/`libc++abi` (`/opt/tsan-libcxx`), `clang-tidy`, `g++`, and `valgrind`.
+  - Bundled Phase 2 PR #65 fixes: `-O1 -g -fno-omit-frame-pointer` + `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` on primary `/data/build`, full DWARF debug info across fuzz/TSan/Valgrind trees, and nested subsystem test/fuzz path regexes.
+  - Added 6 Phase 3 engines: diff-scoped coverage-guided `bcore-mutation` + `llvm-cov` diff coverage, true ThreadSanitizer (`tsan_verify`), 2-stage deep/idle fuzzing (`libfuzzer-nosan` + ASan replay, `fuzz_dicts/`, crash auto-minimization, `valgrind_fuzz`, `FUZZ_NONDETERMINISM=1`, `--checkaddrman=5`), diff-scoped `clang_tidy`, secondary compile matrix (`nowallet_compile` + `gcc_compile`), and 2-tier priority queue + `POST /v1/dynamic/eval-harness`.
+  - Added private local crash storage (`/data/fuzz_crashes/`), `GET /v1/dynamic/fuzz/crashes`, `POST /v1/dynamic/fuzz/idle`, and the **Fuzz Status & Private Crashes** StartOS UI action (`actions/fuzzStatusAndCrashes.ts`).
+  - Updated hardware defaults (`ccacheMaxGb=80`, `dynamicTimeoutS=3600`, `fuzzSeconds=60`, `fuzzDeepSeconds=180`) and rolling `/data/*` directory provisioning in `entrypoint.sh`.
+
 ## 0.2.0:0
 
 - Added Mode B Zero-Compromise Dynamic Verification (`bitcoin-audit-worker 0.2.0`):

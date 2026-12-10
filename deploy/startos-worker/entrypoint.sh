@@ -2,7 +2,24 @@
 set -euo pipefail
 
 export PYTHONUNBUFFERED=1
-mkdir -p /data/clone /data/worktrees/dynamic /data/rag_index /data/ccache /data/build /data/build-fuzz /data/fuzz_corpora /data/tmp
+mkdir -p \
+    /data/clone \
+    /data/worktrees/dynamic \
+    /data/rag_index \
+    /data/ccache \
+    /data/build \
+    /data/build-fuzz \
+    /data/build-tsan \
+    /data/build-nowallet \
+    /data/build-gcc \
+    /data/build-fuzz-nosan \
+    /data/build-valgrind \
+    /data/build-cov \
+    /data/fuzz_corpora \
+    /data/fuzz_discovered \
+    /data/fuzz_crashes \
+    /data/mutation \
+    /data/tmp
 
 # Clean stale temporary job directories from /data/tmp on startup
 find /data/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true

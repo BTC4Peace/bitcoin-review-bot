@@ -2,6 +2,12 @@
 
 The `bitcoin-audit-worker` container image installs and uses the following upstream open-source projects and model weights. None of their source code is vendored into this repository; they are installed at image build time.
 
+## `brunoerg/bcore-mutation`
+- **Repository:** https://github.com/brunoerg/bcore-mutation
+- **Pinned commit:** `6b14252e8d7e0d6edb4b2fbdc694e43102d2509b`
+- **Author:** Bruno Garcia (`brunoerg`)
+- **License:** MIT License
+
 ## `brunoerg/bcore-mutation-plan`
 - **Repository:** https://github.com/brunoerg/bcore-mutation-plan
 - **Pinned commit:** `1dffae0184cc6188ba6f247effd507579ad4ab5a`
@@ -13,6 +19,18 @@ The `bitcoin-audit-worker` container image installs and uses the following upstr
 - **Pinned commit:** `d6a6facfa2915adad115bd0cfa84814f9c8701ed`
 - **Author:** Bruno Garcia (`brunoerg`)
 - **License:** No explicit `LICENSE` file or `pyproject.toml` license field is declared upstream at the pinned commit.
+
+## LLVM Project (`libc++`, `libc++abi`, `clang-tidy`, `llvm-cov`, `llvm-profdata`)
+- **Repository:** https://github.com/llvm/llvm-project (`llvmorg-19.1.7`)
+- **License:** Apache License 2.0 WITH LLVM-exception
+
+## GNU Compiler Collection (`g++`)
+- **Repository:** https://gcc.gnu.org/
+- **License:** GPL-3.0-or-later WITH GCC-exception-3.1
+
+## Valgrind
+- **Repository:** https://valgrind.org/
+- **License:** GPL-2.0-or-later
 
 ## `tree-sitter` & `tree-sitter-cpp`
 - **Repository:** https://github.com/tree-sitter/tree-sitter-cpp

@@ -1,3 +1,53 @@
+# Stage 1: Build pinned brunoerg/bcore-mutation CLI binary
+FROM rust:1.85-slim-trixie AS mutation-builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        libssl-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone https://github.com/brunoerg/bcore-mutation.git /tmp/bcore-mutation \
+    && git -C /tmp/bcore-mutation checkout 6b14252e8d7e0d6edb4b2fbdc694e43102d2509b \
+    && cargo build --release --manifest-path /tmp/bcore-mutation/Cargo.toml \
+    && install -m 755 /tmp/bcore-mutation/target/release/bcore-mutation /usr/local/bin/bcore-mutation \
+    && rm -rf /tmp/bcore-mutation
+
+# Stage 2: Build TSan-instrumented LLVM 19 libc++ + libc++abi (matching upstream Bitcoin Core TSan CI)
+FROM debian:trixie-slim AS tsan-libcxx-builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        cmake \
+        git \
+        libclang-rt-dev \
+        ninja-build \
+        python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth=1 --branch llvmorg-19.1.7 --filter=blob:none --sparse \
+        https://github.com/llvm/llvm-project.git /tmp/llvm-project \
+    && git -C /tmp/llvm-project sparse-checkout init --cone \
+    && git -C /tmp/llvm-project sparse-checkout set cmake runtimes libcxx libcxxabi libunwind llvm/cmake third-party \
+    && cmake -G Ninja -S /tmp/llvm-project/runtimes -B /tmp/tsan-build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+        -DLLVM_USE_SANITIZER=Thread \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_CXX_COMPILER=clang++ \
+        -DLLVM_TARGETS_TO_BUILD=Native \
+        -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
+        -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+        -DLIBCXX_HARDENING_MODE=debug \
+        -DLIBCXX_INCLUDE_TESTS=OFF \
+        -DCMAKE_INSTALL_PREFIX=/opt/tsan-libcxx \
+    && cmake --build /tmp/tsan-build -- cxx cxxabi \
+    && cmake --install /tmp/tsan-build \
+    && rm -rf /tmp/llvm-project /tmp/tsan-build
+
+# Stage 3: Final secret-less worker image
 FROM python:3.12-slim-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -12,9 +62,11 @@ RUN apt-get update \
         capnproto \
         ccache \
         clang \
+        clang-tidy \
         cmake \
         curl \
         fonts-dejavu-core \
+        g++ \
         git \
         gosu \
         libboost-dev \
@@ -33,7 +85,11 @@ RUN apt-get update \
         qt6-l10n-tools \
         qt6-tools-dev \
         util-linux \
+        valgrind \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=mutation-builder /usr/local/bin/bcore-mutation /usr/local/bin/bcore-mutation
+COPY --from=tsan-libcxx-builder /opt/tsan-libcxx /opt/tsan-libcxx
 
 # Install pyzmq and pycapnp using clang so functional ZMQ & IPC tests run without gcc/g++
 RUN CC=clang CXX=clang++ pip install --no-cache-dir pyzmq pycapnp
@@ -68,7 +124,25 @@ RUN pip install --no-cache-dir --no-deps /opt/audit-worker/app
 
 RUN groupadd --system --gid 1000 worker \
     && useradd --system --uid 1000 --gid worker --home-dir /data --shell /usr/sbin/nologin worker \
-    && mkdir -p /data/clone /data/worktrees/dynamic /data/rag_index /data/ccache /data/build /data/build-fuzz /data/fuzz_corpora /data/tmp /run/worker-public \
+    && mkdir -p \
+        /data/clone \
+        /data/worktrees/dynamic \
+        /data/rag_index \
+        /data/ccache \
+        /data/build \
+        /data/build-fuzz \
+        /data/build-tsan \
+        /data/build-nowallet \
+        /data/build-gcc \
+        /data/build-fuzz-nosan \
+        /data/build-valgrind \
+        /data/build-cov \
+        /data/fuzz_corpora \
+        /data/fuzz_discovered \
+        /data/fuzz_crashes \
+        /data/mutation \
+        /data/tmp \
+        /run/worker-public \
     && chown -R worker:worker /data
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh

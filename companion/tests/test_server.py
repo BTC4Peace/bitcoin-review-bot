@@ -296,6 +296,64 @@ class TestWorkerServer(unittest.TestCase):
                         th.join(timeout=15.0)
                     self.assertEqual(results, [200, 200, 200])
                     self.assertEqual(sa.max_concurrent, 1)
+
+                    # 9. Bearer token redaction on error paths & NaN/Infinity timeout_s rejection
+                    code, err_ana = _http_call(
+                        port,
+                        "POST",
+                        "/v1/analyze",
+                        headers=auth_hdr,
+                        body=json.dumps({**analyze_payload, "repo_url": f"ext::{secret_token}"}).encode("utf-8"),
+                    )
+                    self.assertEqual(code, 400)
+                    self.assertNotIn(secret_token, err_ana["error"])
+                    self.assertIn("[REDACTED]", err_ana["error"])
+
+                    code, err_dyn = _http_call(
+                        port,
+                        "POST",
+                        "/v1/dynamic/jobs",
+                        headers=auth_hdr,
+                        body=json.dumps(
+                            {
+                                "repo_url": f"ext::{secret_token}",
+                                "base_sha": base_sha,
+                                "head_sha": head_sha,
+                                "suites": ["ctest_all"],
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(code, 400)
+                    self.assertNotIn(secret_token, err_dyn["error"])
+                    self.assertIn("[REDACTED]", err_dyn["error"])
+
+                    from unittest import mock
+                    from bitcoin_audit_worker.dynamic_runner import DynamicConflictError
+
+                    with mock.patch.object(
+                        server.dynamic_manager,
+                        "start_warmup",
+                        side_effect=DynamicConflictError(f"busy token {secret_token}"),
+                    ):
+                        code, err_wu = _http_call(port, "POST", "/v1/dynamic/warmup", headers=auth_hdr, body=b"{}")
+                    self.assertEqual(code, 409)
+                    self.assertNotIn(secret_token, err_wu["error"])
+                    self.assertIn("[REDACTED]", err_wu["error"])
+
+                    for bad_t in ("NaN", "Infinity", "-Infinity"):
+                        raw_eval = (
+                            f'{{"head_sha": "{head_sha}", "mode": "fuzz_inputs", '
+                            f'"target": "tx_pool", "timeout_s": {bad_t}, "payload_b64": "eA=="}}'
+                        ).encode("utf-8")
+                        code, err_ev = _http_call(
+                            port,
+                            "POST",
+                            "/v1/dynamic/eval-harness",
+                            headers=auth_hdr,
+                            body=raw_eval,
+                        )
+                        self.assertEqual(code, 400)
+                        self.assertIn("timeout_s", err_ev["error"])
             finally:
                 stop.set()
                 t.join(timeout=5.0)

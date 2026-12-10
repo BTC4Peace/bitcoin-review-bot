@@ -16,7 +16,7 @@ export const warmUpBuild = sdk.Action.withoutInput(
   async () => ({
     name: i18n('Warm Up Dynamic Build'),
     description: i18n(
-      'Trigger a two-stage background compilation of upstream Bitcoin Core (/data/build and /data/build-fuzz) with Clang 19, ASan/UBSan, and ccache via POST /v1/dynamic/warmup.',
+      'Trigger multi-stage background compilation of upstream Bitcoin Core (/data/build, /data/build-fuzz, /data/build-fuzz-nosan, /data/build-valgrind, /data/build-tsan, /data/build-nowallet, and /data/build-gcc) with ccache via POST /v1/dynamic/warmup.',
     ),
     warning: null,
     allowedStatuses: 'only-running',

@@ -329,7 +329,7 @@ const inputSpec = InputSpec.of({
   workerDynamicEnabled: Value.toggle({
     name: i18n('Dynamic Sanitizer & Fuzz Verification'),
     description: i18n(
-      'Run Mode B dynamic verification (Clang ASan/UBSan build, 100% CTest, all functional tests, flake stress, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.',
+      'Run Phase 3 dynamic verification (ASan/UBSan, TSan, Valgrind, bcore-mutation, llvm-cov, clang-tidy, nowallet/gcc compile matrix, CTest, functional/flake suites, libFuzzer, and Draft PR compile gate) on trusted P1/P2 PRs.',
     ),
     default: true,
   }),
@@ -339,7 +339,7 @@ const inputSpec = InputSpec.of({
       'Overall wall-clock polling deadline for companion worker dynamic verification jobs.',
     ),
     required: true,
-    default: 2400,
+    default: 3600,
     integer: true,
     min: 120,
     max: 7200,

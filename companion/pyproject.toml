@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bitcoin-audit-worker"
-version = "0.2.0"
+version = "0.3.0"
 description = "Secret-less static AST and historical bug RAG companion worker for bitcoin-review-bot"
 requires-python = ">=3.12"
 # Runtime ML & upstream dependencies are installed in the worker image / optional extras:

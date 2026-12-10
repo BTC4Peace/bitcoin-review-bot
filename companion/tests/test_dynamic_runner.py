@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ from unittest import mock
 
 from bitcoin_audit_worker import __version__
 from bitcoin_audit_worker.dynamic_runner import (
+    ADVISORY_DYNAMIC_SUITES,
     DYNAMIC_SUITES,
     JOB_RING_BUFFER_SIZE,
     MAX_DIFF_WARNINGS,
@@ -25,6 +27,7 @@ from bitcoin_audit_worker.dynamic_runner import (
     DynamicConflictError,
     DynamicJobManager,
     DynamicRunner,
+    _compute_all_passed,
     _run_subprocess,
     _tail_utf8,
     build_fuzz_cmake_configure_cmd,
@@ -76,8 +79,14 @@ def _http_call(
 
 
 class TestParsersAndHelpers(unittest.TestCase):
-    def test_version_bumped_to_0_2_0(self) -> None:
-        self.assertEqual(__version__, "0.2.0")
+    def test_version_bumped_to_0_3_0(self) -> None:
+        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(len(DYNAMIC_SUITES), 13)
+        cfg = DynamicConfig()
+        self.assertEqual(cfg.ccache_max_gb, 80)
+        self.assertEqual(cfg.overall_timeout_s, 3600.0)
+        self.assertEqual(cfg.fuzz_seconds_per_target, 60)
+        self.assertEqual(cfg.fuzz_deep_seconds, 180)
 
     def test_parse_test_runner_scripts_ast_without_exec(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,6 +225,15 @@ class TestParsersAndHelpers(unittest.TestCase):
             classify_changed_files(["src/test/mempool_tests.cpp", "src/wallet/test/coinselector_tests.cpp", "src/qt/test/wallet_tests.cpp"]),
             "unit_only",
         )
+        # Phase 2 PR #65 nested subsystem test/fuzz paths
+        self.assertEqual(
+            classify_changed_files(["src/ipc/test/fuzz/ipc.cpp"]),
+            "fuzz_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/ipc/test/ipc_tests.cpp", "src/kernel/test/chain_tests.cpp"]),
+            "unit_only",
+        )
         self.assertEqual(
             classify_changed_files(["src/txmempool.cpp"]),
             "full",
@@ -262,7 +280,7 @@ class TestParsersAndHelpers(unittest.TestCase):
             self.assertIn("halt_on_error=1", env["UBSAN_OPTIONS"])
             self.assertEqual(env["QT_QPA_PLATFORM"], "minimal")
             self.assertEqual(env["CCACHE_DIR"], str(cfg.ccache_dir))
-            self.assertEqual(env["CCACHE_MAXSIZE"], "50G")
+            self.assertEqual(env["CCACHE_MAXSIZE"], "80G")
 
             primary_cmd = build_primary_cmake_configure_cmd(cfg.worktree_dir, cfg.build_dir, cfg)
             self.assertIn("-DBUILD_GUI=ON", primary_cmd)
@@ -270,10 +288,17 @@ class TestParsersAndHelpers(unittest.TestCase):
             self.assertIn("-DENABLE_IPC=ON", primary_cmd)
             self.assertIn("-DWITH_ZMQ=ON", primary_cmd)
             self.assertIn(f"-DSANITIZERS={cfg.sanitizers}", primary_cmd)
+            self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", primary_cmd)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
+            self.assertFalse(any("-g1" in arg for arg in primary_cmd))
 
             fuzz_cmd = build_fuzz_cmake_configure_cmd(cfg.worktree_dir, cfg.fuzz_build_dir, cfg)
             self.assertIn("-DBUILD_FOR_FUZZING=ON", fuzz_cmd)
             self.assertIn("-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer", fuzz_cmd)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", fuzz_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", fuzz_cmd)
+            self.assertFalse(any("-g1" in arg for arg in fuzz_cmd))
 
     def test_run_subprocess_timeout_termination(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -718,9 +743,12 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             try:
                 code, health = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
                 self.assertEqual(code, 200)
-                self.assertEqual(health["version"], "0.2.0")
+                self.assertEqual(health["version"], "0.3.0")
                 self.assertEqual(health["status"], "ok")
                 self.assertTrue(health["dynamic"]["enabled"])
+                self.assertIn("idle_fuzzer", health["dynamic"])
+                for sha_key in ("fuzz_nosan_warmed_sha", "tsan_warmed_sha", "nowallet_warmed_sha", "gcc_warmed_sha"):
+                    self.assertIn(sha_key, health["dynamic"])
                 for s in DYNAMIC_SUITES:
                     self.assertIn(s, health["suites_available"])
 
@@ -845,12 +873,275 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 self.assertEqual(health_off["suites_available"], ["static", "rag"])
                 self.assertEqual(health_off["dynamic"]["state"], "disabled")
 
-                for ep in ("/v1/dynamic/jobs", "/v1/dynamic/warmup", "/v1/dynamic/clear-cache"):
+                for ep in ("/v1/dynamic/jobs", "/v1/dynamic/warmup", "/v1/dynamic/clear-cache", "/v1/dynamic/fuzz/idle", "/v1/dynamic/eval-harness"):
                     code, _ = _http_call(port_off, "POST", ep, headers=auth_hdr, body=b"{}")
                     self.assertEqual(code, 503)
+                code, _ = _http_call(port_off, "GET", "/v1/dynamic/fuzz/crashes", headers=auth_hdr)
+                self.assertEqual(code, 503)
             finally:
                 stop_off.set()
                 t_off.join(timeout=5.0)
+
+    def test_advisory_vs_hard_gating_and_draft_compile_matrix_fail_fast(self) -> None:
+        # Advisory suites never fail _compute_all_passed
+        for adv in ADVISORY_DYNAMIC_SUITES:
+            self.assertTrue(
+                _compute_all_passed(
+                    status="completed",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={adv: {"ran": True, "ok": False, "timed_out": True}},
+                )
+            )
+        # Hard-gating Phase 3 suites MUST fail _compute_all_passed
+        for hard in ("tsan_verify", "nowallet_compile", "gcc_compile", "valgrind_fuzz"):
+            self.assertFalse(
+                _compute_all_passed(
+                    status="completed",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={hard: {"ran": True, "ok": False, "timed_out": False}},
+                )
+            )
+
+        # Draft PR fail-fast on nowallet_compile skips slow suites
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() { return 55; }\n", encoding="utf-8")
+            patch_text = run_git(["diff"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(worktree_dir=root / "wt", build_dir=root / "build", tmp_dir=root / "tmp")
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["cmake", "--build"] and str(cfg.nowallet_build_dir) in cmd_list:
+                    return 1, "src/validation.cpp:1:1: error: wallet symbol used without ENABLE_WALLET\n", False, 0.2
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res = runner.run_job(
+                        job_id="draft_nw",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=head_sha,
+                        suites=["draft_compile_check", "ctest_all", "nowallet_compile", "gcc_compile", "tsan_verify"],
+                        patch_text=patch_text,
+                    )
+            self.assertFalse(res["all_passed"])
+            self.assertFalse(res["build"]["ok"])
+            self.assertIn("[nowallet_compile]", res["build"]["error_tail"])
+            self.assertIn("ENABLE_WALLET", res["build"]["error_tail"])
+            self.assertFalse(res["suites"]["ctest_all"]["ran"])
+            self.assertFalse(res["suites"]["tsan_verify"]["ran"])
+
+            # Regression: Draft PR compile error containing literal word "timeout" MUST return status="failed" (not "timed_out")
+            def fake_subproc_ident_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and str(cfg.build_dir) in cmd_list:
+                    return 1, "src/validation.cpp:1:29: error: use of undeclared identifier 'timeout'\n", False, 0.2
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc_ident_timeout):
+                    res_id_to = runner.run_job(
+                        job_id="draft_ident_timeout",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=head_sha,
+                        suites=["draft_compile_check", "ctest_all"],
+                        patch_text=patch_text,
+                    )
+            self.assertEqual(res_id_to["status"], "failed")
+            self.assertFalse(res_id_to["all_passed"])
+            self.assertFalse(res_id_to["build"]["ok"])
+            self.assertIn("undeclared identifier 'timeout'", res_id_to["build"]["error_tail"])
+
+    def test_two_tier_priority_queue_seven_stage_warmup_and_phase3_endpoints(self) -> None:
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            secret = "phase3-secret-token"
+            auth_hdr = {"Authorization": f"Bearer {secret}"}
+
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=secret,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                allow_local_repos=True,
+                dynamic_enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            rag = RagEngine(cfg.rag_index_dir, bugs_jsonl_path=bugs_path, embedder_name="hashing", use_hashing_embedder=True, mutant_rag_mod=fake_mod)
+            rag.start(async_=False)
+            gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
+            dyn_cfg = cfg.to_dynamic_config()
+
+            order_log: list[str] = []
+            gate = threading.Event()
+
+            class PriorityRunner(DynamicRunner):
+                def warm_stage_primary(self, repo_url: str, sha: str) -> None:
+                    self.config.build_dir.mkdir(parents=True, exist_ok=True)
+
+                def warm_stage_fuzz(self) -> None:
+                    pass
+
+                def warm_stage_fuzz_nosan(self) -> None:
+                    pass
+
+                def warm_stage_valgrind(self) -> None:
+                    raise RuntimeError("valgrind optional fail")
+
+                def warm_stage_tsan(self) -> None:
+                    pass
+
+                def warm_stage_nowallet(self) -> None:
+                    pass
+
+                def warm_stage_gcc(self) -> None:
+                    pass
+
+                def run_job(self, **kwargs):
+                    if kwargs["job_id"] == "blocker" or len(order_log) == 0:
+                        gate.wait(timeout=3.0)
+                    order_log.append(f"{kwargs.get('priority')}:{kwargs['job_id']}")
+                    return {
+                        "job_id": kwargs["job_id"],
+                        "job_type": "pr_audit",
+                        "priority": kwargs.get("priority", "high"),
+                        "status": "completed",
+                        "all_passed": True,
+                        "failure_summary": "",
+                        "repo_url": kwargs["repo_url"],
+                        "base_sha": kwargs["base_sha"],
+                        "head_sha": kwargs["head_sha"],
+                        "suites_requested": list(kwargs["suites"]),
+                        "patch_applied": False,
+                        "elapsed_s": 0.01,
+                        "error": "",
+                        "build": {"ran": True, "ok": True, "skipped_no_cpp_changes": False, "sanitizers": dyn_cfg.sanitizers, "targets": ["all"], "elapsed_s": 0.01, "ccache_hit_rate": "", "diff_warnings": [], "error_tail": ""},
+                        "fuzz_build": {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""},
+                        "suites": {},
+                    }
+
+            dm = DynamicJobManager(dyn_cfg, gm, runner=PriorityRunner(dyn_cfg, gm))
+            # 7-stage warm-up with failure isolation (valgrind failure leaves state == "ready")
+            with mock.patch.object(gm, "resolve_remote_head", return_value=head_sha):
+                dm.start_warmup(async_=False)
+            st = dm.status()
+            self.assertEqual(st["state"], "ready")
+            self.assertEqual(st["warmed_sha"], head_sha)
+            self.assertEqual(st["fuzz_nosan_warmed_sha"], head_sha)
+            self.assertEqual(st["tsan_warmed_sha"], head_sha)
+            self.assertEqual(st["nowallet_warmed_sha"], head_sha)
+            self.assertEqual(st["gcc_warmed_sha"], head_sha)
+            self.assertIn("Valgrind warm-up failed", st["last_error"])
+
+            # Write a private crash file to test GET /v1/dynamic/fuzz/crashes
+            dyn_cfg.fuzz_crashes_dir.mkdir(parents=True, exist_ok=True)
+            (dyn_cfg.fuzz_crashes_dir / "c1.json").write_text(
+                json.dumps({"crash_id": "c1", "target": "tx_pool", "found_at": "2026-12-10T00:00:00Z"}),
+                encoding="utf-8",
+            )
+
+            server = build_server(cfg, git_manager=gm, rag_engine=rag, dynamic_manager=dm, start_rag=False)
+            port = server.server_address[1]
+            stop = threading.Event()
+            t = threading.Thread(target=serve_until_stopped, args=(server,), kwargs={"stop_event": stop, "install_signals": False}, daemon=True)
+            t.start()
+            try:
+                # 1. GET /v1/dynamic/fuzz/crashes
+                code, crash_resp = _http_call(port, "GET", "/v1/dynamic/fuzz/crashes", headers=auth_hdr)
+                self.assertEqual(code, 200)
+                self.assertEqual(crash_resp["count"], 1)
+
+                # 2. POST /v1/dynamic/fuzz/idle
+                code, idle_resp = _http_call(port, "POST", "/v1/dynamic/fuzz/idle", headers=auth_hdr, body=json.dumps({"action": "stop"}).encode("utf-8"))
+                self.assertEqual(code, 200)
+                self.assertEqual(idle_resp["state"], "idle")
+
+                code, bad_idle = _http_call(port, "POST", "/v1/dynamic/fuzz/idle", headers=auth_hdr, body=json.dumps({"action": "bogus"}).encode("utf-8"))
+                self.assertEqual(code, 400)
+
+                # 3. Priority queue ordering: submit 1st (blocks on gate), then low, then high -> high runs before low
+                _http_call(port, "POST", "/v1/dynamic/jobs", headers=auth_hdr, body=json.dumps({"base_sha": base_sha, "head_sha": head_sha, "suites": ["ctest_all"], "priority": "high"}).encode("utf-8"))
+                time.sleep(0.05)
+                code, low_q = _http_call(port, "POST", "/v1/dynamic/jobs", headers=auth_hdr, body=json.dumps({"base_sha": base_sha, "head_sha": head_sha, "suites": ["ctest_all"], "priority": "low"}).encode("utf-8"))
+                self.assertEqual(low_q["priority"], "low")
+                code, high_q = _http_call(port, "POST", "/v1/dynamic/jobs", headers=auth_hdr, body=json.dumps({"base_sha": base_sha, "head_sha": head_sha, "suites": ["ctest_all"], "priority": "high"}).encode("utf-8"))
+                self.assertEqual(high_q["priority"], "high")
+                gate.set()
+                deadline = time.monotonic() + 3.0
+                while len(order_log) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(len(order_log), 3)
+                self.assertTrue(order_log[1].startswith("high:"))
+                self.assertTrue(order_log[2].startswith("low:"))
+
+                # 4. POST /v1/dynamic/eval-harness validation & execution
+                code, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/eval-harness",
+                    headers=auth_hdr,
+                    body=json.dumps({"head_sha": head_sha, "mode": "fuzz_inputs", "target": "../evil", "payload_b64": base64.b64encode(b"x").decode()}).encode("utf-8"),
+                )
+                self.assertEqual(code, 400)
+
+                with _sandbox_safe_file_transport(upstream, pr_sha):
+                    script_b64 = base64.b64encode(b"print('ok')\n").decode("ascii")
+                    code, eval_q = _http_call(
+                        port,
+                        "POST",
+                        "/v1/dynamic/eval-harness",
+                        headers=auth_hdr,
+                        body=json.dumps({"repo_url": upstream.as_uri(), "head_sha": head_sha, "mode": "functional_script", "target": "mempool_limit", "timeout_s": 30, "payload_b64": script_b64}).encode("utf-8"),
+                    )
+                    self.assertEqual(code, 202)
+                    self.assertEqual(eval_q["job_type"], "eval_harness")
+                    ev_id = eval_q["job_id"]
+                    ev_data = {}
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl:
+                        c2, ev_data = _http_call(port, "GET", f"/v1/dynamic/jobs/{ev_id}", headers=auth_hdr)
+                        if c2 == 200 and ev_data.get("status") == "completed":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(ev_data["status"], "completed")
+                    self.assertTrue(ev_data["all_passed"])
+
+                # 5. Clear cache while idle fuzzer active/resumed does NOT 409
+                _http_call(port, "POST", "/v1/dynamic/fuzz/idle", headers=auth_hdr, body=json.dumps({"action": "start"}).encode("utf-8"))
+                code, clr = _http_call(port, "POST", "/v1/dynamic/clear-cache", headers=auth_hdr, body=json.dumps({"clear_tsan_build": True, "clear_mutation": True}).encode("utf-8"))
+                self.assertEqual(code, 200)
+                self.assertTrue(clr["cleared_tsan_build"])
+                self.assertTrue(clr["cleared_mutation"])
+                self.assertEqual(dm.status()["tsan_warmed_sha"], "")
+            finally:
+                gate.set()
+                stop.set()
+                t.join(timeout=5.0)
 
     def test_parse_args_dynamic_flags(self) -> None:
         cfg = parse_args(
@@ -864,7 +1155,15 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 "--unit-runs", "3",
                 "--no-fuzz-enabled",
                 "--fuzz-seconds", "15",
+                "--fuzz-deep-seconds", "90",
                 "--dynamic-timeout-s", "900",
+                "--no-mutation-enabled",
+                "--no-tsan-enabled",
+                "--no-clang-tidy-enabled",
+                "--no-compile-matrix-enabled",
+                "--no-valgrind-fuzz-enabled",
+                "--no-fuzz-coverage-enabled",
+                "--no-idle-fuzz-enabled",
             ]
         )
         self.assertFalse(cfg.dynamic_enabled)
@@ -876,7 +1175,15 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         self.assertEqual(cfg.unit_runs, 3)
         self.assertFalse(cfg.fuzz_enabled)
         self.assertEqual(cfg.fuzz_seconds, 15)
+        self.assertEqual(cfg.fuzz_deep_seconds, 90)
         self.assertEqual(cfg.dynamic_timeout_s, 900.0)
+        self.assertFalse(cfg.mutation_enabled)
+        self.assertFalse(cfg.tsan_enabled)
+        self.assertFalse(cfg.clang_tidy_enabled)
+        self.assertFalse(cfg.compile_matrix_enabled)
+        self.assertFalse(cfg.valgrind_fuzz_enabled)
+        self.assertFalse(cfg.fuzz_coverage_enabled)
+        self.assertFalse(cfg.idle_fuzz_enabled)
 
 
 if __name__ == "__main__":

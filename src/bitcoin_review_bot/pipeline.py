@@ -245,8 +245,8 @@ def format_credit_report(
     return "\n".join(lines).rstrip() + "\n"
 
 
-_PURE_FUZZ_CPP_RE = re.compile(r"^src/test/fuzz/[^/]+\.cpp$")
-_PURE_UNIT_CPP_RE = re.compile(r"^src/(?:test|wallet/test|qt/test)/[^/]+_tests\.cpp$")
+_PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
+_PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
 
 
 def _is_non_code_doc(path: str) -> bool:
@@ -307,9 +307,16 @@ def select_dynamic_suites(
         "flake_stress",
         "fuzz_smoke",
         "draft_compile_check",
+        "mutation_test",
+        "tsan_verify",
+        "clang_tidy",
+        "nowallet_compile",
+        "gcc_compile",
+        "valgrind_fuzz",
+        "fuzz_coverage",
     ),
 ) -> tuple[str, ...]:
-    """Select Mode B dynamic suites strictly per the Zero-Compromise Skip Matrix."""
+    """Select Mode B / Phase 3 dynamic suites strictly per the Strict Skip Matrix."""
     norm_files = [
         norm
         for p in changed_files
@@ -323,13 +330,18 @@ def select_dynamic_suites(
     if not allowed:
         return ()
 
+    has_candidate_fuzz = any(str(t).strip() for t in candidate_fuzz_targets)
+
     # Empty changed_files guard BEFORE any all(...) predicate.
     if not norm_files:
         if not has_prod_cpp_changes:
             return ()
         selected: list[str] = ["ctest_all", "unit_stress", "functional_all"]
-        if any(str(t).strip() for t in candidate_fuzz_targets):
-            selected.append("fuzz_smoke")
+        if has_candidate_fuzz:
+            selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"))
+        selected.extend(
+            ("tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "mutation_test")
+        )
         return tuple(s for s in selected if s in allowed)
 
     code_files = [p for p in norm_files if not _is_non_code_doc(p)]
@@ -337,8 +349,11 @@ def select_dynamic_suites(
         if not has_prod_cpp_changes:
             return ()
         selected = ["ctest_all", "functional_all"]
-        if any(str(t).strip() for t in candidate_fuzz_targets):
-            selected.append("fuzz_smoke")
+        if has_candidate_fuzz:
+            selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"))
+        selected.extend(
+            ("tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "mutation_test")
+        )
         return tuple(s for s in selected if s in allowed)
 
     if not has_prod_cpp_changes:
@@ -356,11 +371,11 @@ def select_dynamic_suites(
             return tuple(s for s in selected if s in allowed)
 
         if all(_PURE_FUZZ_CPP_RE.fullmatch(p) for p in code_files):
-            selected = ["fuzz_smoke"]
+            selected = ["fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "clang_tidy"]
             return tuple(s for s in selected if s in allowed)
 
         if all(_PURE_UNIT_CPP_RE.fullmatch(p) for p in code_files):
-            selected = ["ctest_all", "unit_stress"]
+            selected = ["ctest_all", "unit_stress", "tsan_verify", "clang_tidy"]
             return tuple(s for s in selected if s in allowed)
 
     # Row 6: Production C++ / headers / build files / fuzz util or headers / unknown / has_prod_cpp_changes
@@ -370,10 +385,15 @@ def select_dynamic_suites(
     selected.append("functional_all")
     if any(_is_standalone_functional_py(p) for p in norm_files):
         selected.append("flake_stress")
-    if any(str(t).strip() for t in candidate_fuzz_targets) or any(
-        p.startswith("src/test/fuzz/") and p.endswith(".cpp") for p in norm_files
-    ):
-        selected.append("fuzz_smoke")
+    has_fuzz_cpp = any(
+        p.startswith("src/") and "/test/fuzz/" in p and p.endswith(".cpp")
+        for p in norm_files
+    )
+    if has_candidate_fuzz or has_fuzz_cpp or has_prod_cpp_changes:
+        selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"))
+    selected.extend(
+        ("tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "mutation_test")
+    )
     return tuple(s for s in selected if s in allowed)
 
 
@@ -569,8 +589,16 @@ def run_review_pipeline(
                     error=redact_secrets(str(exc)),
                 )
 
-    if dyn_res is not None and dyn_res.ran and dyn_res.markdown:
-        payload = replace(payload, dynamic_verification=dyn_res.markdown)
+    if dyn_res is not None and dyn_res.ran:
+        dyn_updates: dict[str, str] = {}
+        if dyn_res.markdown:
+            dyn_updates["dynamic_verification"] = dyn_res.markdown
+        if dyn_res.mutation_markdown:
+            dyn_updates["mutation_testing"] = dyn_res.mutation_markdown
+        if dyn_res.coverage_markdown:
+            dyn_updates["fuzz_coverage"] = dyn_res.coverage_markdown
+        if dyn_updates:
+            payload = replace(payload, **dyn_updates)
 
     if payload.touches_src:
         downgrade_src_caps = (
@@ -614,7 +642,9 @@ def run_review_pipeline(
         hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
     )
 
-    run_test_auditor = backend_test is not None and payload.touches_tests
+    run_test_auditor = backend_test is not None and (
+        payload.touches_tests or bool(payload.mutation_testing) or bool(payload.fuzz_coverage)
+    )
     test_res: StageResult | None = None
 
     if run_test_auditor:
@@ -818,6 +848,14 @@ def run_review_pipeline(
             summary_parts.append("*Dynamic verification: unavailable (fail-open).*")
         elif dyn_res.ok and not dyn_res.ran and dyn_res.summary_line:
             summary_parts.append(f"*Dynamic verification: {dyn_res.summary_line}*")
+        if dyn_res.ran:
+            deep_bits: list[str] = []
+            if dyn_res.mutation_markdown or dyn_res.survivors_count > 0:
+                deep_bits.append(f"{dyn_res.survivors_count} surviving mutant(s)")
+            if dyn_res.coverage_markdown or dyn_res.uncovered_lines_count > 0:
+                deep_bits.append(f"{dyn_res.uncovered_lines_count} uncovered changed line(s)")
+            if deep_bits:
+                summary_parts.append(f"*Deep assurance: {', '.join(deep_bits)}.*")
     worker_summary = "\n".join(summary_parts)
     stats_table = format_combined_stats_table(stages, worker_summary=worker_summary)
     final_markdown = assemble_review_markdown(

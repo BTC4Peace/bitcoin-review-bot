@@ -1,0 +1,863 @@
+"""ThreadSanitizer verification, diff-scoped clang-tidy, and compile-matrix runners."""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bitcoin_audit_worker.git_sync import _remove_tree, run_git
+
+logger = logging.getLogger("bitcoin_audit_worker.tsan_matrix")
+
+MAX_TAIL_BYTES = 8_192
+MAX_TIDY_DIAGNOSTICS = 50
+DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
+
+_CTEST_SUMMARY_RE = re.compile(
+    r"(\d+)%\s+tests\s+passed,\s+(\d+)\s+tests\s+failed\s+out\s+of\s+(\d+)"
+)
+_CTEST_FAILED_LINE_RE = re.compile(r"^\s*\d+\s*-\s*([^\s(]+)")
+_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_TIDY_DIAG_RE = re.compile(
+    r"^(.*?):(\d+):(\d+):\s*(?:warning|error|note):\s*(.*?)\s*(?:\[([^\]]+)\])?\s*$"
+)
+_CONCURRENCY_FUNC_PREFIXES = ("p2p_", "mempool_", "rpc_", "wallet_")
+_CPP_ALL_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh")
+_CPP_TU_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c")
+_CPP_HDR_EXTENSIONS = (".h", ".hpp", ".hh")
+
+
+def _normalize_rel_path(path: str) -> str:
+    norm = (path or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _tail_utf8(text: str, max_bytes: int = MAX_TAIL_BYTES) -> str:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._tail_utf8(text, max_bytes)
+
+
+def _query_ccache_hit_rate(env: Mapping[str, str], cwd: Path) -> str:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._query_ccache_hit_rate(env, cwd)
+
+
+def _exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = False,
+) -> tuple[int, str, bool, float]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._run_subprocess(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _find_llvm_symbolizer() -> str:
+    if Path(DEFAULT_LLVM_SYMBOLIZER).exists():
+        return DEFAULT_LLVM_SYMBOLIZER
+    which_sym = shutil.which("llvm-symbolizer")
+    if which_sym:
+        return which_sym
+    return os.environ.get("LLVM_SYMBOLIZER_PATH", "")
+
+
+def _base_ccache_env(config: Any) -> dict[str, str]:
+    env = os.environ.copy()
+    env["CCACHE_DIR"] = str(config.ccache_dir)
+    env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
+    return env
+
+
+def build_tsan_cmake_configure_cmd(
+    worktree_dir: Path,
+    tsan_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build CMake configure command for ThreadSanitizer with pre-built instrumented libc++."""
+    libcxx_dir = str(config.tsan_libcxx_dir).replace("\\", "/")
+    cxx_flags = (
+        f"-fsanitize=thread -nostdinc++ -nostdlib++ "
+        f"-isystem {libcxx_dir}/include/c++/v1 "
+        f"-L{libcxx_dir}/lib -Wl,-rpath,{libcxx_dir}/lib "
+        f"-lc++ -lc++abi -lpthread -Wno-unused-command-line-argument"
+    )
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(tsan_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        f"-DCMAKE_CXX_FLAGS={cxx_flags}",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DSANITIZERS=thread",
+        "-DBUILD_GUI=OFF",
+        "-DENABLE_WALLET=ON",
+        "-DENABLE_IPC=OFF",
+        "-DWITH_ZMQ=OFF",
+        "-DBUILD_TESTS=ON",
+        "-DBUILD_KERNEL_LIB=ON",
+        "-DBUILD_KERNEL_TEST=ON",
+        "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKCONTENTION -D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def build_tsan_env(worktree_dir: Path, config: Any) -> dict[str, str]:
+    """Build runtime environment with TSAN_OPTIONS, TSAN_SYMBOLIZER_PATH, and ccache."""
+    env = _base_ccache_env(config)
+    suppressions_path = worktree_dir / "test" / "sanitizer_suppressions" / "tsan"
+    env["TSAN_OPTIONS"] = (
+        f"suppressions={suppressions_path}:"
+        "halt_on_error=1:"
+        "second_deadlock_stack=1:"
+        "enable_adaptive_delay=1"
+    )
+    symbolizer = _find_llvm_symbolizer()
+    if symbolizer:
+        env["TSAN_SYMBOLIZER_PATH"] = symbolizer
+    return env
+
+
+def _collect_concurrency_functional_scripts(
+    worktree_dir: Path,
+    tsan_build_dir: Path,
+    changed_files: Sequence[str],
+    candidate_tests: Mapping[str, Any] | None,
+) -> list[str]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    allowed_scripts: set[str] = set()
+    tsan_runner = tsan_build_dir / "test" / "functional" / "test_runner.py"
+    wt_runner = worktree_dir / "test" / "functional" / "test_runner.py"
+    runner_ast = tsan_runner if tsan_runner.exists() else wt_runner
+    if runner_ast.exists():
+        try:
+            base_s, ext_s = dynamic_runner.parse_test_runner_scripts(runner_ast)
+            allowed_scripts = set(base_s) | set(ext_s)
+        except Exception:
+            allowed_scripts = set()
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        short = _normalize_rel_path(name)
+        if short.startswith("test/functional/"):
+            short = short[len("test/functional/"):]
+        if not short.endswith(".py") or "/" in short:
+            return
+        if not short.startswith(_CONCURRENCY_FUNC_PREFIXES):
+            return
+        if allowed_scripts and short not in allowed_scripts:
+            return
+        if short not in seen:
+            seen.add(short)
+            candidates.append(short)
+
+    for rel in changed_files:
+        norm = _normalize_rel_path(rel)
+        if norm.startswith("test/functional/"):
+            _add(norm)
+
+    if isinstance(candidate_tests, Mapping):
+        for item in dynamic_runner._normalize_candidate_list(candidate_tests.get("functional")):
+            _add(item)
+
+    return candidates
+
+
+def run_tsan_verify(
+    worktree_dir: Path,
+    changed_files: Sequence[str],
+    candidate_tests: Mapping[str, Any] | None,
+    config: Any,
+    *,
+    job_id: str,
+    deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    """Configure/build /data/build-tsan and run 100% ctest + concurrency functional tests."""
+    started = time.monotonic()
+    tsan_build_dir = Path(config.tsan_build_dir)
+    tsan_build_dir.mkdir(parents=True, exist_ok=True)
+    Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
+    env = build_tsan_env(worktree_dir, config)
+
+    def _fail_build(elapsed_build: float, tail: str, timed_out: bool) -> tuple[dict[str, Any], bool]:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": timed_out,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "build_ok": False,
+                "build_elapsed_s": elapsed_build,
+                "ctest_total": 0,
+                "ctest_passed": 0,
+                "ctest_failed": 0,
+                "functional_total": 0,
+                "functional_passed": 0,
+                "functional_failed": 0,
+                "failed_tests": [],
+                "failure_tail": _tail_utf8(tail, MAX_TAIL_BYTES),
+            },
+            timed_out,
+        )
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return _fail_build(0.0, "overall timeout exceeded before TSan configure", True)
+
+    build_started = time.monotonic()
+    cfg_cmd = build_tsan_cmake_configure_cmd(worktree_dir, tsan_build_dir, config)
+    rc, cfg_out, timed_out, _ = _exec_subproc(
+        cfg_cmd,
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    if timed_out or rc != 0:
+        return _fail_build(
+            round(time.monotonic() - build_started, 3),
+            cfg_out or "TSan cmake configure failed",
+            timed_out,
+        )
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return _fail_build(
+            round(time.monotonic() - build_started, 3),
+            "overall timeout exceeded before TSan build",
+            True,
+        )
+
+    rc, build_out, timed_out, _ = _exec_subproc(
+        ["cmake", "--build", str(tsan_build_dir)],
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    build_elapsed_s = round(time.monotonic() - build_started, 3)
+    if timed_out or rc != 0:
+        return _fail_build(
+            build_elapsed_s,
+            build_out or "TSan cmake build failed",
+            timed_out,
+        )
+
+    # 1. Run 100% ctest under TSan
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": True,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "build_ok": True,
+                "build_elapsed_s": build_elapsed_s,
+                "ctest_total": 0,
+                "ctest_passed": 0,
+                "ctest_failed": 0,
+                "functional_total": 0,
+                "functional_passed": 0,
+                "functional_failed": 0,
+                "failed_tests": [],
+                "failure_tail": "overall timeout exceeded before TSan ctest",
+            },
+            True,
+        )
+
+    ctest_cmd = [
+        "ctest",
+        "--test-dir",
+        str(tsan_build_dir),
+        "--output-on-failure",
+        "--no-tests=error",
+        f"-j{config.ctest_jobs}",
+    ]
+    c_rc, c_out, c_to, _ = _exec_subproc(
+        ctest_cmd,
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+    )
+    ctest_total = 0
+    ctest_passed = 0
+    ctest_failed = 0
+    m = _CTEST_SUMMARY_RE.search(c_out)
+    if m:
+        ctest_failed = int(m.group(2))
+        ctest_total = int(m.group(3))
+        ctest_passed = max(0, ctest_total - ctest_failed)
+
+    failed_tests: list[str] = []
+    in_failed_section = False
+    for line in c_out.splitlines():
+        if "The following tests FAILED:" in line:
+            in_failed_section = True
+            continue
+        if in_failed_section:
+            fm = _CTEST_FAILED_LINE_RE.match(line)
+            if fm:
+                failed_tests.append(fm.group(1))
+            elif not line.strip():
+                in_failed_section = False
+
+    ctest_ok = (not c_to) and (c_rc == 0) and (ctest_total > 0) and (ctest_failed == 0)
+
+    # 2. Run concurrency functional tests via <tsan_build_dir>/test/functional/test_runner.py
+    conc_scripts = _collect_concurrency_functional_scripts(
+        worktree_dir,
+        tsan_build_dir,
+        changed_files,
+        candidate_tests,
+    )
+    func_total = 0
+    func_passed = 0
+    func_failed = 0
+    func_ok = True
+    func_to = False
+    func_out = ""
+
+    if conc_scripts and not c_to:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            func_to = True
+            func_ok = False
+            func_out = "overall timeout exceeded before TSan functional tests"
+        else:
+            tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_tsan_func"
+            tmp_job_dir.mkdir(parents=True, exist_ok=True)
+            csv_path = tmp_job_dir / "tsan_func_results.csv"
+            tsan_runner = tsan_build_dir / "test" / "functional" / "test_runner.py"
+            func_cmd = [
+                sys.executable,
+                str(tsan_runner),
+                f"--jobs={config.functional_jobs}",
+                f"--timeout-factor={config.functional_timeout_factor}",
+                f"--tmpdirprefix={tmp_job_dir}",
+                "--combinedlogslen=25",
+                f"--resultsfile={csv_path}",
+                *conc_scripts,
+            ]
+            try:
+                f_rc, func_out, func_to, _ = _exec_subproc(
+                    func_cmd,
+                    cwd=worktree_dir,
+                    env=env,
+                    timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+                )
+                if csv_path.exists():
+                    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                        reader = csv.reader(fh)
+                        for row in reader:
+                            if not row:
+                                continue
+                            tname = row[0].strip()
+                            if not tname or tname.lower() == "test" or tname == "ALL":
+                                continue
+                            st = (row[1].strip() if len(row) > 1 else "").lower()
+                            func_total += 1
+                            if st == "passed":
+                                func_passed += 1
+                            elif st != "skipped":
+                                func_failed += 1
+                                failed_tests.append(tname)
+                func_ok = (not func_to) and (f_rc == 0) and (func_failed == 0)
+            finally:
+                _remove_tree(tmp_job_dir)
+
+    any_timeout = c_to or func_to
+    all_ok = ctest_ok and func_ok and (not any_timeout)
+    failure_tail = ""
+    if not all_ok:
+        tails = []
+        if not ctest_ok:
+            tails.append(c_out)
+        if not func_ok and func_out:
+            tails.append(func_out)
+        failure_tail = _tail_utf8("\n".join(tails), MAX_TAIL_BYTES)
+
+    return (
+        {
+            "ran": True,
+            "ok": all_ok,
+            "timed_out": any_timeout,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "build_ok": True,
+            "build_elapsed_s": build_elapsed_s,
+            "ctest_total": ctest_total,
+            "ctest_passed": ctest_passed,
+            "ctest_failed": ctest_failed,
+            "functional_total": func_total,
+            "functional_passed": func_passed,
+            "functional_failed": func_failed,
+            "failed_tests": failed_tests,
+            "failure_tail": failure_tail,
+        },
+        any_timeout,
+    )
+
+
+def _default_clang_tidy_result() -> dict[str, Any]:
+    return {
+        "ran": False,
+        "ok": True,
+        "timed_out": False,
+        "elapsed_s": 0.0,
+        "files_checked": 0,
+        "warning_count": 0,
+        "diagnostics": [],
+        "error": "",
+    }
+
+
+def _extract_diff_line_ranges(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+) -> dict[str, list[list[int]]]:
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return {}
+    proc = run_git(
+        ["diff", "-U0", f"{base_sha}..{head_sha}", "--", "src/"],
+        cwd=worktree_dir,
+        timeout_s=60.0,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+
+    ranges: dict[str, list[list[int]]] = {}
+    current_file: str | None = None
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            norm = _normalize_rel_path(target)
+            current_file = norm if norm.lower().endswith(_CPP_ALL_EXTENSIONS) else None
+            continue
+        if current_file is None:
+            continue
+        m = _DIFF_HUNK_RE.match(raw_line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if count <= 0:
+            continue
+        ranges.setdefault(current_file, []).append([start, start + count - 1])
+    return ranges
+
+
+def _normalize_compile_db_path(raw_file: str, directory: str, worktree_dir: Path) -> str:
+    norm = raw_file.replace("\\", "/")
+    wt_prefix = str(worktree_dir).replace("\\", "/").rstrip("/") + "/"
+    if norm.startswith(wt_prefix):
+        return _normalize_rel_path(norm[len(wt_prefix):])
+    if directory:
+        dir_norm = directory.replace("\\", "/").rstrip("/")
+        if not Path(norm).is_absolute():
+            joined = f"{dir_norm}/{norm}".replace("\\", "/")
+            if joined.startswith(wt_prefix):
+                return _normalize_rel_path(joined[len(wt_prefix):])
+    idx = norm.find("/src/")
+    if idx != -1:
+        return _normalize_rel_path(norm[idx + 1:])
+    return _normalize_rel_path(norm)
+
+
+def run_clang_tidy(
+    worktree_dir: Path,
+    changed_files: Sequence[str],
+    base_sha: str,
+    head_sha: str,
+    config: Any,
+    *,
+    deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    """Run diff-scoped clang-tidy using compile_commands.json and --line-filter (advisory)."""
+    started = time.monotonic()
+    build_dir = Path(config.build_dir)
+    compile_db_path = build_dir / "compile_commands.json"
+    if not compile_db_path.is_file():
+        return _default_clang_tidy_result(), False
+
+    try:
+        raw_db = json.loads(compile_db_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return _default_clang_tidy_result(), False
+
+    if not isinstance(raw_db, list) or not raw_db:
+        return _default_clang_tidy_result(), False
+
+    tu_by_rel: dict[str, str] = {}
+    tu_by_dir: dict[str, list[str]] = {}
+    for entry in raw_db:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_file = str(entry.get("file") or "").strip()
+        if not raw_file:
+            continue
+        raw_dir = str(entry.get("directory") or "").strip()
+        rel = _normalize_compile_db_path(raw_file, raw_dir, worktree_dir)
+        if not rel:
+            continue
+        tu_by_rel[rel] = raw_file
+        parent = str(Path(rel).parent).replace("\\", "/")
+        tu_by_dir.setdefault(parent, []).append(rel)
+
+    if not tu_by_rel:
+        return _default_clang_tidy_result(), False
+
+    norm_changed = [
+        _normalize_rel_path(p)
+        for p in changed_files
+        if _normalize_rel_path(p).lower().endswith(_CPP_ALL_EXTENSIONS)
+    ]
+    if not norm_changed:
+        return _default_clang_tidy_result(), False
+
+    selected_tus: list[str] = []
+    seen_tus: set[str] = set()
+    changed_headers: list[str] = []
+
+    for rel in norm_changed:
+        low = rel.lower()
+        if low.endswith(_CPP_TU_EXTENSIONS):
+            if rel in tu_by_rel and rel not in seen_tus:
+                seen_tus.add(rel)
+                selected_tus.append(rel)
+        elif low.endswith(_CPP_HDR_EXTENSIONS):
+            changed_headers.append(rel)
+            parent = str(Path(rel).parent).replace("\\", "/")
+            stem = Path(rel).stem
+            siblings = tu_by_dir.get(parent, [])
+            matched_same_stem = [s for s in siblings if Path(s).stem == stem]
+            picks = matched_same_stem if matched_same_stem else siblings[:3]
+            for tu in picks:
+                if tu not in seen_tus:
+                    seen_tus.add(tu)
+                    selected_tus.append(tu)
+
+    if not selected_tus:
+        return _default_clang_tidy_result(), False
+
+    line_ranges = _extract_diff_line_ranges(worktree_dir, base_sha, head_sha)
+    line_filter_entries: list[dict[str, Any]] = []
+    for rel in selected_tus:
+        ranges = line_ranges.get(rel)
+        if ranges:
+            line_filter_entries.append({"name": rel, "lines": ranges})
+    for hdr in changed_headers:
+        ranges = line_ranges.get(hdr)
+        if ranges:
+            line_filter_entries.append({"name": hdr, "lines": ranges})
+    if not line_filter_entries:
+        for rel in selected_tus:
+            line_filter_entries.append({"name": rel})
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        res = _default_clang_tidy_result()
+        res["ran"] = True
+        res["timed_out"] = True
+        res["error"] = "overall timeout exceeded before clang-tidy"
+        return res, True
+
+    tu_args = [tu_by_rel[rel] for rel in selected_tus]
+    cmd = [
+        "clang-tidy",
+        "-p",
+        str(build_dir),
+        "--checks=-bitcoin-*",
+        "--warnings-as-errors=",
+        f"--line-filter={json.dumps(line_filter_entries)}",
+    ]
+    if changed_headers:
+        basenames = sorted({re.escape(Path(h).name) for h in changed_headers})
+        cmd.append(f"--header-filter=({'|'.join(basenames)})$")
+    cmd.extend(tu_args)
+
+    try:
+        _rc, out, timed_out, elapsed = _exec_subproc(
+            cmd,
+            cwd=worktree_dir,
+            env=_base_ccache_env(config),
+            timeout_s=min(float(config.clang_tidy_timeout_s), max(1.0, rem)),
+            low_priority=True,
+        )
+    except OSError as exc:
+        res = _default_clang_tidy_result()
+        res["error"] = f"clang-tidy unavailable: {exc}"
+        return res, False
+
+    diagnostics: list[dict[str, Any]] = []
+    seen_diags: set[tuple[str, int, int, str]] = set()
+    wt_prefix = str(worktree_dir).replace("\\", "/").rstrip("/") + "/"
+    for line in out.splitlines():
+        m = _TIDY_DIAG_RE.match(line.strip())
+        if not m:
+            continue
+        raw_path, line_s, col_s, msg, check = m.groups()
+        norm_p = raw_path.replace("\\", "/")
+        if norm_p.startswith(wt_prefix):
+            norm_p = norm_p[len(wt_prefix):]
+        elif "/src/" in norm_p:
+            norm_p = norm_p[norm_p.find("/src/") + 1:]
+        norm_p = _normalize_rel_path(norm_p)
+        ln = int(line_s)
+        col = int(col_s)
+        chk = (check or "").strip()
+        key = (norm_p, ln, col, chk)
+        if key in seen_diags:
+            continue
+        seen_diags.add(key)
+        diagnostics.append(
+            {
+                "file": norm_p,
+                "line": ln,
+                "column": col,
+                "check": chk,
+                "message": msg.strip(),
+            }
+        )
+        if len(diagnostics) >= MAX_TIDY_DIAGNOSTICS:
+            break
+
+    return (
+        {
+            "ran": True,
+            "ok": True,  # Advisory suite: tidy diagnostics never fail all_passed
+            "timed_out": timed_out,
+            "elapsed_s": elapsed,
+            "files_checked": len(selected_tus),
+            "warning_count": len(diagnostics),
+            "diagnostics": diagnostics,
+            "error": "clang-tidy timed out" if timed_out else "",
+        },
+        timed_out,
+    )
+
+
+def build_nowallet_cmake_configure_cmd(
+    worktree_dir: Path,
+    nowallet_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build CMake configure command for ENABLE_WALLET=OFF compile-matrix verification."""
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(nowallet_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DENABLE_WALLET=OFF",
+        "-DENABLE_IPC=OFF",
+        "-DBUILD_GUI=OFF",
+        "-DBUILD_TESTS=ON",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def build_gcc_cmake_configure_cmd(
+    worktree_dir: Path,
+    gcc_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build CMake configure command for GCC/g++ native-linker compile-matrix verification."""
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(gcc_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=gcc",
+        "-DCMAKE_CXX_COMPILER=g++",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DENABLE_WALLET=ON",
+        "-DENABLE_IPC=ON",
+        "-DBUILD_GUI=OFF",
+        "-DBUILD_TESTS=ON",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def _run_compile_matrix_tree(
+    worktree_dir: Path,
+    build_dir: Path,
+    cfg_cmd: list[str],
+    config: Any,
+    *,
+    label: str,
+    deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    started = time.monotonic()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
+    env = _base_ccache_env(config)
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": True,
+                "elapsed_s": 0.0,
+                "ccache_hit_rate": "",
+                "error_tail": f"overall timeout exceeded before {label} configure",
+            },
+            True,
+        )
+
+    rc, cfg_out, timed_out, _ = _exec_subproc(
+        cfg_cmd,
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    if timed_out or rc != 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": timed_out,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
+                "error_tail": _tail_utf8(cfg_out or f"{label} cmake configure failed", MAX_TAIL_BYTES),
+            },
+            timed_out,
+        )
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": True,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
+                "error_tail": f"overall timeout exceeded before {label} build",
+            },
+            True,
+        )
+
+    rc, build_out, timed_out, _ = _exec_subproc(
+        ["cmake", "--build", str(build_dir)],
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    ok = (not timed_out) and (rc == 0)
+    return (
+        {
+            "ran": True,
+            "ok": ok,
+            "timed_out": timed_out,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
+            "error_tail": "" if ok else _tail_utf8(build_out or f"{label} build failed", MAX_TAIL_BYTES),
+        },
+        timed_out,
+    )
+
+
+def run_nowallet_compile(
+    worktree_dir: Path,
+    config: Any,
+    *,
+    deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    """Configure and build /data/build-nowallet (-DENABLE_WALLET=OFF)."""
+    nowallet_dir = Path(config.nowallet_build_dir)
+    cmd = build_nowallet_cmake_configure_cmd(worktree_dir, nowallet_dir, config)
+    return _run_compile_matrix_tree(
+        worktree_dir,
+        nowallet_dir,
+        cmd,
+        config,
+        label="nowallet_compile",
+        deadline=deadline,
+    )
+
+
+def run_gcc_compile(
+    worktree_dir: Path,
+    config: Any,
+    *,
+    deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    """Configure and build /data/build-gcc (gcc/g++ native linker)."""
+    gcc_dir = Path(config.gcc_build_dir)
+    cmd = build_gcc_cmake_configure_cmd(worktree_dir, gcc_dir, config)
+    return _run_compile_matrix_tree(
+        worktree_dir,
+        gcc_dir,
+        cmd,
+        config,
+        label="gcc_compile",
+        deadline=deadline,
+    )

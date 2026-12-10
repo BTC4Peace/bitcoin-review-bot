@@ -64,9 +64,44 @@ class DeployAndConfigTests(unittest.TestCase):
             "dynamic_timeout_s",
             "dynamic_poll_interval_s",
             "max_dynamic_bytes",
+            "max_mutation_bytes",
+            "max_coverage_bytes",
             "dynamic_suites",
         ):
             self.assertIn(toml_key, builder_ts)
+
+        # Verify Phase 3 bot defaults & all 13 dynamic suites in StartOS configBuilder / store / configureBot
+        self.assertIn("z.number().catch(3600)", store_ts)
+        self.assertIn("default: 3600", cfg_bot)
+        self.assertIn("max_dynamic_bytes = 20000", builder_ts)
+        self.assertIn("max_mutation_bytes = 12000", builder_ts)
+        self.assertIn("max_coverage_bytes = 8000", builder_ts)
+        self.assertIn("|| 3600", builder_ts)
+        expected_13_suites = (
+            "ctest_all",
+            "unit_stress",
+            "functional_all",
+            "flake_stress",
+            "fuzz_smoke",
+            "draft_compile_check",
+            "mutation_test",
+            "tsan_verify",
+            "clang_tidy",
+            "nowallet_compile",
+            "gcc_compile",
+            "valgrind_fuzz",
+            "fuzz_coverage",
+        )
+        for suite in expected_13_suites:
+            self.assertIn(f'"{suite}"', builder_ts)
+
+        config_example_txt = (_PROJECT_ROOT / "config.example.toml").read_text(encoding="utf-8")
+        self.assertIn("dynamic_timeout_s = 3600.0", config_example_txt)
+        self.assertIn("max_dynamic_bytes = 20000", config_example_txt)
+        self.assertIn("max_mutation_bytes = 12000", config_example_txt)
+        self.assertIn("max_coverage_bytes = 8000", config_example_txt)
+        for suite in expected_13_suites:
+            self.assertIn(f'"{suite}"', config_example_txt)
 
         # Verify every single-quoted i18n('...') call across deploy/startos/startos/**/*.ts exists in default.ts
         import re
@@ -83,7 +118,7 @@ class DeployAndConfigTests(unittest.TestCase):
 
         # Verify StartOS version bump & backward-compatible worker dependency range
         current_ts = (startos_dir / "versions" / "current.ts").read_text(encoding="utf-8")
-        self.assertIn("0.3.0:0", current_ts)
+        self.assertIn("0.4.0:0", current_ts)
         deps_ts = (startos_dir / "dependencies.ts").read_text(encoding="utf-8")
         self.assertIn(">=0.1.0:0", deps_ts)
 
@@ -93,6 +128,9 @@ class DeployAndConfigTests(unittest.TestCase):
         worker_dir = _PROJECT_ROOT / "deploy" / "startos-worker" / "startos"
         store_ts = (worker_dir / "fileModels" / "store.json.ts").read_text(encoding="utf-8")
         cfg_worker_ts = (worker_dir / "actions" / "configureWorker.ts").read_text(encoding="utf-8")
+        clear_cache_ts = (worker_dir / "actions" / "clearBuildCache.ts").read_text(encoding="utf-8")
+        fuzz_action_ts = (worker_dir / "actions" / "fuzzStatusAndCrashes.ts").read_text(encoding="utf-8")
+        actions_index_ts = (worker_dir / "actions" / "index.ts").read_text(encoding="utf-8")
         main_ts = (worker_dir / "main.ts").read_text(encoding="utf-8")
         default_ts = (worker_dir / "i18n" / "dictionaries" / "default.ts").read_text(encoding="utf-8")
         current_ts = (worker_dir / "versions" / "current.ts").read_text(encoding="utf-8")
@@ -106,11 +144,29 @@ class DeployAndConfigTests(unittest.TestCase):
             "unitRuns",
             "fuzzEnabled",
             "fuzzSeconds",
+            "fuzzDeepSeconds",
             "dynamicTimeoutS",
+            "mutationEnabled",
+            "tsanEnabled",
+            "clangTidyEnabled",
+            "compileMatrixEnabled",
+            "valgrindFuzzEnabled",
+            "fuzzCoverageEnabled",
+            "idleFuzzEnabled",
         ):
             self.assertIn(key, store_ts)
             self.assertIn(key, cfg_worker_ts)
             self.assertIn(key, main_ts)
+
+        # Verify Phase 3 worker defaults in store.json.ts and configureWorker.ts
+        self.assertIn("ccacheMaxGb: z.number().catch(80)", store_ts)
+        self.assertIn("fuzzSeconds: z.number().catch(60)", store_ts)
+        self.assertIn("fuzzDeepSeconds: z.number().catch(180)", store_ts)
+        self.assertIn("dynamicTimeoutS: z.number().catch(3600)", store_ts)
+        self.assertIn("default: 80", cfg_worker_ts)
+        self.assertIn("default: 60", cfg_worker_ts)
+        self.assertIn("default: 180", cfg_worker_ts)
+        self.assertIn("default: 3600", cfg_worker_ts)
 
         for env_var in (
             "WORKER_DYNAMIC_ENABLED",
@@ -122,11 +178,45 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_UNIT_RUNS",
             "WORKER_FUZZ_ENABLED",
             "WORKER_FUZZ_SECONDS",
+            "WORKER_FUZZ_DEEP_SECONDS",
             "WORKER_DYNAMIC_TIMEOUT_S",
+            "WORKER_MUTATION_ENABLED",
+            "WORKER_TSAN_ENABLED",
+            "WORKER_CLANG_TIDY_ENABLED",
+            "WORKER_COMPILE_MATRIX_ENABLED",
+            "WORKER_VALGRIND_FUZZ_ENABLED",
+            "WORKER_FUZZ_COVERAGE_ENABLED",
+            "WORKER_IDLE_FUZZ_ENABLED",
+            "WORKER_TSAN_BUILD_DIR",
+            "WORKER_TSAN_LIBCXX_DIR",
+            "WORKER_NOWALLET_BUILD_DIR",
+            "WORKER_GCC_BUILD_DIR",
+            "WORKER_FUZZ_NOSAN_BUILD_DIR",
+            "WORKER_VALGRIND_BUILD_DIR",
+            "WORKER_COV_BUILD_DIR",
+            "WORKER_FUZZ_DISCOVERED_DIR",
+            "WORKER_FUZZ_CRASHES_DIR",
+            "WORKER_MUTATION_DIR",
         ):
             self.assertIn(env_var, main_ts)
 
-        self.assertIn("0.2.0:0", current_ts)
+        for clear_key in (
+            "clear_tsan_build",
+            "clear_nowallet_build",
+            "clear_gcc_build",
+            "clear_fuzz_nosan_build",
+            "clear_valgrind_build",
+            "clear_cov_build",
+            "clear_fuzz_discovered",
+            "clear_mutation",
+        ):
+            self.assertIn(clear_key, clear_cache_ts)
+
+        self.assertIn("/v1/dynamic/fuzz/idle", fuzz_action_ts)
+        self.assertIn("/v1/dynamic/fuzz/crashes", fuzz_action_ts)
+        self.assertIn("fuzzStatusAndCrashes", actions_index_ts)
+
+        self.assertIn("0.3.0:0", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",

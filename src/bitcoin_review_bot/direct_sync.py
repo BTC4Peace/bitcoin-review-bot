@@ -630,6 +630,7 @@ def _resolve_and_compile_check(
             f.startswith("src/")
             and f.endswith((".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"))
             and not f.startswith(("src/test/", "src/wallet/test/", "src/qt/test/"))
+            and "/test/" not in f
             for f in changed_files
         )
         try:

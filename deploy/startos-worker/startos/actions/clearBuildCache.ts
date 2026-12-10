@@ -29,6 +29,38 @@ const inputSpec = InputSpec.of({
     name: i18n('Clear Cached Fuzz Seed Corpora (/data/fuzz_corpora)'),
     default: false,
   }),
+  clearTsanBuild: Value.toggle({
+    name: i18n('Clear TSan Build Directory (/data/build-tsan)'),
+    default: false,
+  }),
+  clearNowalletBuild: Value.toggle({
+    name: i18n('Clear No-Wallet Build Directory (/data/build-nowallet)'),
+    default: false,
+  }),
+  clearGccBuild: Value.toggle({
+    name: i18n('Clear GCC Build Directory (/data/build-gcc)'),
+    default: false,
+  }),
+  clearFuzzNosanBuild: Value.toggle({
+    name: i18n('Clear Fuzz-NoSan Build Directory (/data/build-fuzz-nosan)'),
+    default: false,
+  }),
+  clearValgrindBuild: Value.toggle({
+    name: i18n('Clear Valgrind Fuzz Build Directory (/data/build-valgrind)'),
+    default: false,
+  }),
+  clearCovBuild: Value.toggle({
+    name: i18n('Clear Coverage Fuzz Build Directory (/data/build-cov)'),
+    default: false,
+  }),
+  clearFuzzDiscovered: Value.toggle({
+    name: i18n('Clear Discovered Fuzz Seeds (/data/fuzz_discovered)'),
+    default: false,
+  }),
+  clearMutation: Value.toggle({
+    name: i18n('Clear Mutation Workspace (/data/mutation)'),
+    default: false,
+  }),
 })
 
 export const clearBuildCache = sdk.Action.withInput(
@@ -54,6 +86,14 @@ export const clearBuildCache = sdk.Action.withInput(
     clearFuzzBuild: true,
     clearCcache: true,
     clearFuzzCorpora: false,
+    clearTsanBuild: false,
+    clearNowalletBuild: false,
+    clearGccBuild: false,
+    clearFuzzNosanBuild: false,
+    clearValgrindBuild: false,
+    clearCovBuild: false,
+    clearFuzzDiscovered: false,
+    clearMutation: false,
   }),
 
   async ({ effects, input }) => {
@@ -65,6 +105,14 @@ export const clearBuildCache = sdk.Action.withInput(
       clear_fuzz_build: input.clearFuzzBuild,
       clear_ccache: input.clearCcache,
       clear_fuzz_corpora: input.clearFuzzCorpora,
+      clear_tsan_build: input.clearTsanBuild,
+      clear_nowallet_build: input.clearNowalletBuild,
+      clear_gcc_build: input.clearGccBuild,
+      clear_fuzz_nosan_build: input.clearFuzzNosanBuild,
+      clear_valgrind_build: input.clearValgrindBuild,
+      clear_cov_build: input.clearCovBuild,
+      clear_fuzz_discovered: input.clearFuzzDiscovered,
+      clear_mutation: input.clearMutation,
     })
 
     let output = ''

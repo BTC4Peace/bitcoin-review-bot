@@ -14,7 +14,13 @@ permissions:
 jobs:
   build-worker-s9pk:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
+      - name: Free disk space on runner
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+
       - name: Checkout repository
         uses: actions/checkout@v6
 

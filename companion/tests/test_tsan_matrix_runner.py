@@ -1,0 +1,236 @@
+"""Unit tests for TSan verification, diff-scoped clang-tidy, and secondary compile matrix."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_audit_worker.dynamic_runner import DynamicConfig
+from bitcoin_audit_worker.git_sync import GitCloneManager, run_git
+from bitcoin_audit_worker.tsan_matrix_runner import (
+    MAX_TIDY_DIAGNOSTICS,
+    build_gcc_cmake_configure_cmd,
+    build_nowallet_cmake_configure_cmd,
+    build_tsan_cmake_configure_cmd,
+    build_tsan_env,
+    run_clang_tidy,
+    run_gcc_compile,
+    run_nowallet_compile,
+    run_tsan_verify,
+)
+
+try:
+    from test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+except ImportError:
+    from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+
+
+class TestTsanAndMatrixRunner(unittest.TestCase):
+    def test_tsan_env_and_cmake_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                tsan_libcxx_dir=Path("/opt/tsan-libcxx"),
+            )
+            env = build_tsan_env(cfg.worktree_dir, cfg)
+            self.assertIn("halt_on_error=1", env["TSAN_OPTIONS"])
+            self.assertIn("second_deadlock_stack=1", env["TSAN_OPTIONS"])
+            self.assertIn("enable_adaptive_delay=1", env["TSAN_OPTIONS"])
+            self.assertIn("test/sanitizer_suppressions/tsan", env["TSAN_OPTIONS"].replace("\\", "/"))
+
+            tsan_cmd = build_tsan_cmake_configure_cmd(cfg.worktree_dir, cfg.tsan_build_dir, cfg)
+            self.assertIn("-DSANITIZERS=thread", tsan_cmd)
+            self.assertIn("-DENABLE_IPC=OFF", tsan_cmd)
+            self.assertIn("-DWITH_ZMQ=OFF", tsan_cmd)
+            self.assertIn("-DBUILD_GUI=OFF", tsan_cmd)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", tsan_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", tsan_cmd)
+            self.assertFalse(any("-g1" in arg for arg in tsan_cmd))
+            cxx_flag = next(a for a in tsan_cmd if a.startswith("-DCMAKE_CXX_FLAGS="))
+            self.assertIn("/opt/tsan-libcxx/include/c++/v1", cxx_flag)
+            self.assertIn("/opt/tsan-libcxx/lib", cxx_flag)
+
+            nw_cmd = build_nowallet_cmake_configure_cmd(cfg.worktree_dir, cfg.nowallet_build_dir, cfg)
+            self.assertIn("-DENABLE_WALLET=OFF", nw_cmd)
+            self.assertIn("-DENABLE_IPC=OFF", nw_cmd)
+            self.assertIn("-DBUILD_GUI=OFF", nw_cmd)
+            self.assertIn("-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld", nw_cmd)
+
+            gcc_cmd = build_gcc_cmake_configure_cmd(cfg.worktree_dir, cfg.gcc_build_dir, cfg)
+            self.assertIn("-DCMAKE_C_COMPILER=gcc", gcc_cmd)
+            self.assertIn("-DCMAKE_CXX_COMPILER=g++", gcc_cmd)
+            self.assertIn("-DENABLE_WALLET=ON", gcc_cmd)
+            self.assertIn("-DENABLE_IPC=ON", gcc_cmd)
+            self.assertFalse(any("fuse-ld=lld" in a for a in gcc_cmd))
+
+    def test_run_tsan_verify_dispatch_and_race_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seen_cmds: list[list[str]] = []
+
+            def fake_pass(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                exe = Path(cmd_list[0]).name
+                if exe == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 50\n", False, 0.5
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text(
+                        "test,status,duration(seconds)\n"
+                        "p2p_handshake.py,Passed,1.0\n"
+                        "mempool_limit.py,Passed,1.2\n"
+                        "ALL,Passed,2.2\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 0.5
+                return 0, "", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_pass):
+                res, to = run_tsan_verify(
+                    cfg.worktree_dir,
+                    ["src/txmempool.cpp", "test/functional/feature_pruning.py"],
+                    {"functional": ["p2p_handshake.py", "mempool_limit.py", "feature_other.py"]},
+                    cfg,
+                    job_id="tsan1",
+                    deadline=time.monotonic() + 120.0,
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["ctest_total"], 50)
+            self.assertEqual(res["functional_total"], 2)
+            self.assertEqual(res["functional_passed"], 2)
+            runner_cmds = [c for c in seen_cmds if len(c) > 1 and "test_runner.py" in str(c[1])]
+            self.assertEqual(len(runner_cmds), 1)
+            # Must invoke <tsan_build_dir>/test/functional/test_runner.py
+            self.assertIn(str(cfg.tsan_build_dir), runner_cmds[0][1])
+            self.assertIn("p2p_handshake.py", runner_cmds[0])
+            self.assertIn("mempool_limit.py", runner_cmds[0])
+            self.assertNotIn("feature_other.py", runner_cmds[0])
+
+            # Data race failure in ctest -> ok=False
+            def fake_race(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name == "ctest":
+                    return 8, "50% tests passed, 1 tests failed out of 2\nWARNING: ThreadSanitizer: data race\n", False, 0.3
+                return 0, "", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_race):
+                res_fail, _ = run_tsan_verify(
+                    cfg.worktree_dir,
+                    ["src/txmempool.cpp"],
+                    {},
+                    cfg,
+                    job_id="tsan2",
+                    deadline=time.monotonic() + 120.0,
+                )
+            self.assertFalse(res_fail["ok"])
+            self.assertIn("ThreadSanitizer: data race", res_fail["failure_tail"])
+
+    def test_clang_tidy_header_mapping_line_filter_and_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "src" / "validation.h").write_text("int ConnectBlock();\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "edit header"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(worktree_dir=root / "wt", build_dir=root / "build", tmp_dir=root / "tmp")
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+
+                # Missing compile_commands.json -> graceful ran=False, ok=True
+                res_missing, _ = run_clang_tidy(wt, ["src/validation.h"], head_sha, new_head, cfg, deadline=time.monotonic() + 60.0)
+                self.assertFalse(res_missing["ran"])
+                self.assertTrue(res_missing["ok"])
+
+                cfg.build_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.build_dir / "compile_commands.json").write_text(
+                    json.dumps(
+                        [
+                            {
+                                "directory": str(cfg.build_dir),
+                                "command": "clang++ -c src/validation.cpp",
+                                "file": str(wt / "src" / "validation.cpp"),
+                            }
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+
+                seen_tidy_cmds: list[list[str]] = []
+                diag_lines = "\n".join(
+                    f"{wt}/src/validation.h:{i}:5: warning: issue #{i} [bugprone-use-after-move]"
+                    for i in range(1, 70)
+                )
+
+                def fake_tidy(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    seen_tidy_cmds.append(list(cmd))
+                    return 0, diag_lines, False, 0.2
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tidy):
+                    res, to = run_clang_tidy(
+                        wt,
+                        ["src/validation.h"],
+                        head_sha,
+                        new_head,
+                        cfg,
+                        deadline=time.monotonic() + 60.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["files_checked"], 1)
+            self.assertEqual(res["warning_count"], MAX_TIDY_DIAGNOSTICS)
+            self.assertEqual(len(res["diagnostics"]), MAX_TIDY_DIAGNOSTICS)
+            self.assertEqual(res["diagnostics"][0]["check"], "bugprone-use-after-move")
+            tidy_cmd = seen_tidy_cmds[0]
+            self.assertIn("--checks=-bitcoin-*", tidy_cmd)
+            self.assertTrue(any(a.startswith("--line-filter=") for a in tidy_cmd))
+            self.assertTrue(any(a.startswith("--header-filter=") and "validation\\.h" in a for a in tidy_cmd))
+            self.assertIn(str(wt / "src" / "validation.cpp"), tidy_cmd)
+
+    def test_nowallet_and_gcc_compile_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(worktree_dir=root / "wt", build_dir=root / "build", tmp_dir=root / "tmp")
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+
+            def fake_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if list(cmd)[:2] == ["cmake", "--build"]:
+                    return 1, "error: implicit instantiation of undefined template\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fail):
+                nw_res, nw_to = run_nowallet_compile(cfg.worktree_dir, cfg, deadline=time.monotonic() + 60.0)
+                gcc_res, gcc_to = run_gcc_compile(cfg.worktree_dir, cfg, deadline=time.monotonic() + 60.0)
+
+            self.assertFalse(nw_to)
+            self.assertTrue(nw_res["ran"])
+            self.assertFalse(nw_res["ok"])
+            self.assertIn("undefined template", nw_res["error_tail"])
+
+            self.assertFalse(gcc_to)
+            self.assertTrue(gcc_res["ran"])
+            self.assertFalse(gcc_res["ok"])
+            self.assertIn("undefined template", gcc_res["error_tail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

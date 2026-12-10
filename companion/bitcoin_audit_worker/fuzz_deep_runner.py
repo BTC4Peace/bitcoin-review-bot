@@ -1,0 +1,1642 @@
+"""Deep 2-stage fuzzing, Valgrind replay, LLVM diff coverage, idle fuzzer, and eval sandbox."""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, run_git
+
+logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
+
+MAX_TAIL_BYTES = 8_192
+MAX_MINIMIZED_B64_BYTES = 2048
+MAX_VALGRIND_SEEDS_PER_TARGET = 64
+_EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
+_LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
+_COV_IGNORE_REGEX = r"(^|/)(src/crc32c/|src/leveldb/|src/minisketch/|src/secp256k1/|src/test/)"
+
+
+def _normalize_rel_path(path: str) -> str:
+    norm = (path or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def normalize_cov_path(raw_path: str, worktree_dir: Path | None = None) -> str:
+    """Normalize an llvm-cov exported filename to repo-relative POSIX path (e.g. src/...)."""
+    norm = (raw_path or "").replace("\\", "/").strip()
+    if worktree_dir is not None:
+        wt_prefix = str(worktree_dir).replace("\\", "/").rstrip("/") + "/"
+        if norm.startswith(wt_prefix):
+            return _normalize_rel_path(norm[len(wt_prefix):])
+        if os.name == "nt" or (len(wt_prefix) >= 2 and wt_prefix[1] == ":"):
+            if norm.lower().startswith(wt_prefix.lower()):
+                return _normalize_rel_path(norm[len(wt_prefix):])
+    idx = norm.find("/src/")
+    if idx != -1:
+        return _normalize_rel_path(norm[idx + 1:])
+    if norm.startswith("src/"):
+        return _normalize_rel_path(norm)
+    return _normalize_rel_path(norm)
+
+
+def _tail_utf8(text: str, max_bytes: int = MAX_TAIL_BYTES) -> str:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._tail_utf8(text, max_bytes)
+
+
+def _resolve_binary(base_path: Path) -> Path:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._resolve_binary(base_path)
+
+
+def _build_sanitizer_env(worktree_dir: Path, config: Any) -> dict[str, str]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner.build_sanitizer_env(worktree_dir, config)
+
+
+def _exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = False,
+) -> tuple[int, str, bool, float]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._run_subprocess(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def build_fuzz_nosan_cmake_configure_cmd(
+    worktree_dir: Path,
+    fuzz_nosan_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build CMake configure command for fast libFuzzer-nosan idle exploration."""
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(fuzz_nosan_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DBUILD_FOR_FUZZING=ON",
+        "-DSANITIZERS=fuzzer",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def build_valgrind_cmake_configure_cmd(
+    worktree_dir: Path,
+    valgrind_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build CMake configure command for non-sanitizer fuzz binary replayed under Valgrind."""
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(valgrind_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DBUILD_FOR_FUZZING=ON",
+        "-DBUILD_GUI=OFF",
+        "-DWITH_USDT=OFF",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def build_cov_cmake_configure_cmd(
+    worktree_dir: Path,
+    cov_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build CMake configure command for LLVM source-based coverage fuzz binary."""
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(cov_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS=-fprofile-instr-generate -fcoverage-mapping",
+        "-DCMAKE_CXX_FLAGS=-fprofile-instr-generate -fcoverage-mapping",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DBUILD_FOR_FUZZING=ON",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def _find_dict_file(corpora_dir: Path, target: str) -> Path | None:
+    dicts_dir = corpora_dir / "fuzz_dicts"
+    if not dicts_dir.is_dir():
+        return None
+    for cand in (dicts_dir / f"{target}.dict", dicts_dir / target):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_seed_dir(corpora_dir: Path, target: str) -> Path | None:
+    nested = corpora_dir / "fuzz_corpora" / target
+    if nested.is_dir() and any(nested.iterdir()):
+        return nested
+    direct = corpora_dir / target
+    if direct.is_dir() and any(direct.iterdir()):
+        return direct
+    return None
+
+
+def ensure_fuzz_corpus_and_dicts(
+    target: str,
+    config: Any,
+    corpora_lock: threading.Lock,
+) -> tuple[Path | None, Path | None]:
+    """Ensure qa-assets fuzz_corpora/<target> and fuzz_dicts/ are fetched lazily under lock."""
+    corpora_dir = Path(config.fuzz_corpora_dir)
+    seed_dir = _find_seed_dir(corpora_dir, target)
+    dict_file = _find_dict_file(corpora_dir, target)
+    if seed_dir is not None and (corpora_dir / "fuzz_dicts").is_dir():
+        return seed_dir, dict_file
+
+    with corpora_lock:
+        seed_dir = _find_seed_dir(corpora_dir, target)
+        dict_file = _find_dict_file(corpora_dir, target)
+        if seed_dir is not None and (corpora_dir / "fuzz_dicts").is_dir():
+            return seed_dir, dict_file
+        try:
+            corpora_dir.mkdir(parents=True, exist_ok=True)
+            if not (corpora_dir / ".git").exists():
+                run_git(
+                    [
+                        "clone",
+                        "--depth=1",
+                        "--filter=blob:none",
+                        "--sparse",
+                        "--",
+                        config.qa_assets_url,
+                        str(corpora_dir),
+                    ],
+                    cwd=corpora_dir.parent,
+                    timeout_s=60.0,
+                )
+                run_git(
+                    ["sparse-checkout", "init", "--cone"],
+                    cwd=corpora_dir,
+                    timeout_s=30.0,
+                )
+            run_git(
+                ["sparse-checkout", "add", f"fuzz_corpora/{target}", "fuzz_dicts"],
+                cwd=corpora_dir,
+                timeout_s=60.0,
+            )
+        except Exception as exc:
+            logger.debug("qa-assets sparse fetch failed for %s: %s", target, exc)
+
+        return _find_seed_dir(corpora_dir, target), _find_dict_file(corpora_dir, target)
+
+
+def _parse_libfuzzer_runs(output: str) -> int:
+    done_matches = _LIBFUZZER_DONE_RE.findall(output or "")
+    if done_matches:
+        return int(done_matches[-1])
+    stat_m = _LIBFUZZER_STAT_RE.search(output or "")
+    if stat_m:
+        return int(stat_m.group(1))
+    return 0
+
+
+def _is_addrman_target(target: str) -> bool:
+    return "addrman" in target or target.startswith("address_")
+
+
+def _save_private_crash(
+    *,
+    fuzz_crashes_dir: Path,
+    target: str,
+    commit_sha: str,
+    reproduced: bool,
+    artifact_path: Path,
+    repro_command: str,
+    stack_tail: str,
+) -> dict[str, Any]:
+    fuzz_crashes_dir.mkdir(parents=True, exist_ok=True)
+    crash_id = f"{target}_{uuid.uuid4().hex[:12]}"
+    raw_bytes = artifact_path.read_bytes()
+    size_bytes = len(raw_bytes)
+    b64_payload = (
+        base64.b64encode(raw_bytes).decode("ascii")
+        if size_bytes <= MAX_MINIMIZED_B64_BYTES
+        else ""
+    )
+    bin_dest = fuzz_crashes_dir / f"{crash_id}.bin"
+    bin_dest.write_bytes(raw_bytes)
+
+    found_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    record = {
+        "crash_id": crash_id,
+        "target": target,
+        "commit_sha": commit_sha,
+        "found_at": found_at,
+        "reproduced": reproduced,
+        "size_bytes": size_bytes,
+        "repro_command": repro_command,
+        "stack_tail": _tail_utf8(stack_tail, MAX_TAIL_BYTES),
+        "base64_payload": b64_payload,
+    }
+    json_dest = fuzz_crashes_dir / f"{crash_id}.json"
+    json_dest.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    return record
+
+
+def list_private_crashes(fuzz_crashes_dir: Path) -> dict[str, Any]:
+    """List locally persisted private fuzz crashes sorted newest-first."""
+    crashes: list[dict[str, Any]] = []
+    if fuzz_crashes_dir.is_dir():
+        for entry in fuzz_crashes_dir.glob("*.json"):
+            try:
+                parsed = json.loads(entry.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict):
+                crashes.append(parsed)
+    crashes.sort(key=lambda c: (str(c.get("found_at") or ""), str(c.get("crash_id") or "")), reverse=True)
+    return {
+        "crashes_dir": str(fuzz_crashes_dir),
+        "count": len(crashes),
+        "crashes": crashes,
+    }
+
+
+def _count_discovered_seeds(fuzz_discovered_dir: Path) -> int:
+    if not fuzz_discovered_dir.is_dir():
+        return 0
+    total = 0
+    try:
+        for entry in fuzz_discovered_dir.rglob("*"):
+            if entry.is_file():
+                total += 1
+    except OSError:
+        return total
+    return total
+
+
+def _default_minimized_reproducer() -> dict[str, Any]:
+    return {
+        "reproduced": False,
+        "artifact_path": "",
+        "size_bytes": 0,
+        "repro_command": "",
+        "base64_payload": "",
+    }
+
+
+def run_deep_fuzz(
+    worktree_dir: Path,
+    targets: Sequence[str],
+    *,
+    seconds_per_target: int,
+    head_sha: str,
+    fuzz_bin: Path,
+    config: Any,
+    job_id: str,
+    deadline: float,
+    corpora_lock: threading.Lock,
+) -> tuple[dict[str, Any], bool]:
+    """Execute 2-stage PR fuzzing (Stage A -runs=1 replay + Stage B live burst + merge + crash minimization)."""
+    tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
+    tmp_job_dir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    env = _build_sanitizer_env(worktree_dir, config)
+    primary_fuzz_bin = _resolve_binary(Path(config.build_dir) / "bin" / "fuzz")
+    nondeterminism_ok = True
+    nondet_lock = threading.Lock()
+
+    def _exec_target(target: str) -> tuple[dict[str, Any], bool]:
+        nonlocal nondeterminism_ok
+        t_started = time.monotonic()
+        t_rem = deadline - time.monotonic()
+        if t_rem <= 0:
+            return (
+                {
+                    "target": target,
+                    "ok": False,
+                    "seeded_corpus": False,
+                    "used_dict": False,
+                    "replay_runs": 0,
+                    "runs": 0,
+                    "new_seeds_merged": 0,
+                    "elapsed_s": 0.0,
+                    "failure_tail": "overall timeout exceeded before fuzz target",
+                    "minimized_reproducer": _default_minimized_reproducer(),
+                },
+                True,
+            )
+
+        seed_dir, dict_file = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+        discovered_dir = Path(config.fuzz_discovered_dir) / target
+        discovered_dir.mkdir(parents=True, exist_ok=True)
+        work_corpus = tmp_job_dir / "work" / target
+        work_corpus.mkdir(parents=True, exist_ok=True)
+        art_dir = tmp_job_dir / "artifacts" / target
+        art_dir.mkdir(parents=True, exist_ok=True)
+
+        t_env = dict(env)
+        t_env["FUZZ"] = target
+        extra_target_args = ["--", "--checkaddrman=5"] if _is_addrman_target(target) else []
+
+        replay_dirs: list[str] = []
+        if seed_dir is not None:
+            replay_dirs.append(str(seed_dir))
+        if any(discovered_dir.iterdir()):
+            replay_dirs.append(str(discovered_dir))
+
+        replay_runs = 0
+        stage_a_failed = False
+        stage_a_timed_out = False
+        failure_out = ""
+
+        # Stage A: Deterministic -runs=1 replay across 100% of qa-assets + fuzz_discovered
+        if replay_dirs:
+            stage_a_cmd = [
+                str(fuzz_bin),
+                "-runs=1",
+                f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
+                f"-artifact_prefix={art_dir}/",
+                *replay_dirs,
+                *extra_target_args,
+            ]
+            a_rc, a_out, a_to, _ = _exec_subproc(
+                stage_a_cmd,
+                cwd=worktree_dir,
+                env=t_env,
+                timeout_s=min(float(config.fuzz_timeout_s), max(1.0, deadline - time.monotonic())),
+            )
+            replay_runs = _parse_libfuzzer_runs(a_out)
+            if a_to or a_rc != 0:
+                stage_a_failed = True
+                stage_a_timed_out = a_to
+                failure_out = a_out
+
+        # Stage B: Live parallel burst with dict & -max_len=65536
+        live_runs = 0
+        stage_b_failed = False
+        stage_b_timed_out = False
+        new_seeds_merged = 0
+        if not stage_a_failed:
+            t_rem = deadline - time.monotonic()
+            if t_rem <= 0:
+                stage_b_failed = True
+                stage_b_timed_out = True
+                failure_out = "overall timeout exceeded before live fuzz burst"
+            else:
+                stage_b_cmd = [
+                    str(fuzz_bin),
+                    f"-max_total_time={seconds_per_target}",
+                    "-max_len=65536",
+                    f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
+                    "-reload=0",
+                    f"-artifact_prefix={art_dir}/",
+                ]
+                if dict_file is not None:
+                    stage_b_cmd.append(f"-dict={dict_file}")
+                stage_b_cmd.append(str(work_corpus))
+                stage_b_cmd.extend(replay_dirs)
+                stage_b_cmd.extend(extra_target_args)
+
+                b_rc, b_out, b_to, _ = _exec_subproc(
+                    stage_b_cmd,
+                    cwd=worktree_dir,
+                    env=t_env,
+                    timeout_s=min(float(config.fuzz_timeout_s), max(1.0, t_rem)),
+                )
+                live_runs = _parse_libfuzzer_runs(b_out)
+                if b_to or b_rc != 0:
+                    stage_b_failed = True
+                    stage_b_timed_out = b_to
+                    failure_out = b_out
+                elif any(work_corpus.iterdir()):
+                    # Merge newly discovered coverage inputs permanently into /data/fuzz_discovered/<target>
+                    before_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
+                    merge_cmd = [
+                        str(fuzz_bin),
+                        "-merge=1",
+                        "-set_cover_merge=1",
+                        "-prefer_small=1",
+                        str(discovered_dir),
+                        str(work_corpus),
+                    ]
+                    m_rem = deadline - time.monotonic()
+                    if m_rem > 1.0:
+                        _exec_subproc(
+                            merge_cmd,
+                            cwd=worktree_dir,
+                            env=t_env,
+                            timeout_s=min(60.0, m_rem),
+                        )
+                    after_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
+                    new_seeds_merged = max(0, after_cnt - before_cnt)
+
+        # Non-determinism check guarded on primary /data/build/bin/fuzz existence
+        if not stage_a_failed and not stage_b_failed and primary_fuzz_bin.exists():
+            n_rem = deadline - time.monotonic()
+            if n_rem > 1.0:
+                nd_env = dict(t_env)
+                nd_env["FUZZ_NONDETERMINISM"] = "1"
+                nd_cmd = [str(primary_fuzz_bin), "-runs=1", *replay_dirs] if replay_dirs else [str(primary_fuzz_bin), "-runs=10"]
+                nd_rc, _nd_out, nd_to, _ = _exec_subproc(
+                    nd_cmd,
+                    cwd=worktree_dir,
+                    env=nd_env,
+                    timeout_s=min(30.0, n_rem),
+                )
+                if nd_to or nd_rc != 0:
+                    with nondet_lock:
+                        nondeterminism_ok = False
+
+        # Crash reproduction & minimization
+        minimized_reproducer = _default_minimized_reproducer()
+        if stage_a_failed or stage_b_failed:
+            artifacts = sorted(p for p in art_dir.iterdir() if p.is_file()) if art_dir.is_dir() else []
+            if artifacts:
+                raw_art = artifacts[0]
+                r_rem = deadline - time.monotonic()
+                reproduced = False
+                if r_rem > 1.0:
+                    r_rc, _r_out, r_to, _ = _exec_subproc(
+                        [str(fuzz_bin), str(raw_art)],
+                        cwd=worktree_dir,
+                        env=t_env,
+                        timeout_s=min(30.0, r_rem),
+                    )
+                    reproduced = (not r_to) and (r_rc != 0)
+
+                min_art = art_dir / f"min_{raw_art.name}"
+                m_rem = deadline - time.monotonic()
+                if reproduced and m_rem > 1.0:
+                    _exec_subproc(
+                        [
+                            str(fuzz_bin),
+                            "-minimize_crash=1",
+                            "-max_total_time=30",
+                            f"-exact_artifact_path={min_art}",
+                            str(raw_art),
+                        ],
+                        cwd=worktree_dir,
+                        env=t_env,
+                        timeout_s=min(35.0, m_rem),
+                    )
+                final_art = min_art if (min_art.is_file() and min_art.stat().st_size > 0) else raw_art
+                saved_in_discovered = discovered_dir / f"crash_{final_art.name}"
+                try:
+                    shutil.copy2(final_art, saved_in_discovered)
+                except OSError:
+                    saved_in_discovered = final_art
+
+                repro_cmd = f"FUZZ={target} {fuzz_bin} {saved_in_discovered}"
+                crash_rec = _save_private_crash(
+                    fuzz_crashes_dir=Path(config.fuzz_crashes_dir),
+                    target=target,
+                    commit_sha=head_sha,
+                    reproduced=reproduced,
+                    artifact_path=final_art,
+                    repro_command=repro_cmd,
+                    stack_tail=failure_out,
+                )
+                minimized_reproducer = {
+                    "reproduced": reproduced,
+                    "artifact_path": str(saved_in_discovered),
+                    "size_bytes": crash_rec["size_bytes"],
+                    "repro_command": repro_cmd,
+                    "base64_payload": crash_rec["base64_payload"],
+                }
+
+        any_to = stage_a_timed_out or stage_b_timed_out
+        t_ok = (not stage_a_failed) and (not stage_b_failed) and (not any_to)
+        return (
+            {
+                "target": target,
+                "ok": t_ok,
+                "seeded_corpus": seed_dir is not None,
+                "used_dict": dict_file is not None,
+                "replay_runs": replay_runs,
+                "runs": live_runs,
+                "new_seeds_merged": new_seeds_merged,
+                "elapsed_s": round(time.monotonic() - t_started, 3),
+                "failure_tail": "" if t_ok else _tail_utf8(failure_out, MAX_TAIL_BYTES),
+                "minimized_reproducer": minimized_reproducer,
+            },
+            any_to,
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(config.fuzz_jobs))) as pool:
+            outcomes = list(pool.map(_exec_target, targets))
+        results = [item[0] for item in outcomes]
+        any_timeout = any(item[1] for item in outcomes)
+        ok = (not any_timeout) and all(r["ok"] for r in results) and nondeterminism_ok
+        return (
+            {
+                "ran": True,
+                "ok": ok,
+                "seconds_per_target": seconds_per_target,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "timed_out": any_timeout,
+                "nondeterminism_ok": nondeterminism_ok,
+                "results": results,
+            },
+            any_timeout,
+        )
+    finally:
+        _remove_tree(tmp_job_dir)
+
+
+def run_valgrind_fuzz(
+    worktree_dir: Path,
+    targets: Sequence[str],
+    config: Any,
+    *,
+    job_id: str,
+    deadline: float,
+    corpora_lock: threading.Lock,
+) -> tuple[dict[str, Any], bool]:
+    """Build /data/build-valgrind and replay up to 64 smallest seeds per target under Valgrind."""
+    default_res = {
+        "ran": False,
+        "ok": True,
+        "timed_out": False,
+        "elapsed_s": 0.0,
+        "results": [],
+    }
+    if not targets or not config.valgrind_fuzz_enabled:
+        return default_res, False
+
+    started = time.monotonic()
+    vg_build_dir = Path(config.valgrind_build_dir)
+    vg_build_dir.mkdir(parents=True, exist_ok=True)
+    Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
+    env = _build_sanitizer_env(worktree_dir, config)
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": True,
+                "elapsed_s": 0.0,
+                "results": [],
+            },
+            True,
+        )
+
+    cfg_cmd = build_valgrind_cmake_configure_cmd(worktree_dir, vg_build_dir, config)
+    rc, cfg_out, timed_out, _ = _exec_subproc(
+        cfg_cmd,
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.valgrind_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    if timed_out or rc != 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": timed_out,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "results": [
+                    {
+                        "target": targets[0],
+                        "ok": False,
+                        "seeds_checked": 0,
+                        "elapsed_s": round(time.monotonic() - started, 3),
+                        "failure_tail": _tail_utf8(cfg_out or "valgrind cmake configure failed", MAX_TAIL_BYTES),
+                    }
+                ],
+            },
+            timed_out,
+        )
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": True,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "results": [],
+            },
+            True,
+        )
+
+    rc, build_out, timed_out, _ = _exec_subproc(
+        ["cmake", "--build", str(vg_build_dir)],
+        cwd=worktree_dir,
+        env=env,
+        timeout_s=min(float(config.valgrind_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    if timed_out or rc != 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": timed_out,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "results": [
+                    {
+                        "target": targets[0],
+                        "ok": False,
+                        "seeds_checked": 0,
+                        "elapsed_s": round(time.monotonic() - started, 3),
+                        "failure_tail": _tail_utf8(build_out or "valgrind cmake build failed", MAX_TAIL_BYTES),
+                    }
+                ],
+            },
+            timed_out,
+        )
+
+    vg_fuzz_bin = _resolve_binary(vg_build_dir / "bin" / "fuzz")
+    list_env = dict(env)
+    list_env["PRINT_ALL_FUZZ_TARGETS_AND_ABORT"] = "1"
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": True,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "results": [],
+            },
+            True,
+        )
+
+    l_rc, l_out, l_to, _ = _exec_subproc(
+        [str(vg_fuzz_bin)],
+        cwd=worktree_dir,
+        env=list_env,
+        timeout_s=min(60.0, max(1.0, rem)),
+    )
+    if l_to or l_rc != 0:
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "timed_out": l_to,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "results": [
+                    {
+                        "target": targets[0],
+                        "ok": False,
+                        "seeds_checked": 0,
+                        "elapsed_s": round(time.monotonic() - started, 3),
+                        "failure_tail": _tail_utf8(l_out, MAX_TAIL_BYTES),
+                    }
+                ],
+            },
+            l_to,
+        )
+
+    available = {ln.strip() for ln in l_out.splitlines() if ln.strip()}
+    valid_targets = [t for t in targets if t in available] if available else list(targets)
+    if not valid_targets:
+        return default_res, False
+
+    tmp_vg_dir = Path(config.tmp_dir) / f"{job_id}_vg"
+    tmp_vg_dir.mkdir(parents=True, exist_ok=True)
+    vg_deadline = min(deadline, started + float(config.valgrind_timeout_s))
+    results: list[dict[str, Any]] = []
+    any_timeout = False
+
+    try:
+        for target in valid_targets:
+            rem = min(deadline, vg_deadline) - time.monotonic()
+            if rem <= 0:
+                any_timeout = True
+                results.append(
+                    {
+                        "target": target,
+                        "ok": False,
+                        "seeds_checked": 0,
+                        "elapsed_s": 0.0,
+                        "failure_tail": "valgrind_fuzz timeout exceeded",
+                    }
+                )
+                break
+
+            seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+            discovered_dir = Path(config.fuzz_discovered_dir) / target
+            all_seeds: list[Path] = []
+            for d in (seed_dir, discovered_dir):
+                if d is not None and d.is_dir():
+                    for f in d.iterdir():
+                        if f.is_file():
+                            all_seeds.append(f)
+            all_seeds.sort(key=lambda p: (p.stat().st_size, p.name))
+            subset = all_seeds[:MAX_VALGRIND_SEEDS_PER_TARGET]
+
+            subset_dir = tmp_vg_dir / target
+            subset_dir.mkdir(parents=True, exist_ok=True)
+            for idx, src_seed in enumerate(subset):
+                shutil.copy2(src_seed, subset_dir / f"{idx:03d}_{src_seed.name}")
+
+            t_env = dict(env)
+            t_env["FUZZ"] = target
+            vg_cmd = [
+                "valgrind",
+                "--quiet",
+                "--error-exitcode=1",
+                "--leak-check=no",
+                str(vg_fuzz_bin),
+                str(subset_dir),
+            ]
+            try:
+                v_rc, v_out, v_to, v_elapsed = _exec_subproc(
+                    vg_cmd,
+                    cwd=worktree_dir,
+                    env=t_env,
+                    timeout_s=max(1.0, rem),
+                )
+            except OSError as exc:
+                results.append(
+                    {
+                        "target": target,
+                        "ok": False,
+                        "seeds_checked": 0,
+                        "elapsed_s": 0.0,
+                        "failure_tail": f"valgrind unavailable: {exc}",
+                    }
+                )
+                continue
+
+            if v_to:
+                any_timeout = True
+            v_ok = (not v_to) and (v_rc == 0)
+            results.append(
+                {
+                    "target": target,
+                    "ok": v_ok,
+                    "seeds_checked": len(subset),
+                    "elapsed_s": v_elapsed,
+                    "failure_tail": "" if v_ok else _tail_utf8(v_out, MAX_TAIL_BYTES),
+                }
+            )
+            if v_to:
+                break
+
+        ok = (not any_timeout) and bool(results) and all(r["ok"] for r in results)
+        return (
+            {
+                "ran": True,
+                "ok": ok,
+                "timed_out": any_timeout,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "results": results,
+            },
+            any_timeout,
+        )
+    finally:
+        _remove_tree(tmp_vg_dir)
+
+
+def _extract_covered_lines_from_llvm_cov_json(
+    cov_json: Mapping[str, Any],
+    worktree_dir: Path,
+) -> dict[str, set[int]]:
+    covered: dict[str, set[int]] = {}
+    data_list = cov_json.get("data")
+    if not isinstance(data_list, list):
+        return covered
+    for datum in data_list:
+        if not isinstance(datum, Mapping):
+            continue
+        files = datum.get("files")
+        if not isinstance(files, list):
+            continue
+        for fentry in files:
+            if not isinstance(fentry, Mapping):
+                continue
+            raw_fname = str(fentry.get("filename") or "").strip()
+            if not raw_fname:
+                continue
+            rel = normalize_cov_path(raw_fname, worktree_dir)
+            if not rel:
+                continue
+            line_set = covered.setdefault(rel, set())
+
+            # Standard llvm-cov export segments: [line, col, count, has_count, is_region_entry, ...]
+            segments = fentry.get("segments")
+            if isinstance(segments, list):
+                for seg in segments:
+                    if not isinstance(seg, (list, tuple)) or len(seg) < 4:
+                        continue
+                    ln = int(seg[0])
+                    count = int(seg[2])
+                    has_count = bool(seg[3])
+                    if has_count and count > 0 and ln > 0:
+                        line_set.add(ln)
+
+            # Optional explicit lines array (for simplified test fixtures)
+            lines_arr = fentry.get("lines")
+            if isinstance(lines_arr, list):
+                for lentry in lines_arr:
+                    if isinstance(lentry, Mapping):
+                        ln = int(lentry.get("line", 0))
+                        cnt = int(lentry.get("count", 0))
+                        if ln > 0 and cnt > 0:
+                            line_set.add(ln)
+    return {k: v for k, v in covered.items() if v}
+
+
+def run_fuzz_coverage(
+    worktree_dir: Path,
+    targets: Sequence[str],
+    changed_lines_by_file: Mapping[str, set[int]],
+    config: Any,
+    *,
+    job_id: str,
+    deadline: float,
+    corpora_lock: threading.Lock | None = None,
+) -> tuple[dict[str, Any], dict[str, set[int]], bool]:
+    """Measure LLVM source-based diff-line fuzz coverage via /data/build-cov + llvm-cov export (advisory)."""
+    default_res = {
+        "ran": False,
+        "ok": True,
+        "timed_out": False,
+        "elapsed_s": 0.0,
+        "changed_lines_total": 0,
+        "changed_lines_covered": 0,
+        "coverage_pct": 0.0,
+        "uncovered_hunks": [],
+        "error": "",
+    }
+    if not targets or not changed_lines_by_file or not config.fuzz_coverage_enabled:
+        return default_res, {}, False
+
+    started = time.monotonic()
+    cov_build_dir = Path(config.cov_build_dir)
+    cov_build_dir.mkdir(parents=True, exist_ok=True)
+    Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
+    env = _build_sanitizer_env(worktree_dir, config)
+    lock = corpora_lock or threading.Lock()
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        res = dict(default_res)
+        res["ran"] = True
+        res["timed_out"] = True
+        res["error"] = "overall timeout exceeded before fuzz_coverage"
+        return res, {}, True
+
+    cfg_cmd = build_cov_cmake_configure_cmd(worktree_dir, cov_build_dir, config)
+    try:
+        rc, _out, timed_out, _ = _exec_subproc(
+            cfg_cmd,
+            cwd=worktree_dir,
+            env=env,
+            timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),
+            low_priority=True,
+        )
+    except OSError:
+        return default_res, {}, False
+    if timed_out or rc != 0:
+        return default_res, {}, timed_out
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return default_res, {}, True
+
+    try:
+        rc, _out, timed_out, _ = _exec_subproc(
+            ["cmake", "--build", str(cov_build_dir)],
+            cwd=worktree_dir,
+            env=env,
+            timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),
+            low_priority=True,
+        )
+    except OSError:
+        return default_res, {}, False
+    if timed_out or rc != 0:
+        return default_res, {}, timed_out
+
+    cov_fuzz_bin = _resolve_binary(cov_build_dir / "bin" / "fuzz")
+    tmp_cov_dir = Path(config.tmp_dir) / f"{job_id}_cov"
+    tmp_cov_dir.mkdir(parents=True, exist_ok=True)
+    profraw_files: list[Path] = []
+    any_timeout = False
+
+    try:
+        for target in targets:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                any_timeout = True
+                break
+            seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
+            discovered_dir = Path(config.fuzz_discovered_dir) / target
+            corpus_dirs: list[str] = []
+            if seed_dir is not None:
+                corpus_dirs.append(str(seed_dir))
+            if discovered_dir.is_dir() and any(discovered_dir.iterdir()):
+                corpus_dirs.append(str(discovered_dir))
+            if not corpus_dirs:
+                empty_c = tmp_cov_dir / f"empty_{target}"
+                empty_c.mkdir(parents=True, exist_ok=True)
+                corpus_dirs.append(str(empty_c))
+
+            profraw = tmp_cov_dir / f"{target}.profraw"
+            t_env = dict(env)
+            t_env["FUZZ"] = target
+            t_env["LLVM_PROFILE_FILE"] = str(profraw)
+            try:
+                _rc, _out, t_to, _ = _exec_subproc(
+                    [str(cov_fuzz_bin), "-runs=1", *corpus_dirs],
+                    cwd=worktree_dir,
+                    env=t_env,
+                    timeout_s=min(120.0, max(1.0, rem)),
+                )
+            except OSError:
+                return default_res, {}, False
+            if t_to:
+                any_timeout = True
+                break
+            # Support wildcard/pid profraw files if runtime expanded them
+            if profraw.is_file():
+                profraw_files.append(profraw)
+            else:
+                profraw_files.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
+
+        if not profraw_files:
+            # Graceful degradation under mocked _run_subprocess
+            return default_res, {}, any_timeout
+
+        merged_profdata = tmp_cov_dir / "merged.profdata"
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return default_res, {}, True
+        try:
+            m_rc, _m_out, m_to, _ = _exec_subproc(
+                ["llvm-profdata", "merge", "-sparse", *[str(p) for p in profraw_files], "-o", str(merged_profdata)],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(60.0, max(1.0, rem)),
+            )
+        except OSError:
+            return default_res, {}, False
+        if m_to or m_rc != 0 or not merged_profdata.is_file():
+            return default_res, {}, m_to
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return default_res, {}, True
+        try:
+            e_rc, e_out, e_to, _ = _exec_subproc(
+                [
+                    "llvm-cov",
+                    "export",
+                    str(cov_fuzz_bin),
+                    f"-instr-profile={merged_profdata}",
+                    f"-ignore-filename-regex={_COV_IGNORE_REGEX}",
+                ],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(60.0, max(1.0, rem)),
+            )
+        except OSError:
+            return default_res, {}, False
+        if e_to or e_rc != 0 or not e_out.strip():
+            return default_res, {}, e_to
+
+        try:
+            cov_json = json.loads(e_out)
+        except json.JSONDecodeError:
+            return default_res, {}, False
+        if not isinstance(cov_json, Mapping):
+            return default_res, {}, False
+
+        cov_covered_lines = _extract_covered_lines_from_llvm_cov_json(cov_json, worktree_dir)
+
+        total_lines = 0
+        covered_lines = 0
+        uncovered_hunks: list[dict[str, Any]] = []
+        for rel in sorted(changed_lines_by_file):
+            norm_rel = _normalize_rel_path(rel)
+            chg_set = {int(ln) for ln in changed_lines_by_file[rel] if int(ln) > 0}
+            if not chg_set:
+                continue
+            cov_set = cov_covered_lines.get(norm_rel, set())
+            hit_set = chg_set & cov_set
+            miss_lines = sorted(chg_set - cov_set)
+            total_lines += len(chg_set)
+            covered_lines += len(hit_set)
+            if miss_lines:
+                uncovered_hunks.append({"file": norm_rel, "lines": miss_lines})
+
+        coverage_pct = round(100.0 * covered_lines / total_lines, 1) if total_lines > 0 else 0.0
+        return (
+            {
+                "ran": True,
+                "ok": True,
+                "timed_out": any_timeout,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "changed_lines_total": total_lines,
+                "changed_lines_covered": covered_lines,
+                "coverage_pct": coverage_pct,
+                "uncovered_hunks": uncovered_hunks,
+                "error": "",
+            },
+            cov_covered_lines,
+            any_timeout,
+        )
+    finally:
+        _remove_tree(tmp_cov_dir)
+
+
+class IdleFuzzerController:
+    """Preemptible low-priority idle-time master fuzzer (libfuzzer-nosan + ASan replay)."""
+
+    def __init__(
+        self,
+        config: Any,
+        *,
+        corpora_lock: threading.Lock | None = None,
+        can_run_fn: Callable[[], tuple[bool, str, str]] | None = None,
+    ) -> None:
+        self.config = config
+        self._corpora_lock = corpora_lock or threading.Lock()
+        self._can_run_fn = can_run_fn or (lambda: (False, "", ""))
+        self._lock = threading.Lock()
+        self._wake_cond = threading.Condition(self._lock)
+        self._preempt_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._parked_event = threading.Event()
+        self._parked_event.set()
+        self._manual_paused = False
+        self._active_proc: subprocess.Popen[str] | None = None
+
+        enabled = bool(
+            getattr(config, "enabled", True)
+            and getattr(config, "fuzz_enabled", True)
+            and getattr(config, "idle_fuzz_enabled", True)
+        )
+        self._state = "idle" if enabled else "disabled"
+        self._current_target = ""
+        self._targets_fuzzed_count = 0
+        self._crashes_found = 0
+        self._last_crash_at = ""
+        self._last_error = ""
+        self._thread: threading.Thread | None = None
+        if enabled:
+            self._thread = threading.Thread(
+                target=self._loop,
+                name="idle-fuzzer",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def status(self) -> dict[str, Any]:
+        crashes_dir = Path(self.config.fuzz_crashes_dir)
+        crash_info = list_private_crashes(crashes_dir)
+        crashes_count = crash_info["count"]
+        last_crash_at = (
+            str(crash_info["crashes"][0].get("found_at") or "")
+            if crash_info["crashes"]
+            else ""
+        )
+        discovered_total = _count_discovered_seeds(Path(self.config.fuzz_discovered_dir))
+        with self._lock:
+            return {
+                "enabled": bool(
+                    self.config.enabled
+                    and self.config.fuzz_enabled
+                    and self.config.idle_fuzz_enabled
+                ),
+                "state": self._state,
+                "current_target": self._current_target,
+                "targets_fuzzed_count": self._targets_fuzzed_count,
+                "discovered_seeds_total": discovered_total,
+                "crashes_found": max(self._crashes_found, crashes_count),
+                "last_crash_at": self._last_crash_at or last_crash_at,
+            }
+
+    def _terminate_active_proc(self) -> None:
+        with self._lock:
+            proc = self._active_proc
+        if proc is None or proc.poll() is not None:
+            return
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def pause_and_wait(self, timeout_s: float = 10.0, *, manual: bool = False) -> dict[str, Any]:
+        """Preempt any running idle fuzzing subprocess and block until parked (< 5s)."""
+        with self._lock:
+            if manual:
+                self._manual_paused = True
+            self._preempt_event.set()
+            if self._state == "running":
+                self._state = "idle" if manual else "preempted"
+            self._wake_cond.notify_all()
+        self._terminate_active_proc()
+        self._parked_event.wait(timeout=max(0.1, timeout_s))
+        with self._lock:
+            if self._state not in ("disabled", "error"):
+                self._state = "idle" if manual else "preempted"
+            self._current_target = ""
+        return self.status()
+
+    def resume(self, *, clear_manual: bool = False) -> dict[str, Any]:
+        """Allow idle fuzzing to run again when ready and queues are empty."""
+        with self._lock:
+            if clear_manual:
+                self._manual_paused = False
+            if (
+                not self.config.enabled
+                or not self.config.fuzz_enabled
+                or not self.config.idle_fuzz_enabled
+            ):
+                self._state = "disabled"
+            elif not self._manual_paused:
+                self._preempt_event.clear()
+                if self._state in ("preempted", "error"):
+                    self._state = "idle"
+                self._wake_cond.notify_all()
+        return self.status()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            self._preempt_event.set()
+            self._wake_cond.notify_all()
+        self._terminate_active_proc()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+    def _run_preemptible(
+        self,
+        cmd: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_s: float,
+    ) -> tuple[int, str, bool]:
+        from bitcoin_audit_worker import dynamic_runner
+
+        actual_cmd = dynamic_runner._wrap_low_priority(cmd)
+        if os.name != "nt" and shutil.which("nice"):
+            if actual_cmd[:3] == ["nice", "-n", "10"]:
+                actual_cmd = actual_cmd[3:]
+            actual_cmd = ["nice", "-n", "19", *actual_cmd]
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(cwd),
+            "env": dict(env),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(actual_cmd, **popen_kwargs)
+        with self._lock:
+            self._active_proc = proc
+        deadline = time.monotonic() + max(1.0, timeout_s)
+        try:
+            while proc.poll() is None:
+                if self._stop_event.is_set() or self._preempt_event.is_set() or time.monotonic() >= deadline:
+                    self._terminate_active_proc()
+                    break
+                time.sleep(0.1)
+            try:
+                out, _ = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._terminate_active_proc()
+                out, _ = proc.communicate(timeout=2.0)
+            rc = proc.returncode if proc.returncode is not None else -1
+            return rc, out or "", self._preempt_event.is_set() or self._stop_event.is_set()
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
+    def _run_idle_iteration(self, commit_sha: str) -> None:
+        nosan_bin = _resolve_binary(Path(self.config.fuzz_nosan_build_dir) / "bin" / "fuzz")
+        asan_bin = _resolve_binary(Path(self.config.fuzz_build_dir) / "bin" / "fuzz")
+        if not nosan_bin.exists() or not asan_bin.exists():
+            self._preempt_event.wait(timeout=1.0)
+            return
+
+        env = _build_sanitizer_env(Path(self.config.worktree_dir), self.config)
+        list_env = dict(env)
+        list_env["PRINT_ALL_FUZZ_TARGETS_AND_ABORT"] = "1"
+        rc, list_out, preempted = self._run_preemptible(
+            [str(nosan_bin)],
+            cwd=Path(self.config.worktree_dir),
+            env=list_env,
+            timeout_s=30.0,
+        )
+        if preempted or rc != 0:
+            return
+        targets = [ln.strip() for ln in list_out.splitlines() if ln.strip()]
+        if not targets:
+            self._preempt_event.wait(timeout=1.0)
+            return
+
+        for target in targets:
+            if self._stop_event.is_set() or self._preempt_event.is_set():
+                return
+            ready, _s1, _s2 = self._can_run_fn()
+            if not ready:
+                return
+            with self._lock:
+                self._current_target = target
+                self._state = "running"
+
+            seed_dir, dict_file = ensure_fuzz_corpus_and_dicts(target, self.config, self._corpora_lock)
+            discovered_dir = Path(self.config.fuzz_discovered_dir) / target
+            discovered_dir.mkdir(parents=True, exist_ok=True)
+            tmp_idle_dir = Path(self.config.tmp_dir) / f"idle_{target}"
+            tmp_idle_dir.mkdir(parents=True, exist_ok=True)
+            work_corpus = tmp_idle_dir / "work"
+            art_dir = tmp_idle_dir / "artifacts"
+            work_corpus.mkdir(parents=True, exist_ok=True)
+            art_dir.mkdir(parents=True, exist_ok=True)
+
+            t_env = dict(env)
+            t_env["FUZZ"] = target
+            cmd = [
+                str(nosan_bin),
+                "-max_total_time=60",
+                "-max_len=65536",
+                f"-rss_limit_mb={self.config.fuzz_rss_limit_mb}",
+                "-reload=0",
+                f"-artifact_prefix={art_dir}/",
+            ]
+            if dict_file is not None:
+                cmd.append(f"-dict={dict_file}")
+            cmd.append(str(work_corpus))
+            if seed_dir is not None:
+                cmd.append(str(seed_dir))
+            if any(discovered_dir.iterdir()):
+                cmd.append(str(discovered_dir))
+
+            try:
+                f_rc, f_out, preempted = self._run_preemptible(
+                    cmd,
+                    cwd=Path(self.config.worktree_dir),
+                    env=t_env,
+                    timeout_s=90.0,
+                )
+                if preempted:
+                    return
+
+                if f_rc == 0 and any(work_corpus.iterdir()):
+                    # ASan/UBSan replay of newly discovered seeds before merging
+                    a_rc, a_out, preempted = self._run_preemptible(
+                        [str(asan_bin), "-runs=1", f"-artifact_prefix={art_dir}/", str(work_corpus)],
+                        cwd=Path(self.config.worktree_dir),
+                        env=t_env,
+                        timeout_s=60.0,
+                    )
+                    if preempted:
+                        return
+                    if a_rc == 0:
+                        self._run_preemptible(
+                            [str(asan_bin), "-merge=1", "-set_cover_merge=1", "-prefer_small=1", str(discovered_dir), str(work_corpus)],
+                            cwd=Path(self.config.worktree_dir),
+                            env=t_env,
+                            timeout_s=60.0,
+                        )
+                    else:
+                        f_rc = a_rc
+                        f_out = a_out
+
+                if f_rc != 0:
+                    artifacts = sorted(p for p in art_dir.iterdir() if p.is_file())
+                    if artifacts:
+                        rec = _save_private_crash(
+                            fuzz_crashes_dir=Path(self.config.fuzz_crashes_dir),
+                            target=target,
+                            commit_sha=commit_sha,
+                            reproduced=True,
+                            artifact_path=artifacts[0],
+                            repro_command=f"FUZZ={target} {asan_bin} {artifacts[0]}",
+                            stack_tail=f_out,
+                        )
+                        with self._lock:
+                            self._crashes_found += 1
+                            self._last_crash_at = rec["found_at"]
+
+                with self._lock:
+                    self._targets_fuzzed_count += 1
+            finally:
+                _remove_tree(tmp_idle_dir)
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                can_check = (not self._manual_paused) and (not self._preempt_event.is_set())
+            if can_check:
+                ready, fuzz_sha, nosan_sha = self._can_run_fn()
+            else:
+                ready, fuzz_sha, nosan_sha = False, "", ""
+
+            if not ready or not fuzz_sha or not nosan_sha:
+                with self._lock:
+                    if self._state == "running":
+                        self._state = "preempted" if self._preempt_event.is_set() else "idle"
+                    self._current_target = ""
+                    self._parked_event.set()
+                    self._wake_cond.wait(timeout=0.5)
+                continue
+
+            self._parked_event.clear()
+            try:
+                self._run_idle_iteration(nosan_sha)
+            except Exception as exc:
+                logger.warning("Idle fuzzer iteration failed: %s", exc)
+                with self._lock:
+                    self._state = "error"
+                    self._last_error = str(exc)
+            finally:
+                with self._lock:
+                    self._current_target = ""
+                    if self._state == "running":
+                        self._state = "preempted" if self._preempt_event.is_set() else "idle"
+                    self._parked_event.set()
+
+
+def run_eval_harness(
+    *,
+    job_id: str,
+    repo_url: str,
+    head_sha: str,
+    mode: str,
+    target: str,
+    timeout_s: float,
+    payload_bytes: bytes,
+    seed_blobs: Sequence[bytes] | None = None,
+    config: Any,
+    git_manager: GitCloneManager,
+) -> dict[str, Any]:
+    """Run an isolated Ephyra evaluation harness (functional_script or fuzz_inputs) under timeout."""
+    started = time.monotonic()
+    if not _EVAL_TARGET_RE.fullmatch(target) or target in (".", "..") or target.startswith("-"):
+        raise ValueError("Invalid eval target name")
+
+    eval_root = Path(config.tmp_dir) / f"{job_id}_eval"
+    eval_root.mkdir(parents=True, exist_ok=True)
+    eval_wt = eval_root / "wt"
+
+    coverage_delta = {
+        "lines_added": 0,
+        "branches_added": 0,
+        "coverage_pct_before": 0.0,
+        "coverage_pct_after": 0.0,
+    }
+    failure_tail = ""
+    crashed = False
+    ok = False
+    status = "completed"
+
+    try:
+        if mode == "functional_script":
+            git_manager.prepare_worktree(
+                repo_url,
+                head_sha,
+                head_sha,
+                eval_wt,
+            )
+            script_path = eval_root / "eval_script.py"
+            script_path.write_bytes(payload_bytes)
+            env = _build_sanitizer_env(eval_wt, config)
+            existing_pp = env.get("PYTHONPATH", "")
+            func_pp = str(eval_wt / "test" / "functional")
+            env["PYTHONPATH"] = f"{func_pp}{os.pathsep}{existing_pp}" if existing_pp else func_pp
+            env["BUILD_DIR"] = str(config.build_dir)
+
+            rc, out, timed_out, _ = _exec_subproc(
+                [sys.executable, str(script_path)],
+                cwd=eval_root,
+                env=env,
+                timeout_s=min(float(timeout_s), 120.0),
+            )
+            crashed = bool(timed_out or rc != 0 or "ERROR:" in out or "runtime error:" in out)
+            ok = (not timed_out) and (rc == 0) and (not crashed)
+            status = "timed_out" if timed_out else "completed"
+            failure_tail = "" if ok else _tail_utf8(out, MAX_TAIL_BYTES)
+
+        elif mode == "fuzz_inputs":
+            corpus_dir = eval_root / "corpus"
+            corpus_dir.mkdir(parents=True, exist_ok=True)
+            blobs = list(seed_blobs) if seed_blobs is not None else [payload_bytes]
+            for idx, blob in enumerate(blobs):
+                (corpus_dir / f"seed_{idx}").write_bytes(blob)
+
+            cov_bin = _resolve_binary(Path(config.cov_build_dir) / "bin" / "fuzz")
+            fuzz_bin = _resolve_binary(Path(config.fuzz_build_dir) / "bin" / "fuzz")
+            use_cov = cov_bin.exists()
+            run_bin = cov_bin if use_cov else fuzz_bin
+
+            env = _build_sanitizer_env(Path(config.worktree_dir), config)
+            env["FUZZ"] = target
+            profraw = eval_root / "eval.profraw"
+            if use_cov:
+                env["LLVM_PROFILE_FILE"] = str(profraw)
+
+            art_dir = eval_root / "artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            rc, out, timed_out, _ = _exec_subproc(
+                [
+                    str(run_bin),
+                    "-runs=1",
+                    f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
+                    f"-artifact_prefix={art_dir}/",
+                    str(corpus_dir),
+                ],
+                cwd=eval_root,
+                env=env,
+                timeout_s=min(float(timeout_s), 120.0),
+            )
+            crashed = bool(timed_out or rc != 0 or "ERROR:" in out or "runtime error:" in out)
+            ok = (not timed_out) and (rc == 0) and (not crashed)
+            status = "timed_out" if timed_out else "completed"
+            failure_tail = "" if ok else _tail_utf8(out, MAX_TAIL_BYTES)
+
+            # Attempt coverage_delta computation when profraw + tools exist
+            if use_cov and profraw.is_file():
+                try:
+                    merged = eval_root / "eval.profdata"
+                    m_rc, _mo, m_to, _ = _exec_subproc(
+                        ["llvm-profdata", "merge", "-sparse", str(profraw), "-o", str(merged)],
+                        cwd=eval_root,
+                        env=env,
+                        timeout_s=20.0,
+                    )
+                    if not m_to and m_rc == 0 and merged.is_file():
+                        e_rc, e_out, e_to, _ = _exec_subproc(
+                            ["llvm-cov", "export", str(run_bin), f"-instr-profile={merged}"],
+                            cwd=eval_root,
+                            env=env,
+                            timeout_s=20.0,
+                        )
+                        if not e_to and e_rc == 0 and e_out.strip():
+                            cov_data = json.loads(e_out)
+                            totals = (
+                                cov_data.get("data", [{}])[0].get("totals", {})
+                                if isinstance(cov_data.get("data"), list) and cov_data.get("data")
+                                else {}
+                            )
+                            lines_info = totals.get("lines", {})
+                            branches_info = totals.get("branches", {})
+                            lines_cov = int(lines_info.get("covered", 0))
+                            branches_cov = int(branches_info.get("covered", 0))
+                            pct_after = round(float(lines_info.get("percent", 0.0)), 2)
+                            coverage_delta = {
+                                "lines_added": lines_cov,
+                                "branches_added": branches_cov,
+                                "coverage_pct_before": 0.0,
+                                "coverage_pct_after": pct_after,
+                            }
+                except Exception:
+                    pass
+        else:
+            raise ValueError(f"Unsupported eval mode: {mode}")
+    except Exception as exc:
+        crashed = True
+        ok = False
+        status = "failed"
+        failure_tail = _tail_utf8(str(exc), MAX_TAIL_BYTES)
+    finally:
+        if eval_wt.exists():
+            try:
+                with git_manager.clone_lock():
+                    run_git(
+                        ["worktree", "remove", "--force", str(eval_wt)],
+                        cwd=git_manager.clone_dir,
+                        timeout_s=30.0,
+                        check=False,
+                    )
+                    run_git(["worktree", "prune"], cwd=git_manager.clone_dir, timeout_s=30.0, check=False)
+            except Exception:
+                pass
+        _remove_tree(eval_root)
+
+    elapsed_s = round(time.monotonic() - started, 3)
+    eval_result = {
+        "mode": mode,
+        "target": target,
+        "ok": ok,
+        "crashed": crashed,
+        "coverage_delta": coverage_delta,
+        "failure_tail": failure_tail,
+        "elapsed_s": elapsed_s,
+    }
+    all_passed = (status == "completed") and ok
+    return {
+        "job_id": job_id,
+        "job_type": "eval_harness",
+        "priority": "low",
+        "status": status,
+        "all_passed": all_passed,
+        "failure_summary": "" if all_passed else (failure_tail.splitlines()[0][:200] if failure_tail else "eval_harness failed"),
+        "repo_url": repo_url,
+        "base_sha": head_sha,
+        "head_sha": head_sha,
+        "suites_requested": [],
+        "patch_applied": False,
+        "elapsed_s": elapsed_s,
+        "error": "" if ok else failure_tail,
+        "eval_result": eval_result,
+    }

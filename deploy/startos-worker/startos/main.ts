@@ -40,6 +40,10 @@ export const main = sdk.setupMain(async ({ effects }) => {
   const flakeRuns = Math.max(1, Math.min(50, Math.trunc(store.flakeRuns)))
   const unitRuns = Math.max(1, Math.min(50, Math.trunc(store.unitRuns)))
   const fuzzSeconds = Math.max(5, Math.min(300, Math.trunc(store.fuzzSeconds)))
+  const fuzzDeepSeconds = Math.max(
+    5,
+    Math.min(600, Math.trunc(store.fuzzDeepSeconds)),
+  )
   const dynamicTimeoutS = Math.max(
     120,
     Math.min(7200, Math.trunc(store.dynamicTimeoutS)),
@@ -70,6 +74,16 @@ export const main = sdk.setupMain(async ({ effects }) => {
         WORKER_CCACHE_DIR: '/data/ccache',
         WORKER_FUZZ_CORPORA_DIR: '/data/fuzz_corpora',
         WORKER_TMP_DIR: '/data/tmp',
+        WORKER_TSAN_BUILD_DIR: '/data/build-tsan',
+        WORKER_TSAN_LIBCXX_DIR: '/opt/tsan-libcxx',
+        WORKER_NOWALLET_BUILD_DIR: '/data/build-nowallet',
+        WORKER_GCC_BUILD_DIR: '/data/build-gcc',
+        WORKER_FUZZ_NOSAN_BUILD_DIR: '/data/build-fuzz-nosan',
+        WORKER_VALGRIND_BUILD_DIR: '/data/build-valgrind',
+        WORKER_COV_BUILD_DIR: '/data/build-cov',
+        WORKER_FUZZ_DISCOVERED_DIR: '/data/fuzz_discovered',
+        WORKER_FUZZ_CRASHES_DIR: '/data/fuzz_crashes',
+        WORKER_MUTATION_DIR: '/data/mutation',
         WORKER_BUILD_JOBS: String(buildJobs),
         WORKER_LINK_JOBS: '2',
         WORKER_CCACHE_MAX_GB: String(ccacheMaxGb),
@@ -80,7 +94,21 @@ export const main = sdk.setupMain(async ({ effects }) => {
         WORKER_FUZZ_ENABLED: store.fuzzEnabled ? 'true' : 'false',
         WORKER_FUZZ_JOBS: '4',
         WORKER_FUZZ_SECONDS: String(fuzzSeconds),
+        WORKER_FUZZ_DEEP_SECONDS: String(fuzzDeepSeconds),
         WORKER_DYNAMIC_TIMEOUT_S: String(dynamicTimeoutS),
+        WORKER_MUTATION_ENABLED: store.mutationEnabled ? 'true' : 'false',
+        WORKER_TSAN_ENABLED: store.tsanEnabled ? 'true' : 'false',
+        WORKER_CLANG_TIDY_ENABLED: store.clangTidyEnabled ? 'true' : 'false',
+        WORKER_COMPILE_MATRIX_ENABLED: store.compileMatrixEnabled
+          ? 'true'
+          : 'false',
+        WORKER_VALGRIND_FUZZ_ENABLED: store.valgrindFuzzEnabled
+          ? 'true'
+          : 'false',
+        WORKER_FUZZ_COVERAGE_ENABLED: store.fuzzCoverageEnabled
+          ? 'true'
+          : 'false',
+        WORKER_IDLE_FUZZ_ENABLED: store.idleFuzzEnabled ? 'true' : 'false',
         HF_HOME: '/opt/audit-worker/hf_cache',
         HF_HUB_OFFLINE: '1',
       },

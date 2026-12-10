@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -18,6 +19,39 @@ from bitcoin_review_bot.tools import execute_tool
 DEFAULT_MAX_TOOL_ROUNDS = 10
 MAX_ALLOWED_TOOL_ROUNDS = 20
 MAX_TOOL_CALLS_PER_ROUND = 10
+
+_LEAKED_TOOL_MARKUP_DETECT_RE = re.compile(
+    r"<\s*/?\s*(?:[\uff5c|]DSML[\uff5c|]|tool_call\b|function_calls\b)",
+    re.IGNORECASE,
+)
+_LEAKED_TOOL_BLOCKS_RE = re.compile(
+    r"<\s*[\uff5c|]DSML[\uff5c|]function_calls\b[^>]*>.*?<\s*/\s*[\uff5c|]DSML[\uff5c|]function_calls\s*>"
+    r"|<\s*[\uff5c|]DSML[\uff5c|]invoke\b[^>]*>.*?<\s*/\s*[\uff5c|]DSML[\uff5c|]invoke\s*>"
+    r"|<\s*tool_call\b[^>]*>.*?<\s*/\s*tool_call\s*>"
+    r"|<\s*function_calls\b[^>]*>.*?<\s*/\s*function_calls\s*>"
+    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|][^>]*|tool_call\b[^>]*|function_calls\b[^>]*)>"
+    r"|<\s*[\uff5c|]DSML[\uff5c|][^>]*(?:>.*$|$)"
+    r"|<\s*tool_call\b[^>]*(?:>.*$|$)"
+    r"|<\s*function_calls\b[^>]*(?:>.*$|$)"
+    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|]|tool_call\b|function_calls\b)[^>]*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def has_leaked_tool_markup(text: str) -> bool:
+    """Return True when text contains raw leaked DSML or tool-call XML tags."""
+    if not text:
+        return False
+    return bool(_LEAKED_TOOL_MARKUP_DETECT_RE.search(text))
+
+
+def strip_leaked_tool_markup(text: str) -> str:
+    """Strip leaked DSML / <tool_call> / <function_calls> XML markup from model output."""
+    if not text or not has_leaked_tool_markup(text):
+        return text
+    cleaned = _LEAKED_TOOL_BLOCKS_RE.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,7 +210,44 @@ def run_provider_stage(
             provider.append_tool_results(turn, results)
             continue
 
-        final_content = sanitize_markdown(turn.text).strip()
+        raw_text = turn.text
+        leaked = has_leaked_tool_markup(raw_text)
+        cleaned_text = strip_leaked_tool_markup(raw_text) if leaked else raw_text
+        final_content = sanitize_markdown(cleaned_text).strip()
+
+        if leaked and not final_content:
+            remaining_retry = hard_deadline - clock()
+            if remaining_retry > 0:
+                print(
+                    f"[{stage_label} round {round_idx + 1}] leaked tool-call XML without final review; retrying once without tools.",
+                    file=sys.stderr,
+                )
+                provider.append_final_nudge(
+                    "Tools are disabled for this final response. Do NOT emit XML, DSML, "
+                    "<tool_call>, or <function_calls> tags. Emit your complete Markdown review directly now."
+                )
+                retry_turn = provider.call_turn(
+                    allow_tools=False,
+                    timeout_s=min(HTTP_TIMEOUT_SECONDS, remaining_retry),
+                    deadline_monotonic=hard_deadline,
+                )
+                rounds_used += 1
+                totals.add(retry_turn.usage)
+                if retry_turn.model:
+                    resolved_model = retry_turn.model
+                retry_leaked = has_leaked_tool_markup(retry_turn.text)
+                retry_cleaned = (
+                    strip_leaked_tool_markup(retry_turn.text) if retry_leaked else retry_turn.text
+                )
+                final_content = sanitize_markdown(retry_cleaned).strip()
+                if not final_content:
+                    if retry_leaked:
+                        raise RuntimeError(
+                            f"{stage_label} emitted leaked tool-call XML without final review."
+                        )
+                    raise RuntimeError(f"{stage_label} produced an empty final review.")
+            else:
+                raise RuntimeError(f"{stage_label} emitted leaked tool-call XML without final review.")
         break
 
     if not final_content:

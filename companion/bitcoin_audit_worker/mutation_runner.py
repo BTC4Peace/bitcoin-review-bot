@@ -1,0 +1,694 @@
+"""Diff-scoped C++ mutation testing runner powered by brunoerg/bcore-mutation."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bitcoin_audit_worker.git_sync import GitCloneManager, isolated_git_env, run_git
+
+logger = logging.getLogger("bitcoin_audit_worker.mutation")
+
+MAX_MUTATION_SURVIVORS = 25
+MAX_UNMAPPED_MUTANTS = 25
+_MAX_TAIL_BYTES = 8_192
+
+_PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
+_PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
+_BOOST_SUITE_RE = re.compile(
+    r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
+)
+_DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+_CPP_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh")
+_HIGH_RISK_PREFIXES = (
+    "src/consensus/",
+    "src/script/",
+    "src/validation",
+    "src/txmempool",
+    "src/policy/",
+    "src/net",
+    "src/wallet/",
+    "src/kernel/",
+    "src/ipc/",
+    "src/crypto/",
+)
+
+
+def _normalize_rel_path(path: str) -> str:
+    norm = (path or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def is_production_cpp_path(path: str) -> bool:
+    """Return True if path is a production C/C++ source/header path (excluding tests/fuzz/bench)."""
+    norm = _normalize_rel_path(path)
+    if not norm:
+        return False
+    lowered = norm.lower()
+    if not lowered.endswith(_CPP_EXTENSIONS):
+        return False
+    if _PURE_FUZZ_CPP_RE.fullmatch(norm) or _PURE_UNIT_CPP_RE.fullmatch(norm):
+        return False
+    wrapped = f"/{lowered}"
+    if any(seg in wrapped for seg in ("/test/", "/tests/", "/fuzz/", "/bench/")):
+        return False
+    if lowered.endswith(("_test.cpp", "_tests.cpp", "_test.h", "_tests.h")):
+        return False
+    if lowered.startswith(("doc/", "contrib/", "ci/", "cmake/", "build_msvc/")):
+        return False
+    return True
+
+
+def is_high_risk_cpp_path(path: str) -> bool:
+    """Return True if path is a security-critical Bitcoin Core subsystem path."""
+    norm = _normalize_rel_path(path)
+    if not is_production_cpp_path(norm):
+        return False
+    return norm.startswith(_HIGH_RISK_PREFIXES)
+
+
+def extract_diff_changed_lines(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+) -> dict[str, set[int]]:
+    """Extract added/modified 1-based line numbers per production C++ file from git diff -U0."""
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return {}
+    proc = run_git(
+        ["diff", "-U0", f"{base_sha}..{head_sha}", "--", "src/"],
+        cwd=worktree_dir,
+        timeout_s=60.0,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+
+    changed: dict[str, set[int]] = {}
+    current_file: str | None = None
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            norm = _normalize_rel_path(target)
+            current_file = norm if is_production_cpp_path(norm) else None
+            continue
+        if current_file is None:
+            continue
+        m = _DIFF_HUNK_RE.match(raw_line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if count <= 0:
+            continue
+        bucket = changed.setdefault(current_file, set())
+        for ln in range(start, start + count):
+            if ln > 0:
+                bucket.add(ln)
+    return {k: v for k, v in changed.items() if v}
+
+
+def write_diff_filtered_lcov(
+    lcov_path: Path,
+    changed_lines_by_file: Mapping[str, set[int] | Sequence[int]],
+    cov_covered_lines: Mapping[str, set[int] | Sequence[int]] | None = None,
+) -> Path:
+    """Write a synthetic LCOV .info file restricted strictly to changed PR lines (and covered lines if known)."""
+    lcov_path.parent.mkdir(parents=True, exist_ok=True)
+    lines_out: list[str] = []
+    for raw_file in sorted(changed_lines_by_file):
+        rel = _normalize_rel_path(raw_file)
+        if not rel:
+            continue
+        changed_set = {int(ln) for ln in changed_lines_by_file[raw_file] if int(ln) > 0}
+        if not changed_set:
+            continue
+        if cov_covered_lines and cov_covered_lines.get(rel):
+            cov_set = {int(ln) for ln in cov_covered_lines[rel] if int(ln) > 0}
+            target_lines = sorted(changed_set & cov_set)
+        else:
+            target_lines = sorted(changed_set)
+        if not target_lines:
+            continue
+        lines_out.append(f"SF:{rel}")
+        for ln in target_lines:
+            lines_out.append(f"DA:{ln},1")
+        lines_out.append("end_of_record")
+
+    lcov_path.write_text(
+        ("\n".join(lines_out) + "\n") if lines_out else "",
+        encoding="utf-8",
+    )
+    return lcov_path
+
+
+def build_mutation_cmake_configure_cmd(
+    worktree_dir: Path,
+    mutation_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    """Build lightweight non-sanitizer test_bitcoin-only CMake configure command."""
+    return [
+        "cmake",
+        "-S",
+        str(worktree_dir),
+        "-B",
+        str(mutation_build_dir),
+        "-G",
+        "Ninja",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_CXX_COMPILER=clang++",
+        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld",
+        "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DBUILD_DAEMON=OFF",
+        "-DBUILD_GUI=OFF",
+        "-DBUILD_CLI=OFF",
+        "-DBUILD_TX=OFF",
+        "-DBUILD_UTIL=OFF",
+        "-DBUILD_WALLET_TOOL=OFF",
+        "-DBUILD_BITCOIN_BIN=OFF",
+        "-DBUILD_BENCH=OFF",
+        "-DBUILD_FUZZ_BINARY=OFF",
+        "-DENABLE_IPC=OFF",
+        "-DWITH_ZMQ=OFF",
+        "-DBUILD_TESTS=ON",
+        "-DBUILD_SHARED_LIBS=ON",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        "-DCMAKE_JOB_POOL_COMPILE=compile",
+        "-DCMAKE_JOB_POOL_LINK=link",
+    ]
+
+
+def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]:
+    return {
+        "ran": False,
+        "ok": True,
+        "timed_out": False,
+        "elapsed_s": 0.0,
+        "total_mutants": 0,
+        "killed": 0,
+        "survived": 0,
+        "timeout": 0,
+        "unviable": 0,
+        "mutation_score": 1.0,
+        "coverage_guided": coverage_guided,
+        "survivors": [],
+        "error": "",
+    }
+
+
+def _mutation_env(config: Any) -> dict[str, str]:
+    env = os.environ.copy()
+    env["CCACHE_DIR"] = str(config.ccache_dir)
+    env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
+    return env
+
+
+def _fallback_unit_suites(mutation_wt: Path, changed_files: Sequence[str]) -> list[str]:
+    suites: list[str] = []
+    seen: set[str] = set()
+    for rel in changed_files:
+        stem = Path(rel).stem
+        candidates = (
+            mutation_wt / "src" / "test" / f"{stem}_tests.cpp",
+            mutation_wt / "src" / "wallet" / "test" / f"{stem}_tests.cpp",
+            mutation_wt / "src" / "kernel" / "test" / f"{stem}_tests.cpp",
+            mutation_wt / "src" / "ipc" / "test" / f"{stem}_tests.cpp",
+        )
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            text = cand.read_text(encoding="utf-8", errors="replace")
+            found = _BOOST_SUITE_RE.findall(text)
+            if found:
+                for name in found:
+                    if name not in seen:
+                        seen.add(name)
+                        suites.append(name)
+            else:
+                fallback = f"{stem}_tests"
+                if fallback not in seen:
+                    seen.add(fallback)
+                    suites.append(fallback)
+    return suites
+
+
+def _exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = False,
+) -> tuple[int, str, bool, float]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._run_subprocess(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _remove_tree_safe(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def run_mutation_test(
+    worktree_dir: Path,
+    *,
+    repo_url: str,
+    base_sha: str,
+    head_sha: str,
+    pr_number: int | None = None,
+    patch_text: str = "",
+    effective_head_sha: str = "",
+    candidate_unit_tests: Sequence[str] = (),
+    cov_covered_lines: Mapping[str, set[int]] | None = None,
+    config: Any,
+    git_manager: GitCloneManager,
+    job_id: str,
+    deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    """Run coverage-guided diff-scoped mutation testing via bcore-mutation."""
+    started = time.monotonic()
+    coverage_guided = bool(cov_covered_lines)
+
+    diff_head = effective_head_sha or head_sha
+    changed_lines_by_file: dict[str, set[int]] = {}
+    if not patch_text or (effective_head_sha and effective_head_sha != base_sha):
+        changed_lines_by_file = extract_diff_changed_lines(worktree_dir, base_sha, diff_head)
+        if not changed_lines_by_file:
+            return _default_mutation_result(coverage_guided=coverage_guided), False
+
+    mutation_dir = Path(config.mutation_dir)
+    mutation_wt = mutation_dir / "worktree"
+    mutation_build_dir = mutation_dir / "build"
+    tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_mutation"
+    tmp_job_dir.mkdir(parents=True, exist_ok=True)
+    tmp_db = tmp_job_dir / "mutants.sqlite"
+    lcov_path = tmp_job_dir / "diff_cov.info"
+
+    try:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["timed_out"] = True
+            res["error"] = "overall timeout exceeded before mutation_test"
+            return res, True
+
+        try:
+            git_manager.prepare_worktree(
+                repo_url,
+                base_sha,
+                head_sha,
+                mutation_wt,
+                pr_number=pr_number,
+            )
+        except Exception as exc:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["error"] = f"mutation worktree preparation failed: {exc}"
+            return res, False
+
+        mutation_head = head_sha
+        if patch_text:
+            try:
+                apply_proc = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "apply",
+                        "--index",
+                        "--whitespace=nowarn",
+                        "-",
+                    ],
+                    cwd=str(mutation_wt),
+                    input=patch_text,
+                    env=isolated_git_env(),
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60.0,
+                    check=False,
+                )
+                if apply_proc.returncode != 0:
+                    res = _default_mutation_result(coverage_guided=coverage_guided)
+                    res["error"] = "mutation patch apply failed"
+                    return res, False
+                run_git(
+                    [
+                        "-c",
+                        "user.name=bitcoin-audit-worker",
+                        "-c",
+                        "user.email=worker@local",
+                        "commit",
+                        "--no-gpg-sign",
+                        "--no-verify",
+                        "--allow-empty",
+                        "-m",
+                        "mutation-base",
+                    ],
+                    cwd=mutation_wt,
+                    timeout_s=60.0,
+                )
+                mutation_head = run_git(["rev-parse", "HEAD"], cwd=mutation_wt, timeout_s=30.0).stdout.strip().lower()
+            except Exception as exc:
+                res = _default_mutation_result(coverage_guided=coverage_guided)
+                res["error"] = f"mutation patch commit failed: {exc}"
+                return res, False
+
+        if mutation_head != diff_head:
+            recomputed = extract_diff_changed_lines(mutation_wt, base_sha, mutation_head)
+            if recomputed:
+                changed_lines_by_file = recomputed
+
+        if not changed_lines_by_file:
+            return _default_mutation_result(coverage_guided=coverage_guided), False
+
+        write_diff_filtered_lcov(lcov_path, changed_lines_by_file, cov_covered_lines)
+        if not lcov_path.read_text(encoding="utf-8").strip():
+            # Zero covered changed lines (or empty LCOV) -> no mutants to generate.
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            return res, False
+
+        env = _mutation_env(config)
+        mutation_build_dir.mkdir(parents=True, exist_ok=True)
+        Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["timed_out"] = True
+            res["error"] = "overall timeout exceeded before mutation build"
+            return res, True
+
+        cfg_cmd = build_mutation_cmake_configure_cmd(mutation_wt, mutation_build_dir, config)
+        try:
+            rc, cfg_out, timed_out, _ = _exec_subproc(
+                cfg_cmd,
+                cwd=mutation_wt,
+                env=env,
+                timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
+                low_priority=True,
+            )
+        except OSError as exc:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["error"] = f"mutation configure unavailable: {exc}"
+            return res, False
+
+        if timed_out or rc != 0:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["timed_out"] = timed_out
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            res["error"] = (cfg_out or "mutation cmake configure failed")[-1000:]
+            return res, timed_out
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["timed_out"] = True
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            res["error"] = "overall timeout exceeded before mutation test_bitcoin build"
+            return res, True
+
+        try:
+            rc, build_out, timed_out, _ = _exec_subproc(
+                ["cmake", "--build", str(mutation_build_dir), "--target", "test_bitcoin"],
+                cwd=mutation_wt,
+                env=env,
+                timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
+                low_priority=True,
+            )
+        except OSError as exc:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["error"] = f"mutation build unavailable: {exc}"
+            return res, False
+
+        if timed_out or rc != 0:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["timed_out"] = timed_out
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            res["error"] = (build_out or "mutation test_bitcoin build failed")[-1000:]
+            return res, timed_out
+
+        ordered_files = sorted(
+            changed_lines_by_file.keys(),
+            key=lambda p: (0 if is_high_risk_cpp_path(p) else 1, p),
+        )
+
+        # Resolve unit tests for kill command
+        mapped_suites = [s.strip() for s in candidate_unit_tests if isinstance(s, str) and s.strip()]
+        if not mapped_suites:
+            mapped_suites = _fallback_unit_suites(mutation_wt, ordered_files)
+        unmapped = not bool(mapped_suites)
+
+        test_bitcoin_bin = mutation_build_dir / "bin" / "test_bitcoin"
+        if os.name == "nt" and not test_bitcoin_bin.exists():
+            win_bin = Path(str(test_bitcoin_bin) + ".exe")
+            if win_bin.exists():
+                test_bitcoin_bin = win_bin
+
+        test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
+        if mapped_suites:
+            test_cmd_parts.append(f"--run_test={','.join(mapped_suites)}")
+
+        kill_cmd = (
+            f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
+            f"&& {' '.join(shlex.quote(part) for part in test_cmd_parts)}"
+        )
+
+        # Step 1: Mutate changed files
+        any_timeout = False
+        for rel in ordered_files:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                any_timeout = True
+                break
+            mutate_cmd = [
+                "bcore-mutation",
+                "mutate",
+                "--sqlite",
+                str(tmp_db),
+                "--file",
+                rel,
+                "--cov",
+                str(lcov_path),
+            ]
+            if not is_high_risk_cpp_path(rel):
+                mutate_cmd.append("--one-mutant")
+            try:
+                m_rc, _m_out, m_to, _ = _exec_subproc(
+                    mutate_cmd,
+                    cwd=mutation_wt,
+                    env=env,
+                    timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
+                    low_priority=True,
+                )
+            except FileNotFoundError:
+                res = _default_mutation_result(coverage_guided=coverage_guided)
+                res["elapsed_s"] = round(time.monotonic() - started, 3)
+                return res, False
+            except OSError as exc:
+                res = _default_mutation_result(coverage_guided=coverage_guided)
+                res["elapsed_s"] = round(time.monotonic() - started, 3)
+                res["error"] = f"bcore-mutation unavailable: {exc}"
+                return res, False
+
+            if m_to:
+                any_timeout = True
+                break
+            if m_rc != 0:
+                logger.debug("bcore-mutation mutate exited %d for %s", m_rc, rel)
+
+        if not tmp_db.exists():
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            if any_timeout:
+                res["ran"] = True
+                res["timed_out"] = True
+            return res, any_timeout
+
+        # Step 2: Enforce deterministic mutant cap in SQLite
+        run_ids: list[int] = []
+        try:
+            conn = sqlite3.connect(str(tmp_db))
+            try:
+                has_table = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='mutants'"
+                ).fetchone()
+                if not has_table:
+                    res = _default_mutation_result(coverage_guided=coverage_guided)
+                    res["elapsed_s"] = round(time.monotonic() - started, 3)
+                    return res, any_timeout
+
+                run_rows = conn.execute("SELECT DISTINCT run_id FROM mutants ORDER BY run_id").fetchall()
+                run_ids = [int(r[0]) for r in run_rows if r[0] is not None]
+                for rid in run_ids:
+                    file_rows = conn.execute(
+                        "SELECT DISTINCT file_path FROM mutants WHERE run_id = ?",
+                        (rid,),
+                    ).fetchall()
+                    high_risk = any(is_high_risk_cpp_path(str(fr[0] or "")) for fr in file_rows)
+                    cap = int(config.mutation_max_high_risk if high_risk else config.mutation_max_normal)
+                    if unmapped:
+                        cap = min(cap, MAX_UNMAPPED_MUTANTS)
+                    conn.execute(
+                        "UPDATE mutants SET status = 'skipped' "
+                        "WHERE run_id = ? AND id NOT IN "
+                        "(SELECT id FROM mutants WHERE run_id = ? ORDER BY id LIMIT ?)",
+                        (rid, rid, max(1, cap)),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.debug("Mutation SQLite unavailable/incompatible: %s", exc)
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            return res, any_timeout
+
+        # Step 3: Analyze mutants per run_id
+        for rid in run_ids:
+            if any_timeout:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                any_timeout = True
+                break
+            analyze_cmd = [
+                "bcore-mutation",
+                "analyze",
+                "--sqlite",
+                str(tmp_db),
+                "--run-id",
+                str(rid),
+                "--parallel",
+                "1",
+                "--jobs",
+                str(config.build_jobs),
+                "--timeout",
+                str(config.mutation_mutant_timeout_s),
+                "--survival-threshold",
+                "1.0",
+                "-c",
+                kill_cmd,
+            ]
+            try:
+                _a_rc, _a_out, a_to, _ = _exec_subproc(
+                    analyze_cmd,
+                    cwd=mutation_wt,
+                    env=env,
+                    timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
+                    low_priority=True,
+                )
+            except OSError as exc:
+                logger.debug("bcore-mutation analyze failed: %s", exc)
+                break
+            if a_to:
+                any_timeout = True
+                break
+
+        # Step 4: Query results from SQLite
+        killed = 0
+        survived = 0
+        timeout_cnt = 0
+        unviable = 0
+        survivors: list[dict[str, Any]] = []
+        try:
+            conn = sqlite3.connect(str(tmp_db))
+            try:
+                rows = conn.execute(
+                    "SELECT id, file_path, operator, diff, command_to_test, status "
+                    "FROM mutants WHERE status != 'skipped' ORDER BY id"
+                ).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            return res, any_timeout
+
+        for row in rows:
+            mid, fpath, operator, diff, cmd_to_test, status_val = row
+            st = str(status_val or "").strip().lower()
+            if st == "killed":
+                killed += 1
+            elif st == "survived":
+                survived += 1
+                if len(survivors) < MAX_MUTATION_SURVIVORS:
+                    survivors.append(
+                        {
+                            "id": int(mid),
+                            "file_path": str(fpath or ""),
+                            "operator": str(operator or ""),
+                            "diff": str(diff or ""),
+                            "command_to_test": str(cmd_to_test or ""),
+                        }
+                    )
+            elif st == "timeout":
+                timeout_cnt += 1
+            elif st == "unviable":
+                unviable += 1
+
+        total_mutants = killed + survived + timeout_cnt + unviable
+        denom = killed + survived
+        mutation_score = round(killed / denom, 3) if denom > 0 else 1.0
+
+        return (
+            {
+                "ran": True,
+                "ok": True,  # Advisory suite: survivors never fail dynamic gate
+                "timed_out": any_timeout,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "total_mutants": total_mutants,
+                "killed": killed,
+                "survived": survived,
+                "timeout": timeout_cnt,
+                "unviable": unviable,
+                "mutation_score": mutation_score,
+                "coverage_guided": coverage_guided,
+                "survivors": survivors,
+                "error": "mutation analysis timed out" if any_timeout else "",
+            },
+            any_timeout,
+        )
+    finally:
+        _remove_tree_safe(tmp_job_dir)

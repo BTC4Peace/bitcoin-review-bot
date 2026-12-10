@@ -49,6 +49,8 @@ class DiffPayload:
     ci_status: str = ""
     conflict_resolution: str = ""
     dynamic_verification: str = ""
+    mutation_testing: str = ""
+    fuzz_coverage: str = ""
 
     @property
     def touches_src(self) -> bool:
@@ -97,6 +99,10 @@ class DynamicVerificationResult:
     summary_line: str = ""
     elapsed_s: float = 0.0
     error: str = ""
+    mutation_markdown: str = ""
+    coverage_markdown: str = ""
+    survivors_count: int = 0
+    uncovered_lines_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

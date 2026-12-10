@@ -32,7 +32,7 @@ export const storeSchema = z.looseObject({
   workerFailOpen: z.boolean().catch(false),
   workerTimeoutS: z.number().catch(120),
   workerDynamicEnabled: z.boolean().catch(true),
-  workerDynamicTimeoutS: z.number().catch(2400),
+  workerDynamicTimeoutS: z.number().catch(3600),
 
   // Direct sync & repository configuration (must be configured in StartOS UI)
   upstreamUrl: z.string().catch('https://github.com/bitcoin/bitcoin.git'),

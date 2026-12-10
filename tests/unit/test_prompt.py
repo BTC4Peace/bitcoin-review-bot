@@ -50,6 +50,9 @@ class PromptTests(unittest.TestCase):
             self.assertIn("<static_analysis>", prompt_text)
             self.assertIn("<historical_bugs>", prompt_text)
             self.assertIn("<ci_status>", prompt_text)
+            self.assertIn("<dynamic_verification>", prompt_text)
+            self.assertIn("<mutation_testing>", prompt_text)
+            self.assertIn("<fuzz_coverage>", prompt_text)
 
         for judge_prompt in (SYNTHESIZER_PROMPT, PRE_MERGE_SYNTHESIZER_PROMPT):
             self.assertIn("<test_audit>", judge_prompt)
