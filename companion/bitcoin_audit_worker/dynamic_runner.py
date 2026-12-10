@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import hashlib
 import logging
 import os
 import re
@@ -845,6 +846,59 @@ def _build_failure_summary(
     return "; ".join(parts)
 
 
+_PRIMARY_BUILD_STAMP_NAME = ".built_cpp_tree_sha"
+_CPP_BUILD_INPUT_PATHS = ("src", "cmake", "CMakeLists.txt", "CMakePresets.json")
+
+
+def compute_cpp_build_tree_stamp(worktree_dir: Path) -> str:
+    """Compute a deterministic fingerprint of C++/CMake inputs in worktree_dir (empty on git error)."""
+    try:
+        ls_proc = run_git(
+            ["ls-tree", "HEAD", "--", *_CPP_BUILD_INPUT_PATHS],
+            cwd=worktree_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+        if ls_proc.returncode != 0:
+            return ""
+        diff_proc = run_git(
+            ["diff", "HEAD", "--", *_CPP_BUILD_INPUT_PATHS],
+            cwd=worktree_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+        if diff_proc.returncode != 0:
+            return ""
+        untracked_proc = run_git(
+            ["ls-files", "--others", "--exclude-standard", "--", *_CPP_BUILD_INPUT_PATHS],
+            cwd=worktree_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+        if untracked_proc.returncode != 0:
+            return ""
+    except Exception:
+        return ""
+
+    h = hashlib.sha256()
+    h.update(b"ls-tree\0")
+    h.update((ls_proc.stdout or "").encode("utf-8", errors="replace"))
+    h.update(b"\0diff\0")
+    h.update((diff_proc.stdout or "").encode("utf-8", errors="replace"))
+    h.update(b"\0untracked\0")
+    for rel in sorted(ln.strip() for ln in (untracked_proc.stdout or "").splitlines() if ln.strip()):
+        h.update(rel.encode("utf-8", errors="replace"))
+        h.update(b"\0")
+        p = worktree_dir / rel
+        if p.is_file():
+            try:
+                h.update(p.read_bytes())
+            except OSError:
+                return ""
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 class DynamicRunner:
     """Executes dynamic CMake builds, sanitizer suites, mutation, TSan, Valgrind, and fuzzing."""
 
@@ -865,6 +919,41 @@ class DynamicRunner:
         has_runner = (bdir / "test" / "functional" / "test_runner.py").exists()
         has_cfg = (bdir / "test" / "config.ini").exists()
         return has_bitcoind and has_runner and has_cfg
+
+    def _primary_build_stamp_path(self) -> Path:
+        return self.config.build_dir / _PRIMARY_BUILD_STAMP_NAME
+
+    def _write_primary_build_stamp(self, worktree_dir: Path) -> None:
+        stamp = compute_cpp_build_tree_stamp(worktree_dir)
+        if not stamp:
+            return
+        stamp_path = self._primary_build_stamp_path()
+        try:
+            stamp_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = stamp_path.with_suffix(".tmp")
+            tmp_path.write_text(stamp + "\n", encoding="utf-8")
+            os.replace(tmp_path, stamp_path)
+        except OSError:
+            pass
+
+    def _clear_primary_build_stamp(self) -> None:
+        try:
+            self._primary_build_stamp_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _has_warm_binaries_for_worktree(self, worktree_dir: Path) -> bool:
+        if not self._has_warm_binaries():
+            return False
+        stamp_path = self._primary_build_stamp_path()
+        try:
+            saved = stamp_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        if not saved:
+            return False
+        current = compute_cpp_build_tree_stamp(worktree_dir)
+        return bool(current) and saved == current
 
     def _remaining_s(self, deadline: float) -> float:
         return deadline - time.monotonic()
@@ -951,6 +1040,11 @@ class DynamicRunner:
             low_priority=True,
         )
         ok = (not timed_out) and (rc == 0)
+        if list(targets) == ["all"]:
+            if ok:
+                self._write_primary_build_stamp(worktree_dir)
+            else:
+                self._clear_primary_build_stamp()
         return (
             {
                 "ran": True,
@@ -2091,8 +2185,8 @@ class DynamicRunner:
         else:
             requested_set = set(suites_requested)
 
-        # 1. Primary Build / Fast-path Symlink Guard
-        warm_ready = self._has_warm_binaries()
+        # 1. Primary Build / Fast-path Symlink Guard (requires matching C++ tree stamp)
+        warm_ready = self._has_warm_binaries_for_worktree(wt)
         build_timed_out = False
         if not is_draft_compile and change_class in ("functional_only", "framework_or_util") and warm_ready:
             build["ran"] = False
@@ -2104,6 +2198,16 @@ class DynamicRunner:
                 build["error_tail"] = ref_err
                 return _finalize("timed_out" if ref_timed_out else "failed")
         else:
+            if (
+                not is_draft_compile
+                and change_class in ("functional_only", "framework_or_util")
+                and self._has_warm_binaries()
+                and not warm_ready
+            ):
+                logger.info(
+                    "Primary warm binaries do not match worktree C++ tree stamp; "
+                    "running incremental primary rebuild before functional tests."
+                )
             targets = ["fuzz"] if (not is_draft_compile and change_class == "fuzz_only") else ["all"]
             build_res, build_timed_out = self._run_primary_build(
                 wt,

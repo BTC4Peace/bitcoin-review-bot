@@ -218,7 +218,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/fuzz/crashes", fuzz_action_ts)
         self.assertIn("fuzzStatusAndCrashes", actions_index_ts)
 
-        self.assertIn("0.3.0:1", current_ts)
+        self.assertIn("0.3.0:2", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",

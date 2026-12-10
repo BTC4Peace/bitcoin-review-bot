@@ -3,6 +3,11 @@
 All notable changes to the `bitcoin-audit-worker` StartOS (`.s9pk`) package are documented here.
 Versioning follows StartOS Extended Versioning (`<worker_version>:<pkg_rev>`).
 
+## 0.3.0:2
+
+- Added a C++/CMake source-tree fingerprint stamp (`/data/build/.built_cpp_tree_sha`, computed over `src/`, `cmake/`, `CMakeLists.txt`, `CMakePresets.json`, plus any patched/untracked changes) written after successful `targets=["all"]` primary builds and cleared on failed primary builds.
+- Guarded the pure-Python (`functional_only` / `framework_or_util`) primary build-skip fast path so warm binaries are reused only when their C++ tree stamp matches the target worktree; otherwise an incremental `ccache` rebuild runs first, preventing stale-binary mismatches across consecutive PRs on different base commits.
+
 ## 0.3.0:1
 
 - Raised `functional_all` per-suite timeout default from `1800s` to `2700s` (and scaled it to `max(2700s, dynamicTimeoutS * 0.6)` in `server.py`) so full `--extended` sanitizer runs have sufficient headroom when `dynamicTimeoutS` is increased.

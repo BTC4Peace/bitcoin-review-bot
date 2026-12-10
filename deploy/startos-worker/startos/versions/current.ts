@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:1',
+  version: '0.3.0:2',
   releaseNotes: {
     en_US:
-      'Raise functional_all default timeout from 1800s to 2700s (scaling with dynamicTimeoutS * 0.6), parse test_runner.py stdout progress when results.csv is absent on timeout so partial pass/total counts are reported accurately, and prevent a per-suite timeout from short-circuiting unrelated downstream Phase 3 suites while overall job budget remains.',
+      'Add a C++/CMake build-tree fingerprint stamp (.built_cpp_tree_sha) to /data/build so pure-Python test/framework PRs only reuse warm binaries when the compiled binaries match the PR worktree C++ tree (preventing cross-PR stale-binary test failures such as PR #67 -> PR #68 interface_ipc_mining.py).',
   },
   migrations: {
     up: async () => {},

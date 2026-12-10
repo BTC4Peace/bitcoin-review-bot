@@ -368,12 +368,23 @@ class TestDynamicRunnerSuites(unittest.TestCase):
         runner = DynamicRunner(cfg, gm)
         return root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner
 
-    def _populate_warm_build(self, cfg: DynamicConfig, *, runner_body: str = "BASE_SCRIPTS = ['mempool_limit.py']\nEXTENDED_SCRIPTS = []\n") -> None:
+    def _populate_warm_build(
+        self,
+        cfg: DynamicConfig,
+        *,
+        runner_body: str = "BASE_SCRIPTS = ['mempool_limit.py']\nEXTENDED_SCRIPTS = []\n",
+        stamp_repo: Path | None = None,
+    ) -> None:
+        from bitcoin_audit_worker.dynamic_runner import compute_cpp_build_tree_stamp
+
         (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
         (cfg.build_dir / "bin" / "bitcoind").write_text("", encoding="utf-8")
         (cfg.build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
         (cfg.build_dir / "test" / "functional" / "test_runner.py").write_text(runner_body, encoding="utf-8")
         (cfg.build_dir / "test" / "config.ini").write_text("[environment]\n", encoding="utf-8")
+        if stamp_repo is not None:
+            stamp = compute_cpp_build_tree_stamp(stamp_repo)
+            (cfg.build_dir / ".built_cpp_tree_sha").write_text(stamp + "\n", encoding="utf-8")
 
     def test_pure_python_fast_path_symlink_refresh_and_flake_stress(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,6 +401,7 @@ class TestDynamicRunnerSuites(unittest.TestCase):
             self._populate_warm_build(
                 cfg,
                 runner_body="BASE_SCRIPTS = ['mempool_limit.py', 'rpc_bind.py --ipv4']\nEXTENDED_SCRIPTS = []\n",
+                stamp_repo=upstream,
             )
             # Note: mempool_limit.py is intentionally NOT symlinked in build_dir yet!
 
@@ -1298,6 +1310,122 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(tsan_called["ran"])
             self.assertTrue(res["suites"]["tsan_verify"]["ran"])
             self.assertTrue(res["suites"]["tsan_verify"]["ok"])
+
+    def test_pure_python_fast_path_rebuilds_when_cpp_tree_stamp_is_stale_or_missing(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import compute_cpp_build_tree_stamp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            # Commit a newer C++ change followed by a pure-Python functional test change
+            (upstream / "src" / "validation.cpp").write_text("// newer ipc fix\nint val() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "newer cpp commit"], cwd=upstream)
+            cpp_new_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            new_cpp_stamp = compute_cpp_build_tree_stamp(upstream)
+
+            func_dir = upstream / "test" / "functional"
+            func_dir.mkdir(parents=True, exist_ok=True)
+            (func_dir / "wallet_birthtime.py").write_text("print('ok')\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "pure python test rename"], cwd=upstream)
+            py_head_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                flake_runs=2,
+                tsan_enabled=False,
+                compile_matrix_enabled=False,
+                clang_tidy_enabled=False,
+                mutation_enabled=False,
+                fuzz_enabled=False,
+                valgrind_fuzz_enabled=False,
+                fuzz_coverage_enabled=False,
+            )
+            runner = DynamicRunner(cfg, gm)
+
+            # Warm binaries exist, but their stamp is from an OLDER PR's C++ tree (e.g. PR #67 -> PR #68)
+            (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin" / "bitcoind").write_text("", encoding="utf-8")
+            (cfg.build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "test" / "functional" / "test_runner.py").write_text(
+                "BASE_SCRIPTS = ['wallet_birthtime.py']\nEXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            (cfg.build_dir / "test" / "functional" / "wallet_birthtime.py").write_text("", encoding="utf-8")
+            (cfg.build_dir / "test" / "config.ini").write_text("[environment]\n", encoding="utf-8")
+            (cfg.build_dir / ".built_cpp_tree_sha").write_text("stale_older_pr_cpp_stamp\n", encoding="utf-8")
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if any("test_runner.py" in str(x) for x in cmd_list):
+                    res_arg = next(a for a in cmd_list if str(a).startswith("--resultsfile="))
+                    Path(str(res_arg).split("=", 1)[1]).write_text(
+                        "test,status,duration(seconds)\nwallet_birthtime.py,Passed,1.0\nALL,Passed,1.0\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 0.2
+                return 0, "", False, 0.1
+
+            # 1. Stale stamp forces incremental primary build and refreshes .built_cpp_tree_sha
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res_stale = runner.run_job(
+                        job_id="py_stale_stamp",
+                        repo_url=upstream.as_uri(),
+                        base_sha=cpp_new_sha,
+                        head_sha=py_head_sha,
+                        suites=["flake_stress"],
+                        changed_files=["test/functional/wallet_birthtime.py"],
+                        has_prod_cpp_changes=False,
+                    )
+            self.assertEqual(res_stale["status"], "completed")
+            self.assertTrue(res_stale["build"]["ran"])
+            self.assertFalse(res_stale["build"]["skipped_no_cpp_changes"])
+            self.assertEqual(
+                (cfg.build_dir / ".built_cpp_tree_sha").read_text(encoding="utf-8").strip(),
+                new_cpp_stamp,
+            )
+
+            # 2. Second pure-Python run with matching stamp now takes the fast-path build skip!
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res_fresh = runner.run_job(
+                        job_id="py_fresh_stamp",
+                        repo_url=upstream.as_uri(),
+                        base_sha=cpp_new_sha,
+                        head_sha=py_head_sha,
+                        suites=["flake_stress"],
+                        changed_files=["test/functional/wallet_birthtime.py"],
+                        has_prod_cpp_changes=False,
+                    )
+            self.assertEqual(res_fresh["status"], "completed")
+            self.assertFalse(res_fresh["build"]["ran"])
+            self.assertTrue(res_fresh["build"]["skipped_no_cpp_changes"])
+
+            # 3. Missing stamp file fails safe and triggers rebuild
+            (cfg.build_dir / ".built_cpp_tree_sha").unlink()
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res_missing = runner.run_job(
+                        job_id="py_missing_stamp",
+                        repo_url=upstream.as_uri(),
+                        base_sha=cpp_new_sha,
+                        head_sha=py_head_sha,
+                        suites=["flake_stress"],
+                        changed_files=["test/functional/wallet_birthtime.py"],
+                        has_prod_cpp_changes=False,
+                    )
+            self.assertEqual(res_missing["status"], "completed")
+            self.assertTrue(res_missing["build"]["ran"])
+            self.assertFalse(res_missing["build"]["skipped_no_cpp_changes"])
 
 
 if __name__ == "__main__":
