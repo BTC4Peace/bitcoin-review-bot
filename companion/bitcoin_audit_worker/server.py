@@ -152,17 +152,23 @@ class WorkerConfig:
     functional_jobs: int = 6
     flake_runs: int = 10
     fuzz_enabled: bool = True
-    fuzz_jobs: int = 4
+    fuzz_jobs: int = 2
+    fuzz_rss_limit_mb: int = 4096
     fuzz_seconds: int = 60
     fuzz_deep_seconds: int = 180
     dynamic_timeout_s: float = 3600.0
     mutation_enabled: bool = True
     tsan_enabled: bool = True
+    tsan_ctest_jobs: int = 2
+    tsan_functional_jobs: int = 1
     clang_tidy_enabled: bool = True
     compile_matrix_enabled: bool = True
     valgrind_fuzz_enabled: bool = True
     fuzz_coverage_enabled: bool = True
     idle_fuzz_enabled: bool = True
+    max_worker_ram_gb: int = 28
+    min_host_free_ram_gb: int = 12
+    startup_warmup_delay_s: float = 30.0
 
     def to_dynamic_config(self) -> DynamicConfig:
         return DynamicConfig(
@@ -193,6 +199,7 @@ class WorkerConfig:
             flake_runs=self.flake_runs,
             fuzz_enabled=self.fuzz_enabled,
             fuzz_jobs=self.fuzz_jobs,
+            fuzz_rss_limit_mb=self.fuzz_rss_limit_mb,
             fuzz_seconds_per_target=self.fuzz_seconds,
             fuzz_deep_seconds=self.fuzz_deep_seconds,
             fuzz_pure_seconds_per_target=self.fuzz_deep_seconds,
@@ -200,11 +207,16 @@ class WorkerConfig:
             warmup_repo_url=self.default_repo_url,
             mutation_enabled=self.mutation_enabled,
             tsan_enabled=self.tsan_enabled,
+            tsan_ctest_jobs=self.tsan_ctest_jobs,
+            tsan_functional_jobs=self.tsan_functional_jobs,
             clang_tidy_enabled=self.clang_tidy_enabled,
             compile_matrix_enabled=self.compile_matrix_enabled,
             valgrind_fuzz_enabled=self.valgrind_fuzz_enabled,
             fuzz_coverage_enabled=self.fuzz_coverage_enabled,
             idle_fuzz_enabled=self.idle_fuzz_enabled,
+            max_worker_ram_gb=self.max_worker_ram_gb,
+            min_host_free_ram_gb=self.min_host_free_ram_gb,
+            startup_warmup_delay_s=self.startup_warmup_delay_s,
         )
 
 
@@ -1145,7 +1157,7 @@ def build_server(
     )
     if start_dynamic_warmup and config.dynamic_enabled:
         try:
-            dm.start_warmup(async_=True)
+            dm.start_warmup(async_=True, initial_delay_s=config.startup_warmup_delay_s)
         except (DynamicDisabledError, DynamicConflictError):
             pass
 
@@ -1379,7 +1391,12 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--fuzz-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_JOBS", "4")),
+        default=int(os.environ.get("WORKER_FUZZ_JOBS", "2")),
+    )
+    parser.add_argument(
+        "--fuzz-rss-limit-mb",
+        type=int,
+        default=int(os.environ.get("WORKER_FUZZ_RSS_LIMIT_MB", "4096")),
     )
     parser.add_argument(
         "--fuzz-seconds",
@@ -1407,6 +1424,16 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         default=_env_bool("WORKER_TSAN_ENABLED", True),
     )
     parser.add_argument(
+        "--tsan-ctest-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_TSAN_CTEST_JOBS", "2")),
+    )
+    parser.add_argument(
+        "--tsan-functional-jobs",
+        type=int,
+        default=int(os.environ.get("WORKER_TSAN_FUNCTIONAL_JOBS", "1")),
+    )
+    parser.add_argument(
         "--clang-tidy-enabled",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("WORKER_CLANG_TIDY_ENABLED", True),
@@ -1430,6 +1457,21 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         "--idle-fuzz-enabled",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("WORKER_IDLE_FUZZ_ENABLED", True),
+    )
+    parser.add_argument(
+        "--max-worker-ram-gb",
+        type=int,
+        default=int(os.environ.get("WORKER_MAX_RAM_GB", "28")),
+    )
+    parser.add_argument(
+        "--min-host-free-ram-gb",
+        type=int,
+        default=int(os.environ.get("WORKER_MIN_HOST_FREE_RAM_GB", "12")),
+    )
+    parser.add_argument(
+        "--startup-warmup-delay-s",
+        type=float,
+        default=float(os.environ.get("WORKER_STARTUP_WARMUP_DELAY_S", "30.0")),
     )
     ns = parser.parse_args(list(argv) if argv is not None else None)
     return WorkerConfig(
@@ -1473,16 +1515,22 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         flake_runs=max(1, ns.flake_runs),
         fuzz_enabled=bool(ns.fuzz_enabled),
         fuzz_jobs=max(1, ns.fuzz_jobs),
+        fuzz_rss_limit_mb=max(512, ns.fuzz_rss_limit_mb),
         fuzz_seconds=max(5, ns.fuzz_seconds),
         fuzz_deep_seconds=max(5, ns.fuzz_deep_seconds),
         dynamic_timeout_s=max(60.0, ns.dynamic_timeout_s),
         mutation_enabled=bool(ns.mutation_enabled),
         tsan_enabled=bool(ns.tsan_enabled),
+        tsan_ctest_jobs=max(1, min(16, ns.tsan_ctest_jobs)),
+        tsan_functional_jobs=max(1, min(8, ns.tsan_functional_jobs)),
         clang_tidy_enabled=bool(ns.clang_tidy_enabled),
         compile_matrix_enabled=bool(ns.compile_matrix_enabled),
         valgrind_fuzz_enabled=bool(ns.valgrind_fuzz_enabled),
         fuzz_coverage_enabled=bool(ns.fuzz_coverage_enabled),
         idle_fuzz_enabled=bool(ns.idle_fuzz_enabled),
+        max_worker_ram_gb=max(0, min(512, ns.max_worker_ram_gb)),
+        min_host_free_ram_gb=max(0, min(256, ns.min_host_free_ram_gb)),
+        startup_warmup_delay_s=max(0.0, min(600.0, ns.startup_warmup_delay_s)),
     )
 
 

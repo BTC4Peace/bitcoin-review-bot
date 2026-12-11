@@ -261,7 +261,7 @@ def _exec_subproc(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
-    low_priority: bool = False,
+    low_priority: bool = True,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 

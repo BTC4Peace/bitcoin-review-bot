@@ -107,6 +107,28 @@ const inputSpec = InputSpec.of({
     ),
     default: true,
   }),
+  fuzzJobs: Value.number({
+    name: i18n('libFuzzer Parallel Jobs'),
+    description: i18n(
+      'Parallel libFuzzer worker processes per target (1 to 16; default 2 to keep peak RAM bounded).',
+    ),
+    required: true,
+    default: 2,
+    integer: true,
+    min: 1,
+    max: 16,
+  }),
+  fuzzRssLimitMb: Value.number({
+    name: i18n('libFuzzer RSS Limit Per Process (MB)'),
+    description: i18n(
+      'Per-process libFuzzer -rss_limit_mb cap in megabytes (512 to 16384; default 4096).',
+    ),
+    required: true,
+    default: 4096,
+    integer: true,
+    min: 512,
+    max: 16384,
+  }),
   fuzzSeconds: Value.number({
     name: i18n('Fuzz Smoke Seconds Per Target'),
     description: i18n(
@@ -154,6 +176,28 @@ const inputSpec = InputSpec.of({
     ),
     default: true,
   }),
+  tsanCtestJobs: Value.number({
+    name: i18n('TSan Parallel CTest Jobs'),
+    description: i18n(
+      'Parallel ctest jobs under ThreadSanitizer (1 to 16; default 2 because TSan uses 5-10x normal RAM).',
+    ),
+    required: true,
+    default: 2,
+    integer: true,
+    min: 1,
+    max: 16,
+  }),
+  tsanFunctionalJobs: Value.number({
+    name: i18n('TSan Parallel Functional Test Jobs'),
+    description: i18n(
+      'Parallel concurrency functional scripts under ThreadSanitizer (1 to 8; default 1 to cap concurrent TSan bitcoind daemons).',
+    ),
+    required: true,
+    default: 1,
+    integer: true,
+    min: 1,
+    max: 8,
+  }),
   clangTidyEnabled: Value.toggle({
     name: i18n('Enable Diff-Scoped clang-tidy'),
     description: i18n(
@@ -189,6 +233,28 @@ const inputSpec = InputSpec.of({
     ),
     default: true,
   }),
+  maxWorkerRamGb: Value.number({
+    name: i18n('Max Worker Subprocess RAM (GB)'),
+    description: i18n(
+      'Hard physical RSS cap in GB for any active build/test subprocess group before OOM-guard terminates it (0 to disable; default 28).',
+    ),
+    required: true,
+    default: 28,
+    integer: true,
+    min: 0,
+    max: 512,
+  }),
+  minHostFreeRamGb: Value.number({
+    name: i18n('Min Host Free RAM Reserve (GB)'),
+    description: i18n(
+      'Minimum host MemAvailable in GB always reserved for StartOS, Tor, and Bitcoin Core before OOM-guard terminates worker children (0 to disable; default 12).',
+    ),
+    required: true,
+    default: 12,
+    integer: true,
+    min: 0,
+    max: 256,
+  }),
 })
 
 export const configureWorker = sdk.Action.withInput(
@@ -221,16 +287,22 @@ export const configureWorker = sdk.Action.withInput(
       flakeRuns: s.flakeRuns,
       unitRuns: s.unitRuns,
       fuzzEnabled: s.fuzzEnabled,
+      fuzzJobs: s.fuzzJobs,
+      fuzzRssLimitMb: s.fuzzRssLimitMb,
       fuzzSeconds: s.fuzzSeconds,
       fuzzDeepSeconds: s.fuzzDeepSeconds,
       dynamicTimeoutS: s.dynamicTimeoutS,
       mutationEnabled: s.mutationEnabled,
       tsanEnabled: s.tsanEnabled,
+      tsanCtestJobs: s.tsanCtestJobs,
+      tsanFunctionalJobs: s.tsanFunctionalJobs,
       clangTidyEnabled: s.clangTidyEnabled,
       compileMatrixEnabled: s.compileMatrixEnabled,
       valgrindFuzzEnabled: s.valgrindFuzzEnabled,
       fuzzCoverageEnabled: s.fuzzCoverageEnabled,
       idleFuzzEnabled: s.idleFuzzEnabled,
+      maxWorkerRamGb: s.maxWorkerRamGb,
+      minHostFreeRamGb: s.minHostFreeRamGb,
     }
   },
 
@@ -255,6 +327,11 @@ export const configureWorker = sdk.Action.withInput(
     )
     const flakeRuns = Math.max(1, Math.min(50, Math.trunc(input.flakeRuns)))
     const unitRuns = Math.max(1, Math.min(50, Math.trunc(input.unitRuns)))
+    const fuzzJobs = Math.max(1, Math.min(16, Math.trunc(input.fuzzJobs)))
+    const fuzzRssLimitMb = Math.max(
+      512,
+      Math.min(16384, Math.trunc(input.fuzzRssLimitMb)),
+    )
     const fuzzSeconds = Math.max(5, Math.min(300, Math.trunc(input.fuzzSeconds)))
     const fuzzDeepSeconds = Math.max(
       5,
@@ -263,6 +340,22 @@ export const configureWorker = sdk.Action.withInput(
     const dynamicTimeoutS = Math.max(
       120,
       Math.min(7200, Math.trunc(input.dynamicTimeoutS)),
+    )
+    const tsanCtestJobs = Math.max(
+      1,
+      Math.min(16, Math.trunc(input.tsanCtestJobs)),
+    )
+    const tsanFunctionalJobs = Math.max(
+      1,
+      Math.min(8, Math.trunc(input.tsanFunctionalJobs)),
+    )
+    const maxWorkerRamGb = Math.max(
+      0,
+      Math.min(512, Math.trunc(input.maxWorkerRamGb)),
+    )
+    const minHostFreeRamGb = Math.max(
+      0,
+      Math.min(256, Math.trunc(input.minHostFreeRamGb)),
     )
 
     await storeJson.merge(effects, {
@@ -276,16 +369,22 @@ export const configureWorker = sdk.Action.withInput(
       flakeRuns,
       unitRuns,
       fuzzEnabled: input.fuzzEnabled,
+      fuzzJobs,
+      fuzzRssLimitMb,
       fuzzSeconds,
       fuzzDeepSeconds,
       dynamicTimeoutS,
       mutationEnabled: input.mutationEnabled,
       tsanEnabled: input.tsanEnabled,
+      tsanCtestJobs,
+      tsanFunctionalJobs,
       clangTidyEnabled: input.clangTidyEnabled,
       compileMatrixEnabled: input.compileMatrixEnabled,
       valgrindFuzzEnabled: input.valgrindFuzzEnabled,
       fuzzCoverageEnabled: input.fuzzCoverageEnabled,
       idleFuzzEnabled: input.idleFuzzEnabled,
+      maxWorkerRamGb,
+      minHostFreeRamGb,
     })
 
     return {

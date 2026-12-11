@@ -51,6 +51,13 @@ MAX_PATCH_BYTES = 1_048_576
 JOB_RING_BUFFER_SIZE = 32
 DEFAULT_SANITIZERS = "address,float-divide-by-zero,integer,undefined"
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
+DEFAULT_CHILD_OOM_SCORE_ADJ = 900
+OOM_GUARD_RETURN_CODE = -9
+RAM_WATCHDOG_POLL_S = 0.5
+
+_RAM_GUARD_LOCK = threading.Lock()
+_ACTIVE_MAX_RAM_GB: float = 28.0
+_ACTIVE_MIN_HOST_FREE_RAM_GB: float = 12.0
 
 _BOOST_SUITE_RE = re.compile(
     r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
@@ -113,11 +120,11 @@ class DynamicConfig:
     flake_jobs: int = 4
     flake_timeout_s: float = 600.0
     fuzz_enabled: bool = True
-    fuzz_jobs: int = 4
+    fuzz_jobs: int = 2
     fuzz_seconds_per_target: int = 60
     fuzz_pure_seconds_per_target: int = 180
     fuzz_deep_seconds: int = 180
-    fuzz_rss_limit_mb: int = 8000
+    fuzz_rss_limit_mb: int = 4096
     fuzz_timeout_s: float = 900.0
     qa_assets_url: str = "https://github.com/bitcoin-core/qa-assets.git"
     overall_timeout_s: float = 3600.0
@@ -125,6 +132,8 @@ class DynamicConfig:
     warmup_branch: str = "master"
     mutation_enabled: bool = True
     tsan_enabled: bool = True
+    tsan_ctest_jobs: int = 2
+    tsan_functional_jobs: int = 1
     clang_tidy_enabled: bool = True
     compile_matrix_enabled: bool = True
     valgrind_fuzz_enabled: bool = True
@@ -138,6 +147,9 @@ class DynamicConfig:
     mutation_mutant_timeout_s: float = 30.0
     mutation_max_high_risk: int = 100
     mutation_max_normal: int = 50
+    max_worker_ram_gb: int = 28
+    min_host_free_ram_gb: int = 12
+    startup_warmup_delay_s: float = 30.0
 
     def __post_init__(self) -> None:
         anchor: Path | None = None
@@ -235,16 +247,280 @@ def build_sanitizer_env(worktree_dir: Path, config: DynamicConfig) -> dict[str, 
     return env
 
 
+def configure_ram_guard(max_worker_ram_gb: float, min_host_free_ram_gb: float) -> None:
+    """Update process-wide RAM watchdog defaults from active DynamicConfig."""
+    global _ACTIVE_MAX_RAM_GB, _ACTIVE_MIN_HOST_FREE_RAM_GB
+    with _RAM_GUARD_LOCK:
+        _ACTIVE_MAX_RAM_GB = max(0.0, float(max_worker_ram_gb))
+        _ACTIVE_MIN_HOST_FREE_RAM_GB = max(0.0, float(min_host_free_ram_gb))
+
+
+def get_ram_guard_config() -> tuple[float, float]:
+    """Return active (max_worker_ram_gb, min_host_free_ram_gb) thresholds."""
+    with _RAM_GUARD_LOCK:
+        return _ACTIVE_MAX_RAM_GB, _ACTIVE_MIN_HOST_FREE_RAM_GB
+
+
+def read_host_memory_mb() -> tuple[float, float] | None:
+    """Read Linux /proc/meminfo and return (mem_total_mb, mem_available_mb), or None on non-Linux."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return None
+    total_kb = 0
+    avail_kb: int | None = None
+    free_kb = 0
+    buffers_kb = 0
+    cached_kb = 0
+    try:
+        with meminfo.open("r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        total_kb = int(parts[1])
+                elif line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        avail_kb = int(parts[1])
+                elif line.startswith("MemFree:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        free_kb = int(parts[1])
+                elif line.startswith("Buffers:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        buffers_kb = int(parts[1])
+                elif line.startswith("Cached:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        cached_kb = int(parts[1])
+    except (OSError, ValueError):
+        return None
+    if total_kb <= 0:
+        return None
+    effective_avail_kb = avail_kb if avail_kb is not None else (free_kb + buffers_kb + cached_kb)
+    return (round(total_kb / 1024.0, 1), round(max(0, effective_avail_kb) / 1024.0, 1))
+
+
+def read_process_group_rss_mb(root_pid: int) -> float:
+    """Sum physical VmRSS (MiB) across all Linux processes in root_pid's process group or subtree."""
+    proc_root = Path("/proc")
+    if root_pid <= 0 or not proc_root.exists():
+        return 0.0
+    children_by_ppid: dict[int, list[int]] = {}
+    matching_pids: set[int] = {root_pid}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return 0.0
+
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        rparen = stat_text.rfind(")")
+        if rparen == -1:
+            continue
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        try:
+            ppid = int(fields[1])
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        children_by_ppid.setdefault(ppid, []).append(pid)
+        if pgrp == root_pid:
+            matching_pids.add(pid)
+
+    # BFS descendants so even sub-session child daemons are accounted for
+    queue = deque(matching_pids)
+    while queue:
+        cur = queue.popleft()
+        for child in children_by_ppid.get(cur, ()):
+            if child not in matching_pids:
+                matching_pids.add(child)
+                queue.append(child)
+
+    total_rss_kb = 0
+    for pid in matching_pids:
+        try:
+            status_text = (proc_root / str(pid) / "status").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        for line in status_text.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        total_rss_kb += int(parts[1])
+                    except ValueError:
+                        pass
+                break
+    return round(total_rss_kb / 1024.0, 1)
+
+
+def _effective_ram_limits_mb(
+    max_ram_gb: float,
+    min_host_free_ram_gb: float,
+    mem_total_mb: float,
+) -> tuple[float, float]:
+    """Convert GB limits to MiB, adapting reserve gracefully on small CI hosts."""
+    max_ram_mb = max(0.0, float(max_ram_gb) * 1024.0)
+    min_free_mb = max(0.0, float(min_host_free_ram_gb) * 1024.0)
+    if min_free_mb > 0.0 and mem_total_mb > 0.0 and min_free_mb >= mem_total_mb * 0.6:
+        min_free_mb = max(512.0, round(mem_total_mb * 0.20, 1))
+    return max_ram_mb, min_free_mb
+
+
+def check_ram_guard(
+    root_pid: int | None,
+    *,
+    max_ram_gb: float,
+    min_host_free_ram_gb: float,
+) -> tuple[bool, str]:
+    """Check whether child RSS or host MemAvailable breached the configured RAM guard."""
+    if max_ram_gb <= 0.0 and min_host_free_ram_gb <= 0.0:
+        return False, ""
+    mem = read_host_memory_mb()
+    if mem is None:
+        return False, ""
+    mem_total_mb, mem_avail_mb = mem
+    max_ram_mb, min_free_mb = _effective_ram_limits_mb(
+        max_ram_gb,
+        min_host_free_ram_gb,
+        mem_total_mb,
+    )
+    child_rss_mb = read_process_group_rss_mb(root_pid) if root_pid else 0.0
+    if max_ram_mb > 0.0 and child_rss_mb > max_ram_mb:
+        return (
+            True,
+            f"[OOM-GUARD] Terminated subprocess group (pgid={root_pid}): "
+            f"child_rss={child_rss_mb:.0f}MB exceeded limit={max_ram_mb:.0f}MB "
+            f"(host_avail={mem_avail_mb:.0f}MB / total={mem_total_mb:.0f}MB)",
+        )
+    if min_free_mb > 0.0 and mem_avail_mb < min_free_mb:
+        return (
+            True,
+            f"[OOM-GUARD] Terminated subprocess group (pgid={root_pid}): "
+            f"host_avail={mem_avail_mb:.0f}MB dropped below reserve={min_free_mb:.0f}MB "
+            f"(child_rss={child_rss_mb:.0f}MB, total={mem_total_mb:.0f}MB)",
+        )
+    return False, ""
+
+
+def wait_for_host_memory(
+    min_host_free_ram_gb: float,
+    *,
+    max_wait_s: float = 30.0,
+    suite_name: str = "",
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Pre-suite memory gate: wait briefly for host MemAvailable to meet reserve before launching."""
+    if min_host_free_ram_gb <= 0.0:
+        return True, ""
+    mem = read_host_memory_mb()
+    if mem is None:
+        return True, ""
+    mem_total_mb, mem_avail_mb = mem
+    _, min_free_mb = _effective_ram_limits_mb(0.0, min_host_free_ram_gb, mem_total_mb)
+    if min_free_mb <= 0.0 or mem_avail_mb >= min_free_mb:
+        return True, ""
+
+    label = suite_name or "heavy suite"
+    logger.warning(
+        "[OOM-GUARD] Host MemAvailable=%.0fMB < reserve=%.0fMB before %s; waiting up to %.0fs...",
+        mem_avail_mb,
+        min_free_mb,
+        label,
+        max_wait_s,
+    )
+    deadline = time.monotonic() + max(0.0, max_wait_s)
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            break
+        sleep_step = min(2.0, max(0.1, deadline - time.monotonic()))
+        if stop_event is not None:
+            stop_event.wait(timeout=sleep_step)
+        else:
+            time.sleep(sleep_step)
+        mem = read_host_memory_mb()
+        if mem is None:
+            return True, ""
+        mem_total_mb, mem_avail_mb = mem
+        _, min_free_mb = _effective_ram_limits_mb(0.0, min_host_free_ram_gb, mem_total_mb)
+        if mem_avail_mb >= min_free_mb:
+            logger.info(
+                "[OOM-GUARD] Host MemAvailable recovered to %.0fMB (>= %.0fMB); proceeding with %s.",
+                mem_avail_mb,
+                min_free_mb,
+                label,
+            )
+            return True, ""
+
+    return (
+        False,
+        f"[OOM-GUARD] Aborted {label} before launch: host_avail={mem_avail_mb:.0f}MB "
+        f"remained below reserve={min_free_mb:.0f}MB (total={mem_total_mb:.0f}MB)",
+    )
+
+
 def _wrap_low_priority(cmd: Sequence[str]) -> list[str]:
-    """Wrap command with nice/ionice on POSIX when those binaries are available."""
+    """Wrap command with nice -n 15 / ionice -c 3 on POSIX when those binaries are available."""
     if os.name == "nt":
         return list(cmd)
     prefix: list[str] = []
     if shutil.which("nice"):
-        prefix.extend(["nice", "-n", "10"])
+        prefix.extend(["nice", "-n", "15"])
     if shutil.which("ionice"):
         prefix.extend(["ionice", "-c", "3"])
     return [*prefix, *cmd]
+
+
+def _wrap_oom_score_adj(
+    cmd: Sequence[str],
+    score: int = DEFAULT_CHILD_OOM_SCORE_ADJ,
+) -> list[str]:
+    """Raise Linux child oom_score_adj via sh exec so kernel OOM sacrifices test children first.
+
+    Uses a lightweight shell exec wrapper instead of subprocess preexec_fn to avoid
+    multithreaded fork deadlocks while ensuring every descendant inherits oom_score_adj.
+    """
+    if os.name == "nt" or not Path("/proc/self/oom_score_adj").exists():
+        return list(cmd)
+    sh_bin = shutil.which("sh")
+    if not sh_bin:
+        return list(cmd)
+    clamped = max(-1000, min(1000, int(score)))
+    return [
+        sh_bin,
+        "-c",
+        f'printf "%s\\n" {clamped} > /proc/self/oom_score_adj 2>/dev/null || true; exec "$@"',
+        "oom-guard",
+        *cmd,
+    ]
+
+
+def _kill_process_group(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+    """Terminate or force-kill a subprocess and its POSIX process group."""
+    if os.name != "nt":
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+    try:
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
 
 
 def _run_subprocess(
@@ -253,11 +529,16 @@ def _run_subprocess(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
-    low_priority: bool = False,
+    low_priority: bool = True,
     on_line: Callable[[str], None] | None = None,
+    max_ram_gb: float | None = None,
+    min_host_free_ram_gb: float | None = None,
+    oom_score_adj: int | None = DEFAULT_CHILD_OOM_SCORE_ADJ,
 ) -> tuple[int, str, bool, float]:
-    """Run a subprocess with cross-platform process-group timeout termination and optional line streaming."""
+    """Run a subprocess with process-group timeout, physical RAM watchdog, and oom_score_adj."""
     actual_cmd = _wrap_low_priority(cmd) if low_priority else list(cmd)
+    if oom_score_adj is not None:
+        actual_cmd = _wrap_oom_score_adj(actual_cmd, oom_score_adj)
     started = time.monotonic()
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
@@ -274,6 +555,47 @@ def _run_subprocess(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(actual_cmd, **popen_kwargs)
+
+    cfg_max_gb, cfg_min_free_gb = get_ram_guard_config()
+    eff_max_gb = cfg_max_gb if max_ram_gb is None else max(0.0, float(max_ram_gb))
+    eff_min_free_gb = cfg_min_free_gb if min_host_free_ram_gb is None else max(0.0, float(min_host_free_ram_gb))
+
+    stop_watchdog = threading.Event()
+    oom_lock = threading.Lock()
+    oom_reason_box: list[str] = []
+    watchdog: threading.Thread | None = None
+
+    if (eff_max_gb > 0.0 or eff_min_free_gb > 0.0) and read_host_memory_mb() is not None:
+        def _ram_watchdog() -> None:
+            while not stop_watchdog.wait(RAM_WATCHDOG_POLL_S):
+                if proc.poll() is not None:
+                    return
+                breached, reason = check_ram_guard(
+                    proc.pid,
+                    max_ram_gb=eff_max_gb,
+                    min_host_free_ram_gb=eff_min_free_gb,
+                )
+                if breached:
+                    with oom_lock:
+                        if not oom_reason_box:
+                            oom_reason_box.append(reason)
+                    logger.warning("%s", reason)
+                    _kill_process_group(proc, force=True)
+                    return
+
+        watchdog = threading.Thread(
+            target=_ram_watchdog,
+            name="subproc-ram-watchdog",
+            daemon=True,
+        )
+        watchdog.start()
+
+    def _finish_watchdog() -> str:
+        stop_watchdog.set()
+        if watchdog is not None:
+            watchdog.join(timeout=2.0)
+        with oom_lock:
+            return oom_reason_box[0] if oom_reason_box else ""
 
     if on_line is not None:
         chunks: list[str] = []
@@ -301,53 +623,47 @@ def _run_subprocess(
         reader.start()
         try:
             proc.wait(timeout=max(0.1, timeout_s))
+            oom_reason = _finish_watchdog()
             reader.join(timeout=5.0)
             elapsed = round(time.monotonic() - started, 3)
+            if oom_reason:
+                chunks.append(f"\n{oom_reason}\n")
+                try:
+                    on_line(oom_reason + "\n")
+                except Exception:
+                    pass
+                return OOM_GUARD_RETURN_CODE, "".join(chunks), False, elapsed
             rc = proc.returncode if proc.returncode is not None else 0
             return rc, "".join(chunks), False, elapsed
         except subprocess.TimeoutExpired:
-            if os.name != "nt":
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=3.0)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
-            else:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            oom_reason = _finish_watchdog()
+            _kill_process_group(proc, force=False)
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc, force=True)
                 try:
                     proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=3.0)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
             reader.join(timeout=3.0)
             elapsed = round(time.monotonic() - started, 3)
+            if oom_reason:
+                chunks.append(f"\n{oom_reason}\n")
+                return OOM_GUARD_RETURN_CODE, "".join(chunks), False, elapsed
             return -1, "".join(chunks), True, elapsed
 
     try:
         stdout, _ = proc.communicate(timeout=max(0.1, timeout_s))
+        oom_reason = _finish_watchdog()
         elapsed = round(time.monotonic() - started, 3)
+        if oom_reason:
+            out_text = (stdout or "") + f"\n{oom_reason}\n"
+            return OOM_GUARD_RETURN_CODE, out_text, False, elapsed
         rc = proc.returncode if proc.returncode is not None else 0
         return rc, stdout or "", False, elapsed
     except subprocess.TimeoutExpired as exc:
+        oom_reason = _finish_watchdog()
         chunks = []
         partial = getattr(exc, "stdout", None) or getattr(exc, "output", None)
         if isinstance(partial, bytes):
@@ -355,48 +671,24 @@ def _run_subprocess(
         elif isinstance(partial, str):
             chunks.append(partial)
 
-        if os.name != "nt":
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                tail_out, _ = proc.communicate(timeout=3.0)
-                if tail_out:
-                    chunks.append(tail_out)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    tail_out, _ = proc.communicate(timeout=3.0)
-                    if tail_out:
-                        chunks.append(tail_out)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-        else:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        _kill_process_group(proc, force=False)
+        try:
+            tail_out, _ = proc.communicate(timeout=3.0)
+            if tail_out:
+                chunks.append(tail_out)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc, force=True)
             try:
                 tail_out, _ = proc.communicate(timeout=3.0)
                 if tail_out:
                     chunks.append(tail_out)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    tail_out, _ = proc.communicate(timeout=3.0)
-                    if tail_out:
-                        chunks.append(tail_out)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+            except (subprocess.TimeoutExpired, OSError):
+                pass
 
         elapsed = round(time.monotonic() - started, 3)
+        if oom_reason:
+            chunks.append(f"\n{oom_reason}\n")
+            return OOM_GUARD_RETURN_CODE, "".join(chunks), False, elapsed
         return -1, "".join(chunks), True, elapsed
 
 
@@ -406,7 +698,7 @@ def _call_subprocess(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
-    low_priority: bool = False,
+    low_priority: bool = True,
     on_line: Callable[[str], None] | None = None,
 ) -> tuple[int, str, bool, float]:
     """Invoke _run_subprocess, forwarding on_line only when the target callable accepts it."""
@@ -1029,6 +1321,7 @@ class DynamicRunner:
         self.git_manager = git_manager
         self.static_analyzer = static_analyzer
         self._corpora_lock = threading.Lock()
+        configure_ram_guard(config.max_worker_ram_gb, config.min_host_free_ram_gb)
 
     def _has_warm_binaries(self) -> bool:
         bdir = self.config.build_dir
@@ -2174,6 +2467,11 @@ class DynamicRunner:
                     pass
 
         def _suite_status_label(res: Mapping[str, Any]) -> str:
+            if res.get("oom_guarded"):
+                return "OOM-GUARD"
+            tail_txt = str(res.get("failure_tail") or res.get("error_tail") or "")
+            if "[OOM-GUARD]" in tail_txt:
+                return "OOM-GUARD"
             if res.get("timed_out"):
                 return "TIMEOUT"
             return "OK" if res.get("ok") else "FAIL"
@@ -2184,6 +2482,19 @@ class DynamicRunner:
             rem_s = max(0, int(self._remaining_s(deadline)))
             extra = f"{detail}, " if detail else ""
             logger.info("[job %s] %s -> %s (%s%.1fs, rem=%ds)", job_tag, name, st, extra, el, rem_s)
+            if st in ("FAIL", "TIMEOUT", "OOM-GUARD"):
+                raw_tail = str(res.get("failure_tail") or res.get("error_tail") or "").strip()
+                if raw_tail:
+                    tail_lines = [ln for ln in raw_tail.splitlines() if ln.strip()][-20:]
+                    if tail_lines:
+                        logger.warning(
+                            "[job %s] %s %s tail (last %d lines):\n%s",
+                            job_tag,
+                            name,
+                            st,
+                            len(tail_lines),
+                            "\n".join(f"  | {ln}" for ln in tail_lines),
+                        )
             _notify(
                 "suite_done",
                 name,
@@ -2424,8 +2735,9 @@ class DynamicRunner:
         else:
             requested_set = set(suites_requested)
 
+        configure_ram_guard(self.config.max_worker_ram_gb, self.config.min_host_free_ram_gb)
         logger.info(
-            "[job %s] START%s head=%s class=%s suites=%d timeout=%.0fs (func_cap=%.0fs)",
+            "[job %s] START%s head=%s class=%s suites=%d timeout=%.0fs (func_cap=%.0fs, ram_cap=%dGB, host_reserve=%dGB)",
             job_tag,
             " [dry-run]" if dry_run else "",
             effective_head[:12],
@@ -2433,6 +2745,8 @@ class DynamicRunner:
             len(requested_set),
             self.config.overall_timeout_s,
             self.config.functional_timeout_s,
+            self.config.max_worker_ram_gb,
+            self.config.min_host_free_ram_gb,
         )
 
         # 1. Primary Build / Fast-path Symlink Guard (requires matching C++ tree stamp)
@@ -2591,20 +2905,41 @@ class DynamicRunner:
                 any_timeout = True
 
         if want_func and self._remaining_s(deadline) > 0:
-            func_cap = min(self.config.functional_timeout_s, max(1.0, self._remaining_s(deadline)))
-            _notify("suite_start", "functional_all", f"jobs={self.config.functional_jobs}, cap={int(func_cap)}s")
-            logger.info(
-                "[job %s] functional_all -> starting (jobs=%d, timeout=%.0fs)...",
-                job_tag,
-                self.config.functional_jobs,
-                func_cap,
+            mem_ok, mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                suite_name="functional_all",
             )
-            func_res, func_to = self._run_functional_all(
-                wt,
-                job_id,
-                deadline,
-                progress_cb=lambda d: _notify("suite_progress", "functional_all", d),
-            )
+            if not mem_ok:
+                func_res = {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "elapsed_s": 0.0,
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "failed_tests": [],
+                    "failure_tail": mem_reason,
+                }
+                func_to = False
+            else:
+                func_cap = min(self.config.functional_timeout_s, max(1.0, self._remaining_s(deadline)))
+                _notify("suite_start", "functional_all", f"jobs={self.config.functional_jobs}, cap={int(func_cap)}s")
+                logger.info(
+                    "[job %s] functional_all -> starting (jobs=%d, timeout=%.0fs)...",
+                    job_tag,
+                    self.config.functional_jobs,
+                    func_cap,
+                )
+                func_res, func_to = self._run_functional_all(
+                    wt,
+                    job_id,
+                    deadline,
+                    progress_cb=lambda d: _notify("suite_progress", "functional_all", d),
+                )
             suite_results["functional_all"] = func_res
             _log_suite_done(
                 "functional_all",
@@ -2631,23 +2966,73 @@ class DynamicRunner:
             and change_class in ("unit_only", "full")
         )
         if want_tsan and self._remaining_s(deadline) > 0:
-            _notify("suite_start", "tsan_verify", "building & running TSan targets")
-            logger.info("[job %s] tsan_verify -> starting...", job_tag)
-            tsan_res, tsan_to = tsan_matrix_runner.run_tsan_verify(
-                wt,
-                norm_changed,
-                effective_candidates,
-                self.config,
-                job_id=job_id,
-                deadline=deadline,
+            mem_ok, mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                suite_name="tsan_verify",
             )
+            if not mem_ok:
+                tsan_res = {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "elapsed_s": 0.0,
+                    "build_ok": False,
+                    "build_elapsed_s": 0.0,
+                    "ctest_total": 0,
+                    "ctest_passed": 0,
+                    "ctest_failed": 0,
+                    "functional_total": 0,
+                    "functional_passed": 0,
+                    "functional_failed": 0,
+                    "failed_tests": [],
+                    "failure_tail": mem_reason,
+                }
+                tsan_to = False
+            else:
+                _notify(
+                    "suite_start",
+                    "tsan_verify",
+                    f"ctest_jobs={self.config.tsan_ctest_jobs}, func_jobs={self.config.tsan_functional_jobs}",
+                )
+                logger.info(
+                    "[job %s] tsan_verify -> starting (ctest_jobs=%d, func_jobs=%d)...",
+                    job_tag,
+                    self.config.tsan_ctest_jobs,
+                    self.config.tsan_functional_jobs,
+                )
+                tsan_kwargs: dict[str, Any] = {
+                    "job_id": job_id,
+                    "deadline": deadline,
+                }
+                try:
+                    _tsan_fn = getattr(tsan_matrix_runner.run_tsan_verify, "side_effect", None)
+                    _tsan_target = _tsan_fn if callable(_tsan_fn) else tsan_matrix_runner.run_tsan_verify
+                    _tsan_params = inspect.signature(_tsan_target).parameters
+                    _tsan_has_varkw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in _tsan_params.values()
+                    )
+                    if "job_tag" in _tsan_params or _tsan_has_varkw:
+                        tsan_kwargs["job_tag"] = job_tag
+                    if "progress_cb" in _tsan_params or _tsan_has_varkw:
+                        tsan_kwargs["progress_cb"] = lambda d: _notify("suite_progress", "tsan_verify", d)
+                except (TypeError, ValueError):
+                    pass
+                tsan_res, tsan_to = tsan_matrix_runner.run_tsan_verify(
+                    wt,
+                    norm_changed,
+                    effective_candidates,
+                    self.config,
+                    **tsan_kwargs,
+                )
             suite_results["tsan_verify"] = tsan_res
             if tsan_res.get("ran"):
                 _log_suite_done(
                     "tsan_verify",
                     tsan_res,
                     f"ctest {tsan_res.get('ctest_passed', 0)}/{tsan_res.get('ctest_total', 0)}, "
-                    f"func {tsan_res.get('func_passed', 0)}/{tsan_res.get('func_total', 0)}",
+                    f"func {tsan_res.get('functional_passed', 0)}/{tsan_res.get('functional_total', 0)}",
                 )
             if tsan_to:
                 any_timeout = True
@@ -2662,16 +3047,46 @@ class DynamicRunner:
         valid_fuzz_targets = list(fuzz_targets)
 
         if want_fuzz and self._remaining_s(deadline) > 0:
-            _notify("suite_start", "fuzz_smoke", f"{len(fuzz_targets)} candidate target(s)")
-            logger.info("[job %s] fuzz_smoke -> starting (%d target(s), %ds/target)...", job_tag, len(fuzz_targets), fuzz_secs)
-            fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
-                wt,
-                fuzz_targets,
-                seconds_per_target=fuzz_secs,
-                head_sha=effective_head,
-                job_id=job_id,
-                deadline=deadline,
+            mem_ok, mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                suite_name="fuzz_smoke",
             )
+            if not mem_ok:
+                fb_res = {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""}
+                fs_res = {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "elapsed_s": 0.0,
+                    "seconds_per_target": fuzz_secs,
+                    "targets_requested": len(fuzz_targets),
+                    "targets_run": 0,
+                    "crashes_found": 0,
+                    "results": [],
+                    "failure_tail": mem_reason,
+                }
+                fuzz_to = False
+                valid_from_smoke = []
+            else:
+                _notify("suite_start", "fuzz_smoke", f"{len(fuzz_targets)} candidate target(s)")
+                logger.info(
+                    "[job %s] fuzz_smoke -> starting (%d target(s), jobs=%d, rss=%dMB, %ds/target)...",
+                    job_tag,
+                    len(fuzz_targets),
+                    self.config.fuzz_jobs,
+                    self.config.fuzz_rss_limit_mb,
+                    fuzz_secs,
+                )
+                fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
+                    wt,
+                    fuzz_targets,
+                    seconds_per_target=fuzz_secs,
+                    head_sha=effective_head,
+                    job_id=job_id,
+                    deadline=deadline,
+                )
             fuzz_build.update(fb_res)
             suite_results["fuzz_smoke"] = fs_res
             if valid_from_smoke:
@@ -2863,6 +3278,18 @@ class DynamicJobManager:
             last_done = dict(self._last_completed_job) if self._last_completed_job is not None else None
             if last_done is not None and isinstance(last_done.get("suite_timings"), dict):
                 last_done["suite_timings"] = dict(last_done["suite_timings"])
+            mem_info = read_host_memory_mb()
+            ram_guard_info: dict[str, Any] = {
+                "max_worker_ram_gb": self.config.max_worker_ram_gb,
+                "min_host_free_ram_gb": self.config.min_host_free_ram_gb,
+                "tsan_ctest_jobs": self.config.tsan_ctest_jobs,
+                "tsan_functional_jobs": self.config.tsan_functional_jobs,
+                "fuzz_jobs": self.config.fuzz_jobs,
+                "fuzz_rss_limit_mb": self.config.fuzz_rss_limit_mb,
+            }
+            if mem_info is not None:
+                ram_guard_info["host_mem_total_mb"] = mem_info[0]
+                ram_guard_info["host_mem_available_mb"] = mem_info[1]
             return {
                 "enabled": self.config.enabled,
                 "state": self._state,
@@ -2876,6 +3303,7 @@ class DynamicJobManager:
                 "ccache_size_mb": _ccache_size_mb(self.config.ccache_dir) if self.config.enabled else 0.0,
                 "overall_timeout_s": self.config.overall_timeout_s,
                 "functional_timeout_s": self.config.functional_timeout_s,
+                "ram_guard": ram_guard_info,
                 "active_job_id": self._active_job_id,
                 "active_job_progress": active_prog,
                 "last_completed_job": last_done,
@@ -2884,7 +3312,7 @@ class DynamicJobManager:
                 "last_error": self._last_error,
             }
 
-    def start_warmup(self, *, async_: bool = True) -> dict[str, Any]:
+    def start_warmup(self, *, async_: bool = True, initial_delay_s: float = 0.0) -> dict[str, Any]:
         with self._lock:
             if not self.config.enabled:
                 raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
@@ -2895,7 +3323,24 @@ class DynamicJobManager:
             self._state = "warming"
             self._last_error = ""
 
+        delay_s = max(0.0, float(initial_delay_s))
+
         def _do_warmup() -> None:
+            if delay_s > 0.0:
+                logger.info(
+                    "[warmup] Waiting %.0fs startup grace period before background warm-up...",
+                    delay_s,
+                )
+                grace_deadline = time.monotonic() + delay_s
+                with self._lock:
+                    while not self._stop and time.monotonic() < grace_deadline:
+                        rem_wait = max(0.05, grace_deadline - time.monotonic())
+                        self._cond.wait(timeout=min(1.0, rem_wait))
+                    if self._stop:
+                        self._warming_active = False
+                        self._busy_or_warming = False
+                        self._state = "idle"
+                        return
             warmup_started = time.monotonic()
             self.idle_fuzzer.pause_and_wait()
             optional_stages: list[tuple[bool, str, Any, str]] = [
@@ -2909,6 +3354,13 @@ class DynamicJobManager:
             enabled_optional = [(lbl, fn, attr) for flag, lbl, fn, attr in optional_stages if flag]
             total_stages = 1 + len(enabled_optional)
             try:
+                mem_ok, mem_reason = wait_for_host_memory(
+                    self.config.min_host_free_ram_gb,
+                    max_wait_s=30.0,
+                    suite_name="warmup:primary",
+                )
+                if not mem_ok:
+                    raise RuntimeError(mem_reason)
                 sha = self.git_manager.resolve_remote_head(
                     self.config.warmup_repo_url,
                     self.config.warmup_branch,
@@ -2933,6 +3385,19 @@ class DynamicJobManager:
 
             try:
                 for idx, (label, fn, attr) in enumerate(enabled_optional, start=2):
+                    with self._lock:
+                        if self._stop:
+                            break
+                    mem_ok, mem_reason = wait_for_host_memory(
+                        self.config.min_host_free_ram_gb,
+                        max_wait_s=30.0,
+                        suite_name=f"warmup:{label}",
+                    )
+                    if not mem_ok:
+                        logger.warning("Skipping %s warm-up due to low host memory: %s", label, mem_reason)
+                        with self._lock:
+                            self._last_error = mem_reason
+                        continue
                     t_stage = time.monotonic()
                     logger.info("[warmup] Stage %d/%d: %s...", idx, total_stages, label)
                     try:

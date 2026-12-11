@@ -13,16 +13,22 @@ export const storeSchema = z.looseObject({
   flakeRuns: z.number().catch(10),
   unitRuns: z.number().catch(5),
   fuzzEnabled: z.boolean().catch(true),
+  fuzzJobs: z.number().catch(2),
+  fuzzRssLimitMb: z.number().catch(4096),
   fuzzSeconds: z.number().catch(60),
   fuzzDeepSeconds: z.number().catch(180),
   dynamicTimeoutS: z.number().catch(3600),
   mutationEnabled: z.boolean().catch(true),
   tsanEnabled: z.boolean().catch(true),
+  tsanCtestJobs: z.number().catch(2),
+  tsanFunctionalJobs: z.number().catch(1),
   clangTidyEnabled: z.boolean().catch(true),
   compileMatrixEnabled: z.boolean().catch(true),
   valgrindFuzzEnabled: z.boolean().catch(true),
   fuzzCoverageEnabled: z.boolean().catch(true),
   idleFuzzEnabled: z.boolean().catch(true),
+  maxWorkerRamGb: z.number().catch(28),
+  minHostFreeRamGb: z.number().catch(12),
 })
 
 export type WorkerStore = z.infer<typeof storeSchema>

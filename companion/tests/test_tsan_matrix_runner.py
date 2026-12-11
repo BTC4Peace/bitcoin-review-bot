@@ -50,6 +50,7 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertIn("-DENABLE_IPC=OFF", tsan_cmd)
             self.assertIn("-DWITH_ZMQ=OFF", tsan_cmd)
             self.assertIn("-DBUILD_GUI=OFF", tsan_cmd)
+            self.assertIn(f"-DCMAKE_JOB_POOLS=compile={cfg.build_jobs};link=1", tsan_cmd)
             self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", tsan_cmd)
             self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", tsan_cmd)
             self.assertFalse(any("-g1" in arg for arg in tsan_cmd))
@@ -230,6 +231,88 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertTrue(gcc_res["ran"])
             self.assertFalse(gcc_res["ok"])
             self.assertIn("undefined template", gcc_res["error_tail"])
+
+    def test_tsan_verify_uses_bounded_jobs_low_priority_and_oom_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                build_jobs=12,
+                ctest_jobs=12,
+                functional_jobs=10,
+                functional_timeout_factor=2,
+                tsan_ctest_jobs=2,
+                tsan_functional_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seen_calls: list[tuple[list[str], bool]] = []
+            progress_events: list[str] = []
+
+            def fake_pass(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, on_line=None):
+                cmd_list = list(cmd)
+                seen_calls.append((cmd_list, bool(low_priority)))
+                exe = Path(cmd_list[0]).name
+                if exe == "ctest":
+                    if on_line:
+                        on_line("10/10 Test #10: txmempool_tests .... Passed 0.5 sec\n")
+                    return 0, "100% tests passed, 0 tests failed out of 10\n", False, 0.5
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text(
+                        "test,status,duration(seconds)\np2p_handshake.py,Passed,1.0\nALL,Passed,1.0\n",
+                        encoding="utf-8",
+                    )
+                    if on_line:
+                        on_line("1/1 - p2p_handshake.py passed, 1 s\n")
+                    return 0, "1/1 - p2p_handshake.py passed, 1 s\n", False, 0.5
+                return 0, "", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_pass):
+                res, to = run_tsan_verify(
+                    cfg.worktree_dir,
+                    ["src/txmempool.cpp"],
+                    {"functional": ["p2p_handshake.py"]},
+                    cfg,
+                    job_id="tsan_caps",
+                    deadline=time.monotonic() + 120.0,
+                    progress_cb=progress_events.append,
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["oom_guarded"])
+            # Every single TSan subprocess must run at low_priority=True
+            self.assertTrue(all(lp for _, lp in seen_calls))
+            ctest_cmd = next(c for c, _ in seen_calls if Path(c[0]).name == "ctest")
+            self.assertIn("-j2", ctest_cmd)
+            self.assertNotIn("-j12", ctest_cmd)
+            func_cmd = next(c for c, _ in seen_calls if len(c) > 1 and "test_runner.py" in str(c[1]))
+            self.assertIn("--jobs=1", func_cmd)
+            self.assertIn("--timeout-factor=4", func_cmd)
+            self.assertTrue(any("ctest 10/10" in p for p in progress_events))
+            self.assertTrue(any("func 1/1" in p for p in progress_events))
+
+            # OOM-guard return code (-9) marks tsan_verify oom_guarded=True and skips functional step
+            def fake_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name == "ctest":
+                    return -9, "[OOM-GUARD] Terminated subprocess group (pgid=123)\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom):
+                res_oom, to_oom = run_tsan_verify(
+                    cfg.worktree_dir,
+                    ["src/txmempool.cpp"],
+                    {"functional": ["p2p_handshake.py"]},
+                    cfg,
+                    job_id="tsan_oom",
+                    deadline=time.monotonic() + 120.0,
+                )
+            self.assertFalse(to_oom)
+            self.assertFalse(res_oom["ok"])
+            self.assertTrue(res_oom["oom_guarded"])
+            self.assertEqual(res_oom["functional_total"], 0)
+            self.assertIn("[OOM-GUARD]", res_oom["failure_tail"])
 
 
 if __name__ == "__main__":

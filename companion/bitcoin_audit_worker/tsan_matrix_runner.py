@@ -10,7 +10,7 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,11 @@ _CTEST_SUMMARY_RE = re.compile(
     r"(\d+)%\s+tests\s+passed,\s+(\d+)\s+tests\s+failed\s+out\s+of\s+(\d+)"
 )
 _CTEST_FAILED_LINE_RE = re.compile(r"^\s*\d+\s*-\s*([^\s(]+)")
+_CTEST_PROGRESS_RE = re.compile(r"^\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(\S+)")
+_FUNC_PROGRESS_RE = re.compile(
+    r"^\s*(\d+)/(\d+)\s+-\s+(.+?)\s+(passed|skipped|failed)\b",
+    re.IGNORECASE,
+)
 _DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _TIDY_DIAG_RE = re.compile(
     r"^(.*?):(\d+):(\d+):\s*(?:warning|error|note):\s*(.*?)\s*(?:\[([^\]]+)\])?\s*$"
@@ -61,16 +66,18 @@ def _exec_subproc(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
-    low_priority: bool = False,
+    low_priority: bool = True,
+    on_line: Callable[[str], None] | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
-    return dynamic_runner._run_subprocess(
+    return dynamic_runner._call_subprocess(
         cmd,
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
         low_priority=low_priority,
+        on_line=on_line,
     )
 
 
@@ -128,7 +135,7 @@ def build_tsan_cmake_configure_cmd(
         "-DBUILD_KERNEL_LIB=ON",
         "-DBUILD_KERNEL_TEST=ON",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKCONTENTION -D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES",
-        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
+        f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link=1",
         "-DCMAKE_JOB_POOL_COMPILE=compile",
         "-DCMAKE_JOB_POOL_LINK=link",
     ]
@@ -206,20 +213,41 @@ def run_tsan_verify(
     *,
     job_id: str,
     deadline: float,
+    job_tag: str = "",
+    progress_cb: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Configure/build /data/build-tsan and run 100% ctest + concurrency functional tests."""
+    from bitcoin_audit_worker import dynamic_runner
+
     started = time.monotonic()
+    tag = job_tag or job_id[:8]
     tsan_build_dir = Path(config.tsan_build_dir)
     tsan_build_dir.mkdir(parents=True, exist_ok=True)
     Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
     env = build_tsan_env(worktree_dir, config)
+    tsan_ctest_jobs = max(1, int(getattr(config, "tsan_ctest_jobs", 2)))
+    tsan_func_jobs = max(1, int(getattr(config, "tsan_functional_jobs", 1)))
+    tsan_timeout_factor = max(4, int(getattr(config, "functional_timeout_factor", 2)) * 2)
 
-    def _fail_build(elapsed_build: float, tail: str, timed_out: bool) -> tuple[dict[str, Any], bool]:
+    def _emit_progress(detail: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(detail)
+            except Exception:
+                pass
+
+    def _fail_build(
+        elapsed_build: float,
+        tail: str,
+        timed_out: bool,
+        oom_guarded: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
         return (
             {
                 "ran": True,
                 "ok": False,
                 "timed_out": timed_out,
+                "oom_guarded": oom_guarded or ("[OOM-GUARD]" in tail),
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "build_ok": False,
                 "build_elapsed_s": elapsed_build,
@@ -240,6 +268,12 @@ def run_tsan_verify(
         return _fail_build(0.0, "overall timeout exceeded before TSan configure", True)
 
     build_started = time.monotonic()
+    _emit_progress(f"building /data/build-tsan (compile={config.build_jobs}, link=1)")
+    logger.info(
+        "[job %s] tsan_verify: configuring & building /data/build-tsan (compile=%d, link=1)...",
+        tag,
+        int(config.build_jobs),
+    )
     cfg_cmd = build_tsan_cmake_configure_cmd(worktree_dir, tsan_build_dir, config)
     rc, cfg_out, timed_out, _ = _exec_subproc(
         cfg_cmd,
@@ -253,6 +287,7 @@ def run_tsan_verify(
             round(time.monotonic() - build_started, 3),
             cfg_out or "TSan cmake configure failed",
             timed_out,
+            oom_guarded=(rc == dynamic_runner.OOM_GUARD_RETURN_CODE),
         )
 
     rem = deadline - time.monotonic()
@@ -276,9 +311,10 @@ def run_tsan_verify(
             build_elapsed_s,
             build_out or "TSan cmake build failed",
             timed_out,
+            oom_guarded=(rc == dynamic_runner.OOM_GUARD_RETURN_CODE),
         )
 
-    # 1. Run 100% ctest under TSan
+    # 1. Run 100% ctest under TSan (bounded concurrency & low priority)
     rem = deadline - time.monotonic()
     if rem <= 0:
         return (
@@ -286,6 +322,7 @@ def run_tsan_verify(
                 "ran": True,
                 "ok": False,
                 "timed_out": True,
+                "oom_guarded": False,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "build_ok": True,
                 "build_elapsed_s": build_elapsed_s,
@@ -307,14 +344,41 @@ def run_tsan_verify(
         str(tsan_build_dir),
         "--output-on-failure",
         "--no-tests=error",
-        f"-j{config.ctest_jobs}",
+        f"-j{tsan_ctest_jobs}",
     ]
+    _emit_progress(f"ctest starting (jobs={tsan_ctest_jobs})")
+    logger.info(
+        "[job %s] tsan_verify: ctest starting (build=%.1fs, jobs=%d)...",
+        tag,
+        build_elapsed_s,
+        tsan_ctest_jobs,
+    )
+    ctest_started = time.monotonic()
+    ctest_last_log = ctest_started
+
+    def _on_ctest_line(raw_line: str) -> None:
+        nonlocal ctest_last_log
+        m_prog = _CTEST_PROGRESS_RE.match(raw_line)
+        if not m_prog:
+            return
+        cur, tot, name = int(m_prog.group(1)), int(m_prog.group(2)), m_prog.group(3)
+        now = time.monotonic()
+        is_fail = "***Failed" in raw_line or "Timeout" in raw_line
+        if is_fail or cur == tot or cur % 10 == 0 or (now - ctest_last_log) >= 30.0:
+            ctest_last_log = now
+            detail = f"ctest {cur}/{tot} ({name})"
+            logger.info("[job %s] tsan_verify: %s (%.0fs)", tag, detail, now - ctest_started)
+            _emit_progress(detail)
+
     c_rc, c_out, c_to, _ = _exec_subproc(
         ctest_cmd,
         cwd=worktree_dir,
         env=env,
         timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+        low_priority=True,
+        on_line=_on_ctest_line,
     )
+    ctest_oom = c_rc == dynamic_runner.OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in c_out
     ctest_total = 0
     ctest_passed = 0
     ctest_failed = 0
@@ -337,7 +401,7 @@ def run_tsan_verify(
             elif not line.strip():
                 in_failed_section = False
 
-    ctest_ok = (not c_to) and (c_rc == 0) and (ctest_total > 0) and (ctest_failed == 0)
+    ctest_ok = (not c_to) and (not ctest_oom) and (c_rc == 0) and (ctest_total > 0) and (ctest_failed == 0)
 
     # 2. Run concurrency functional tests via <tsan_build_dir>/test/functional/test_runner.py
     conc_scripts = _collect_concurrency_functional_scripts(
@@ -351,9 +415,10 @@ def run_tsan_verify(
     func_failed = 0
     func_ok = True
     func_to = False
+    func_oom = False
     func_out = ""
 
-    if conc_scripts and not c_to:
+    if conc_scripts and not c_to and not ctest_oom:
         rem = deadline - time.monotonic()
         if rem <= 0:
             func_to = True
@@ -367,20 +432,49 @@ def run_tsan_verify(
             func_cmd = [
                 sys.executable,
                 str(tsan_runner),
-                f"--jobs={config.functional_jobs}",
-                f"--timeout-factor={config.functional_timeout_factor}",
+                f"--jobs={tsan_func_jobs}",
+                f"--timeout-factor={tsan_timeout_factor}",
                 f"--tmpdirprefix={tmp_job_dir}",
                 "--combinedlogslen=25",
                 f"--resultsfile={csv_path}",
                 *conc_scripts,
             ]
+            func_env = dict(env)
+            func_env["PYTHONUNBUFFERED"] = "1"
+            _emit_progress(f"functional starting ({len(conc_scripts)} scripts, jobs={tsan_func_jobs})")
+            logger.info(
+                "[job %s] tsan_verify: functional starting (%d script(s), jobs=%d, timeout_factor=%d)...",
+                tag,
+                len(conc_scripts),
+                tsan_func_jobs,
+                tsan_timeout_factor,
+            )
+            func_started = time.monotonic()
+
+            def _on_func_line(raw_line: str) -> None:
+                m_f = _FUNC_PROGRESS_RE.match(raw_line)
+                if not m_f:
+                    return
+                cur, tot, name, st = int(m_f.group(1)), int(m_f.group(2)), m_f.group(3).strip(), m_f.group(4).lower()
+                detail = f"func {cur}/{tot} ({name} {st})"
+                logger.info(
+                    "[job %s] tsan_verify: %s (%.0fs)",
+                    tag,
+                    detail,
+                    time.monotonic() - func_started,
+                )
+                _emit_progress(detail)
+
             try:
                 f_rc, func_out, func_to, _ = _exec_subproc(
                     func_cmd,
                     cwd=worktree_dir,
-                    env=env,
+                    env=func_env,
                     timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+                    low_priority=True,
+                    on_line=_on_func_line,
                 )
+                func_oom = f_rc == dynamic_runner.OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in func_out
                 if csv_path.exists():
                     with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
                         reader = csv.reader(fh)
@@ -397,12 +491,13 @@ def run_tsan_verify(
                             elif st != "skipped":
                                 func_failed += 1
                                 failed_tests.append(tname)
-                func_ok = (not func_to) and (f_rc == 0) and (func_failed == 0)
+                func_ok = (not func_to) and (not func_oom) and (f_rc == 0) and (func_failed == 0)
             finally:
                 _remove_tree(tmp_job_dir)
 
     any_timeout = c_to or func_to
-    all_ok = ctest_ok and func_ok and (not any_timeout)
+    any_oom = ctest_oom or func_oom
+    all_ok = ctest_ok and func_ok and (not any_timeout) and (not any_oom)
     failure_tail = ""
     if not all_ok:
         tails = []
@@ -417,6 +512,7 @@ def run_tsan_verify(
             "ran": True,
             "ok": all_ok,
             "timed_out": any_timeout,
+            "oom_guarded": any_oom,
             "elapsed_s": round(time.monotonic() - started, 3),
             "build_ok": True,
             "build_elapsed_s": build_elapsed_s,

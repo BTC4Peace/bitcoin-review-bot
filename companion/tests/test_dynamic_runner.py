@@ -1261,7 +1261,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
 
             tsan_called = {"ran": False}
 
-            def fake_tsan(wt, changed, cands, dcfg, *, job_id, deadline):
+            def fake_tsan(wt, changed, cands, dcfg, *, job_id, deadline, **_kw):
                 tsan_called["ran"] = True
                 return (
                     {
@@ -1270,9 +1270,9 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                         "ctest_passed": 5,
                         "ctest_total": 5,
                         "ctest_failed": 0,
-                        "func_passed": 1,
-                        "func_total": 1,
-                        "func_failed": 0,
+                        "functional_passed": 1,
+                        "functional_total": 1,
+                        "functional_failed": 0,
                         "failed_tests": [],
                         "elapsed_s": 2.0,
                         "timed_out": False,
@@ -1571,10 +1571,118 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                     self.assertIn("ctest_all", last_done["suite_timings"])
                     self.assertIn("functional_all", last_done["suite_timings"])
                     self.assertEqual(last_done["suite_timings"]["functional_all"]["passed"], 1)
+                    ram_guard = health_body["dynamic"]["ram_guard"]
+                    self.assertEqual(ram_guard["max_worker_ram_gb"], 28)
+                    self.assertEqual(ram_guard["min_host_free_ram_gb"], 12)
+                    self.assertEqual(ram_guard["tsan_ctest_jobs"], 2)
+                    self.assertEqual(ram_guard["tsan_functional_jobs"], 1)
                 finally:
                     srv.shutdown()
                     srv.server_close()
                     srv.dynamic_manager.shutdown()
+
+    def test_ram_guard_thresholds_oom_wrapper_and_watchdog_kill(self) -> None:
+        from bitcoin_audit_worker import dynamic_runner as dr
+        from bitcoin_audit_worker.server import parse_args
+
+        # 60 GB Start9 host -> keeps exact 12 GB reserve and 28 GB child cap
+        max_mb, min_free_mb = dr._effective_ram_limits_mb(28, 12, 61440.0)
+        self.assertEqual(max_mb, 28 * 1024.0)
+        self.assertEqual(min_free_mb, 12 * 1024.0)
+
+        # Small 16 GB CI host -> adapts 12 GB reserve (>= 60% of total) down to 20%
+        _, ci_free_mb = dr._effective_ram_limits_mb(28, 12, 16384.0)
+        self.assertAlmostEqual(ci_free_mb, round(16384.0 * 0.20, 1))
+
+        # Breach on child RSS > 28 GB
+        with (
+            mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 25000.0)),
+            mock.patch.object(dr, "read_process_group_rss_mb", return_value=30000.0),
+        ):
+            breached, reason = dr.check_ram_guard(4242, max_ram_gb=28.0, min_host_free_ram_gb=12.0)
+            self.assertTrue(breached)
+            self.assertIn("[OOM-GUARD]", reason)
+            self.assertIn("child_rss=30000MB", reason)
+
+        # Breach on host MemAvailable < 12 GB
+        with (
+            mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 10000.0)),
+            mock.patch.object(dr, "read_process_group_rss_mb", return_value=8000.0),
+        ):
+            breached, reason = dr.check_ram_guard(4242, max_ram_gb=28.0, min_host_free_ram_gb=12.0)
+            self.assertTrue(breached)
+            self.assertIn("host_avail=10000MB", reason)
+            self.assertIn("reserve=12288MB", reason)
+
+        # Pre-suite wait_for_host_memory fails cleanly when host memory stays below reserve
+        with mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 4096.0)):
+            ok_mem, mem_reason = dr.wait_for_host_memory(12.0, max_wait_s=0.05, suite_name="tsan_verify")
+            self.assertFalse(ok_mem)
+            self.assertIn("[OOM-GUARD]", mem_reason)
+            self.assertIn("tsan_verify", mem_reason)
+
+        # Live _run_subprocess watchdog terminates a sleeping child immediately when breach is detected
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05),
+            mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 4096.0)),
+            mock.patch.object(dr, "read_process_group_rss_mb", return_value=500.0),
+        ):
+            rc, out, timed_out, _ = dr._run_subprocess(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=Path(tmp),
+                timeout_s=15.0,
+                low_priority=False,
+                max_ram_gb=28.0,
+                min_host_free_ram_gb=12.0,
+                oom_score_adj=None,
+            )
+            self.assertEqual(rc, dr.OOM_GUARD_RETURN_CODE)
+            self.assertFalse(timed_out)
+            self.assertIn("[OOM-GUARD]", out)
+
+        # POSIX priority wrapper uses nice -n 15 + ionice -c 3, and oom_score_adj wrapper sets 900
+        with (
+            mock.patch.object(dr.os, "name", "posix"),
+            mock.patch.object(dr.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("nice", "ionice", "sh") else None),
+            mock.patch.object(Path, "exists", return_value=True),
+        ):
+            self.assertEqual(
+                dr._wrap_low_priority(["ctest", "-j2"]),
+                ["nice", "-n", "15", "ionice", "-c", "3", "ctest", "-j2"],
+            )
+            oom_cmd = dr._wrap_oom_score_adj(["ctest", "-j2"], 900)
+            self.assertEqual(oom_cmd[0], "/usr/bin/sh")
+            self.assertIn("900 > /proc/self/oom_score_adj", oom_cmd[2])
+            self.assertEqual(oom_cmd[-2:], ["ctest", "-j2"])
+
+        # Server CLI/env parsing wires all new hardening flags into DynamicConfig
+        cfg = parse_args(
+            [
+                "--tsan-ctest-jobs",
+                "3",
+                "--tsan-functional-jobs",
+                "2",
+                "--fuzz-jobs",
+                "2",
+                "--fuzz-rss-limit-mb",
+                "4096",
+                "--max-worker-ram-gb",
+                "30",
+                "--min-host-free-ram-gb",
+                "14",
+                "--startup-warmup-delay-s",
+                "45",
+            ]
+        )
+        dcfg = cfg.to_dynamic_config()
+        self.assertEqual(dcfg.tsan_ctest_jobs, 3)
+        self.assertEqual(dcfg.tsan_functional_jobs, 2)
+        self.assertEqual(dcfg.fuzz_jobs, 2)
+        self.assertEqual(dcfg.fuzz_rss_limit_mb, 4096)
+        self.assertEqual(dcfg.max_worker_ram_gb, 30)
+        self.assertEqual(dcfg.min_host_free_ram_gb, 14)
+        self.assertEqual(dcfg.startup_warmup_delay_s, 45.0)
 
 
 if __name__ == "__main__":

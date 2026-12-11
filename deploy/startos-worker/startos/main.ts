@@ -39,6 +39,11 @@ export const main = sdk.setupMain(async ({ effects }) => {
   )
   const flakeRuns = Math.max(1, Math.min(50, Math.trunc(store.flakeRuns)))
   const unitRuns = Math.max(1, Math.min(50, Math.trunc(store.unitRuns)))
+  const fuzzJobs = Math.max(1, Math.min(16, Math.trunc(store.fuzzJobs)))
+  const fuzzRssLimitMb = Math.max(
+    512,
+    Math.min(16384, Math.trunc(store.fuzzRssLimitMb)),
+  )
   const fuzzSeconds = Math.max(5, Math.min(300, Math.trunc(store.fuzzSeconds)))
   const fuzzDeepSeconds = Math.max(
     5,
@@ -47,6 +52,22 @@ export const main = sdk.setupMain(async ({ effects }) => {
   const dynamicTimeoutS = Math.max(
     120,
     Math.min(7200, Math.trunc(store.dynamicTimeoutS)),
+  )
+  const tsanCtestJobs = Math.max(
+    1,
+    Math.min(16, Math.trunc(store.tsanCtestJobs)),
+  )
+  const tsanFunctionalJobs = Math.max(
+    1,
+    Math.min(8, Math.trunc(store.tsanFunctionalJobs)),
+  )
+  const maxWorkerRamGb = Math.max(
+    0,
+    Math.min(512, Math.trunc(store.maxWorkerRamGb)),
+  )
+  const minHostFreeRamGb = Math.max(
+    0,
+    Math.min(256, Math.trunc(store.minHostFreeRamGb)),
   )
 
   return sdk.Daemons.of(effects).addDaemon('worker-api', {
@@ -92,12 +113,15 @@ export const main = sdk.setupMain(async ({ effects }) => {
         WORKER_FUNCTIONAL_JOBS: String(functionalJobs),
         WORKER_FLAKE_RUNS: String(flakeRuns),
         WORKER_FUZZ_ENABLED: store.fuzzEnabled ? 'true' : 'false',
-        WORKER_FUZZ_JOBS: '4',
+        WORKER_FUZZ_JOBS: String(fuzzJobs),
+        WORKER_FUZZ_RSS_LIMIT_MB: String(fuzzRssLimitMb),
         WORKER_FUZZ_SECONDS: String(fuzzSeconds),
         WORKER_FUZZ_DEEP_SECONDS: String(fuzzDeepSeconds),
         WORKER_DYNAMIC_TIMEOUT_S: String(dynamicTimeoutS),
         WORKER_MUTATION_ENABLED: store.mutationEnabled ? 'true' : 'false',
         WORKER_TSAN_ENABLED: store.tsanEnabled ? 'true' : 'false',
+        WORKER_TSAN_CTEST_JOBS: String(tsanCtestJobs),
+        WORKER_TSAN_FUNCTIONAL_JOBS: String(tsanFunctionalJobs),
         WORKER_CLANG_TIDY_ENABLED: store.clangTidyEnabled ? 'true' : 'false',
         WORKER_COMPILE_MATRIX_ENABLED: store.compileMatrixEnabled
           ? 'true'
@@ -109,6 +133,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           ? 'true'
           : 'false',
         WORKER_IDLE_FUZZ_ENABLED: store.idleFuzzEnabled ? 'true' : 'false',
+        WORKER_MAX_RAM_GB: String(maxWorkerRamGb),
+        WORKER_MIN_HOST_FREE_RAM_GB: String(minHostFreeRamGb),
+        WORKER_STARTUP_WARMUP_DELAY_S: '30',
         HF_HOME: '/opt/audit-worker/hf_cache',
         HF_HUB_OFFLINE: '1',
       },

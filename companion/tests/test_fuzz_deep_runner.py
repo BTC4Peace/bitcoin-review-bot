@@ -147,7 +147,7 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertLess(stage_a_idx, stage_b_idx)
             self.assertIn("--checkaddrman=5", calls[stage_a_idx][0])
             self.assertIn("-max_len=65536", calls[stage_b_idx][0])
-            self.assertIn("-rss_limit_mb=8000", calls[stage_b_idx][0])
+            self.assertIn("-rss_limit_mb=4096", calls[stage_b_idx][0])
             self.assertIn("-reload=0", calls[stage_b_idx][0])
             self.assertTrue(any(a.startswith("-dict=") for a in calls[stage_b_idx][0]))
             self.assertTrue(any((e or {}).get("FUZZ_NONDETERMINISM") == "1" for _, e in calls))

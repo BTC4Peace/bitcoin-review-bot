@@ -199,6 +199,12 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_FUZZ_DISCOVERED_DIR",
             "WORKER_FUZZ_CRASHES_DIR",
             "WORKER_MUTATION_DIR",
+            "WORKER_TSAN_CTEST_JOBS",
+            "WORKER_TSAN_FUNCTIONAL_JOBS",
+            "WORKER_FUZZ_RSS_LIMIT_MB",
+            "WORKER_MAX_RAM_GB",
+            "WORKER_MIN_HOST_FREE_RAM_GB",
+            "WORKER_STARTUP_WARMUP_DELAY_S",
         ):
             self.assertIn(env_var, main_ts)
 
@@ -221,7 +227,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/dry-run", dry_run_action_ts)
         self.assertIn("runDynamicDryRun", actions_index_ts)
 
-        self.assertIn("0.3.0:2", current_ts)
+        self.assertIn("0.3.0:3", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",

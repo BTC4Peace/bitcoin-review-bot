@@ -122,6 +122,20 @@ const dict = {
   'Queue a zero-LLM dynamic test benchmark directly on the worker via POST /v1/dynamic/dry-run to verify suite completion and wall-clock timings within your configured timeouts.': 101,
   'Dynamic Dry-Run Queued': 102,
   'Queued zero-LLM dynamic dry-run via /v1/dynamic/dry-run. Watch worker logs or Check Worker Health & Index for live progress and per-suite timings.': 103,
+
+  // RAM guard & TSan/fuzz resource caps
+  'libFuzzer Parallel Jobs': 104,
+  'Parallel libFuzzer worker processes per target (1 to 16; default 2 to keep peak RAM bounded).': 105,
+  'libFuzzer RSS Limit Per Process (MB)': 106,
+  'Per-process libFuzzer -rss_limit_mb cap in megabytes (512 to 16384; default 4096).': 107,
+  'TSan Parallel CTest Jobs': 108,
+  'Parallel ctest jobs under ThreadSanitizer (1 to 16; default 2 because TSan uses 5-10x normal RAM).': 109,
+  'TSan Parallel Functional Test Jobs': 110,
+  'Parallel concurrency functional scripts under ThreadSanitizer (1 to 8; default 1 to cap concurrent TSan bitcoind daemons).': 111,
+  'Max Worker Subprocess RAM (GB)': 112,
+  'Hard physical RSS cap in GB for any active build/test subprocess group before OOM-guard terminates it (0 to disable; default 28).': 113,
+  'Min Host Free RAM Reserve (GB)': 114,
+  'Minimum host MemAvailable in GB always reserved for StartOS, Tor, and Bitcoin Core before OOM-guard terminates worker children (0 to disable; default 12).': 115,
 } as const
 
 /**

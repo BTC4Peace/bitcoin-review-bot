@@ -82,7 +82,7 @@ def _exec_subproc(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
-    low_priority: bool = False,
+    low_priority: bool = True,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
@@ -1272,7 +1272,7 @@ class IdleFuzzerController:
 
         actual_cmd = dynamic_runner._wrap_low_priority(cmd)
         if os.name != "nt" and shutil.which("nice"):
-            if actual_cmd[:3] == ["nice", "-n", "10"]:
+            if len(actual_cmd) >= 3 and actual_cmd[0] == "nice" and actual_cmd[1] == "-n":
                 actual_cmd = actual_cmd[3:]
             actual_cmd = ["nice", "-n", "19", *actual_cmd]
 
@@ -1289,14 +1289,37 @@ class IdleFuzzerController:
             popen_kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(actual_cmd, **popen_kwargs)
+        if os.name != "nt":
+            try:
+                Path(f"/proc/{proc.pid}/oom_score_adj").write_text(
+                    f"{dynamic_runner.DEFAULT_CHILD_OOM_SCORE_ADJ}\n",
+                    encoding="ascii",
+                )
+            except OSError:
+                pass
         with self._lock:
             self._active_proc = proc
         deadline = time.monotonic() + max(1.0, timeout_s)
+        next_ram_check = time.monotonic() + dynamic_runner.RAM_WATCHDOG_POLL_S
+        max_ram_gb = float(getattr(self.config, "max_worker_ram_gb", 28))
+        min_free_gb = float(getattr(self.config, "min_host_free_ram_gb", 12))
         try:
             while proc.poll() is None:
-                if self._stop_event.is_set() or self._preempt_event.is_set() or time.monotonic() >= deadline:
+                now = time.monotonic()
+                if self._stop_event.is_set() or self._preempt_event.is_set() or now >= deadline:
                     self._terminate_active_proc()
                     break
+                if now >= next_ram_check:
+                    next_ram_check = now + dynamic_runner.RAM_WATCHDOG_POLL_S
+                    breached, reason = dynamic_runner.check_ram_guard(
+                        proc.pid,
+                        max_ram_gb=max_ram_gb,
+                        min_host_free_ram_gb=min_free_gb,
+                    )
+                    if breached:
+                        logger.warning("[idle-fuzzer] %s", reason)
+                        self._terminate_active_proc()
+                        break
                 time.sleep(0.1)
             try:
                 out, _ = proc.communicate(timeout=2.0)
