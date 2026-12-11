@@ -195,4 +195,12 @@ class OpenAICompatProvider(BaseProvider):
             )
 
     def append_final_nudge(self, nudge_text: str) -> None:
+        # Merge into trailing user message to avoid consecutive user turns (rejected by DeepSeek reasoner).
+        if self._messages and self._messages[-1].get("role") == "user":
+            prev = str(self._messages[-1].get("content") or "")
+            self._messages[-1] = {
+                "role": "user",
+                "content": f"{prev}\n\n{nudge_text}" if prev else nudge_text,
+            }
+            return
         self._messages.append({"role": "user", "content": nudge_text})

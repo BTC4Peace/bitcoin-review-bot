@@ -26,9 +26,18 @@ _LEAKED_TOOL_MARKUP_DETECT_RE = re.compile(
     r"|[\uff5c|]tool[\u2581_](?:calls?[\u2581_](?:begin|end)|sep)[\uff5c|]"
     r"|tool_calls?\b"
     r"|function_calls?\b"
-    r"|invoke\s+name\s*="
-    r"|parameter\s+name\s*="
-    r")",
+    r"|invoke(?:\b|\s+name\s*=)"
+    r"|parameter(?:\b|\s+name\s*=)"
+    r"|function\s*="
+    r"|call\s*:"
+    r"|arg_key\b"
+    r"|arg_value\b"
+    r")"
+    r"|[\uff5c|]DSML[\uff5c|]"
+    r"|[\uff5c|]tool[\u2581_](?:calls?[\u2581_](?:begin|end)|sep)[\uff5c|]"
+    r"|\{\s*\"(?:name|tool|function)\"\s*:\s*\"(?:read_file|grep_code|list_dir)\""
+    r"|(?:^|\n)\s*(?:read_file|grep_code|list_dir)\s*\(\s*(?:\{|path\s*=|pattern\s*=)"
+    r"|(?:^|\n)\s*(?:```(?:json)?\s*\n)?\{\s*\"(?:path|pattern)\"\s*:[^\n{}]*(?:\"start_line\"|\"end_line\"|\"max_results\"|\"glob\"|\}\s*(?:```)?\s*$)",
     re.IGNORECASE,
 )
 _LEAKED_TOOL_BLOCKS_RE = re.compile(
@@ -38,28 +47,47 @@ _LEAKED_TOOL_BLOCKS_RE = re.compile(
     r"|<\s*[\uff5c|]tool[\u2581_]call[\u2581_]begin[\uff5c|]\s*>.*?<\s*[\uff5c|]tool[\u2581_]call[\u2581_]end[\uff5c|]\s*>"
     r"|<\s*tool_calls?\b[^>]*>.*?<\s*/\s*tool_calls?\s*>"
     r"|<\s*function_calls?\b[^>]*>.*?<\s*/\s*function_calls?\s*>"
-    r"|<\s*invoke\s+name\s*=[^>]*>.*?<\s*/\s*invoke\s*>"
-    r"|<\s*parameter\s+name\s*=[^>]*>.*?<\s*/\s*parameter\s*>"
-    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|][^>]*|tool_calls?\b[^>]*|function_calls?\b[^>]*|invoke\b[^>]*|parameter\b[^>]*)>"
+    r"|<\s*invoke\b[^>]*>.*?<\s*/\s*invoke\s*>"
+    r"|<\s*parameter\b[^>]*>.*?<\s*/\s*parameter\s*>"
+    r"|<\s*function\s*=[^>]*>.*?<\s*/\s*function\s*>"
+    r"|<\s*call\s*:[^>]*>.*?<\s*/\s*call\s*>"
+    r"|<\s*arg_key\b[^>]*>.*?<\s*/\s*arg_key\s*>"
+    r"|<\s*arg_value\b[^>]*>.*?<\s*/\s*arg_value\s*>"
+    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|][^>]*|tool_calls?\b[^>]*|function_calls?\b[^>]*|invoke\b[^>]*|parameter\b[^>]*|function\b[^>]*|call\b[^>]*|arg_key\b[^>]*|arg_value\b[^>]*)>"
     r"|<\s*[\uff5c|]DSML[\uff5c|][^>]*(?:>.*$|$)"
     r"|<\s*[\uff5c|]tool[\u2581_](?:calls?[\u2581_](?:begin|end)|sep)[\uff5c|][^>]*(?:>.*$|$)"
     r"|<\s*tool_calls?\b[^>]*(?:>.*$|$)"
     r"|<\s*function_calls?\b[^>]*(?:>.*$|$)"
-    r"|<\s*invoke\s+name\s*=[^>]*(?:>.*$|$)"
-    r"|<\s*parameter\s+name\s*=[^>]*(?:>.*$|$)"
-    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|]|tool_calls?\b|function_calls?\b|invoke\b|parameter\b)[^>]*$",
+    r"|<\s*invoke\b[^>]*(?:>.*$|$)"
+    r"|<\s*parameter\b[^>]*(?:>.*$|$)"
+    r"|<\s*function\s*=[^>]*(?:>.*$|$)"
+    r"|<\s*call\s*:[^>]*(?:>.*$|$)"
+    r"|<\s*(?:arg_key|arg_value)\b[^>]*(?:>.*$|$)"
+    r"|<\s*/\s*(?:[\uff5c|]DSML[\uff5c|]|tool_calls?\b|function_calls?\b|invoke\b|parameter\b|function\b|call\b|arg_key\b|arg_value\b)[^>]*$"
+    r"|(?:[\uff5c|]DSML[\uff5c|]|[\uff5c|]tool[\u2581_](?:calls?[\u2581_](?:begin|end)|sep)[\uff5c|]).*$"
+    r"|(?:^|\n)\s*```(?:json)?\s*\n\s*\{\s*\"(?:name|tool|function)\"\s*:\s*\"(?:read_file|grep_code|list_dir)\".*?(?:\n\s*```|$)"
+    r"|(?:^|\n)\s*\{\s*\"(?:name|tool|function)\"\s*:\s*\"(?:read_file|grep_code|list_dir)\".*$"
+    r"|(?:^|\n)\s*(?:read_file|grep_code|list_dir)\s*\(\s*(?:\{|path\s*=|pattern\s*=).*$"
+    r"|(?:^|\n)\s*(?:```(?:json)?\s*\n)?\{\s*\"(?:path|pattern)\"\s*:[^\n{}]*(?:\"start_line\"|\"end_line\"|\"max_results\"|\"glob\"|\}\s*(?:```)?\s*$).*$",
     re.IGNORECASE | re.DOTALL,
 )
 _REVIEW_HEADING_RE = re.compile(r"(?m)^#{1,3}\s+\S")
+_TRIAGE_LINE_RE = re.compile(r"(?im)^\s*[*_`]{0,3}Triage[*_`]{0,3}\s*:")
 
 
 def _looks_like_leaked_stub(cleaned_text: str) -> bool:
-    """Return True when post-strip text is empty or only a short tool-intent preamble without review structure."""
+    """Return True when post-strip text is empty or only a short fragment without review structure."""
     if not cleaned_text:
         return True
     if cleaned_text.startswith("{"):
+        # Allow legitimate structured JSON outputs (e.g. conflict resolver),
+        # but never exempt leaked repo tool-call JSON fragments.
+        if has_leaked_tool_markup(cleaned_text):
+            return True
         return False
-    if _REVIEW_HEADING_RE.search(cleaned_text):
+    if cleaned_text.lower() in ("none.", "none"):
+        return False
+    if _REVIEW_HEADING_RE.search(cleaned_text) or _TRIAGE_LINE_RE.search(cleaned_text):
         return False
     return len(cleaned_text) < 300
 
@@ -240,18 +268,25 @@ def run_provider_stage(
         leaked = has_leaked_tool_markup(raw_text)
         cleaned_text = strip_leaked_tool_markup(raw_text) if leaked else raw_text
         final_content = sanitize_markdown(cleaned_text).strip()
+        expects_audit_markdown = "Triage:" in system_prompt
 
-        if leaked and _looks_like_leaked_stub(final_content):
+        if (leaked or expects_audit_markdown) and _looks_like_leaked_stub(final_content):
             remaining_retry = hard_deadline - clock()
             if remaining_retry > 0:
-                print(
-                    f"[{stage_label} round {round_idx + 1}] leaked tool-call XML without final review; retrying once without tools.",
-                    file=sys.stderr,
-                )
+                if leaked:
+                    print(
+                        f"[{stage_label} round {round_idx + 1}] leaked tool-call XML without final review; retrying once without tools.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"[{stage_label} round {round_idx + 1}] malformed/stub audit output without review structure; retrying once without tools.",
+                        file=sys.stderr,
+                    )
                 provider.append_final_nudge(
-                    "Tools are disabled for this final response. Do NOT emit XML, DSML, "
+                    "Tools are disabled for this final response. Do NOT emit XML, DSML, JSON, "
                     "<tool_call>, <function_calls>, <invoke>, or special tool-call tokens. "
-                    "Emit your complete Markdown review directly now."
+                    "Emit your complete structured Markdown review directly now."
                 )
                 retry_turn = provider.call_turn(
                     allow_tools=False,
@@ -267,14 +302,20 @@ def run_provider_stage(
                     strip_leaked_tool_markup(retry_turn.text) if retry_leaked else retry_turn.text
                 )
                 final_content = sanitize_markdown(retry_cleaned).strip()
-                if not final_content or (retry_leaked and _looks_like_leaked_stub(final_content)):
-                    if retry_leaked:
+                if not final_content or ((retry_leaked or expects_audit_markdown) and _looks_like_leaked_stub(final_content)):
+                    if retry_leaked or leaked:
                         raise RuntimeError(
                             f"{stage_label} emitted leaked tool-call XML without final review."
                         )
+                    if final_content:
+                        raise RuntimeError(
+                            f"{stage_label} emitted malformed stub output without final review."
+                        )
                     raise RuntimeError(f"{stage_label} produced an empty final review.")
             else:
-                raise RuntimeError(f"{stage_label} emitted leaked tool-call XML without final review.")
+                if leaked:
+                    raise RuntimeError(f"{stage_label} emitted leaked tool-call XML without final review.")
+                raise RuntimeError(f"{stage_label} emitted malformed stub output without final review.")
         break
 
     if not final_content:

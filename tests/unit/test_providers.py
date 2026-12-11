@@ -458,6 +458,87 @@ class ProvidersTests(unittest.TestCase):
                 )
             self.assertIn("leaked tool-call XML", str(ctx_pre_fail.exception))
 
+        # 5. Bare DSML, <function=...>, <arg_key>, JSON/Python repo tool leaks, and audit stub retry
+        for modern_leak in (
+            '｜DSML｜invoke name="read_file">x',
+            '<function=read_file><arg_key>path</arg_key><arg_value>src/init.cpp</arg_value></function>',
+            '</invoke>\n</function_calls>',
+            '{"name": "read_file", "arguments": {"path": "src/torcontrol.cpp"}}',
+            '```json\n{"name": "grep_code", "arguments": {"pattern": "LogWarnThenDebug"}}\n```',
+            '{"path": "src/torcontrol.cpp", "start_line": 90, "end_line": 140}',
+            'read_file({"path": "src/torcontrol.cpp"})',
+        ):
+            self.assertTrue(has_leaked_tool_markup(modern_leak), msg=modern_leak)
+            self.assertEqual(strip_leaked_tool_markup(modern_leak), "", msg=modern_leak)
+
+        with tempfile.TemporaryDirectory() as tmp3:
+            repo3 = Path(tmp3)
+            # Audit prompt returning an unknown malformed fragment (no XML/heading/Triage) retries once and recovers
+            prov_stub = _ScriptedProvider(
+                [
+                    TurnResult(text="Let me inspect src/torcontrol.cpp:100 next...", usage=TokenUsage(api_calls=1)),
+                    TurnResult(
+                        text="## 1. Summary\nRecovered full audit.\n\nTriage: routine",
+                        usage=TokenUsage(api_calls=1),
+                    ),
+                ]
+            )
+            res_stub = run_provider_stage(
+                prov_stub,
+                repo_root=repo3,
+                system_prompt="Audit prompt. End with Triage: routine or Triage: help-wanted.",
+                user_content="u",
+                stage_label="Audit A",
+            )
+            self.assertEqual(res_stub.rounds_used, 2)
+            self.assertEqual(prov_stub.allow_tools_history, [True, False])
+            self.assertIn("Recovered full audit", res_stub.text)
+
+            # Persistent malformed fragment on audit prompt fails cleanly instead of returning stub as OK
+            prov_stub_fail = _ScriptedProvider(
+                [
+                    TurnResult(text="Still checking src/torcontrol.cpp...", usage=TokenUsage(api_calls=1)),
+                    TurnResult(text="Almost done checking...", usage=TokenUsage(api_calls=1)),
+                ]
+            )
+            with self.assertRaises(RuntimeError) as ctx_stub_fail:
+                run_provider_stage(
+                    prov_stub_fail,
+                    repo_root=repo3,
+                    system_prompt="Audit prompt. End with Triage: routine or Triage: help-wanted.",
+                    user_content="u",
+                    stage_label="Audit A",
+                )
+            self.assertIn("malformed stub", str(ctx_stub_fail.exception))
+
+            # Clean Test Auditor 'None.' output is NOT treated as a malformed stub
+            prov_none = _ScriptedProvider([TurnResult(text="None.", usage=TokenUsage(api_calls=1))])
+            res_none = run_provider_stage(
+                prov_none,
+                repo_root=repo3,
+                system_prompt="Test Auditor. End with Triage: routine or Triage: help-wanted.",
+                user_content="u",
+                stage_label="Test Auditor",
+            )
+            self.assertEqual(res_none.rounds_used, 1)
+            self.assertEqual(res_none.text, "None.")
+
+            # OpenAICompatProvider merges consecutive append_final_nudge calls into one trailing user turn
+            oai = OpenAICompatProvider(
+                provider_name="deepseek_api",
+                api_url="https://api.deepseek.com/chat/completions",
+                model="deepseek-reasoner",
+                api_key="sk-test",
+                tool_specs=TOOL_SPECS,
+            )
+            oai.init_conversation("sys", "usr")
+            oai.append_final_nudge("First nudge.")
+            oai.append_final_nudge("Second nudge.")
+            self.assertEqual(len(oai._messages), 2)
+            self.assertEqual(oai._messages[-1]["role"], "user")
+            self.assertIn("First nudge.", oai._messages[-1]["content"])
+            self.assertIn("Second nudge.", oai._messages[-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

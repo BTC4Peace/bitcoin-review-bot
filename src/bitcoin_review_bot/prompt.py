@@ -206,7 +206,8 @@ OUTPUT FORMAT:
 - End with an explicit final line: `Triage: help-wanted` or `Triage: routine`."""
 
 FINAL_ROUND_NUDGE = (
-    "You have reached the tool-call limit. "
+    "You have reached the tool-call limit and tools are now disabled. "
+    "Do NOT call any tools or emit XML, DSML, JSON, or special tool-call tokens. "
     "Please write your final structured Markdown audit now."
 )
 

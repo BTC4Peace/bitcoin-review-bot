@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.4.0:3',
+  version: '0.4.0:4',
   releaseNotes: {
     en_US:
-      'Audit and compile P1 cherry-picks against the target base branch and park semantic compile conflicts on the rolling conflict issue (aborting before LLMs with zero tokens spent and retrying when target master advances on C/C++/CMake files), sharpen Test Auditor whole-file cumulative allocator checks, align non-C++ lint/CI/contrib suite skips with the worker (preserving functional-tested contrib dirs, .clang-tidy, and sanitizer suppressions), and add a bounded 120s finalization grace window on long dynamic polls.',
+      'Harden DeepSeek/OpenAI-compat final-round audit recovery: strengthen FINAL_ROUND_NUDGE to forbid XML/DSML/JSON tool calls when tools are disabled, merge consecutive user nudges in OpenAICompatProvider (avoiding DeepSeek reasoner 400 errors on retry), broaden leaked tool-call detection (bare DSML, <function=...>, <arg_key>, </invoke>, JSON/Python repo tool calls), and automatically retry once (or fail cleanly) when an audit stage returns a malformed stub without review structure.',
   },
   migrations: {
     up: async () => {},

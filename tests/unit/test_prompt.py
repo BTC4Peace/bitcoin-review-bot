@@ -78,7 +78,9 @@ class PromptTests(unittest.TestCase):
 
         self.assertEqual(
             FINAL_ROUND_NUDGE,
-            "You have reached the tool-call limit. Please write your final structured Markdown audit now.",
+            "You have reached the tool-call limit and tools are now disabled. "
+            "Do NOT call any tools or emit XML, DSML, JSON, or special tool-call tokens. "
+            "Please write your final structured Markdown audit now.",
         )
         self.assertEqual(MAX_GITHUB_COMMENT_CHARS, 65_000)
 
