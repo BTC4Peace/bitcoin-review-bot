@@ -1201,6 +1201,7 @@ class AuditWorkerClient:
                 summary_line=f"TIMED OUT after {float(self.config.dynamic_timeout_s):.0f}s",
                 elapsed_s=float(self.config.dynamic_timeout_s),
                 error=msg,
+                timed_out=True,
             )
 
         while True:
@@ -1337,4 +1338,5 @@ class AuditWorkerClient:
             coverage_markdown=coverage_markdown,
             survivors_count=survivors_count,
             uncovered_lines_count=uncovered_lines_count,
+            timed_out=(status == "timed_out"),
         )

@@ -415,6 +415,11 @@ def run_review_pipeline(
     worker_head_sha: str = "",
     allow_dynamic: bool = False,
     dynamic_result_override: DynamicVerificationResult | None = None,
+    dynamic_repo_url: str = "",
+    dynamic_base_sha: str = "",
+    dynamic_head_sha: str = "",
+    dynamic_patch_text: str = "",
+    abort_on_target_compile_fail: bool = False,
 ) -> PipelineResult:
     """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
@@ -561,17 +566,22 @@ def run_review_pipeline(
             configured_suites=cfg.audit_worker.dynamic_suites,
         )
         if dyn_suites:
-            dyn_repo_url = repo_url or cfg.repository.clone_url
+            dyn_repo_url = dynamic_repo_url or repo_url or cfg.repository.clone_url
+            dyn_base = dynamic_base_sha or worker_base_sha or pr.base_sha
+            dyn_head = dynamic_head_sha or worker_head_sha or pr.head_sha
             normalized_dyn_pr = (
                 pr.number
                 if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
                 else None
             )
+            dyn_extra_kw: dict[str, object] = (
+                {"patch_text": dynamic_patch_text} if dynamic_patch_text else {}
+            )
             try:
                 dyn_res = effective_worker.run_dynamic_job(
                     dyn_repo_url,
-                    worker_base_sha or pr.base_sha,
-                    worker_head_sha or pr.head_sha,
+                    dyn_base,
+                    dyn_head,
                     pr_number=normalized_dyn_pr,
                     has_prod_cpp_changes=has_prod_cpp,
                     suites=dyn_suites,
@@ -579,6 +589,7 @@ def run_review_pipeline(
                     candidate_functional_tests=cand_func,
                     candidate_unit_tests=cand_unit,
                     candidate_fuzz_targets=cand_fuzz,
+                    **dyn_extra_kw,
                 )
             except Exception as exc:
                 dyn_res = DynamicVerificationResult(
@@ -588,6 +599,30 @@ def run_review_pipeline(
                     build_ok=True,
                     error=redact_secrets(str(exc)),
                 )
+
+    if (
+        abort_on_target_compile_fail
+        and dyn_res is not None
+        and dyn_res.ran
+        and not dyn_res.build_ok
+        and not dyn_res.timed_out
+        and "[OOM-GUARD]" not in (dyn_res.compile_error or "")
+        and "[OOM-GUARD]" not in (dyn_res.failure_summary or "")
+    ):
+        compile_err = redact_secrets(
+            dyn_res.compile_error or dyn_res.failure_summary or "Target-base compilation failed."
+        )
+        _log_pipeline(
+            f"PR #{pr.number}: Target-base compile failed; aborting before LLM audit (0 tokens spent)."
+        )
+        return PipelineResult(
+            pr_number=pr.number,
+            degraded=False,
+            ok=False,
+            error=compile_err,
+            target_compile_failed=True,
+            target_compile_error=compile_err,
+        )
 
     if dyn_res is not None and dyn_res.ran:
         dyn_updates: dict[str, str] = {}

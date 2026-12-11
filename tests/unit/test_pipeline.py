@@ -1440,6 +1440,139 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("<fuzz_coverage>", stub_a_p3.requests[0].user_content)
             self.assertIn("*Deep assurance: 2 surviving mutant(s), 2 uncovered changed line(s).*", res_p3.final_markdown)
 
+    def test_target_base_patch_dynamic_forwarding_and_zero_token_compile_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/bench/ccoins.cpp": "int x = 1;\n"}, "init")
+            (clone_dir / "src" / "bench" / "ccoins.cpp").write_text("int x = 2;\n", encoding="utf-8")
+            run_git(["add", "."], cwd=clone_dir)
+            run_git(["commit", "-m", "bench change"], cwd=clone_dir)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+
+            pr = PullRequestInfo(
+                number=0,
+                title="[Review] Merge upstream PR 37135: bench",
+                url="https://github.com/bitcoin/bitcoin/commit/" + head_sha,
+                base_ref="upstream-base",
+                head_ref="upstream-merge",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+
+            class _TargetDynWorker:
+                def __init__(self, dyn_res: DynamicVerificationResult) -> None:
+                    self._dyn_res = dyn_res
+                    self.analyze_calls: list[tuple[str, str, str]] = []
+                    self.dynamic_calls: list[dict[str, object]] = []
+
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult(backend_name="audit_worker", ok=True, summary="ready")
+
+                def analyze(self, repo_url: str, b_sha: str, h_sha: str, **_kw: object) -> WorkerAnalysisResult:
+                    self.analyze_calls.append((repo_url, b_sha, h_sha))
+                    return WorkerAnalysisResult(
+                        ok=True,
+                        static_markdown="static ok",
+                        historical_bugs_markdown="rag ok",
+                        has_prod_cpp_changes=True,
+                    )
+
+                def run_dynamic_job(
+                    self,
+                    repo_url: str,
+                    b_sha: str,
+                    h_sha: str,
+                    **kw: object,
+                ) -> DynamicVerificationResult:
+                    self.dynamic_calls.append({"repo_url": repo_url, "base_sha": b_sha, "head_sha": h_sha, **kw})
+                    return self._dyn_res
+
+            # 1. Real target-base compile failure -> aborts before LLMs (0 LLM calls!)
+            compile_fail = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=False,
+                build_ok=False,
+                compile_error="src/bench/ccoins_caching.cpp:36:25: error: no matching constructor for initialization of 'const CTransaction'",
+                failure_summary="Primary build failed.",
+                timed_out=False,
+            )
+            worker_fail = _TargetDynWorker(compile_fail)
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "SHOULD NOT RUN")])
+            stub_b = _StubBackend("agy_cli", [_stage_ok("Audit B", "agy_cli", "SHOULD NOT RUN")])
+            res_fail = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                worker_client=worker_fail,  # type: ignore[arg-type]
+                repo_url="https://github.com/bitcoin/bitcoin.git",
+                worker_base_sha="a" * 40,
+                worker_head_sha="b" * 40,
+                allow_dynamic=True,
+                dynamic_repo_url="https://github.com/example-org/bitcoin.git",
+                dynamic_base_sha=base_sha,
+                dynamic_head_sha=base_sha,
+                dynamic_patch_text="diff --git a/src/foo.cpp b/src/foo.cpp\n",
+                abort_on_target_compile_fail=True,
+            )
+            self.assertFalse(res_fail.ok)
+            self.assertTrue(res_fail.target_compile_failed)
+            self.assertIn("no matching constructor", res_fail.target_compile_error)
+            # Zero LLM calls spent!
+            self.assertEqual(len(stub_a.requests), 0)
+            self.assertEqual(len(stub_b.requests), 0)
+            # Static/RAG analyzed upstream, dynamic compiled against target + patch_text
+            self.assertEqual(worker_fail.analyze_calls, [("https://github.com/bitcoin/bitcoin.git", "a" * 40, "b" * 40)])
+            self.assertEqual(len(worker_fail.dynamic_calls), 1)
+            self.assertEqual(worker_fail.dynamic_calls[0]["repo_url"], "https://github.com/example-org/bitcoin.git")
+            self.assertEqual(worker_fail.dynamic_calls[0]["base_sha"], base_sha)
+            self.assertEqual(worker_fail.dynamic_calls[0]["head_sha"], base_sha)
+            self.assertEqual(worker_fail.dynamic_calls[0]["patch_text"], "diff --git a/src/foo.cpp b/src/foo.cpp\n")
+
+            # 2. Build timeout or OOM-guard must NOT trigger target_compile_failed
+            timeout_fail = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=False,
+                build_ok=False,
+                compile_error="build timed out",
+                timed_out=True,
+            )
+            stub_a2 = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")])
+            stub_b2 = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B OK"),
+                    _stage_ok("Judge", "agy_cli", "J OK\nTriage: routine"),
+                ],
+            )
+            res_to = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a2, "agy_cli": stub_b2},
+                sync_clone=False,
+                worker_client=_TargetDynWorker(timeout_fail),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                dynamic_repo_url="https://github.com/example-org/bitcoin.git",
+                dynamic_base_sha=base_sha,
+                dynamic_head_sha=base_sha,
+                dynamic_patch_text="diff --git a/src/foo.cpp b/src/foo.cpp\n",
+                abort_on_target_compile_fail=True,
+            )
+            self.assertTrue(res_to.ok)
+            self.assertFalse(res_to.target_compile_failed)
+            self.assertEqual(len(stub_a2.requests), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

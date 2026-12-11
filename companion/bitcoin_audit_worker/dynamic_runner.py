@@ -2492,7 +2492,7 @@ class DynamicRunner:
         started = time.monotonic()
         deadline = started + self.config.overall_timeout_s
         suites_requested = list(dict.fromkeys(suites))
-        is_draft_compile = "draft_compile_check" in suites_requested or bool(patch_text)
+        is_draft_compile = "draft_compile_check" in suites_requested
         job_tag = job_id[:8]
 
         def _notify(event: str, suite_name: str, detail: str = "", meta: dict[str, Any] | None = None) -> None:

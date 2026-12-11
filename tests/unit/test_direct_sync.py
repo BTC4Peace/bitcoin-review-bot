@@ -3808,6 +3808,201 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(load_manual_rereview_queue(work_dir), [])
             self.assertFalse(manual_rereview_queue_path(work_dir).exists())
 
+    def test_semantic_compile_conflict_parks_on_issue_and_auto_unblocks_on_header_change(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pem_path = root / "secrets" / "github-app.pem"
+            pem_path.parent.mkdir(parents=True, exist_ok=True)
+            pem_path.write_text("dummy-pem", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(
+                clone_dir,
+                {
+                    "src/primitives/transaction.h": "struct CTransaction { int old_ctor; };\n",
+                    "src/bench/ccoins.cpp": "int bench_v1 = 1;\n",
+                    "doc/notes.md": "v1\n",
+                },
+                "init",
+            )
+            # Target master advance 1 (Cycle 2): docs-only change (must NOT retry semantic conflict)
+            run_git(["checkout", "-b", "target_docs", c0], cwd=clone_dir)
+            c_docs = _commit(clone_dir, {"doc/notes.md": "v2 docs only\n"}, "doc: update notes")
+
+            # Target master advance 2 (Cycle 3): header change on src/primitives/transaction.h
+            c_header = _commit(
+                clone_dir,
+                {"src/primitives/transaction.h": "struct CTransaction { int new_ctor; };\n"},
+                "primitives: add new CTransaction ctor",
+            )
+
+            # Upstream adds prereq header commit (c_prereq), then bench PR merge (c_merge) touching only src/bench/ccoins.cpp
+            run_git(["checkout", "master"], cwd=clone_dir)
+            c_prereq = _commit(
+                clone_dir,
+                {"src/primitives/transaction.h": "struct CTransaction { int new_ctor; };\n"},
+                "primitives: add new CTransaction ctor",
+            )
+            run_git(["checkout", "-b", "pr-37135", c_prereq], cwd=clone_dir)
+            _commit(
+                clone_dir,
+                {"src/bench/ccoins.cpp": "int bench_v2 = 2; // uses new_ctor\n"},
+                "bench: use new CTransaction ctor",
+            )
+            run_git(["checkout", "master"], cwd=clone_dir)
+            run_git(
+                ["merge", "--no-ff", "pr-37135", "-m", "Merge bitcoin/bitcoin#37135: bench: declarative tx"],
+                cwd=clone_dir,
+            )
+            c_merge = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+            run_git(["update-ref", "refs/remotes/upstream/master", c_merge], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem_path,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+                direct_sync=dc_replace(base_cfg.direct_sync, review_target_prs=False),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": c_prereq,
+                    "last_target_base_sha": c0,
+                    "conflicts": [],
+                    "pending_conflicts": {},
+                },
+            )
+
+            created_issues: list[dict[str, Any]] = []
+            patched_issues: list[tuple[int, dict[str, Any]]] = []
+            created_prs: list[dict[str, Any]] = []
+            pipeline_calls: list[dict[str, Any]] = []
+            compile_fails = {"active": True}
+
+            def _fake_rest(method: str, path: str, token: str, **kwargs: Any) -> tuple[int, str]:
+                payload = kwargs.get("payload")
+                if method == "GET" and "/pulls?" in path:
+                    return 200, "[]"
+                if method == "GET" and "/issues?" in path:
+                    return 200, "[]"
+                if method == "POST" and path.endswith("/issues"):
+                    created_issues.append(dict(payload or {}))
+                    return 201, json.dumps({"number": 55, "html_url": "https://github.com/example-org/example-repo/issues/55"})
+                if method == "PATCH" and path.endswith("/issues/55"):
+                    patched_issues.append((55, dict(payload or {})))
+                    return 200, json.dumps({"number": 55})
+                if method == "POST" and path.endswith("/pulls"):
+                    created_prs.append(dict(payload or {}))
+                    return 201, json.dumps({"number": 70, "html_url": "https://github.com/example-org/example-repo/pull/70"})
+                if method == "POST" and "/comments" in path:
+                    return 201, json.dumps({"id": 777, "user": {"id": 1, "type": "Bot"}})
+                return 200, "{}"
+
+            def _fake_pipeline(
+                cfg_arg: BotConfig,
+                pr_arg: PullRequestInfo,
+                *,
+                dynamic_repo_url: str = "",
+                dynamic_base_sha: str = "",
+                dynamic_head_sha: str = "",
+                dynamic_patch_text: str = "",
+                abort_on_target_compile_fail: bool = False,
+                **_kw: Any,
+            ) -> PipelineResult:
+                pipeline_calls.append(
+                    {
+                        "pr_base": pr_arg.base_sha,
+                        "pr_head": pr_arg.head_sha,
+                        "dynamic_repo_url": dynamic_repo_url,
+                        "dynamic_base_sha": dynamic_base_sha,
+                        "dynamic_head_sha": dynamic_head_sha,
+                        "has_patch": bool(dynamic_patch_text),
+                        "abort_on_target_compile_fail": abort_on_target_compile_fail,
+                    }
+                )
+                if compile_fails["active"]:
+                    return PipelineResult(
+                        pr_number=pr_arg.number,
+                        ok=False,
+                        target_compile_failed=True,
+                        target_compile_error=(
+                            "/data/worktrees/dynamic/src/bench/ccoins.cpp:1:10: error: "
+                            "no matching constructor for initialization of 'const CTransaction'\n"
+                        ),
+                    )
+                return PipelineResult(pr_number=pr_arg.number, ok=True, final_markdown="LGTM!\nTriage: routine")
+
+            fake_client = mock.MagicMock()
+            fake_client._rest_request.side_effect = _fake_rest
+            current_target = {"sha": c0}
+            real_run_git = run_git
+
+            def _patched_run_git(args: Sequence[str], *, cwd: Path, timeout_s: float = 120.0, env: Any = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.resolve_secret", return_value="ghp_test"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient", return_value=fake_client),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_app", None)),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync._ensure_sync_clone",
+                    side_effect=lambda *_a, **_kw: (c_merge, current_target["sha"]),
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                # Cycle 1: clean cherry-pick fails target compile -> parked on Issue #55, 0 PRs opened
+                ok1 = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+                self.assertTrue(ok1)
+                self.assertEqual(len(pipeline_calls), 1)
+                self.assertEqual(pipeline_calls[0]["pr_base"], c0)
+                self.assertEqual(pipeline_calls[0]["dynamic_repo_url"], "https://github.com/example-org/example-repo.git")
+                self.assertEqual(pipeline_calls[0]["dynamic_base_sha"], c0)
+                self.assertEqual(pipeline_calls[0]["dynamic_head_sha"], c0)
+                self.assertTrue(pipeline_calls[0]["has_patch"])
+                self.assertTrue(pipeline_calls[0]["abort_on_target_compile_fail"])
+                self.assertEqual(len(created_prs), 0)
+                self.assertEqual(len(created_issues), 1)
+                self.assertIn("Semantic conflict", created_issues[0]["body"])
+                self.assertIn("no matching constructor", created_issues[0]["body"])
+                st1 = load_direct_sync_state(st_path)
+                self.assertEqual(st1["pending_conflicts"][c_merge]["kind"], "semantic_compile")
+                self.assertEqual(st1["conflict_tracking_issue_number"], 55)
+                self.assertEqual(st1["daily_reviews"]["count"], 0)
+
+                # Cycle 2: target master advances on docs only -> semantic conflict NOT retried
+                current_target["sha"] = c_docs
+                ok2 = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+                self.assertTrue(ok2)
+                self.assertEqual(len(pipeline_calls), 1)
+
+                # Cycle 3: target master merges prerequisite header (src/primitives/transaction.h)
+                # -> semantic conflict auto-retries even though PR only changed src/bench/ccoins.cpp!
+                compile_fails["active"] = False
+                current_target["sha"] = c_header
+                ok3 = run_direct_sync_cycle(cfg, pipeline_runner=_fake_pipeline)
+                self.assertTrue(ok3)
+                self.assertEqual(len(pipeline_calls), 2)
+                self.assertEqual(len(created_prs), 1)
+                st3 = load_direct_sync_state(st_path)
+                self.assertEqual(st3["pending_conflicts"], {})
+                self.assertTrue(any(p.get("state") == "closed" for _, p in patched_issues))
+
 
 if __name__ == "__main__":
     unittest.main()

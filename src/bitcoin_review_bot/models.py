@@ -103,6 +103,7 @@ class DynamicVerificationResult:
     coverage_markdown: str = ""
     survivors_count: int = 0
     uncovered_lines_count: int = 0
+    timed_out: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,3 +182,5 @@ class PipelineResult:
     error: str = ""
     preflight_failed: bool = False
     test_auditor: StageResult | None = None
+    target_compile_failed: bool = False
+    target_compile_error: str = ""

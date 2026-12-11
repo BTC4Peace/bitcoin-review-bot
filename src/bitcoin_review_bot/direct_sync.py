@@ -819,6 +819,92 @@ def _resolve_and_compile_check(
     return resolution, dyn_res
 
 
+_MAX_DYNAMIC_PATCH_BYTES = 1_048_576
+_CPP_OR_BUILD_FILE_RE = re.compile(
+    r"(?:^cmake/|CMakeLists\.txt$|\.cmake$|\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|tpp|inl)$)",
+    re.IGNORECASE,
+)
+_COMPILER_ERROR_LINE_RE = re.compile(
+    r"^\s*([^\s:]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx)):(\d+):(?:\d+:)?\s*(?:fatal\s+)?error:\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_target_dynamic_patch(
+    clone_dir: Path,
+    *,
+    target_base_sha: str,
+    cherry_commit_sha: str,
+    secrets: Sequence[str],
+) -> tuple[str, list[str]]:
+    """Export target_base_sha..cherry_commit_sha binary diff for worker target-base verification."""
+    if not target_base_sha or not cherry_commit_sha or target_base_sha == cherry_commit_sha:
+        return "", []
+    names_proc = run_git(
+        ["-c", "core.quotePath=false", "diff", "--name-only", f"{target_base_sha}..{cherry_commit_sha}"],
+        cwd=clone_dir,
+        check=False,
+    )
+    changed_files = [
+        ln.strip() for ln in (names_proc.stdout or "").splitlines() if ln.strip()
+    ]
+    diff_proc = run_git(
+        ["diff", "--binary", f"{target_base_sha}..{cherry_commit_sha}"],
+        cwd=clone_dir,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        return "", changed_files
+    patch_text = diff_proc.stdout or ""
+    if not patch_text.strip():
+        return "", changed_files
+    if len(patch_text.encode("utf-8")) > _MAX_DYNAMIC_PATCH_BYTES:
+        _log_info(
+            f"Target patch {target_base_sha[:12]}..{cherry_commit_sha[:12]} exceeds "
+            f"{_MAX_DYNAMIC_PATCH_BYTES} bytes; falling back to upstream SHA for dynamic worker.",
+            secrets,
+        )
+        return "", changed_files
+    return patch_text, changed_files
+
+
+def _summarize_semantic_compile_error(
+    compile_error: str,
+    changed_files: Sequence[str],
+) -> tuple[str, list[str]]:
+    """Extract concise compiler error reason and affected files for the conflict tracking issue."""
+    error_snippets: list[str] = []
+    affected: set[str] = {str(f).strip() for f in changed_files if isinstance(f, str) and str(f).strip()}
+    for raw_line in (compile_error or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _COMPILER_ERROR_LINE_RE.match(line)
+        if m:
+            path_part = m.group(1).replace("\\", "/")
+            idx = path_part.find("/src/")
+            if idx != -1:
+                path_part = path_part[idx + 1 :]
+            elif path_part.startswith("./"):
+                path_part = path_part[2:]
+            affected.add(path_part)
+            snippet = f"{path_part}:{m.group(2)}: error: {m.group(3).strip()}"
+            if snippet not in error_snippets and len(error_snippets) < 2:
+                error_snippets.append(snippet)
+
+    if error_snippets:
+        detail = "; ".join(error_snippets)
+    else:
+        fallback_lines = [ln.strip() for ln in (compile_error or "").splitlines() if ln.strip()]
+        detail = fallback_lines[-1] if fallback_lines else "Compilation failed on target base."
+
+    reason = (
+        f"Semantic conflict (clean cherry-pick failed to compile on target base — "
+        f"likely missing prerequisite PR): {detail}"
+    )
+    return reason[:800], sorted(affected)
+
+
 def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
     cleaned: dict[str, dict[str, Any]] = {}
     if not isinstance(raw_map, Mapping):
@@ -843,6 +929,9 @@ def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
             "reason": str(val.get("reason") or "").strip()[:800],
             "recorded_at": str(val.get("recorded_at") or "").strip(),
         }
+        kind_val = str(val.get("kind") or "").strip().lower()
+        if kind_val == "semantic_compile":
+            entry["kind"] = "semantic_compile"
         last_att = str(val.get("last_attempted_base_sha") or "").strip()
         if last_att and _SHA40_RE.fullmatch(last_att):
             entry["last_attempted_base_sha"] = last_att
@@ -2578,7 +2667,13 @@ def _reconcile_auto_resolved_prs(
             continue
 
         # Skip unrelated merges on master unless conflict_files overlap changed_on_master.
-        if changed_on_master and cfiles and not (changed_on_master & cfiles):
+        is_semantic_entry = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
+        if is_semantic_entry:
+            if entry.get("last_attempted_base_sha", "").lower() == target_base_sha.lower():
+                continue
+            if changed_on_master and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master):
+                continue
+        elif changed_on_master and cfiles and not (changed_on_master & cfiles):
             continue
 
         up_base = entry["upstream_base_sha"]
@@ -2683,6 +2778,23 @@ def _reconcile_auto_resolved_prs(
             extra_worker_kw: dict[str, Any] = (
                 {"worker_client": effective_worker} if effective_worker is not None else {}
             )
+            auto_drop_patch, _ = _extract_target_dynamic_patch(
+                cfg.repository.clone_dir,
+                target_base_sha=target_base_sha,
+                cherry_commit_sha=clean_push_sha,
+                secrets=secrets,
+            )
+            dyn_target_kw: dict[str, Any] = (
+                {
+                    "dynamic_repo_url": ds.target_url,
+                    "dynamic_base_sha": target_base_sha,
+                    "dynamic_head_sha": target_base_sha,
+                    "dynamic_patch_text": auto_drop_patch,
+                    "abort_on_target_compile_fail": True,
+                }
+                if auto_drop_patch
+                else {}
+            )
             audit_res = _call_pipeline_runner(
                 pipeline_runner,
                 cfg,
@@ -2693,11 +2805,20 @@ def _reconcile_auto_resolved_prs(
                 worker_base_sha=up_base,
                 worker_head_sha=up_head,
                 allow_dynamic=True,
+                **dyn_target_kw,
                 **extra_worker_kw,
             )
         except Exception as exc:
             _log_err(f"Auto-drop: audit pipeline error for PR #{pr_num}: {_format_exc(exc)}", secrets)
             deferred = True
+            continue
+
+        if audit_res.target_compile_failed:
+            _log_info(
+                f"[Auto-drop] PR #{pr_num} ({up_head[:12]}) cherry-picked cleanly but failed to compile "
+                f"against updated {ds.target_base}; keeping Draft PR until prerequisites merge.",
+                secrets,
+            )
             continue
 
         if not audit_res.ok or not audit_res.final_markdown.strip():
@@ -2791,13 +2912,13 @@ def _format_conflict_tracking_issue_body(
         return "\n".join(lines) + "\n"
 
     lines.append(
-        f"**{len(pending_map)}** upstream merge(s) could not cherry-pick or auto-resolve cleanly onto "
+        f"**{len(pending_map)}** upstream merge(s) could not cherry-pick, auto-resolve, or compile cleanly onto "
         f"`{target_repo}:{target_base}` (`{target_base_sha[:12]}`)."
     )
     lines.append("")
     lines.append(
-        "This issue is updated automatically. Entries are retried whenever `master` advances on their "
-        "conflicted files and removed automatically once a PR is opened or superseded."
+        "This issue is updated automatically. Entries are retried whenever `master` advances on relevant "
+        "files and removed automatically once a PR is opened or superseded."
     )
     lines.append("")
     for sha, entry in pending_map.items():
@@ -2809,9 +2930,14 @@ def _format_conflict_tracking_issue_body(
         if len(reason_raw) > 450:
             reason_raw = reason_raw[:447].rstrip() + "..."
         safe_reason = neutralize_github_refs(reason_raw)
+        is_semantic = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
         lines.append(f"### `{sha[:12]}` — {safe_title}")
         lines.append(f"- Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}")
-        lines.append(f"- Conflicted files: {files_md}")
+        if is_semantic:
+            lines.append("- Kind: Semantic conflict (cherry-pick applied cleanly, failed to compile on target base)")
+            lines.append(f"- Affected files: {files_md}")
+        else:
+            lines.append(f"- Conflicted files: {files_md}")
         lines.append(f"- Reason: {safe_reason}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -3004,7 +3130,13 @@ def _reconcile_pending_conflicts(
                 save_direct_sync_state(state_path, state)
             continue
 
-        if changed_on_master and cfiles and not (changed_on_master & cfiles):
+        is_semantic_entry = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
+        if is_semantic_entry:
+            if entry.get("last_attempted_base_sha", "").lower() == target_base_sha.lower():
+                continue
+            if changed_on_master and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master):
+                continue
+        elif changed_on_master and cfiles and not (changed_on_master & cfiles):
             continue
 
         has_up_head = (
@@ -3038,8 +3170,8 @@ def _reconcile_pending_conflicts(
         conflict_files_list: list[str] = []
         conflict_audit_context = ""
         conflict_pr_body_note = ""
-        effective_audit_base = up_base
-        effective_audit_head = sha
+        effective_audit_base = target_base_sha if (mode == "cherry_picked" and cherry_commit_sha) else up_base
+        effective_audit_head = cherry_commit_sha if (mode == "cherry_picked" and cherry_commit_sha) else sha
         dyn_res_override: DynamicVerificationResult | None = None
         effective_worker = _resolve_worker_client(cfg, worker_client)
 
@@ -3171,9 +3303,29 @@ def _reconcile_pending_conflicts(
             head_sha=effective_audit_head,
             is_cross_repository=False,
         )
+        target_patch_text = ""
+        target_changed_files: list[str] = []
+        if mode == "cherry_picked" and cherry_commit_sha:
+            target_patch_text, target_changed_files = _extract_target_dynamic_patch(
+                cfg.repository.clone_dir,
+                target_base_sha=target_base_sha,
+                cherry_commit_sha=cherry_commit_sha,
+                secrets=secrets,
+            )
         try:
             extra_worker_kw: dict[str, Any] = (
                 {"worker_client": effective_worker} if effective_worker is not None else {}
+            )
+            dyn_target_kw: dict[str, Any] = (
+                {
+                    "dynamic_repo_url": ds.target_url,
+                    "dynamic_base_sha": target_base_sha,
+                    "dynamic_head_sha": target_base_sha,
+                    "dynamic_patch_text": target_patch_text,
+                    "abort_on_target_compile_fail": True,
+                }
+                if target_patch_text
+                else {}
             )
             audit_res = _call_pipeline_runner(
                 pipeline_runner,
@@ -3187,11 +3339,30 @@ def _reconcile_pending_conflicts(
                 worker_head_sha=sha,
                 allow_dynamic=True,
                 dynamic_result_override=dyn_res_override,
+                **dyn_target_kw,
                 **extra_worker_kw,
             )
         except Exception as exc:
             _log_err(f"[Pending conflict] Audit pipeline error for {short_sha}: {_format_exc(exc)}", secrets)
             deferred = True
+            continue
+
+        if audit_res.target_compile_failed:
+            sem_reason, affected_files = _summarize_semantic_compile_error(
+                audit_res.target_compile_error or audit_res.error,
+                target_changed_files,
+            )
+            _log_info(
+                f"[Pending conflict] Commit {short_sha}: clean cherry-pick still fails to compile on "
+                f"{ds.target_repo}:{ds.target_base} ({target_base_sha[:12]}); keeping on conflict tracker (0 LLM tokens).",
+                secrets,
+            )
+            entry["kind"] = "semantic_compile"
+            entry["conflict_files"] = affected_files
+            entry["reason"] = sem_reason
+            entry["last_attempted_base_sha"] = target_base_sha
+            conflicts_changed = True
+            save_direct_sync_state(state_path, state)
             continue
 
         if not audit_res.ok or not audit_res.final_markdown.strip():
@@ -3873,8 +4044,8 @@ def run_direct_sync_cycle(
             conflict_files_list: list[str] = []
             conflict_audit_context = ""
             conflict_pr_body_note = ""
-            effective_audit_base = base_sha
-            effective_audit_head = sha
+            effective_audit_base = target_base_sha if (mode == "cherry_picked" and cherry_commit_sha) else base_sha
+            effective_audit_head = cherry_commit_sha if (mode == "cherry_picked" and cherry_commit_sha) else sha
             dyn_res_override: DynamicVerificationResult | None = None
 
             if mode == "conflict":
@@ -4097,9 +4268,29 @@ def run_direct_sync_cycle(
                     head_sha=effective_audit_head,
                     is_cross_repository=False,
                 )
+                target_patch_text = ""
+                target_changed_files: list[str] = []
+                if mode == "cherry_picked" and cherry_commit_sha:
+                    target_patch_text, target_changed_files = _extract_target_dynamic_patch(
+                        cfg.repository.clone_dir,
+                        target_base_sha=target_base_sha,
+                        cherry_commit_sha=cherry_commit_sha,
+                        secrets=all_secrets,
+                    )
                 try:
                     extra_worker_kw = (
                         {"worker_client": effective_worker} if effective_worker is not None else {}
+                    )
+                    dyn_target_kw: dict[str, Any] = (
+                        {
+                            "dynamic_repo_url": ds.target_url,
+                            "dynamic_base_sha": target_base_sha,
+                            "dynamic_head_sha": target_base_sha,
+                            "dynamic_patch_text": target_patch_text,
+                            "abort_on_target_compile_fail": True,
+                        }
+                        if target_patch_text
+                        else {}
                     )
                     result = _call_pipeline_runner(
                         pipeline_runner,
@@ -4113,12 +4304,40 @@ def run_direct_sync_cycle(
                         worker_head_sha=sha,
                         allow_dynamic=True,
                         dynamic_result_override=dyn_res_override,
+                        **dyn_target_kw,
                         **extra_worker_kw,
                     )
                 except Exception as exc:
                     _log_err(f"Audit pipeline error for {short_sha}: {exc}", all_secrets)
                     all_ok = False
                     break
+
+                if result.target_compile_failed:
+                    sem_reason, affected_files = _summarize_semantic_compile_error(
+                        result.target_compile_error or result.error,
+                        target_changed_files,
+                    )
+                    _log_info(
+                        f"[P1 upstream] Commit {short_sha}: semantic conflict — clean cherry-pick failed to compile "
+                        f"on {ds.target_repo}:{ds.target_base}; parking on conflict tracking issue (0 LLM tokens spent).",
+                        all_secrets,
+                    )
+                    _delete_pending_audit(cache_path)
+                    if sha not in state["conflicts"]:
+                        state["conflicts"].append(sha)
+                    state.setdefault("pending_conflicts", {})[sha] = {
+                        "kind": "semantic_compile",
+                        "upstream_base_sha": base_sha,
+                        "pr_title": raw_title[:300],
+                        "conflict_files": affected_files,
+                        "reason": sem_reason,
+                        "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "last_attempted_base_sha": target_base_sha,
+                    }
+                    conflicts_changed = True
+                    state["last_seen_sha"] = sha
+                    save_direct_sync_state(state_path, state)
+                    continue
 
                 if not result.ok or not result.final_markdown.strip():
                     _log_err(

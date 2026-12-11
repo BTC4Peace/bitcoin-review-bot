@@ -1694,6 +1694,63 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         self.assertFalse(dr.should_exclude_dbcrash_under_asan([], "address,undefined"))
         self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/bench/tx.cpp"], "undefined"))
 
+    def test_patch_text_without_draft_compile_runs_full_phase3_and_fails_fast_on_build_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                ccache_dir=root / "ccache",
+                fuzz_enabled=False,
+                tsan_enabled=True,
+                compile_matrix_enabled=True,
+                clang_tidy_enabled=False,
+                mutation_enabled=False,
+                valgrind_fuzz_enabled=False,
+                fuzz_coverage_enabled=False,
+            )
+            runner = DynamicRunner(cfg, gm)
+            (upstream / "src" / "bench.cpp").write_text("const CTransaction tx{1, 2};\n", encoding="utf-8")
+            run_git(["add", "src/bench.cpp"], cwd=upstream)
+            patch_text = run_git(["diff", "--cached"], cwd=upstream).stdout
+            run_git(["reset", "--hard", head_sha], cwd=upstream)
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_compile_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    return 1, "src/bench.cpp:1:20: error: no matching constructor\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_compile_fail),
+            ):
+                res = runner.run_job(
+                    job_id="target_patch_fail",
+                    repo_url=upstream.as_uri(),
+                    base_sha=head_sha,
+                    head_sha=head_sha,
+                    suites=["ctest_all", "functional_all", "tsan_verify", "nowallet_compile", "gcc_compile"],
+                    has_prod_cpp_changes=False,
+                    patch_text=patch_text,
+                )
+
+            self.assertTrue(res["patch_applied"])
+            self.assertEqual(res["status"], "failed")
+            self.assertFalse(res["build"]["ok"])
+            self.assertIn("no matching constructor", res["build"]["error_tail"])
+            # Primary compile failure short-circuits immediately before secondary matrix or test suites
+            self.assertFalse(res["suites"]["ctest_all"]["ran"])
+            self.assertFalse(res["suites"]["functional_all"]["ran"])
+            self.assertFalse(res["suites"]["tsan_verify"]["ran"])
+            self.assertFalse(res["suites"]["nowallet_compile"]["ran"])
+
 
 if __name__ == "__main__":
     unittest.main()
