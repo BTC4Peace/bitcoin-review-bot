@@ -45,7 +45,8 @@ docker compose logs -f bitcoin-audit-worker
 Check live health + warm-up + RAM headroom anytime:
 
 ```bash
-curl -s http://127.0.0.1:8787/v1/health | python3 -m json.tool
+curl -s http://127.0.0.1:8787/v1/health \
+  -H "Authorization: Bearer <AUDIT_WORKER_API_KEY>" | python3 -m json.tool
 ```
 
 ## 4. Seed `direct_sync_state.json` & Authenticate `agy` (First Time Only)
