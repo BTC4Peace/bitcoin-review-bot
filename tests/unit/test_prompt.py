@@ -63,6 +63,8 @@ class PromptTests(unittest.TestCase):
         for test_prompt in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
             self.assertIn("MAX_NODES", test_prompt)
             self.assertIn("p2p_port()", test_prompt)
+            self.assertIn("next_port()", test_prompt)
+            self.assertIn("cumulative", test_prompt)
             self.assertIn("wait_until", test_prompt)
             self.assertIn("[Bug]", test_prompt)
             self.assertIn("[Risk]", test_prompt)

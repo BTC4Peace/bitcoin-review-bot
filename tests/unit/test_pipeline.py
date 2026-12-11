@@ -1217,6 +1217,63 @@ class PipelineTests(unittest.TestCase):
             select_dynamic_suites(["test/functional/p2p.py"], has_prod_cpp_changes=False, configured_suites=all_p3),
             ("flake_stress",),
         )
+        # Pure lint / CI / non-C++ contrib scripts skip all C++ & functional suites
+        self.assertEqual(
+            select_dynamic_suites(
+                [
+                    "ruff.toml",
+                    "test/lint/lint-files.py",
+                    "ci/test/00_setup_env.sh",
+                    "contrib/zmq/zmq_sub.py",
+                    "contrib/macdeploy/macdeployqtplus",
+                    ".clang-format",
+                ],
+                has_prod_cpp_changes=False,
+                configured_suites=all_p3,
+            ),
+            (),
+        )
+        # Mixed lint/contrib + test_framework + functional py (PR #37184 shape) -> functional_all + flake_stress only
+        self.assertEqual(
+            select_dynamic_suites(
+                [
+                    "contrib/macdeploy/macdeployqtplus",
+                    "contrib/zmq/zmq_sub.py",
+                    "ruff.toml",
+                    "test/functional/test_framework/script.py",
+                    "test/functional/wallet_basic.py",
+                    "test/lint/lint-files.py",
+                ],
+                has_prod_cpp_changes=False,
+                configured_suites=all_p3,
+            ),
+            ("functional_all", "flake_stress"),
+        )
+        # Functional-tested contrib directories still run functional_all
+        for tested_contrib in (
+            "contrib/linearize/linearize-data.py",
+            "contrib/signet/miner",
+            "contrib/utxo-tools/utxo_to_sqlite.py",
+        ):
+            self.assertEqual(
+                select_dynamic_suites([tested_contrib], has_prod_cpp_changes=False, configured_suites=all_p3),
+                ("functional_all",),
+                msg=tested_contrib,
+            )
+        # C++/CMake/suppression contrib files, .clang-tidy, and sanitizer suppressions stay full (Row 6)
+        for full_file in (
+            "contrib/devtools/bitcoin-tidy/bitcoin-tidy.cpp",
+            "contrib/devtools/bitcoin-tidy/CMakeLists.txt",
+            "contrib/valgrind.supp",
+            ".clang-tidy",
+            "src/.clang-tidy",
+            "test/sanitizer_suppressions/tsan",
+        ):
+            self.assertIn(
+                "mutation_test",
+                select_dynamic_suites([full_file], has_prod_cpp_changes=False, configured_suites=all_p3),
+                msg=full_file,
+            )
 
     def test_pipeline_dynamic_gate_failure_timeout_unavailable_and_allow_dynamic_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

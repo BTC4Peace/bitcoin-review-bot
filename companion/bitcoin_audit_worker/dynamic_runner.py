@@ -832,15 +832,67 @@ def extract_fuzz_targets(cpp_path: Path) -> list[str]:
     return list(dict.fromkeys(_FUZZ_TARGET_RE.findall(text)))
 
 
+_NON_BUILD_CONFIG_FILES = frozenset(
+    {
+        "ruff.toml",
+        ".clang-format",
+        ".editorconfig",
+        ".gitattributes",
+        ".gitignore",
+        ".mailmap",
+        ".python-version",
+        ".cirrus.yml",
+        ".cirrus.star",
+        "codeowners",
+    }
+)
+_CONTRIB_FUNCTIONAL_TESTED_PREFIXES = (
+    "contrib/linearize/",
+    "contrib/signet/",
+    "contrib/utxo-tools/",
+)
+_CONTRIB_CODE_OR_BUILD_SUFFIXES = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".mm",
+    ".m",
+    ".cmake",
+    ".supp",
+)
+
+
+def _is_contrib_code_or_build(path: str) -> bool:
+    if not path.startswith("contrib/"):
+        return False
+    lowered = path.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    return name == "cmakelists.txt" or lowered.endswith(_CONTRIB_CODE_OR_BUILD_SUFFIXES)
+
+
 def _is_doc_or_non_code_path(path: str) -> bool:
+    lowered = path.lower()
     name = path.rsplit("/", 1)[-1]
-    if path.startswith(("doc/", ".github/")):
+    if path.startswith(("doc/", ".github/", "test/lint/", "ci/")):
         return True
-    if path.lower().endswith(".md"):
+    if lowered.endswith(".md"):
         return True
     if name.startswith(("README", "COPYING", "SECURITY")):
         return True
     if _QT_LOCALE_TS_RE.fullmatch(path):
+        return True
+    if lowered in _NON_BUILD_CONFIG_FILES:
+        return True
+    if path.startswith("contrib/"):
+        if path.startswith(_CONTRIB_FUNCTIONAL_TESTED_PREFIXES):
+            return False
+        if _is_contrib_code_or_build(path):
+            return False
         return True
     return False
 
@@ -871,6 +923,7 @@ def _is_framework_util_or_share_path(path: str) -> bool:
                 "test/functional/mocks/",
                 "test/util/",
                 "share/",
+                *_CONTRIB_FUNCTIONAL_TESTED_PREFIXES,
             )
         )
     )
@@ -879,7 +932,9 @@ def _is_framework_util_or_share_path(path: str) -> bool:
 def _touches_build_or_prod(path: str) -> bool:
     if path == "CMakeLists.txt" or path.endswith("/CMakeLists.txt"):
         return True
-    if path.startswith(("cmake/", "depends/", "contrib/")):
+    if path.startswith(("cmake/", "depends/")):
+        return True
+    if _is_contrib_code_or_build(path):
         return True
     if path.startswith("src/"):
         return True
@@ -899,7 +954,8 @@ def classify_changed_files(
       "empty", "docs", "functional_only", "framework_or_util",
       "fuzz_only", "unit_only", "full".
     """
-    if draft_compile_check or has_patch:
+    _ = has_patch  # Kept for signature compatibility; target-base patches classify by changed_files.
+    if draft_compile_check:
         return "full"
 
     norm_files = list(dict.fromkeys(_normalize_rel_path(p) for p in changed_files if _normalize_rel_path(p)))
@@ -2903,7 +2959,9 @@ class DynamicRunner:
             suite_results["clang_tidy"] = tidy_res
             _log_suite_done("clang_tidy", tidy_res, f"{len(tidy_res.get('warnings', []))} warn")
 
-        # 4. CTest -> unit_stress -> functional_all -> flake_stress
+        # 4. CTest -> unit_stress -> flake_stress -> functional_all
+        # Run flake_stress BEFORE functional_all so 10x concurrent consecutive-portseed
+        # stress testing on modified functional tests is never starved by a long functional_all run.
         want_ctest = "ctest_all" in requested_set and (
             change_class in ("unit_only", "full")
             or (change_class == "framework_or_util" and any(p.startswith("test/util/") for p in norm_changed))
@@ -2938,6 +2996,44 @@ class DynamicRunner:
             if unit_res.get("ran"):
                 _log_suite_done("unit_stress", unit_res, f"{len(unit_res.get('results', []))} suite(s)")
             if unit_to:
+                any_timeout = True
+
+        if want_flake and self._remaining_s(deadline) > 0:
+            has_standalone_func = any(_is_standalone_functional_py(p) for p in norm_changed)
+            if has_standalone_func:
+                mem_ok, mem_reason = wait_for_host_memory(
+                    self.config.min_host_free_ram_gb,
+                    max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                    suite_name="flake_stress",
+                )
+            else:
+                mem_ok, mem_reason = True, ""
+            if not mem_ok:
+                flake_res = {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "runs_per_file": self.config.flake_runs,
+                    "elapsed_s": 0.0,
+                    "results": [],
+                    "failure_tail": mem_reason,
+                }
+                flake_to = False
+            else:
+                _notify("suite_start", "flake_stress", f"runs={self.config.flake_runs}")
+                if has_standalone_func:
+                    logger.info(
+                        "[job %s] flake_stress -> starting (runs=%d, jobs=%d)...",
+                        job_tag,
+                        self.config.flake_runs,
+                        self.config.flake_jobs,
+                    )
+                flake_res, flake_to = self._run_flake_stress(wt, norm_changed, job_id, deadline)
+            suite_results["flake_stress"] = flake_res
+            if flake_res.get("ran"):
+                _log_suite_done("flake_stress", flake_res, f"{len(flake_res.get('results', []))} script(s)")
+            if flake_to:
                 any_timeout = True
 
         if want_func and self._remaining_s(deadline) > 0:
@@ -2985,15 +3081,6 @@ class DynamicRunner:
                 f"{func_res.get('skipped', 0)} skipped, {func_res.get('failed', 0)} failed",
             )
             if func_to:
-                any_timeout = True
-
-        if want_flake and self._remaining_s(deadline) > 0:
-            _notify("suite_start", "flake_stress", f"runs={self.config.flake_runs}")
-            flake_res, flake_to = self._run_flake_stress(wt, norm_changed, job_id, deadline)
-            suite_results["flake_stress"] = flake_res
-            if flake_res.get("ran"):
-                _log_suite_done("flake_stress", flake_res, f"{len(flake_res.get('results', []))} script(s)")
-            if flake_to:
                 any_timeout = True
 
         # 5. True ThreadSanitizer (TSan) verification (hard-gating)

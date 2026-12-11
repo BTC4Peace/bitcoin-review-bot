@@ -249,15 +249,67 @@ _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
 _PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
 
 
+_NON_BUILD_CONFIG_FILES = frozenset(
+    {
+        "ruff.toml",
+        ".clang-format",
+        ".editorconfig",
+        ".gitattributes",
+        ".gitignore",
+        ".mailmap",
+        ".python-version",
+        ".cirrus.yml",
+        ".cirrus.star",
+        "codeowners",
+    }
+)
+_CONTRIB_FUNCTIONAL_TESTED_PREFIXES = (
+    "contrib/linearize/",
+    "contrib/signet/",
+    "contrib/utxo-tools/",
+)
+_CONTRIB_CODE_OR_BUILD_SUFFIXES = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".mm",
+    ".m",
+    ".cmake",
+    ".supp",
+)
+
+
+def _is_contrib_code_or_build(path: str) -> bool:
+    if not path.startswith("contrib/"):
+        return False
+    lowered = path.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    return name == "cmakelists.txt" or lowered.endswith(_CONTRIB_CODE_OR_BUILD_SUFFIXES)
+
+
 def _is_non_code_doc(path: str) -> bool:
+    lowered = path.lower()
     name = path.rsplit("/", 1)[-1]
-    if path.startswith(("doc/", ".github/")):
+    if path.startswith(("doc/", ".github/", "test/lint/", "ci/")):
         return True
     if path.startswith("src/qt/locale/") and path.endswith(".ts"):
         return True
-    if path.endswith(".md"):
+    if lowered.endswith(".md"):
         return True
     if name.startswith(("README", "COPYING", "SECURITY")):
+        return True
+    if lowered in _NON_BUILD_CONFIG_FILES:
+        return True
+    if path.startswith("contrib/"):
+        if path.startswith(_CONTRIB_FUNCTIONAL_TESTED_PREFIXES):
+            return False
+        if _is_contrib_code_or_build(path):
+            return False
         return True
     return False
 
@@ -282,6 +334,7 @@ def _is_framework_or_harness(path: str) -> bool:
                 "test/functional/mocks/",
                 "test/util/",
                 "share/",
+                *_CONTRIB_FUNCTIONAL_TESTED_PREFIXES,
             )
         )
         or path == "test/functional/test_runner.py"

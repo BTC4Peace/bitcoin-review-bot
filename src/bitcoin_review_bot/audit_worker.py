@@ -1090,7 +1090,12 @@ class AuditWorkerClient:
         }
 
         base_url = self.config.url.rstrip("/")
-        deadline = time.monotonic() + float(self.config.dynamic_timeout_s)
+        dyn_timeout_s = float(self.config.dynamic_timeout_s)
+        # Allow a bounded finalization grace window on long runs (>= 300s) so when
+        # dynamic_timeout_s matches the worker's overall_timeout_s, the worker can finish
+        # finalizing and return completed partial suites before the client stops polling.
+        poll_grace_s = min(120.0, dyn_timeout_s * 0.05) if dyn_timeout_s >= 300.0 else 0.0
+        deadline = time.monotonic() + dyn_timeout_s + poll_grace_s
 
         def _submit_dynamic_job() -> dict[str, Any]:
             return post_json(

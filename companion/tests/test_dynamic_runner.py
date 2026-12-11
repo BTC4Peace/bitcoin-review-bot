@@ -242,6 +242,62 @@ class TestParsersAndHelpers(unittest.TestCase):
             classify_changed_files(["doc/foo.md"], draft_compile_check=True),
             "full",
         )
+        # has_patch does not override changed_files classification for target-base audits
+        self.assertEqual(
+            classify_changed_files(["doc/foo.md"], has_patch=True),
+            "docs",
+        )
+        # Pure lint / CI / non-C++ contrib scripts classify as docs (skip C++ & functional suites)
+        self.assertEqual(
+            classify_changed_files(
+                [
+                    "ruff.toml",
+                    "test/lint/lint-files.py",
+                    "ci/test/00_setup_env.sh",
+                    "contrib/zmq/zmq_sub.py",
+                    "contrib/macdeploy/macdeployqtplus",
+                    ".clang-format",
+                    ".editorconfig",
+                ]
+            ),
+            "docs",
+        )
+        # Mixed lint/contrib + standalone functional py -> functional_only
+        self.assertEqual(
+            classify_changed_files(["ruff.toml", "contrib/zmq/zmq_sub.py", "test/functional/wallet_basic.py"]),
+            "functional_only",
+        )
+        # Mixed lint/contrib + test_framework + functional py (PR #37184 shape) -> framework_or_util
+        self.assertEqual(
+            classify_changed_files(
+                [
+                    "contrib/macdeploy/macdeployqtplus",
+                    "contrib/zmq/zmq_sub.py",
+                    "ruff.toml",
+                    "test/functional/test_framework/script.py",
+                    "test/functional/wallet_basic.py",
+                    "test/lint/lint-files.py",
+                ]
+            ),
+            "framework_or_util",
+        )
+        # Functional-tested contrib directories classify as framework_or_util (not skipped)
+        for tested_contrib in (
+            "contrib/linearize/linearize-data.py",
+            "contrib/signet/miner",
+            "contrib/utxo-tools/utxo_to_sqlite.py",
+        ):
+            self.assertEqual(classify_changed_files([tested_contrib]), "framework_or_util", msg=tested_contrib)
+        # C++/CMake/suppression contrib files, .clang-tidy, and sanitizer suppressions stay full
+        for full_path in (
+            "contrib/devtools/bitcoin-tidy/bitcoin-tidy.cpp",
+            "contrib/devtools/bitcoin-tidy/CMakeLists.txt",
+            "contrib/valgrind.supp",
+            ".clang-tidy",
+            "src/.clang-tidy",
+            "test/sanitizer_suppressions/tsan",
+        ):
+            self.assertEqual(classify_changed_files([full_path]), "full", msg=full_path)
 
     def test_tail_utf8_and_diff_warnings(self) -> None:
         long_text = ("é" * 5000) + "\nERROR: AddressSanitizer: heap-use-after-free\n"
@@ -1750,6 +1806,96 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertFalse(res["suites"]["functional_all"]["ran"])
             self.assertFalse(res["suites"]["tsan_verify"]["ran"])
             self.assertFalse(res["suites"]["nowallet_compile"]["ran"])
+
+    def test_flake_stress_runs_before_functional_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                ccache_dir=root / "ccache",
+                fuzz_enabled=False,
+                tsan_enabled=False,
+                compile_matrix_enabled=False,
+                clang_tidy_enabled=False,
+                mutation_enabled=False,
+                valgrind_fuzz_enabled=False,
+                fuzz_coverage_enabled=False,
+            )
+            runner = DynamicRunner(cfg, gm)
+            order: list[str] = []
+
+            def fake_flake(*args, **kwargs):
+                order.append("flake_stress")
+                return (
+                    {
+                        "ran": True,
+                        "ok": True,
+                        "runs_per_file": 10,
+                        "elapsed_s": 0.2,
+                        "timed_out": False,
+                        "results": [{"test": "feature_torcontrol.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0, "skipped_all": False, "elapsed_s": 0.2, "failure_tail": ""}],
+                    },
+                    False,
+                )
+
+            def fake_func(*args, **kwargs):
+                order.append("functional_all")
+                return (
+                    {
+                        "ran": True,
+                        "ok": True,
+                        "total": 1,
+                        "passed": 1,
+                        "failed": 0,
+                        "skipped": 0,
+                        "elapsed_s": 0.3,
+                        "timed_out": False,
+                        "failed_tests": [],
+                        "failure_tail": "",
+                    },
+                    False,
+                )
+
+            def fake_build(*args, **kwargs):
+                order.append("build")
+                return (
+                    {
+                        "ran": True,
+                        "ok": True,
+                        "skipped_no_cpp_changes": False,
+                        "sanitizers": cfg.sanitizers,
+                        "targets": ["all"],
+                        "elapsed_s": 0.1,
+                        "ccache_hit_rate": "",
+                        "diff_warnings": [],
+                        "error_tail": "",
+                    },
+                    False,
+                )
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(runner, "_run_primary_build", side_effect=fake_build),
+                mock.patch.object(runner, "_run_flake_stress", side_effect=fake_flake),
+                mock.patch.object(runner, "_run_functional_all", side_effect=fake_func),
+            ):
+                res = runner.run_job(
+                    job_id="flake_order_test",
+                    repo_url=upstream.as_uri(),
+                    base_sha=_base_sha,
+                    head_sha=head_sha,
+                    suites=["functional_all", "flake_stress"],
+                    changed_files=["test/functional/test_framework/script.py", "test/functional/feature_torcontrol.py"],
+                    has_prod_cpp_changes=False,
+                )
+
+            self.assertEqual(res["status"], "completed", msg=res.get("error") or res.get("failure_summary"))
+            self.assertTrue(res["all_passed"])
+            self.assertEqual(order, ["build", "flake_stress", "functional_all"])
 
 
 if __name__ == "__main__":

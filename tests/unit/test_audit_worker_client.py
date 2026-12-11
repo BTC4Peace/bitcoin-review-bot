@@ -545,6 +545,43 @@ class AuditWorkerClientTests(unittest.TestCase):
             self.assertFalse(dl_res.all_passed)
             self.assertIn("deadline exceeded", dl_res.failure_summary.lower())
 
+            # 7. Long dynamic_timeout_s (>= 300s) gets bounded finalization grace (+120s cap)
+            # so a worker finalizing just past dynamic_timeout_s still returns completed partial suites.
+            long_client = AuditWorkerClient(
+                AuditWorkerConfig(
+                    url="http://127.0.0.1:8787",
+                    token_file=tok_path,
+                    dynamic_enabled=True,
+                    dynamic_timeout_s=4800.0,
+                    dynamic_poll_interval_s=5.0,
+                )
+            )
+            fake_clock = iter([1000.0, 5810.0, 5815.0, 5820.0])
+            finalized_partial = {
+                "job_id": "j5",
+                "status": "timed_out",
+                "all_passed": False,
+                "elapsed_s": 4800.5,
+                "build": {"ran": True, "ok": True, "elapsed_s": 250.0},
+                "suites": {
+                    "ctest_all": {"ran": True, "ok": True, "passed": 389, "total": 389, "elapsed_s": 380.0},
+                },
+                "failure_summary": "overall timeout exceeded",
+            }
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.time.monotonic", side_effect=lambda: next(fake_clock)),
+                mock.patch("bitcoin_review_bot.audit_worker.time.sleep"),
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j5", "status": "queued"}),
+                mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=finalized_partial),
+            ):
+                grace_res = long_client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertTrue(grace_res.ok)
+            self.assertTrue(grace_res.ran)
+            self.assertTrue(grace_res.timed_out)
+            self.assertFalse(grace_res.all_passed)
+            self.assertIn("389", grace_res.markdown)
+            self.assertNotIn("polling deadline exceeded", grace_res.failure_summary.lower())
+
     def test_phase3_formatters_suite_negotiation_and_advisory_gating(self) -> None:
         self.assertEqual(ADVISORY_DYNAMIC_SUITES, frozenset({"mutation_test", "fuzz_coverage", "clang_tidy"}))
         self.assertEqual(format_mutation_testing(None), "")
