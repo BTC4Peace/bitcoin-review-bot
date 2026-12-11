@@ -1,0 +1,108 @@
+# Copy this file to deploy/docker/config.toml (gitignored) and set your repo/app values.
+# Mirrors the StartOS 2-service setup over Docker's private `audit_net` bridge.
+
+[repository]
+owner_repo = "your-owner/your-fork"
+clone_dir = "/data/clone"
+work_dir = "/data/work"
+queue_label = "needs-audit"
+reviewed_label = ""
+help_wanted_label = "help wanted"
+diff_exclude_paths = [":!src/qt/locale/*.ts"]
+max_diff_bytes = 200000
+max_draft_bytes = 60000
+github_token_env = "GH_TOKEN"
+
+[pipeline]
+audit_a = "deepseek_api"
+audit_b = "agy_cli"
+judge = "agy_cli"
+test_auditor = "agy_cli"
+test_max_rounds = 8
+conflict_resolver = "agy_cli"
+fallback_on_failure = false
+max_rounds_src = 16
+max_rounds_other = 10
+synth_max_rounds_src = 10
+synth_max_rounds_other = 8
+audit_soft_timeout_s = 330.0
+audit_hard_timeout_s = 420.0
+judge_soft_timeout_s = 240.0
+judge_hard_timeout_s = 300.0
+test_soft_timeout_s = 180.0
+test_hard_timeout_s = 240.0
+max_comment_chars = 65000
+
+[backends.deepseek_api]
+kind = "deepseek_api"
+model = "deepseek-v4-pro"
+api_url = "https://api.deepseek.com/chat/completions"
+api_key_env = "DEEPSEEK_API_KEY"
+check_credits = true
+min_balance = 0.50
+
+[backends.agy_cli]
+kind = "agy_cli"
+model = "gemini-4-neon-high"
+cli_path = "/usr/local/bin/agy"
+extra_args = []
+sandbox = true
+check_credits = true
+min_quota_5h = 0.30
+min_quota_weekly = 0.10
+use_g1_credits = false
+
+[direct_sync]
+upstream_url = "https://github.com/bitcoin/bitcoin.git"
+upstream_branch = "master"
+target_repo = "your-org/your-target-repo"
+target_base = "master"
+fork_repo = "your-owner/your-fork"
+branch_prefix = "audit/pr-"
+max_prs_per_run = 3
+app_client_id = "Iv23li..."
+app_private_key_path = "/run/secrets/github-app.pem"
+openssl_path = "openssl"
+review_target_prs = true
+trusted_authors = ["trusted-dev"]
+trusted_author_associations = ["OWNER", "MEMBER"]
+max_reviews_per_day = 20
+max_reviews_per_pr = 5
+cleanup_fork_branches = true
+branch_retention_days = 30
+auto_resolve_conflicts = true
+conflict_max_files = 3
+conflict_max_hunks = 8
+conflict_protected_paths = ["src/consensus/", "src/script/", "src/validation.cpp"]
+
+[audit_worker]
+url = "http://bitcoin-audit-worker:8787"
+token_env = "AUDIT_WORKER_API_KEY"
+timeout_s = 120.0
+health_timeout_s = 10.0
+fail_open = false
+max_static_bytes = 24000
+max_rag_bytes = 16000
+rag_top_k = 5
+suites = ["static", "rag"]
+dynamic_enabled = true
+dynamic_timeout_s = 4800.0
+dynamic_poll_interval_s = 5.0
+max_dynamic_bytes = 20000
+max_mutation_bytes = 12000
+max_coverage_bytes = 8000
+dynamic_suites = [
+    "ctest_all",
+    "unit_stress",
+    "functional_all",
+    "flake_stress",
+    "fuzz_smoke",
+    "draft_compile_check",
+    "mutation_test",
+    "tsan_verify",
+    "clang_tidy",
+    "nowallet_compile",
+    "gcc_compile",
+    "valgrind_fuzz",
+    "fuzz_coverage",
+]

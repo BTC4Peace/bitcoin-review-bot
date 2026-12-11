@@ -18,6 +18,8 @@ config.toml
 .env
 .env.*
 !deploy/systemd/env.example
+!deploy/docker/.env.example
+!deploy/docker/config.example.toml
 *.pem
 *.key
 secrets/

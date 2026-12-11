@@ -279,6 +279,8 @@ class HttpClientTests(TestCase):
             "::1",
             "startos.internal",
             "StartOS.Internal",
+            "bitcoin-audit-worker",
+            "BITCOIN-AUDIT-WORKER",
             "10.0.3.1",
             "10.0.3.42",
             "10.0.3.254",

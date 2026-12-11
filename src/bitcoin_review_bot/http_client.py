@@ -25,7 +25,7 @@ RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _RETRY_AFTER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 LOCAL_HTTP_HOSTS: frozenset[str] = frozenset(
-    {"127.0.0.1", "localhost", "::1", "startos.internal"}
+    {"127.0.0.1", "localhost", "::1", "startos.internal", "bitcoin-audit-worker"}
 )
 _STARTOS_BRIDGE_NET = ipaddress.ip_network("10.0.3.0/24")
 

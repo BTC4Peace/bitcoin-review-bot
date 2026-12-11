@@ -1,0 +1,102 @@
+name: bitcoin-review-bot
+
+services:
+  bitcoin-audit-worker:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.worker
+    image: bitcoin-audit-worker:local
+    container_name: bitcoin-audit-worker
+    restart: unless-stopped
+    init: true
+    mem_limit: ${WORKER_MEM_LIMIT:-20g}
+    ports:
+      - "127.0.0.1:${WORKER_LOCAL_PORT:-8787}:8787"
+    environment:
+      WORKER_HOST: "0.0.0.0"
+      WORKER_PORT: "8787"
+      WORKER_AUTH_MODE: "bearer"
+      WORKER_API_KEY: "${AUDIT_WORKER_API_KEY:?Set AUDIT_WORKER_API_KEY in deploy/docker/.env}"
+      WORKER_CLONE_DIR: "/data/clone"
+      WORKER_RAG_INDEX_DIR: "/data/rag_index"
+      WORKER_DEFAULT_REPO_URL: "${WORKER_DEFAULT_REPO_URL:-https://github.com/bitcoin/bitcoin.git}"
+      WORKER_RAG_TOP_K: "${WORKER_RAG_TOP_K:-5}"
+      WORKER_TRIAGE_MIN_CONFIDENCE: "${WORKER_TRIAGE_MIN_CONFIDENCE:-0.8}"
+      WORKER_DYNAMIC_ENABLED: "${WORKER_DYNAMIC_ENABLED:-true}"
+      WORKER_BUILD_JOBS: "${WORKER_BUILD_JOBS:-4}"
+      WORKER_LINK_JOBS: "${WORKER_LINK_JOBS:-1}"
+      WORKER_CTEST_JOBS: "${WORKER_CTEST_JOBS:-4}"
+      WORKER_UNIT_RUNS: "${WORKER_UNIT_RUNS:-5}"
+      WORKER_FUNCTIONAL_JOBS: "${WORKER_FUNCTIONAL_JOBS:-3}"
+      WORKER_FLAKE_RUNS: "${WORKER_FLAKE_RUNS:-10}"
+      WORKER_CCACHE_MAX_GB: "${WORKER_CCACHE_MAX_GB:-20}"
+      WORKER_DYNAMIC_TIMEOUT_S: "${WORKER_DYNAMIC_TIMEOUT_S:-4800}"
+      WORKER_FUZZ_ENABLED: "${WORKER_FUZZ_ENABLED:-true}"
+      WORKER_FUZZ_JOBS: "${WORKER_FUZZ_JOBS:-2}"
+      WORKER_FUZZ_RSS_LIMIT_MB: "${WORKER_FUZZ_RSS_LIMIT_MB:-3072}"
+      WORKER_FUZZ_SECONDS: "${WORKER_FUZZ_SECONDS:-60}"
+      WORKER_FUZZ_DEEP_SECONDS: "${WORKER_FUZZ_DEEP_SECONDS:-180}"
+      WORKER_MUTATION_ENABLED: "${WORKER_MUTATION_ENABLED:-true}"
+      WORKER_TSAN_ENABLED: "${WORKER_TSAN_ENABLED:-true}"
+      WORKER_TSAN_CTEST_JOBS: "${WORKER_TSAN_CTEST_JOBS:-2}"
+      WORKER_TSAN_FUNCTIONAL_JOBS: "${WORKER_TSAN_FUNCTIONAL_JOBS:-1}"
+      WORKER_CLANG_TIDY_ENABLED: "${WORKER_CLANG_TIDY_ENABLED:-true}"
+      WORKER_COMPILE_MATRIX_ENABLED: "${WORKER_COMPILE_MATRIX_ENABLED:-true}"
+      WORKER_VALGRIND_FUZZ_ENABLED: "${WORKER_VALGRIND_FUZZ_ENABLED:-true}"
+      WORKER_FUZZ_COVERAGE_ENABLED: "${WORKER_FUZZ_COVERAGE_ENABLED:-true}"
+      WORKER_IDLE_FUZZ_ENABLED: "${WORKER_IDLE_FUZZ_ENABLED:-false}"
+      WORKER_MAX_RAM_GB: "${WORKER_MAX_RAM_GB:-16}"
+      WORKER_MIN_HOST_FREE_RAM_GB: "${WORKER_MIN_HOST_FREE_RAM_GB:-4}"
+      WORKER_STARTUP_WARMUP_DELAY_S: "${WORKER_STARTUP_WARMUP_DELAY_S:-15}"
+      HF_HOME: "/opt/audit-worker/hf_cache"
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - worker_data:/data
+    networks:
+      - audit_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import json, sys, urllib.request; req = urllib.request.Request('http://127.0.0.1:8787/v1/health'); data = json.loads(urllib.request.urlopen(req, timeout=5).read().decode()); sys.exit(0 if data.get('ready') else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+
+  bitcoin-review-bot:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.bot
+    image: bitcoin-review-bot:local
+    container_name: bitcoin-review-bot
+    restart: unless-stopped
+    init: true
+    mem_limit: ${BOT_MEM_LIMIT:-4g}
+    depends_on:
+      bitcoin-audit-worker:
+        condition: service_healthy
+    environment:
+      HOME: "/data/home"
+      GH_TOKEN: "${GH_TOKEN:?Set GH_TOKEN in deploy/docker/.env}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY in deploy/docker/.env}"
+      AUDIT_WORKER_API_KEY: "${AUDIT_WORKER_API_KEY:?Set AUDIT_WORKER_API_KEY in deploy/docker/.env}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      POLL_INTERVAL: "${POLL_INTERVAL:-300}"
+    volumes:
+      - bot_data:/data
+      - ./config.toml:/data/config.toml:ro
+      - ${GITHUB_APP_PEM_HOST_PATH:?Set GITHUB_APP_PEM_HOST_PATH in deploy/docker/.env}:/run/secrets/github-app.pem:ro
+    networks:
+      - audit_net
+
+volumes:
+  worker_data:
+  bot_data:
+
+networks:
+  audit_net:
+    driver: bridge
