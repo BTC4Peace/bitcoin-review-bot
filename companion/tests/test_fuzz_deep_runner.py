@@ -251,6 +251,92 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(vg_res["results"][0]["seeds_checked"], 64)
             self.assertIn("uninitialised value", vg_res["results"][0]["failure_tail"])
 
+    def test_valgrind_build_timeout_split_and_default_600s(self) -> None:
+        self.assertEqual(DynamicConfig().valgrind_timeout_s, 600.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_timeout_s=900.0,
+                valgrind_timeout_s=100.0,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            (seed_dir / "s_0").write_bytes(b"abc")
+
+            now = [1000.0]
+            recorded_timeouts: dict[str, float] = {}
+
+            def fake_monotonic() -> float:
+                return now[0]
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False, 0.05
+                if cmd_list[:2] == ["cmake", "-S"]:
+                    recorded_timeouts["configure"] = timeout_s
+                    now[0] += 5.0
+                    return 0, "", False, 5.0
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    recorded_timeouts["build"] = timeout_s
+                    # Simulate a 400s header rebuild — longer than valgrind_timeout_s (100s)
+                    now[0] += 400.0
+                    return 0, "", False, 400.0
+                if cmd_list[0] == "valgrind":
+                    recorded_timeouts["valgrind"] = timeout_s
+                    now[0] += 10.0
+                    return 0, "", False, 10.0
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.time.monotonic", side_effect=fake_monotonic),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+            ):
+                vg_res, vg_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_split",
+                    deadline=now[0] + 1500.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(vg_to)
+            self.assertTrue(vg_res["ran"])
+            self.assertTrue(vg_res["ok"])
+            self.assertEqual(vg_res["results"][0]["seeds_checked"], 1)
+            # Configure and build use build_timeout_s (bounded by remaining overall deadline), NOT valgrind_timeout_s
+            self.assertGreater(recorded_timeouts["configure"], cfg.valgrind_timeout_s)
+            self.assertGreater(recorded_timeouts["build"], cfg.valgrind_timeout_s)
+            # Replay gets its full valgrind_timeout_s budget after the 400s build finishes
+            self.assertAlmostEqual(recorded_timeouts["valgrind"], 100.0, delta=0.5)
+
+    def test_llvm_cov_diff_coverage_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            for i in range(70):
+                (seed_dir / f"s_{i}").write_bytes(b"x" * (i + 1))
+
             # llvm-cov diff coverage test
             def fake_cov(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
                 cmd_list = list(cmd)

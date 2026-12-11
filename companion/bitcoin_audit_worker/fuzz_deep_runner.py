@@ -653,12 +653,13 @@ def run_valgrind_fuzz(
             True,
         )
 
+    build_cap_s = max(float(config.fuzz_timeout_s), float(config.valgrind_timeout_s))
     cfg_cmd = build_valgrind_cmake_configure_cmd(worktree_dir, vg_build_dir, config)
     rc, cfg_out, timed_out, _ = _exec_subproc(
         cfg_cmd,
         cwd=worktree_dir,
         env=env,
-        timeout_s=min(float(config.valgrind_timeout_s), max(1.0, rem)),
+        timeout_s=min(build_cap_s, max(1.0, rem)),
         low_priority=True,
     )
     if timed_out or rc != 0:
@@ -698,7 +699,7 @@ def run_valgrind_fuzz(
         ["cmake", "--build", str(vg_build_dir)],
         cwd=worktree_dir,
         env=env,
-        timeout_s=min(float(config.valgrind_timeout_s), max(1.0, rem)),
+        timeout_s=min(build_cap_s, max(1.0, rem)),
         low_priority=True,
     )
     if timed_out or rc != 0:
@@ -770,7 +771,9 @@ def run_valgrind_fuzz(
 
     tmp_vg_dir = Path(config.tmp_dir) / f"{job_id}_vg"
     tmp_vg_dir.mkdir(parents=True, exist_ok=True)
-    vg_deadline = min(deadline, started + float(config.valgrind_timeout_s))
+    # Start the Valgrind replay budget AFTER configure/build so cold header rebuilds
+    # do not starve seed replay (still bounded by the overall job deadline).
+    vg_deadline = min(deadline, time.monotonic() + float(config.valgrind_timeout_s))
     results: list[dict[str, Any]] = []
     any_timeout = False
 
