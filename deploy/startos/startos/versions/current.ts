@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.4.0:2',
+  version: '0.4.0:3',
   releaseNotes: {
     en_US:
-      'Broaden leaked tool-call XML/DSML detection in providers/base.py (covering DeepSeek native tool_calls_begin/end tokens, bare <invoke name=...>, <parameter name=...>, <tool_calls>, and <function_call>) and trigger the bounded no-tools retry when stripped output is only a short non-review preamble stub.',
+      'Audit and compile P1 cherry-picks against the target base branch and park semantic compile conflicts on the rolling conflict issue (aborting before LLMs with zero tokens spent and retrying when target master advances on C/C++/CMake files), sharpen Test Auditor whole-file cumulative allocator checks, align non-C++ lint/CI/contrib suite skips with the worker (preserving functional-tested contrib dirs, .clang-tidy, and sanitizer suppressions), and add a bounded 120s finalization grace window on long dynamic polls.',
   },
   migrations: {
     up: async () => {},

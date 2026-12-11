@@ -118,7 +118,7 @@ class DeployAndConfigTests(unittest.TestCase):
 
         # Verify StartOS version bump, Re-Review action registration & backward-compatible worker dependency range
         current_ts = (startos_dir / "versions" / "current.ts").read_text(encoding="utf-8")
-        self.assertIn("0.4.0:2", current_ts)
+        self.assertIn("0.4.0:3", current_ts)
         actions_index_ts = (startos_dir / "actions" / "index.ts").read_text(encoding="utf-8")
         self.assertIn("reReviewPr", actions_index_ts)
         deps_ts = (startos_dir / "dependencies.ts").read_text(encoding="utf-8")
@@ -227,7 +227,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/dry-run", dry_run_action_ts)
         self.assertIn("runDynamicDryRun", actions_index_ts)
 
-        self.assertIn("0.3.0:3", current_ts)
+        self.assertIn("0.3.0:4", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",
