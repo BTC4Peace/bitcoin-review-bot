@@ -9,6 +9,10 @@ services:
     container_name: bitcoin-audit-worker
     restart: unless-stopped
     init: true
+    # Allow LLVM 19 TSan runtime to call personality(ADDR_NO_RANDOMIZE) on Linux 6.6+
+    # (matching upstream Bitcoin Core's TSan CI container; worker holds zero secrets).
+    security_opt:
+      - seccomp:unconfined
     mem_limit: ${WORKER_MEM_LIMIT:-20g}
     ports:
       - "127.0.0.1:${WORKER_LOCAL_PORT:-8787}:8787"

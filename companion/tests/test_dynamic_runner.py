@@ -1684,6 +1684,16 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         self.assertEqual(dcfg.min_host_free_ram_gb, 14)
         self.assertEqual(dcfg.startup_warmup_delay_s, 45.0)
 
+        # DB-scoped feature_dbcrash.py exclusion under ASan (matching Bitcoin Core ASan CI)
+        self.assertTrue(dr.should_exclude_dbcrash_under_asan(["src/bench/tx.cpp"], "address,undefined"))
+        self.assertTrue(dr.should_exclude_dbcrash_under_asan(["src/wallet/spend.cpp"], "address,undefined"))
+        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/txdb.cpp"], "address,undefined"))
+        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/validation.cpp"], "address,undefined"))
+        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/leveldb/db/db_impl.cc"], "address,undefined"))
+        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["test/functional/feature_dbcrash.py"], "address,undefined"))
+        self.assertFalse(dr.should_exclude_dbcrash_under_asan([], "address,undefined"))
+        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/bench/tx.cpp"], "undefined"))
+
 
 if __name__ == "__main__":
     unittest.main()

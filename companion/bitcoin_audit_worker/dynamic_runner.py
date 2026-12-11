@@ -76,6 +76,35 @@ _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
 _PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
 _QT_UNIT_CPP_RE = re.compile(r"^src/qt/test/[^/]+_tests\.cpp$")
 _QT_LOCALE_TS_RE = re.compile(r"^src/qt/locale/.+\.ts$")
+_DBCRASH_RELEVANT_PREFIXES = (
+    "src/dbwrapper",
+    "src/txdb",
+    "src/leveldb/",
+    "src/validation",
+    "src/coins",
+    "src/flatfile",
+    "src/index/",
+    "src/node/blockstorage",
+    "src/node/chainstate",
+    "src/node/coinstats",
+    "src/node/utxo_snapshot",
+    "src/kernel/chain",
+    "src/kernel/coinstats",
+    "test/functional/feature_dbcrash.py",
+)
+
+
+def should_exclude_dbcrash_under_asan(
+    changed_files: Sequence[str] | None,
+    sanitizers: str,
+) -> bool:
+    """Match Bitcoin Core ASan CI: skip 45+ min feature_dbcrash.py unless DB/chainstate files changed."""
+    if "address" not in (sanitizers or "").lower():
+        return False
+    norm = [_normalize_rel_path(p).lower() for p in (changed_files or []) if _normalize_rel_path(p)]
+    if not norm:
+        return False
+    return not any(p.startswith(_DBCRASH_RELEVANT_PREFIXES) for p in norm)
 
 
 class DynamicDisabledError(RuntimeError):
@@ -1922,6 +1951,7 @@ class DynamicRunner:
         job_id: str,
         deadline: float,
         *,
+        changed_files: Sequence[str] | None = None,
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         rem = self._remaining_s(deadline)
@@ -1959,6 +1989,12 @@ class DynamicRunner:
             "--combinedlogslen=25",
             f"--resultsfile={csv_path}",
         ]
+        if should_exclude_dbcrash_under_asan(changed_files, self.config.sanitizers):
+            cmd.append("--exclude=feature_dbcrash.py")
+            logger.info(
+                "[job %s] functional_all: excluding feature_dbcrash.py (non-DB/chainstate PR under ASan)",
+                job_id[:8],
+            )
         started = time.monotonic()
         last_log_t = started
         last_log_count = 0
@@ -2938,6 +2974,7 @@ class DynamicRunner:
                     wt,
                     job_id,
                     deadline,
+                    changed_files=norm_changed,
                     progress_cb=lambda d: _notify("suite_progress", "functional_all", d),
                 )
             suite_results["functional_all"] = func_res
