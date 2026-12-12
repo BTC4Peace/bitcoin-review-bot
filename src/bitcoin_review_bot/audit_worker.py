@@ -747,6 +747,14 @@ class AuditWorkerClient:
         self.config = config
         self._health_lock = threading.Lock()
         self._suites_available: tuple[str, ...] | None = None
+        self._capabilities: frozenset[str] | None = None
+
+    def supports_analyze_patch(self) -> bool | None:
+        """Return whether the worker advertised 'analyze_patch', or None if unknown."""
+        with self._health_lock:
+            if self._capabilities is None:
+                return None
+            return "analyze_patch" in self._capabilities
 
     def resolve_token(self) -> str:
         """Resolve Bearer token from token_file (JSON apiKey or plain text) or token_env."""
@@ -871,11 +879,13 @@ class AuditWorkerClient:
         rag_error = redact_secrets(str(rag.get("error") or ""), [token])
 
         suites_avail = _as_str_list(data.get("suites_available"))
-        if suites_avail:
-            norm_avail = tuple(s.strip().lower() for s in suites_avail if s.strip())
-            if norm_avail:
-                with self._health_lock:
+        caps_raw = _as_str_list(data.get("capabilities"))
+        with self._health_lock:
+            if suites_avail:
+                norm_avail = tuple(s.strip().lower() for s in suites_avail if s.strip())
+                if norm_avail:
                     self._suites_available = norm_avail
+            self._capabilities = frozenset(c.strip().lower() for c in caps_raw if c.strip())
 
         if ready:
             dyn_raw = data.get("dynamic")
@@ -921,10 +931,17 @@ class AuditWorkerClient:
         *,
         pr_number: int | None = None,
         pr_title: str = "",
+        patch_text: str = "",
     ) -> WorkerAnalysisResult:
         """Query POST /v1/analyze and format bounded static + historical bug Markdown."""
         if not self.config.url:
             return WorkerAnalysisResult(ok=False, error="audit_worker.url is not configured.")
+
+        if patch_text and self.supports_analyze_patch() is False:
+            return WorkerAnalysisResult(
+                ok=False,
+                error="audit_worker does not advertise analyze_patch capability.",
+            )
 
         token = ""
         try:
@@ -945,6 +962,8 @@ class AuditWorkerClient:
                 "suites": list(self.config.suites),
                 "rag_top_k": self.config.rag_top_k,
             }
+            if patch_text:
+                payload["patch_text"] = patch_text
             url = f"{self.config.url.rstrip('/')}/v1/analyze"
             data = post_json(
                 url,
@@ -959,6 +978,15 @@ class AuditWorkerClient:
             return WorkerAnalysisResult(
                 ok=False,
                 error=redact_secrets(str(exc), [token]),
+            )
+
+        patch_applied = bool(data.get("patch_applied", False))
+        if patch_text and not patch_applied:
+            with self._health_lock:
+                self._capabilities = frozenset()
+            return WorkerAnalysisResult(
+                ok=False,
+                error="audit_worker did not apply patch_text (older worker version).",
             )
 
         raw_static = data.get("static")
@@ -1010,6 +1038,7 @@ class AuditWorkerClient:
             candidate_functional_tests=candidate_functional_tests,
             candidate_unit_tests=candidate_unit_tests,
             candidate_fuzz_targets=candidate_fuzz_targets,
+            patch_applied=patch_applied,
         )
 
     def run_dynamic_job(

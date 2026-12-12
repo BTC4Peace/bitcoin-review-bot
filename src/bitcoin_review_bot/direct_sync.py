@@ -657,6 +657,7 @@ def _resolve_and_compile_check(
     worker_client: AuditWorkerClient | None = None,
     secrets: Sequence[str] = (),
     pr_number: int | None = None,
+    overlapping_open_prs: str = "",
 ) -> tuple[ConflictResolution, DynamicVerificationResult | None]:
     """Auto-resolve cherry-pick conflicts and run Draft PR compile gate (+1 bounded retry) when enabled."""
     resolution = cherry_pick_with_auto_resolve(
@@ -670,6 +671,7 @@ def _resolve_and_compile_check(
         max_hunks=ds.conflict_max_hunks,
         protected_paths=ds.conflict_protected_paths,
         sanitize_msg_fn=_sanitize_commit_message_refs,
+        overlapping_open_prs=overlapping_open_prs,
     )
     if (
         not resolution.ok
@@ -777,6 +779,7 @@ def _resolve_and_compile_check(
             protected_paths=ds.conflict_protected_paths,
             sanitize_msg_fn=_sanitize_commit_message_refs,
             compile_feedback=feedback,
+            overlapping_open_prs=overlapping_open_prs,
         )
         if retry_res.ok and retry_res.empty:
             return retry_res, None
@@ -1560,6 +1563,244 @@ def _load_recent_target_prs(
     except (GitHubClientError, json.JSONDecodeError):
         pass
     return []
+
+
+_OPEN_PR_FILES_CACHE_FILE = "open_pr_files_cache.json"
+_MAX_OPEN_PR_FILES_CACHE_BYTES = 2 * 1024 * 1024
+
+
+def _load_open_target_prs(
+    rest_client: GitHubClient,
+    read_token: str,
+    target_repo: str,
+    fallback_recent_prs: Sequence[Mapping[str, Any]] = (),
+    *,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Return currently open PRs on target_repo without burning extra API calls when state=all is complete."""
+    if not dry_run and len(fallback_recent_prs) >= 100:
+        try:
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{target_repo}/pulls?state=open&sort=created&direction=desc&per_page=100",
+                read_token,
+                retry=False,
+            )
+            if status == 200:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [item for item in parsed if isinstance(item, dict)]
+        except (GitHubClientError, json.JSONDecodeError):
+            pass
+    return [
+        dict(pr)
+        for pr in fallback_recent_prs
+        if isinstance(pr, Mapping) and str(pr.get("state") or "").lower() == "open"
+    ]
+
+
+def _refresh_open_pr_files_cache(
+    work_dir: Path,
+    rest_client: GitHubClient,
+    read_token: str,
+    target_repo: str,
+    target_base: str,
+    open_prs: Sequence[Mapping[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Maintain a head_sha-keyed cache of changed files per open PR on target_repo."""
+    cache_path = Path(work_dir) / _OPEN_PR_FILES_CACHE_FILE
+    cached_raw: dict[str, dict[str, Any]] = {}
+    try:
+        if cache_path.is_file() and not cache_path.is_symlink():
+            if cache_path.stat().st_size <= _MAX_OPEN_PR_FILES_CACHE_BYTES:
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k, v in loaded.items():
+                        if isinstance(k, str) and isinstance(v, dict):
+                            cached_raw[k] = v
+    except (OSError, json.JSONDecodeError):
+        cached_raw = {}
+
+    next_cache: dict[str, dict[str, Any]] = {}
+    index: dict[int, dict[str, Any]] = {}
+    dirty = False
+    target_base_norm = (target_base or "").strip()
+
+    for pr in open_prs:
+        if str(pr.get("state") or "open").lower() != "open":
+            continue
+        pr_num = pr.get("number")
+        if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
+            continue
+        base_obj = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+        base_ref = str(base_obj.get("ref") or "").strip()
+        if target_base_norm and base_ref and base_ref != target_base_norm:
+            continue
+        head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+        head_sha = str(head_obj.get("sha") or "").strip().lower()
+        if not _SHA40_RE.fullmatch(head_sha):
+            continue
+        title = str(pr.get("title") or "").strip()
+        is_draft = bool(pr.get("draft", False))
+
+        pr_key = str(pr_num)
+        prev = cached_raw.get(pr_key)
+        files: list[str] | None = None
+        if (
+            isinstance(prev, dict)
+            and str(prev.get("head_sha") or "").strip().lower() == head_sha
+            and isinstance(prev.get("files"), list)
+        ):
+            files = [str(f).strip() for f in prev["files"] if isinstance(f, str) and str(f).strip()]
+            if prev.get("title") != title or bool(prev.get("draft", False)) != is_draft:
+                dirty = True
+        elif not dry_run:
+            try:
+                f_status, f_raw = rest_client._rest_request(
+                    "GET",
+                    f"/repos/{target_repo}/pulls/{pr_num}/files?per_page=100",
+                    read_token,
+                    retry=False,
+                )
+                if f_status == 200:
+                    parsed_files = json.loads(f_raw)
+                    if isinstance(parsed_files, list):
+                        files = sorted(
+                            {
+                                str(item.get("filename") or "").strip().replace("\\", "/").lstrip("./")
+                                for item in parsed_files
+                                if isinstance(item, Mapping) and str(item.get("filename") or "").strip()
+                            }
+                        )
+                        dirty = True
+            except (GitHubClientError, json.JSONDecodeError):
+                files = None
+
+        if files is None:
+            continue
+        rec = {
+            "head_sha": head_sha,
+            "title": title[:256],
+            "draft": is_draft,
+            "files": files,
+        }
+        next_cache[pr_key] = rec
+        if files:
+            index[pr_num] = {
+                "number": pr_num,
+                "head_sha": head_sha,
+                "title": rec["title"],
+                "draft": is_draft,
+                "files": frozenset(files),
+            }
+
+    if set(next_cache.keys()) != set(cached_raw.keys()):
+        dirty = True
+
+    if dirty and not dry_run:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(cache_path.parent),
+                prefix=".open_pr_files_",
+                suffix=".tmp",
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(next_cache, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    return index
+
+
+def _changed_files_in_range(clone_dir: Path, base_sha: str, head_sha: str) -> list[str]:
+    """Return repo-relative files changed in base_sha..head_sha without raising."""
+    if not base_sha or not head_sha or base_sha.lower() == head_sha.lower():
+        return []
+    proc = run_git(
+        ["-c", "core.quotePath=false", "diff", "--name-only", f"{base_sha}..{head_sha}"],
+        cwd=clone_dir,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return [
+        ln.strip().replace("\\", "/").lstrip("./")
+        for ln in proc.stdout.splitlines()
+        if ln.strip()
+    ]
+
+
+def _format_overlapping_open_prs(
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None,
+    changed_files: Sequence[str],
+    *,
+    exclude_pr_number: int | None = None,
+    max_prs: int = 10,
+    max_bytes: int = 4_096,
+) -> str:
+    """Format open PRs on target_repo touching overlapping files (Ready PRs & src/ overlaps first)."""
+    if not open_pr_index or not changed_files:
+        return ""
+    norm_changed = {
+        str(f).strip().replace("\\", "/").lstrip("./")
+        for f in changed_files
+        if isinstance(f, str) and str(f).strip()
+    }
+    if not norm_changed:
+        return ""
+
+    matches: list[tuple[int, int, int, int, str, bool, list[str]]] = []
+    for pr_num, meta in open_pr_index.items():
+        if exclude_pr_number is not None and pr_num == exclude_pr_number:
+            continue
+        raw_files = meta.get("files")
+        if not raw_files:
+            continue
+        pr_files = set(raw_files)
+        overlap = sorted(norm_changed & pr_files)
+        if not overlap:
+            continue
+        src_overlap = sum(1 for f in overlap if f.startswith("src/"))
+        is_draft = bool(meta.get("draft", False))
+        title = str(meta.get("title") or "").strip()
+        matches.append((1 if is_draft else 0, -src_overlap, -len(overlap), pr_num, title, is_draft, overlap))
+
+    if not matches:
+        return ""
+
+    matches.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
+    lines: list[str] = [
+        "Open PRs on the target branch touching overlapping files (possible unmerged prerequisites):"
+    ]
+    for _, _, _, pr_num, title, is_draft, overlap in matches[:max_prs]:
+        state_tag = "Draft" if is_draft else "Ready"
+        clean_title = neutralize_github_refs(" ".join(title.split()))[:140]
+        shown = ", ".join(f"`{f}`" for f in overlap[:8])
+        extra = f", +{len(overlap) - 8} more" if len(overlap) > 8 else ""
+        lines.append(
+            f"- PR #{pr_num} [{state_tag}]: {clean_title} — overlapping files ({len(overlap)}): {shown}{extra}"
+        )
+
+    text = "\n".join(lines)
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        suffix = "\n... [truncated]"
+        budget = max(0, max_bytes - len(suffix.encode("utf-8")))
+        text = encoded[:budget].decode("utf-8", errors="ignore").rstrip() + suffix
+    return text
 
 
 def _find_existing_target_pr(
@@ -2586,6 +2827,7 @@ def _reconcile_auto_resolved_prs(
     secrets: Sequence[str],
     pipeline_runner: Callable[..., PipelineResult],
     worker_client: AuditWorkerClient | None = None,
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> tuple[int, int, bool, bool]:
     """Auto-drop synthetic conflict resolutions on open Draft PRs once master advances cleanly.
 
@@ -2778,11 +3020,16 @@ def _reconcile_auto_resolved_prs(
             extra_worker_kw: dict[str, Any] = (
                 {"worker_client": effective_worker} if effective_worker is not None else {}
             )
-            auto_drop_patch, _ = _extract_target_dynamic_patch(
+            auto_drop_patch, auto_drop_files = _extract_target_dynamic_patch(
                 cfg.repository.clone_dir,
                 target_base_sha=target_base_sha,
                 cherry_commit_sha=clean_push_sha,
                 secrets=secrets,
+            )
+            auto_drop_overlap = _format_overlapping_open_prs(
+                open_pr_index,
+                auto_drop_files or _changed_files_in_range(cfg.repository.clone_dir, target_base_sha, clean_push_sha),
+                exclude_pr_number=pr_num,
             )
             dyn_target_kw: dict[str, Any] = (
                 {
@@ -2795,6 +3042,22 @@ def _reconcile_auto_resolved_prs(
                 if auto_drop_patch
                 else {}
             )
+            worker_patch_kw: dict[str, Any] = (
+                {
+                    "worker_repo_url": ds.target_url,
+                    "worker_base_sha": target_base_sha,
+                    "worker_head_sha": target_base_sha,
+                    "worker_patch_text": auto_drop_patch,
+                    "worker_fallback_repo_url": ds.upstream_url,
+                    "worker_fallback_base_sha": up_base,
+                    "worker_fallback_head_sha": up_head,
+                }
+                if auto_drop_patch
+                else {
+                    "worker_base_sha": up_base,
+                    "worker_head_sha": up_head,
+                }
+            )
             audit_res = _call_pipeline_runner(
                 pipeline_runner,
                 cfg,
@@ -2802,9 +3065,9 @@ def _reconcile_auto_resolved_prs(
                 sync_clone=False,
                 test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
                 repo_url=ds.upstream_url,
-                worker_base_sha=up_base,
-                worker_head_sha=up_head,
+                overlapping_open_prs=auto_drop_overlap,
                 allow_dynamic=True,
+                **worker_patch_kw,
                 **dyn_target_kw,
                 **extra_worker_kw,
             )
@@ -3068,6 +3331,7 @@ def _reconcile_pending_conflicts(
     pipeline_runner: Callable[..., PipelineResult],
     resolver_backend_override: ReviewerBackend | None = None,
     worker_client: AuditWorkerClient | None = None,
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> tuple[int, int, bool, bool, bool]:
     """Retry previously skipped conflicts whenever target_base_sha advances on their conflicted files.
 
@@ -3222,6 +3486,10 @@ def _reconcile_pending_conflicts(
                 f"[Pending conflict] Retrying AI conflict resolution for {short_sha} on updated {ds.target_base} ({target_base_sha[:12]})...",
                 secrets,
             )
+            pending_overlap_resolve = _format_overlapping_open_prs(
+                open_pr_index,
+                _changed_files_in_range(cfg.repository.clone_dir, up_base, sha),
+            )
             resolution, dyn_res_override = _resolve_and_compile_check(
                 cfg,
                 ds,
@@ -3231,6 +3499,7 @@ def _reconcile_pending_conflicts(
                 resolver_backend=resolver_backend,
                 worker_client=effective_worker,
                 secrets=secrets,
+                overlapping_open_prs=pending_overlap_resolve,
             )
             if resolution.ok and resolution.empty:
                 _remove_conflict(sha)
@@ -3305,13 +3574,17 @@ def _reconcile_pending_conflicts(
         )
         target_patch_text = ""
         target_changed_files: list[str] = []
-        if mode == "cherry_picked" and cherry_commit_sha:
+        if mode in ("cherry_picked", "auto_resolved") and cherry_commit_sha:
             target_patch_text, target_changed_files = _extract_target_dynamic_patch(
                 cfg.repository.clone_dir,
                 target_base_sha=target_base_sha,
                 cherry_commit_sha=cherry_commit_sha,
                 secrets=secrets,
             )
+        pending_overlap_audit = _format_overlapping_open_prs(
+            open_pr_index,
+            target_changed_files or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head),
+        )
         try:
             extra_worker_kw: dict[str, Any] = (
                 {"worker_client": effective_worker} if effective_worker is not None else {}
@@ -3324,8 +3597,24 @@ def _reconcile_pending_conflicts(
                     "dynamic_patch_text": target_patch_text,
                     "abort_on_target_compile_fail": True,
                 }
-                if target_patch_text
+                if mode == "cherry_picked" and target_patch_text
                 else {}
+            )
+            worker_patch_kw: dict[str, Any] = (
+                {
+                    "worker_repo_url": ds.target_url,
+                    "worker_base_sha": target_base_sha,
+                    "worker_head_sha": target_base_sha,
+                    "worker_patch_text": target_patch_text,
+                    "worker_fallback_repo_url": ds.upstream_url,
+                    "worker_fallback_base_sha": up_base,
+                    "worker_fallback_head_sha": sha,
+                }
+                if target_patch_text
+                else {
+                    "worker_base_sha": up_base,
+                    "worker_head_sha": sha,
+                }
             )
             audit_res = _call_pipeline_runner(
                 pipeline_runner,
@@ -3335,10 +3624,10 @@ def _reconcile_pending_conflicts(
                 test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
                 repo_url=ds.upstream_url,
                 conflict_resolution=conflict_audit_context,
-                worker_base_sha=up_base,
-                worker_head_sha=sha,
+                overlapping_open_prs=pending_overlap_audit,
                 allow_dynamic=True,
                 dynamic_result_override=dyn_res_override,
+                **worker_patch_kw,
                 **dyn_target_kw,
                 **extra_worker_kw,
             )
@@ -3596,6 +3885,22 @@ def run_direct_sync_cycle(
     # - Consumes the PAT user's REST API rate-limit bucket (1 GET per sync cycle).
     read_token = fork_token
     recent_target_prs = _load_recent_target_prs(rest_client, read_token, ds.target_repo)
+    open_target_prs = _load_open_target_prs(
+        rest_client,
+        read_token,
+        ds.target_repo,
+        fallback_recent_prs=recent_target_prs,
+        dry_run=dry_run,
+    )
+    open_pr_index = _refresh_open_pr_files_cache(
+        cfg.repository.work_dir,
+        rest_client,
+        read_token,
+        ds.target_repo,
+        ds.target_base,
+        open_target_prs,
+        dry_run=dry_run,
+    )
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
     processed_new = 0
@@ -3724,6 +4029,11 @@ def run_direct_sync_cycle(
                     resolved_head,
                     rest_client=rest_client,
                 )
+                p0_overlap = _format_overlapping_open_prs(
+                    open_pr_index,
+                    _changed_files_in_range(cfg.repository.clone_dir, diff_base, resolved_head),
+                    exclude_pr_number=pr_num,
+                )
                 try:
                     extra_worker_kw = (
                         {"worker_client": effective_worker} if effective_worker is not None else {}
@@ -3736,6 +4046,7 @@ def run_direct_sync_cycle(
                         system_prompt=PRE_MERGE_SYSTEM_PROMPT,
                         synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
                         ci_status=ci_status,
+                        overlapping_open_prs=p0_overlap,
                         test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                         repo_url=ds.target_url,
                         allow_dynamic=req_allow_dynamic,
@@ -3837,6 +4148,7 @@ def run_direct_sync_cycle(
             secrets=all_secrets,
             pipeline_runner=pipeline_runner,
             worker_client=effective_worker,
+            open_pr_index=open_pr_index,
         )
         if drop_preflight_blocked:
             preflight_blocked = True
@@ -3869,6 +4181,7 @@ def run_direct_sync_cycle(
             pipeline_runner=pipeline_runner,
             resolver_backend_override=resolver_backend_override,
             worker_client=effective_worker,
+            open_pr_index=open_pr_index,
         )
         if pending_preflight_blocked:
             preflight_blocked = True
@@ -4148,6 +4461,10 @@ def run_direct_sync_cycle(
                         f"via {resolver_backend.name}...",
                         all_secrets,
                     )
+                    p1_overlap_resolve = _format_overlapping_open_prs(
+                        open_pr_index,
+                        _changed_files_in_range(cfg.repository.clone_dir, base_sha, sha),
+                    )
                     resolution, dyn_res_override = _resolve_and_compile_check(
                         cfg,
                         ds,
@@ -4157,6 +4474,7 @@ def run_direct_sync_cycle(
                         resolver_backend=resolver_backend,
                         worker_client=effective_worker,
                         secrets=all_secrets,
+                        overlapping_open_prs=p1_overlap_resolve,
                     )
                     if resolution.ok and resolution.empty:
                         _log_info(
@@ -4270,13 +4588,18 @@ def run_direct_sync_cycle(
                 )
                 target_patch_text = ""
                 target_changed_files: list[str] = []
-                if mode == "cherry_picked" and cherry_commit_sha:
+                if mode in ("cherry_picked", "auto_resolved") and cherry_commit_sha:
                     target_patch_text, target_changed_files = _extract_target_dynamic_patch(
                         cfg.repository.clone_dir,
                         target_base_sha=target_base_sha,
                         cherry_commit_sha=cherry_commit_sha,
                         secrets=all_secrets,
                     )
+                p1_overlap_audit = _format_overlapping_open_prs(
+                    open_pr_index,
+                    target_changed_files
+                    or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head),
+                )
                 try:
                     extra_worker_kw = (
                         {"worker_client": effective_worker} if effective_worker is not None else {}
@@ -4289,8 +4612,24 @@ def run_direct_sync_cycle(
                             "dynamic_patch_text": target_patch_text,
                             "abort_on_target_compile_fail": True,
                         }
-                        if target_patch_text
+                        if mode == "cherry_picked" and target_patch_text
                         else {}
+                    )
+                    worker_patch_kw: dict[str, Any] = (
+                        {
+                            "worker_repo_url": ds.target_url,
+                            "worker_base_sha": target_base_sha,
+                            "worker_head_sha": target_base_sha,
+                            "worker_patch_text": target_patch_text,
+                            "worker_fallback_repo_url": ds.upstream_url,
+                            "worker_fallback_base_sha": base_sha,
+                            "worker_fallback_head_sha": sha,
+                        }
+                        if target_patch_text
+                        else {
+                            "worker_base_sha": base_sha,
+                            "worker_head_sha": sha,
+                        }
                     )
                     result = _call_pipeline_runner(
                         pipeline_runner,
@@ -4300,10 +4639,10 @@ def run_direct_sync_cycle(
                         test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
                         repo_url=ds.upstream_url,
                         conflict_resolution=conflict_audit_context,
-                        worker_base_sha=base_sha,
-                        worker_head_sha=sha,
+                        overlapping_open_prs=p1_overlap_audit,
                         allow_dynamic=True,
                         dynamic_result_override=dyn_res_override,
+                        **worker_patch_kw,
                         **dyn_target_kw,
                         **extra_worker_kw,
                     )
@@ -4626,6 +4965,11 @@ def run_direct_sync_cycle(
                         resolved_head,
                         rest_client=rest_client,
                     )
+                    p2_overlap = _format_overlapping_open_prs(
+                        open_pr_index,
+                        _changed_files_in_range(cfg.repository.clone_dir, diff_base, resolved_head),
+                        exclude_pr_number=pr_num,
+                    )
                     try:
                         extra_worker_kw = (
                             {"worker_client": effective_worker} if effective_worker is not None else {}
@@ -4638,6 +4982,7 @@ def run_direct_sync_cycle(
                             system_prompt=PRE_MERGE_SYSTEM_PROMPT,
                             synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
                             ci_status=ci_status,
+                            overlapping_open_prs=p2_overlap,
                             test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                             repo_url=ds.target_url,
                             allow_dynamic=(tier == 2),

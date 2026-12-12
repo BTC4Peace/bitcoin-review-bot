@@ -29,6 +29,9 @@ from bitcoin_review_bot.models import (
     WorkerAnalysisResult,
 )
 from bitcoin_review_bot.prompt import (
+    AUDIT_A_LENS,
+    AUDIT_B_LENS,
+    PRE_MERGE_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
     TEST_HARNESS_SYSTEM_PROMPT,
@@ -36,7 +39,10 @@ from bitcoin_review_bot.prompt import (
     detect_help_wanted,
     format_combined_stats_table,
     sanitize_markdown,
+    with_audit_lens,
 )
+
+TEST_AUDITOR_MIN_UNCOVERED_LINES = 5
 
 _BACKEND_LOCKS_GUARD = threading.Lock()
 _BACKEND_LOCKS: dict[str, threading.Lock] = {}
@@ -450,6 +456,32 @@ def select_dynamic_suites(
     return tuple(s for s in selected if s in allowed)
 
 
+def should_run_test_auditor(
+    payload: DiffPayload,
+    dyn_res: DynamicVerificationResult | None,
+    *,
+    min_uncovered_lines: int = TEST_AUDITOR_MIN_UNCOVERED_LINES,
+) -> bool:
+    """Decide whether to invoke the specialist Test Auditor stage.
+
+    Always runs when test files changed, when dynamic verification failed, when any
+    mutation survived, or when at least `min_uncovered_lines` changed lines had 0 fuzz hits.
+    Avoids spending an extra LLM stage on small clean zero-test PRs with 0 survivors and
+    only 1-4 benign uncovered lines (e.g., static RPC help strings).
+    """
+    if payload.touches_tests:
+        return True
+    if dyn_res is not None and dyn_res.ran:
+        if not dyn_res.all_passed:
+            return True
+        if dyn_res.survivors_count > 0:
+            return True
+        if dyn_res.uncovered_lines_count >= min_uncovered_lines:
+            return True
+        return False
+    return bool(payload.mutation_testing) or bool(payload.fuzz_coverage)
+
+
 def run_review_pipeline(
     cfg: BotConfig,
     pr: PullRequestInfo,
@@ -461,11 +493,17 @@ def run_review_pipeline(
     skip_preflight: bool = False,
     ci_status: str = "",
     conflict_resolution: str = "",
+    overlapping_open_prs: str = "",
     test_system_prompt: str = TEST_HARNESS_SYSTEM_PROMPT,
     worker_client: AuditWorkerClient | None = None,
     repo_url: str = "",
+    worker_repo_url: str = "",
     worker_base_sha: str = "",
     worker_head_sha: str = "",
+    worker_patch_text: str = "",
+    worker_fallback_repo_url: str = "",
+    worker_fallback_base_sha: str = "",
+    worker_fallback_head_sha: str = "",
     allow_dynamic: bool = False,
     dynamic_result_override: DynamicVerificationResult | None = None,
     dynamic_repo_url: str = "",
@@ -530,11 +568,14 @@ def run_review_pipeline(
         effective_worker = AuditWorkerClient(cfg.audit_worker)
 
     if effective_worker is not None:
-        analyze_repo_url = repo_url or cfg.repository.clone_url
+        analyze_repo_url = worker_repo_url or repo_url or cfg.repository.clone_url
         normalized_pr_number = (
             pr.number
             if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
             else None
+        )
+        analyze_extra_kw: dict[str, object] = (
+            {"patch_text": worker_patch_text} if worker_patch_text else {}
         )
         try:
             worker_res = effective_worker.analyze(
@@ -543,9 +584,33 @@ def run_review_pipeline(
                 worker_head_sha or pr.head_sha,
                 pr_number=normalized_pr_number,
                 pr_title=pr.title,
+                **analyze_extra_kw,
             )
         except Exception as exc:
             worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc)))
+
+        if (
+            not worker_res.ok
+            and worker_patch_text
+            and worker_fallback_base_sha
+            and worker_fallback_head_sha
+        ):
+            fallback_url = worker_fallback_repo_url or repo_url or cfg.repository.clone_url
+            _log_pipeline(
+                f"PR #{pr.number}: target-base /v1/analyze with patch_text unavailable "
+                f"({redact_secrets(worker_res.error or 'unsupported')}); "
+                f"falling back to upstream SHA analysis."
+            )
+            try:
+                worker_res = effective_worker.analyze(
+                    fallback_url,
+                    worker_fallback_base_sha,
+                    worker_fallback_head_sha,
+                    pr_number=normalized_pr_number,
+                    pr_title=pr.title,
+                )
+            except Exception as exc:
+                worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc)))
 
         if not worker_res.ok:
             redacted_err = redact_secrets(worker_res.error or "audit_worker analysis failed")
@@ -582,6 +647,8 @@ def run_review_pipeline(
         payload = replace(payload, ci_status=ci_status)
     if conflict_resolution and payload.conflict_resolution != conflict_resolution:
         payload = replace(payload, conflict_resolution=conflict_resolution)
+    if overlapping_open_prs and payload.overlapping_open_prs != overlapping_open_prs:
+        payload = replace(payload, overlapping_open_prs=overlapping_open_prs)
 
     dyn_res: DynamicVerificationResult | None = dynamic_result_override
     if (
@@ -707,10 +774,17 @@ def run_review_pipeline(
         synth_rounds = cfg.pipeline.synth_max_rounds_other
 
     audit_user = format_audit_user_content(payload)
+    if system_prompt in (SYSTEM_PROMPT, PRE_MERGE_SYSTEM_PROMPT):
+        prompt_a = with_audit_lens(system_prompt, AUDIT_A_LENS)
+        prompt_b = with_audit_lens(system_prompt, AUDIT_B_LENS)
+    else:
+        prompt_a = system_prompt
+        prompt_b = system_prompt
+
     req_a = StageRequest(
         stage_name="Audit A",
         mode="audit",
-        system_prompt=system_prompt,
+        system_prompt=prompt_a,
         user_content=audit_user,
         repo_root=cfg.repository.clone_dir,
         work_dir=cfg.repository.work_dir,
@@ -721,7 +795,7 @@ def run_review_pipeline(
     req_b = StageRequest(
         stage_name="Audit B",
         mode="audit",
-        system_prompt=system_prompt,
+        system_prompt=prompt_b,
         user_content=audit_user,
         repo_root=cfg.repository.clone_dir,
         work_dir=cfg.repository.work_dir,
@@ -730,9 +804,7 @@ def run_review_pipeline(
         hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
     )
 
-    run_test_auditor = backend_test is not None and (
-        payload.touches_tests or bool(payload.mutation_testing) or bool(payload.fuzz_coverage)
-    )
+    run_test_auditor = backend_test is not None and should_run_test_auditor(payload, dyn_res)
     test_res: StageResult | None = None
 
     if run_test_auditor:

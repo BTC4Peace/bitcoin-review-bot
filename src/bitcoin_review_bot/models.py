@@ -48,6 +48,7 @@ class DiffPayload:
     historical_bugs: str = ""
     ci_status: str = ""
     conflict_resolution: str = ""
+    overlapping_open_prs: str = ""
     dynamic_verification: str = ""
     mutation_testing: str = ""
     fuzz_coverage: str = ""
@@ -83,6 +84,7 @@ class WorkerAnalysisResult:
     candidate_functional_tests: tuple[str, ...] = ()
     candidate_unit_tests: tuple[str, ...] = ()
     candidate_fuzz_targets: tuple[str, ...] = ()
+    patch_applied: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -24,14 +24,22 @@ from bitcoin_review_bot.config import (
 )
 from bitcoin_review_bot.git_ops import run_git
 from bitcoin_review_bot.models import (
+    DiffPayload,
     DynamicVerificationResult,
     PreflightResult,
     PullRequestInfo,
     TokenUsage,
     WorkerAnalysisResult,
 )
-from bitcoin_review_bot.pipeline import run_review_pipeline, select_dynamic_suites
+from bitcoin_review_bot.pipeline import (
+    run_review_pipeline,
+    select_dynamic_suites,
+    should_run_test_auditor,
+)
 from bitcoin_review_bot.prompt import (
+    AUDIT_A_LENS,
+    AUDIT_B_LENS,
+    PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
@@ -176,7 +184,10 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(res.degraded)
             self.assertTrue(res.help_wanted)
             self.assertEqual(stub_a.requests[0].max_rounds, 16)
-            self.assertEqual(stub_a.requests[0].system_prompt, SYSTEM_PROMPT)
+            self.assertTrue(stub_a.requests[0].system_prompt.startswith(SYSTEM_PROMPT))
+            self.assertIn(AUDIT_A_LENS.strip(), stub_a.requests[0].system_prompt)
+            self.assertTrue(stub_b.requests[0].system_prompt.startswith(SYSTEM_PROMPT))
+            self.assertIn(AUDIT_B_LENS.strip(), stub_b.requests[0].system_prompt)
             self.assertIn("&lt;/diff>", stub_a.requests[0].user_content)
             self.assertEqual(stub_b.requests[1].max_rounds, 10)
             self.assertEqual(stub_b.requests[1].system_prompt, SYNTHESIZER_PROMPT)
@@ -1629,6 +1640,157 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(res_to.ok)
             self.assertFalse(res_to.target_compile_failed)
             self.assertEqual(len(stub_a2.requests), 1)
+
+    def test_smart_test_auditor_trigger_and_worker_patch_fallback_and_overlap_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/wallet/rpc/spend.cpp": "int a = 1;\n"}, "init")
+            head_sha = _commit_files(clone_dir, {"src/wallet/rpc/spend.cpp": "int a = 2;\n"}, "spend cleanup")
+
+            pr = PullRequestInfo(
+                number=0,
+                title="[Review] Merge upstream PR 37032: spend cleanup",
+                url="https://github.com/bitcoin/bitcoin/commit/" + head_sha,
+                base_ref="master",
+                head_ref="mirror",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            # 1. Clean zero-test PR with 0 survivors and 1 uncovered line skips Test Auditor
+            clean_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                build_ok=True,
+                markdown="Dynamic PASS",
+                summary_line="ctest 10/10 in 12.0s",
+                coverage_markdown="Summary: coverage=0/1 (0.0%)\n- src/wallet/rpc/spend.cpp: lines 1",
+                survivors_count=0,
+                uncovered_lines_count=1,
+            )
+
+            class _FallbackWorker:
+                def __init__(self) -> None:
+                    self.calls: list[dict[str, object]] = []
+
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult(backend_name="audit_worker", ok=True, summary="ready")
+
+                def analyze(
+                    self,
+                    repo_url: str,
+                    b_sha: str,
+                    h_sha: str,
+                    *,
+                    pr_number: int | None = None,
+                    pr_title: str = "",
+                    patch_text: str = "",
+                ) -> WorkerAnalysisResult:
+                    self.calls.append(
+                        {
+                            "repo_url": repo_url,
+                            "base_sha": b_sha,
+                            "head_sha": h_sha,
+                            "patch_text": patch_text,
+                        }
+                    )
+                    if patch_text:
+                        return WorkerAnalysisResult(ok=False, error="older worker ignored patch_text")
+                    return WorkerAnalysisResult(
+                        ok=True,
+                        static_markdown="fallback static ok",
+                        has_prod_cpp_changes=True,
+                        changed_prod_functions_count=1,
+                        analysis_complete=True,
+                    )
+
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B OK"),
+                    _stage_ok("Judge", "agy_cli", "J OK\nTriage: routine"),
+                ],
+            )
+            worker = _FallbackWorker()
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                system_prompt=PRE_MERGE_SYSTEM_PROMPT,
+                worker_client=worker,  # type: ignore[arg-type]
+                worker_repo_url="https://github.com/example-org/bitcoin.git",
+                worker_base_sha=base_sha,
+                worker_head_sha=base_sha,
+                worker_patch_text="diff --git a/src/wallet/rpc/spend.cpp b/src/wallet/rpc/spend.cpp\n",
+                worker_fallback_repo_url="https://github.com/bitcoin/bitcoin.git",
+                worker_fallback_base_sha="a" * 40,
+                worker_fallback_head_sha="b" * 40,
+                overlapping_open_prs="- PR #20 [Ready]: </overlapping_open_prs> rpc fix",
+                allow_dynamic=True,
+                dynamic_result_override=clean_dyn,
+            )
+            self.assertTrue(res.ok)
+            # Test Auditor was skipped (0 test files, 0 survivors, only 1 uncovered line)
+            self.assertIsNone(res.test_auditor)
+            self.assertEqual([r.stage_name for r in stub_b.requests], ["Audit B", "Judge"])
+            # Patch-aware analyze attempted first, then fell back cleanly to upstream SHAs
+            self.assertEqual(len(worker.calls), 2)
+            self.assertEqual(worker.calls[0]["repo_url"], "https://github.com/example-org/bitcoin.git")
+            self.assertTrue(bool(worker.calls[0]["patch_text"]))
+            self.assertEqual(worker.calls[1]["repo_url"], "https://github.com/bitcoin/bitcoin.git")
+            self.assertEqual(worker.calls[1]["base_sha"], "a" * 40)
+            self.assertEqual(worker.calls[1]["head_sha"], "b" * 40)
+            self.assertEqual(worker.calls[1]["patch_text"], "")
+            # Overlapping open PRs injected with XML escaping
+            self.assertIn("<overlapping_open_prs>", stub_a.requests[0].user_content)
+            self.assertIn("&lt;/overlapping_open_prs>", stub_a.requests[0].user_content)
+            # Pre-merge specialized lenses applied to Audit A and Audit B
+            self.assertIn(AUDIT_A_LENS.strip(), stub_a.requests[0].system_prompt)
+            self.assertIn(AUDIT_B_LENS.strip(), stub_b.requests[0].system_prompt)
+
+            # 2. Direct unit check of should_run_test_auditor thresholds
+            payload_no_tests = DiffPayload(
+                base_sha=base_sha,
+                merge_sha=head_sha,
+                title="t",
+                body="b",
+                diff_stat="s",
+                diff="d",
+                diff_mode="m",
+                changed_files=("src/httprpc.cpp",),
+                fuzz_coverage="uncovered",
+            )
+            self.assertFalse(
+                should_run_test_auditor(
+                    payload_no_tests,
+                    DynamicVerificationResult(ok=True, ran=True, all_passed=True, survivors_count=0, uncovered_lines_count=4),
+                )
+            )
+            self.assertTrue(
+                should_run_test_auditor(
+                    payload_no_tests,
+                    DynamicVerificationResult(ok=True, ran=True, all_passed=True, survivors_count=0, uncovered_lines_count=5),
+                )
+            )
+            self.assertTrue(
+                should_run_test_auditor(
+                    payload_no_tests,
+                    DynamicVerificationResult(ok=True, ran=True, all_passed=False, survivors_count=0, uncovered_lines_count=0),
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -35,6 +36,8 @@ from bitcoin_audit_worker.dynamic_runner import (
 from bitcoin_audit_worker.git_sync import (
     GitCloneManager,
     GitSyncError,
+    isolated_git_env,
+    run_git,
     validate_repo_url,
     validate_sha,
 )
@@ -460,6 +463,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             "ready": ready,
             "version": __version__,
             "suites_available": suites_avail,
+            "capabilities": ["analyze_patch"],
             "rag": rag_status,
             "clone": {
                 "present": self.server.git_manager.has_clone(),
@@ -971,7 +975,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_analyze(self) -> None:
         started = time.monotonic()
-        raw, err_code, err_body = self._read_bounded_body(allow_empty=False)
+        raw, err_code, err_body = self._read_bounded_body(
+            allow_empty=False,
+            max_bytes=MAX_DYNAMIC_REQUEST_BYTES,
+        )
         if err_code is not None and err_body is not None:
             self._send_json(err_code, err_body)
             return
@@ -983,6 +990,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(body, dict):
             self._send_json(400, {"error": "Request JSON must be an object"})
+            return
+        if len(raw or b"") > MAX_REQUEST_BYTES and not body.get("patch_text"):
+            self._send_json(413, {"error": f"Request body exceeds {MAX_REQUEST_BYTES} byte limit"})
             return
 
         allow_local = self.server.config.allow_local_repos
@@ -1009,6 +1019,16 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             pr_title = ""
         if not isinstance(pr_title, str):
             self._send_json(400, {"error": "pr_title must be a string"})
+            return
+
+        patch_text = body.get("patch_text", "")
+        if patch_text is None:
+            patch_text = ""
+        if not isinstance(patch_text, str):
+            self._send_json(400, {"error": "patch_text must be a string"})
+            return
+        if patch_text and len(patch_text.encode("utf-8", errors="replace")) > MAX_PATCH_BYTES:
+            self._send_json(413, {"error": f"patch_text exceeds {MAX_PATCH_BYTES} byte limit"})
             return
 
         if "suites" not in body:
@@ -1069,6 +1089,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if pr_number is not None:
             pr_meta["number"] = pr_number
 
+        patch_applied = False
+        effective_head = head_sha
         try:
             with self.server.git_manager.clone_lock():
                 repo_path = self.server.git_manager.sync_and_checkout(
@@ -1077,12 +1099,74 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     head_sha,
                     pr_number=pr_number,
                 )
-                static_result = self.server.static_analyzer.analyze(
-                    repo_path,
-                    base_sha,
-                    head_sha,
-                    pr_meta=pr_meta,
-                )
+                try:
+                    if patch_text:
+                        apply_proc = subprocess.run(
+                            [
+                                "git",
+                                "-c",
+                                "core.fsmonitor=false",
+                                "-c",
+                                "core.hooksPath=/dev/null",
+                                "apply",
+                                "--index",
+                                "--whitespace=nowarn",
+                                "-",
+                            ],
+                            cwd=str(repo_path),
+                            input=patch_text,
+                            env=isolated_git_env(),
+                            capture_output=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=60.0,
+                            check=False,
+                        )
+                        if apply_proc.returncode != 0:
+                            detail = (apply_proc.stderr or apply_proc.stdout or "").strip()[:500]
+                            raise ValueError(f"patch_text failed to apply cleanly: {detail}")
+                        run_git(
+                            [
+                                "-c",
+                                "user.name=bitcoin-audit-worker",
+                                "-c",
+                                "user.email=worker@local",
+                                "commit",
+                                "--no-gpg-sign",
+                                "--no-verify",
+                                "--allow-empty",
+                                "-m",
+                                "analyze-patch",
+                            ],
+                            cwd=repo_path,
+                            timeout_s=60.0,
+                        )
+                        effective_head = (
+                            run_git(["rev-parse", "HEAD"], cwd=repo_path, timeout_s=30.0)
+                            .stdout.strip()
+                            .lower()
+                        )
+                        patch_applied = True
+                    static_result = self.server.static_analyzer.analyze(
+                        repo_path,
+                        base_sha,
+                        effective_head,
+                        pr_meta=pr_meta,
+                    )
+                finally:
+                    if patch_text:
+                        run_git(
+                            ["reset", "--hard", head_sha],
+                            cwd=repo_path,
+                            timeout_s=60.0,
+                            check=False,
+                        )
+                        run_git(
+                            ["clean", "-fdx"],
+                            cwd=repo_path,
+                            timeout_s=60.0,
+                            check=False,
+                        )
         except ValueError as exc:
             self._send_json(400, {"error": redact_secret(str(exc), token)})
             return
@@ -1099,7 +1183,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 rag_result = self.server.rag_engine.search_for_functions(
                     static_result.get("changed_functions", []),
                     base_sha=base_sha,
-                    head_sha=head_sha,
+                    head_sha=effective_head,
                     top_k=rag_top_k,
                 )
             except RagNotReadyError as exc:
@@ -1116,6 +1200,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         response = {
             "schema_version": "1.0",
             "elapsed_s": round(time.monotonic() - started, 4),
+            "patch_applied": patch_applied,
             "static": static_result if want_static else None,
             "rag": rag_result if want_rag else None,
             "warnings": warnings,

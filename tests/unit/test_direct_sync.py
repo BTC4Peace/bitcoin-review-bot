@@ -2784,6 +2784,9 @@ class DirectSyncTests(unittest.TestCase):
                         "conflict_resolution": conflict_resolution,
                         "worker_base_sha": worker_base_sha,
                         "worker_head_sha": worker_head_sha,
+                        "worker_patch_text": kwargs.get("worker_patch_text", ""),
+                        "worker_fallback_base_sha": kwargs.get("worker_fallback_base_sha", ""),
+                        "worker_fallback_head_sha": kwargs.get("worker_fallback_head_sha", ""),
                     }
                 )
                 return PipelineResult(pr_number=pr_arg.number, final_markdown="Audit looks good.\nTriage: routine", ok=True)
@@ -2826,8 +2829,11 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(fake_resolver.calls, 1)
             self.assertEqual(len(pipeline_calls), 1)
             self.assertEqual(pipeline_calls[0]["base_sha"], c0)
-            self.assertEqual(pipeline_calls[0]["worker_base_sha"], c_prereq)
-            self.assertEqual(pipeline_calls[0]["worker_head_sha"], c_merge)
+            self.assertEqual(pipeline_calls[0]["worker_base_sha"], c0)
+            self.assertEqual(pipeline_calls[0]["worker_head_sha"], c0)
+            self.assertTrue(bool(pipeline_calls[0].get("worker_patch_text")))
+            self.assertEqual(pipeline_calls[0]["worker_fallback_base_sha"], c_prereq)
+            self.assertEqual(pipeline_calls[0]["worker_fallback_head_sha"], c_merge)
             self.assertIn("src/test/fuzz/fuzz.cpp", pipeline_calls[0]["conflict_resolution"])
 
             pr_create_calls = [p for m, path, p in rest_calls if m == "POST" and path.endswith("/pulls")]
@@ -2900,7 +2906,10 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(pipeline_calls[0]["base_sha"], c_prereq)
             self.assertEqual(pipeline_calls[0]["conflict_resolution"], "")
             self.assertEqual(pipeline_calls[0]["worker_base_sha"], c_prereq)
-            self.assertEqual(pipeline_calls[0]["worker_head_sha"], c_merge)
+            self.assertEqual(pipeline_calls[0]["worker_head_sha"], c_prereq)
+            self.assertTrue(bool(pipeline_calls[0].get("worker_patch_text")))
+            self.assertEqual(pipeline_calls[0]["worker_fallback_base_sha"], c_prereq)
+            self.assertEqual(pipeline_calls[0]["worker_fallback_head_sha"], c_merge)
             # Force-pushed clean commits
             self.assertEqual(len(push_calls), 1)
             self.assertIn("--force", push_calls[0])
@@ -4002,6 +4011,103 @@ class DirectSyncTests(unittest.TestCase):
                 st3 = load_direct_sync_state(st_path)
                 self.assertEqual(st3["pending_conflicts"], {})
                 self.assertTrue(any(p.get("state") == "closed" for _, p in patched_issues))
+
+    def test_open_pr_files_cache_and_overlapping_open_prs_ranking(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            _format_overlapping_open_prs,
+            _refresh_open_pr_files_cache,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            file_fetches: list[str] = []
+
+            class _FakeRest:
+                def _rest_request(self, method: str, path: str, _token: str, **_kw: object) -> tuple[int, str]:
+                    file_fetches.append(path)
+                    if "/pulls/20/files" in path:
+                        return 200, json.dumps(
+                            [{"filename": "src/httprpc.cpp"}, {"filename": "src/rpc/request.h"}]
+                        )
+                    if "/pulls/74/files" in path:
+                        return 200, json.dumps(
+                            [{"filename": "src/httprpc.cpp"}, {"filename": "src/rpc/request.h"}, {"filename": "doc/rpc.md"}]
+                        )
+                    if "/pulls/80/files" in path:
+                        return 200, json.dumps([{"filename": "doc/rpc.md"}])
+                    return 404, "{}"
+
+            open_prs = [
+                {
+                    "number": 20,
+                    "state": "open",
+                    "draft": False,
+                    "title": "[Review] Merge bitcoin/bitcoin#36758: rpc: handle malformed jsonrpc 2.0",
+                    "base": {"ref": "master"},
+                    "head": {"sha": "1" * 40},
+                },
+                {
+                    "number": 74,
+                    "state": "open",
+                    "draft": True,
+                    "title": "CI for experimental rpc draft",
+                    "base": {"ref": "master"},
+                    "head": {"sha": "2" * 40},
+                },
+                {
+                    "number": 80,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Docs only PR",
+                    "base": {"ref": "master"},
+                    "head": {"sha": "3" * 40},
+                },
+            ]
+
+            rest = _FakeRest()
+            idx1 = _refresh_open_pr_files_cache(
+                work_dir,
+                rest,  # type: ignore[arg-type]
+                "tok",
+                "example-org/bitcoin",
+                "master",
+                open_prs,
+            )
+            self.assertEqual(len(file_fetches), 3)
+            self.assertIn(20, idx1)
+            self.assertIn(74, idx1)
+
+            # Second cycle with identical head SHAs makes 0 API calls
+            idx2 = _refresh_open_pr_files_cache(
+                work_dir,
+                rest,  # type: ignore[arg-type]
+                "tok",
+                "example-org/bitcoin",
+                "master",
+                open_prs,
+            )
+            self.assertEqual(len(file_fetches), 3)
+            self.assertEqual(set(idx2.keys()), {20, 74, 80})
+
+            # Formatting ranks Ready PR #20 (src/ overlap) above Draft PR #74 and doc-only PR #80,
+            # neutralizes cross-repo refs, and excludes self_pr_number
+            md = _format_overlapping_open_prs(
+                idx2,
+                ["src/httprpc.cpp", "src/rpc/request.h", "doc/rpc.md"],
+            )
+            lines = md.splitlines()
+            self.assertIn("PR #20 [Ready]", lines[1])
+            self.assertIn("`bitcoin/bitcoin#36758`", lines[1])
+            self.assertIn("PR #80 [Ready]", lines[2])
+            self.assertIn("PR #74 [Draft]", lines[3])
+
+            md_excluded = _format_overlapping_open_prs(
+                idx2,
+                ["src/httprpc.cpp"],
+                exclude_pr_number=20,
+            )
+            self.assertNotIn("PR #20", md_excluded)
+            self.assertIn("PR #74 [Draft]", md_excluded)
 
 
 if __name__ == "__main__":

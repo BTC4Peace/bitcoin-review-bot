@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import subprocess
 import tempfile
 import threading
 import time
@@ -433,6 +434,143 @@ class TestWorkerServer(unittest.TestCase):
             finally:
                 stop2.set()
                 t2.join(timeout=5.0)
+
+    def test_analyze_patch_text_applies_cleans_clone_and_advertises_capability(self) -> None:
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, _pr_sha = _create_local_repo(root)
+            patch_proc = subprocess.run(
+                ["git", "diff", f"{base_sha}..{head_sha}"],
+                cwd=str(upstream),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            patch_text = patch_proc.stdout
+            self.assertTrue(bool(patch_text.strip()))
+
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            rag = RagEngine(
+                root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+
+            observed_calls: list[tuple[str, str, str]] = []
+
+            class _RecordingStaticAnalyzer(StaticAnalyzer):
+                def analyze(self, repo_path, b_sha, h_sha, *, pr_meta=None):  # noqa: ANN001
+                    diff_out = subprocess.run(
+                        ["git", "diff", f"{b_sha}..{h_sha}"],
+                        cwd=str(repo_path),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout
+                    observed_calls.append((b_sha, h_sha, diff_out))
+                    return _BlockingStaticAnalyzer(delay_s=0.0).analyze(repo_path, b_sha, h_sha, pr_meta=pr_meta)
+
+            token = "patch-test-token"
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=token,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                allow_local_repos=True,
+            )
+            gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
+            server = build_server(
+                cfg,
+                git_manager=gm,
+                static_analyzer=_RecordingStaticAnalyzer(),
+                rag_engine=rag,
+                start_rag=False,
+            )
+            port = server.server_address[1]
+            stop = threading.Event()
+            t = threading.Thread(
+                target=serve_until_stopped,
+                args=(server,),
+                kwargs={"stop_event": stop, "install_signals": False},
+                daemon=True,
+            )
+            t.start()
+            auth_hdr = {"Authorization": f"Bearer {token}"}
+            try:
+                with _sandbox_safe_file_transport(upstream, _pr_sha):
+                    code, health = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
+                    self.assertEqual(code, 200)
+                    self.assertIn("analyze_patch", health.get("capabilities", []))
+
+                    # Apply patch_text on base_sha..base_sha -> analyzes patched commit and resets clone afterward
+                    code, res = _http_call(
+                        port,
+                        "POST",
+                        "/v1/analyze",
+                        headers=auth_hdr,
+                        body=json.dumps(
+                            {
+                                "repo_url": upstream.as_uri(),
+                                "base_sha": base_sha,
+                                "head_sha": base_sha,
+                                "patch_text": patch_text,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertTrue(res["patch_applied"])
+                    self.assertEqual(len(observed_calls), 1)
+                    self.assertEqual(observed_calls[0][0], base_sha)
+                    self.assertNotEqual(observed_calls[0][1], base_sha)
+                    self.assertTrue(bool(observed_calls[0][2].strip()))
+
+                    # Verify /data/clone was cleanly reset back to base_sha
+                    clone_head = subprocess.run(
+                        ["git", "rev-parse", "HEAD"],
+                        cwd=str(cfg.clone_dir),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout.strip().lower()
+                    self.assertEqual(clone_head, base_sha.lower())
+                    clone_status = subprocess.run(
+                        ["git", "status", "--porcelain"],
+                        cwd=str(cfg.clone_dir),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout.strip()
+                    self.assertEqual(clone_status, "")
+
+                    # Corrupt patch returns 400 and leaves clone clean
+                    code, bad = _http_call(
+                        port,
+                        "POST",
+                        "/v1/analyze",
+                        headers=auth_hdr,
+                        body=json.dumps(
+                            {
+                                "repo_url": upstream.as_uri(),
+                                "base_sha": base_sha,
+                                "head_sha": base_sha,
+                                "patch_text": "diff --git a/no_such_file.cpp b/no_such_file.cpp\n--- a/no_such_file.cpp\n+++ b/no_such_file.cpp\n@@ -1 +1 @@\n-foo\n+bar\n",
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(code, 400)
+                    self.assertIn("patch_text failed to apply", bad.get("error", ""))
+            finally:
+                stop.set()
+                t.join(timeout=5.0)
 
 
 if __name__ == "__main__":

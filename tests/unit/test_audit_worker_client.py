@@ -874,6 +874,78 @@ class AuditWorkerClientTests(unittest.TestCase):
             self.assertTrue(res_tsan.ran)
             self.assertFalse(res_tsan.all_passed)
 
+    def test_analyze_patch_capability_and_legacy_worker_guard(self) -> None:
+        cfg = AuditWorkerConfig(url="http://127.0.0.1:8787")
+
+        # 1. Legacy worker (no capabilities in /v1/health) skips patch_text cleanly
+        client_legacy = AuditWorkerClient(cfg)
+        with mock.patch(
+            "bitcoin_review_bot.audit_worker.get_json",
+            return_value={"status": "ok", "ready": True, "rag": {"state": "ready", "records": 10}},
+        ):
+            pf = client_legacy.check_health()
+        self.assertTrue(pf.ok)
+        self.assertIs(client_legacy.supports_analyze_patch(), False)
+        with mock.patch("bitcoin_review_bot.audit_worker.post_json") as p_mock:
+            res_skip = client_legacy.analyze(
+                "https://github.com/example-org/bitcoin.git",
+                "1" * 40,
+                "1" * 40,
+                patch_text="diff --git a/src/a.cpp b/src/a.cpp\n",
+            )
+        p_mock.assert_not_called()
+        self.assertFalse(res_skip.ok)
+
+        # 2. If health wasn't checked yet and legacy worker returns 200 without patch_applied=True,
+        #    reject empty-diff response and cache capability as unsupported
+        client_probe = AuditWorkerClient(cfg)
+        with mock.patch(
+            "bitcoin_review_bot.audit_worker.post_json",
+            return_value={"schema_version": "1.0", "static": {"has_prod_cpp_changes": False}, "rag": None},
+        ):
+            res_ignored = client_probe.analyze(
+                "https://github.com/example-org/bitcoin.git",
+                "1" * 40,
+                "1" * 40,
+                patch_text="diff --git a/src/a.cpp b/src/a.cpp\n",
+            )
+        self.assertFalse(res_ignored.ok)
+        self.assertIs(client_probe.supports_analyze_patch(), False)
+
+        # 3. Updated worker advertising analyze_patch and returning patch_applied=True succeeds
+        client_new = AuditWorkerClient(cfg)
+        with mock.patch(
+            "bitcoin_review_bot.audit_worker.get_json",
+            return_value={
+                "status": "ok",
+                "ready": True,
+                "capabilities": ["analyze_patch"],
+                "rag": {"state": "ready", "records": 10},
+            },
+        ):
+            pf_new = client_new.check_health()
+        self.assertTrue(pf_new.ok)
+        self.assertIs(client_new.supports_analyze_patch(), True)
+        with mock.patch(
+            "bitcoin_review_bot.audit_worker.post_json",
+            return_value={
+                "schema_version": "1.0",
+                "patch_applied": True,
+                "static": {"analysis_complete": True, "has_prod_cpp_changes": True, "changed_prod_functions_count": 2},
+                "rag": None,
+            },
+        ) as p_ok:
+            res_ok = client_new.analyze(
+                "https://github.com/example-org/bitcoin.git",
+                "1" * 40,
+                "1" * 40,
+                patch_text="diff --git a/src/a.cpp b/src/a.cpp\n",
+            )
+        self.assertTrue(res_ok.ok)
+        self.assertTrue(res_ok.patch_applied)
+        self.assertEqual(res_ok.changed_prod_functions_count, 2)
+        self.assertEqual(p_ok.call_args.args[2]["patch_text"], "diff --git a/src/a.cpp b/src/a.cpp\n")
+
 
 if __name__ == "__main__":
     unittest.main()
