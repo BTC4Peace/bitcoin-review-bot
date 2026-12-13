@@ -412,6 +412,8 @@ class ConfigTests(unittest.TestCase):
                     "gcc_compile",
                     "valgrind_fuzz",
                     "fuzz_coverage",
+                    "bench_sanity",
+                    "lint_check",
                 ),
             )
 

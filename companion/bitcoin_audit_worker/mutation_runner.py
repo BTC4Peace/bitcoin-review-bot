@@ -9,6 +9,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,7 +21,16 @@ logger = logging.getLogger("bitcoin_audit_worker.mutation")
 
 MAX_MUTATION_SURVIVORS = 25
 MAX_UNMAPPED_MUTANTS = 25
+MAX_FUNCTIONAL_MUTATION_SCRIPTS = 2
+MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER = 0.25
 _MAX_TAIL_BYTES = 8_192
+_SLOW_OR_SKIPPED_FUNC_SUBSTRINGS = (
+    "feature_dbcrash",
+    "migration",
+    "backwards_compatibility",
+    "feature_pruning",
+    "feature_reindex",
+)
 
 _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
 _PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
@@ -163,8 +173,10 @@ def build_mutation_cmake_configure_cmd(
     worktree_dir: Path,
     mutation_build_dir: Path,
     config: Any,
+    *,
+    enable_daemon: bool = False,
 ) -> list[str]:
-    """Build lightweight non-sanitizer test_bitcoin-only CMake configure command."""
+    """Build lightweight non-sanitizer CMake configure command for mutation testing."""
     return [
         "cmake",
         "-S",
@@ -182,9 +194,9 @@ def build_mutation_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g0",
         "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g0",
-        "-DBUILD_DAEMON=OFF",
+        f"-DBUILD_DAEMON={'ON' if enable_daemon else 'OFF'}",
         "-DBUILD_GUI=OFF",
-        "-DBUILD_CLI=OFF",
+        f"-DBUILD_CLI={'ON' if enable_daemon else 'OFF'}",
         "-DBUILD_TX=OFF",
         "-DBUILD_UTIL=OFF",
         "-DBUILD_WALLET_TOOL=OFF",
@@ -199,6 +211,67 @@ def build_mutation_cmake_configure_cmd(
         "-DCMAKE_JOB_POOL_COMPILE=compile",
         "-DCMAKE_JOB_POOL_LINK=link",
     ]
+
+
+def _filter_cov_for_mutation(
+    changed_lines_by_file: Mapping[str, set[int]],
+    cov_covered_lines: Mapping[str, set[int]] | None,
+) -> dict[str, set[int]]:
+    """Avoid starving unit/functional-tested files when fuzz coverage hit <25% of changed lines."""
+    if not cov_covered_lines:
+        return {}
+    filtered: dict[str, set[int]] = {}
+    for raw_file, changed_set in changed_lines_by_file.items():
+        rel = _normalize_rel_path(raw_file)
+        if not rel or not changed_set:
+            continue
+        cov_set = cov_covered_lines.get(rel)
+        if not cov_set:
+            continue
+        overlap = changed_set & cov_set
+        if len(overlap) / len(changed_set) >= MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER:
+            filtered[rel] = set(cov_set)
+    return filtered
+
+
+def _select_mutation_functional_scripts(
+    mutation_wt: Path,
+    changed_files: Sequence[str],
+    candidate_functional_tests: Sequence[str],
+    *,
+    max_scripts: int = MAX_FUNCTIONAL_MUTATION_SCRIPTS,
+) -> list[str]:
+    """Pick up to max_scripts fast functional tests for killing mutants when no unit suites map."""
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def _try_add(raw: str) -> None:
+        if len(selected) >= max_scripts:
+            return
+        norm = _normalize_rel_path(raw)
+        if norm.startswith("test/functional/"):
+            short = norm[len("test/functional/"):]
+        else:
+            short = norm
+        if not short.endswith(".py") or "/" in short or short == "test_runner.py":
+            return
+        low = short.lower()
+        if any(bad in low for bad in _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS):
+            return
+        if not (mutation_wt / "test" / "functional" / short).is_file():
+            return
+        if short not in seen:
+            seen.add(short)
+            selected.append(short)
+
+    for rel in changed_files:
+        norm = _normalize_rel_path(rel)
+        if norm.startswith("test/functional/"):
+            _try_add(norm)
+    for cand in candidate_functional_tests:
+        if isinstance(cand, str):
+            _try_add(cand)
+    return selected
 
 
 def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]:
@@ -293,6 +366,8 @@ def run_mutation_test(
     patch_text: str = "",
     effective_head_sha: str = "",
     candidate_unit_tests: Sequence[str] = (),
+    candidate_functional_tests: Sequence[str] = (),
+    changed_files: Sequence[str] = (),
     cov_covered_lines: Mapping[str, set[int]] | None = None,
     config: Any,
     git_manager: GitCloneManager,
@@ -301,6 +376,7 @@ def run_mutation_test(
 ) -> tuple[dict[str, Any], bool]:
     """Run coverage-guided diff-scoped mutation testing via bcore-mutation."""
     started = time.monotonic()
+    effective_cov: dict[str, set[int]] = {}
     coverage_guided = bool(cov_covered_lines)
 
     diff_head = effective_head_sha or head_sha
@@ -398,12 +474,33 @@ def run_mutation_test(
         if not changed_lines_by_file:
             return _default_mutation_result(coverage_guided=coverage_guided), False
 
-        write_diff_filtered_lcov(lcov_path, changed_lines_by_file, cov_covered_lines)
+        effective_cov = _filter_cov_for_mutation(changed_lines_by_file, cov_covered_lines)
+        coverage_guided = bool(effective_cov)
+        write_diff_filtered_lcov(lcov_path, changed_lines_by_file, effective_cov or None)
         if not lcov_path.read_text(encoding="utf-8").strip():
             # Zero covered changed lines (or empty LCOV) -> no mutants to generate.
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             return res, False
+
+        ordered_files = sorted(
+            changed_lines_by_file.keys(),
+            key=lambda p: (0 if is_high_risk_cpp_path(p) else 1, p),
+        )
+
+        # Resolve unit tests (or targeted functional test fallback) BEFORE configure so we know whether to build bitcoind
+        mapped_suites = [s.strip() for s in candidate_unit_tests if isinstance(s, str) and s.strip()]
+        if not mapped_suites:
+            mapped_suites = _fallback_unit_suites(mutation_wt, ordered_files)
+        func_scripts: list[str] = []
+        if not mapped_suites:
+            func_scripts = _select_mutation_functional_scripts(
+                mutation_wt,
+                changed_files,
+                candidate_functional_tests,
+            )
+        use_functional_kill = (not mapped_suites) and bool(func_scripts)
+        unmapped = not bool(mapped_suites)
 
         env = _mutation_env(config)
         mutation_build_dir.mkdir(parents=True, exist_ok=True)
@@ -417,7 +514,12 @@ def run_mutation_test(
             res["error"] = "overall timeout exceeded before mutation build"
             return res, True
 
-        cfg_cmd = build_mutation_cmake_configure_cmd(mutation_wt, mutation_build_dir, config)
+        cfg_cmd = build_mutation_cmake_configure_cmd(
+            mutation_wt,
+            mutation_build_dir,
+            config,
+            enable_daemon=use_functional_kill,
+        )
         try:
             rc, cfg_out, timed_out, _ = _exec_subproc(
                 cfg_cmd,
@@ -429,6 +531,7 @@ def run_mutation_test(
         except OSError as exc:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["error"] = f"mutation configure unavailable: {exc}"
+            logger.warning("mutation_test configure unavailable: %s", exc)
             return res, False
 
         if timed_out or rc != 0:
@@ -437,6 +540,7 @@ def run_mutation_test(
             res["timed_out"] = timed_out
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             res["error"] = (cfg_out or "mutation cmake configure failed")[-1000:]
+            logger.warning("mutation_test cmake configure failed (rc=%d, timeout=%s)", rc, timed_out)
             return res, timed_out
 
         rem = deadline - time.monotonic()
@@ -445,12 +549,13 @@ def run_mutation_test(
             res["ran"] = True
             res["timed_out"] = True
             res["elapsed_s"] = round(time.monotonic() - started, 3)
-            res["error"] = "overall timeout exceeded before mutation test_bitcoin build"
+            res["error"] = "overall timeout exceeded before mutation build"
             return res, True
 
+        build_targets = ["bitcoind", "bitcoin-cli"] if use_functional_kill else ["test_bitcoin"]
         try:
             rc, build_out, timed_out, _ = _exec_subproc(
-                ["cmake", "--build", str(mutation_build_dir), "--target", "test_bitcoin"],
+                ["cmake", "--build", str(mutation_build_dir), "--target", *build_targets],
                 cwd=mutation_wt,
                 env=env,
                 timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
@@ -459,6 +564,7 @@ def run_mutation_test(
         except OSError as exc:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["error"] = f"mutation build unavailable: {exc}"
+            logger.warning("mutation_test build unavailable: %s", exc)
             return res, False
 
         if timed_out or rc != 0:
@@ -466,34 +572,47 @@ def run_mutation_test(
             res["ran"] = True
             res["timed_out"] = timed_out
             res["elapsed_s"] = round(time.monotonic() - started, 3)
-            res["error"] = (build_out or "mutation test_bitcoin build failed")[-1000:]
+            res["error"] = (build_out or "mutation target build failed")[-1000:]
+            logger.warning("mutation_test target build failed (targets=%s, rc=%d, timeout=%s)", build_targets, rc, timed_out)
             return res, timed_out
 
-        ordered_files = sorted(
-            changed_lines_by_file.keys(),
-            key=lambda p: (0 if is_high_risk_cpp_path(p) else 1, p),
-        )
+        if use_functional_kill:
+            runner_path = mutation_build_dir / "test" / "functional" / "test_runner.py"
+            func_tmp_prefix = tmp_job_dir / "func_mut"
+            func_cmd_parts = [
+                sys.executable,
+                str(runner_path),
+                "--jobs=1",
+                "--timeout-factor=2",
+                f"--tmpdirprefix={func_tmp_prefix}",
+                *func_scripts,
+            ]
+            kill_cmd = (
+                f"cmake --build {shlex.quote(str(mutation_build_dir))} --target bitcoind bitcoin-cli -j{config.build_jobs} "
+                f"&& {' '.join(shlex.quote(part) for part in func_cmd_parts)}"
+            )
+            mutant_timeout_s = max(60.0, float(config.mutation_mutant_timeout_s))
+            logger.info(
+                "mutation_test: no mapped unit suites; using functional kill scripts=%s (timeout=%.0fs/mutant)",
+                func_scripts,
+                mutant_timeout_s,
+            )
+        else:
+            test_bitcoin_bin = mutation_build_dir / "bin" / "test_bitcoin"
+            if os.name == "nt" and not test_bitcoin_bin.exists():
+                win_bin = Path(str(test_bitcoin_bin) + ".exe")
+                if win_bin.exists():
+                    test_bitcoin_bin = win_bin
 
-        # Resolve unit tests for kill command
-        mapped_suites = [s.strip() for s in candidate_unit_tests if isinstance(s, str) and s.strip()]
-        if not mapped_suites:
-            mapped_suites = _fallback_unit_suites(mutation_wt, ordered_files)
-        unmapped = not bool(mapped_suites)
+            test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
+            if mapped_suites:
+                test_cmd_parts.append(f"--run_test={','.join(mapped_suites)}")
 
-        test_bitcoin_bin = mutation_build_dir / "bin" / "test_bitcoin"
-        if os.name == "nt" and not test_bitcoin_bin.exists():
-            win_bin = Path(str(test_bitcoin_bin) + ".exe")
-            if win_bin.exists():
-                test_bitcoin_bin = win_bin
-
-        test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
-        if mapped_suites:
-            test_cmd_parts.append(f"--run_test={','.join(mapped_suites)}")
-
-        kill_cmd = (
-            f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
-            f"&& {' '.join(shlex.quote(part) for part in test_cmd_parts)}"
-        )
+            kill_cmd = (
+                f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
+                f"&& {' '.join(shlex.quote(part) for part in test_cmd_parts)}"
+            )
+            mutant_timeout_s = float(config.mutation_mutant_timeout_s)
 
         # Step 1: Mutate changed files
         any_timeout = False
@@ -515,7 +634,7 @@ def run_mutation_test(
             if not is_high_risk_cpp_path(rel):
                 mutate_cmd.append("--one-mutant")
             try:
-                m_rc, _m_out, m_to, _ = _exec_subproc(
+                m_rc, m_out, m_to, _ = _exec_subproc(
                     mutate_cmd,
                     cwd=mutation_wt,
                     env=env,
@@ -523,10 +642,12 @@ def run_mutation_test(
                     low_priority=True,
                 )
             except FileNotFoundError:
+                logger.warning("mutation_test skipped: bcore-mutation binary not found on PATH")
                 res = _default_mutation_result(coverage_guided=coverage_guided)
                 res["elapsed_s"] = round(time.monotonic() - started, 3)
                 return res, False
             except OSError as exc:
+                logger.warning("mutation_test bcore-mutation unavailable: %s", exc)
                 res = _default_mutation_result(coverage_guided=coverage_guided)
                 res["elapsed_s"] = round(time.monotonic() - started, 3)
                 res["error"] = f"bcore-mutation unavailable: {exc}"
@@ -536,7 +657,12 @@ def run_mutation_test(
                 any_timeout = True
                 break
             if m_rc != 0:
-                logger.debug("bcore-mutation mutate exited %d for %s", m_rc, rel)
+                logger.warning(
+                    "bcore-mutation mutate exited %d for %s: %s",
+                    m_rc,
+                    rel,
+                    (m_out or "").strip()[-400:],
+                )
 
         if not tmp_db.exists():
             res = _default_mutation_result(coverage_guided=coverage_guided)
@@ -580,7 +706,7 @@ def run_mutation_test(
             finally:
                 conn.close()
         except sqlite3.Error as exc:
-            logger.debug("Mutation SQLite unavailable/incompatible: %s", exc)
+            logger.warning("Mutation SQLite unavailable/incompatible: %s", exc)
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             return res, any_timeout
@@ -605,14 +731,14 @@ def run_mutation_test(
                 "--jobs",
                 str(config.build_jobs),
                 "--timeout",
-                str(config.mutation_mutant_timeout_s),
+                str(mutant_timeout_s),
                 "--survival-threshold",
                 "1.0",
                 "-c",
                 kill_cmd,
             ]
             try:
-                _a_rc, _a_out, a_to, _ = _exec_subproc(
+                a_rc, a_out, a_to, _ = _exec_subproc(
                     analyze_cmd,
                     cwd=mutation_wt,
                     env=env,
@@ -620,8 +746,15 @@ def run_mutation_test(
                     low_priority=True,
                 )
             except OSError as exc:
-                logger.debug("bcore-mutation analyze failed: %s", exc)
+                logger.warning("bcore-mutation analyze failed: %s", exc)
                 break
+            if a_rc != 0 and not a_to:
+                logger.warning(
+                    "bcore-mutation analyze exited %d for run_id=%d: %s",
+                    a_rc,
+                    rid,
+                    (a_out or "").strip()[-400:],
+                )
             if a_to:
                 any_timeout = True
                 break

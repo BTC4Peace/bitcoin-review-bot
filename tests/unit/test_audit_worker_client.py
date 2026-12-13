@@ -946,6 +946,34 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertEqual(res_ok.changed_prod_functions_count, 2)
         self.assertEqual(p_ok.call_args.args[2]["patch_text"], "diff --git a/src/a.cpp b/src/a.cpp\n")
 
+    def test_format_dynamic_verification_bench_sanity_and_lint_check(self) -> None:
+        md, one_line = format_dynamic_verification(
+            {
+                "status": "completed",
+                "all_passed": True,
+                "elapsed_s": 12.5,
+                "build": {"ran": True, "ok": True, "targets": ["all"], "elapsed_s": 5.0},
+                "suites": {
+                    "bench_sanity": {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 6.0},
+                    "lint_check": {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 1.2,
+                        "files_checked": 2,
+                        "syntax_errors": [],
+                        "conflict_markers": [],
+                        "ruff_warnings": ["test/functional/rpc_foo.py:12:1: F401 unused import"],
+                    },
+                },
+            }
+        )
+        self.assertIn("**bench_sanity**: `PASS`", md)
+        self.assertIn("**lint_check**: `PASS` (2 py file(s), 0 syntax error(s), 1 ruff warning(s)", md)
+        self.assertIn("F401 unused import", md)
+        self.assertIn("bench ok", one_line)
+        self.assertIn("lint ok, 1 ruff", one_line)
+
 
 if __name__ == "__main__":
     unittest.main()

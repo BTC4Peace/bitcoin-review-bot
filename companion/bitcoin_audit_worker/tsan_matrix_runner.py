@@ -35,7 +35,28 @@ _DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _TIDY_DIAG_RE = re.compile(
     r"^(.*?):(\d+):(\d+):\s*(?:warning|error|note):\s*(.*?)\s*(?:\[([^\]]+)\])?\s*$"
 )
-_CONCURRENCY_FUNC_PREFIXES = ("p2p_", "mempool_", "rpc_", "wallet_")
+_CONCURRENCY_FUNC_PREFIXES = (
+    "p2p_",
+    "mempool_",
+    "rpc_",
+    "wallet_",
+    "mining_",
+    "rest_",
+    "interface_http",
+    "feature_reindex",
+    "feature_block",
+    "feature_init",
+    "feature_shutdown",
+    "feature_proxy",
+    "feature_notifications",
+)
+_TSAN_EXCLUDED_FUNC_SUBSTRINGS = (
+    "_ipc",
+    "_zmq",
+    "feature_dbcrash",
+    "migration",
+    "backwards_compatibility",
+)
 _CPP_ALL_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh")
 _CPP_TU_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c")
 _CPP_HDR_EXTENSIONS = (".h", ".hpp", ".hh")
@@ -184,6 +205,9 @@ def _collect_concurrency_functional_scripts(
         if short.startswith("test/functional/"):
             short = short[len("test/functional/"):]
         if not short.endswith(".py") or "/" in short:
+            return
+        low_short = short.lower()
+        if any(bad in low_short for bad in _TSAN_EXCLUDED_FUNC_SUBSTRINGS):
             return
         if not short.startswith(_CONCURRENCY_FUNC_PREFIXES):
             return

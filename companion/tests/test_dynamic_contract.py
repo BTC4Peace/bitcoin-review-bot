@@ -584,7 +584,9 @@ class TestDynamicContractLoopback(unittest.TestCase):
                     raw_health["suites_available"],
                     ["static", "rag", *DYNAMIC_SUITES],
                 )
-                self.assertEqual(len(DYNAMIC_SUITES), 13)
+                self.assertEqual(len(DYNAMIC_SUITES), 15)
+                self.assertIn("bench_sanity", DYNAMIC_SUITES)
+                self.assertIn("lint_check", DYNAMIC_SUITES)
 
                 dyn = raw_health["dynamic"]
                 for key in (

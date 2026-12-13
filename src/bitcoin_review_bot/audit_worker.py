@@ -595,6 +595,42 @@ def format_dynamic_verification(
                 lines.append(f"  - {loc}{chk_part}: {d_msg}")
         summary_bits.append(f"clang-tidy {td_warns} warn" + (" (TIMEOUT)" if td_to else ""))
 
+    bench = suites_map.get("bench_sanity") if isinstance(suites_map.get("bench_sanity"), Mapping) else None
+    if bench and bool(bench.get("ran", False)):
+        bn_ok = bool(bench.get("ok", False))
+        bn_to = bool(bench.get("timed_out", False))
+        bn_elapsed = _safe_float(bench.get("elapsed_s", 0.0))
+        bn_tag = "TIMED_OUT" if bn_to else ("PASS" if bn_ok else "FAIL")
+        lines.append(f"- **bench_sanity**: `{bn_tag}` ({bn_elapsed:.1f}s)")
+        if not bn_ok or bn_to:
+            _append_tail("bench_sanity failure tail", bench.get("failure_tail"))
+        summary_bits.append(f"bench {'TIMEOUT' if bn_to else ('ok' if bn_ok else 'FAIL')}")
+
+    lint = suites_map.get("lint_check") if isinstance(suites_map.get("lint_check"), Mapping) else None
+    if lint and bool(lint.get("ran", False)):
+        ln_ok = bool(lint.get("ok", False))
+        ln_to = bool(lint.get("timed_out", False))
+        ln_files = _safe_int(lint.get("files_checked", 0))
+        ln_elapsed = _safe_float(lint.get("elapsed_s", 0.0))
+        ln_syn = _as_str_list(lint.get("syntax_errors"))
+        ln_cm = _as_str_list(lint.get("conflict_markers"))
+        ln_ruff = _as_str_list(lint.get("ruff_warnings"))
+        ln_tag = "TIMED_OUT" if ln_to else ("PASS" if ln_ok else "FAIL")
+        lines.append(
+            f"- **lint_check**: `{ln_tag}` ({ln_files} py file(s), "
+            f"{len(ln_syn)} syntax error(s), {len(ln_ruff)} ruff warning(s), {ln_elapsed:.1f}s)"
+        )
+        for err in ln_syn[:15]:
+            lines.append(f"  - Syntax error: `{err}`")
+        for cm in ln_cm[:15]:
+            lines.append(f"  - Conflict marker: `{cm}`")
+        for rw in ln_ruff[:30]:
+            lines.append(f"  - Ruff: `{rw}`")
+        if not ln_ok or ln_to:
+            _append_tail("lint_check failure tail", lint.get("failure_tail"))
+        ruff_note = f", {len(ln_ruff)} ruff" if ln_ruff else ""
+        summary_bits.append(f"lint {'TIMEOUT' if ln_to else ('ok' if ln_ok else 'FAIL')}{ruff_note}")
+
     if not summary_bits:
         if build_ran:
             summary_bits.append("build ok" if build_ok else "build FAILED")

@@ -94,8 +94,8 @@ RUN apt-get update \
 COPY --from=mutation-builder /usr/local/bin/bcore-mutation /usr/local/bin/bcore-mutation
 COPY --from=tsan-libcxx-builder /opt/tsan-libcxx /opt/tsan-libcxx
 
-# Install pyzmq and pycapnp using clang so functional ZMQ & IPC tests run without gcc/g++
-RUN CC=clang CXX=clang++ pip install --no-cache-dir pyzmq pycapnp
+# Install pyzmq, pycapnp, and ruff (fast Python lint) using clang so functional ZMQ & IPC tests run without gcc/g++
+RUN CC=clang CXX=clang++ pip install --no-cache-dir pyzmq pycapnp ruff
 
 # Install CPU-only PyTorch first to avoid pulling CUDA bloat
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \

@@ -493,6 +493,76 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertTrue(fuzz_eval["eval_result"]["crashed"])
             self.assertEqual(fuzz_eval["eval_result"]["coverage_delta"]["lines_added"], 0)
 
+    def test_fuzz_coverage_standalone_driver_args_and_multiline_segment_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "rpc"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            (seed_dir / "s0").write_bytes(b"seed")
+
+            fuzz_cmds: list[list[str]] = []
+
+            def fake_cov(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    fuzz_cmds.append(cmd_list)
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.1
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    # Multi-line executed block lines 10..13, then uncovered branch lines 14..15, then executed line 16
+                    cov_payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{cfg.worktree_dir}/src/httprpc.cpp",
+                                        "segments": [
+                                            [10, 1, 7, True, True, False],
+                                            [14, 1, 0, True, True, False],
+                                            [16, 1, 3, True, False, False],
+                                            [18, 2, 0, False, False, False],
+                                        ],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(cov_payload), False, 0.05
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov):
+                cov_res, cov_map, cov_to = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["rpc"],
+                    {"src/httprpc.cpp": {10, 11, 12, 13, 14, 15, 16, 17, 18}},
+                    cfg,
+                    job_id="cov_multi",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(cov_to)
+            self.assertEqual(len(fuzz_cmds), 1)
+            # Standalone build-cov binary must NOT receive libFuzzer -runs=1 flag
+            self.assertNotIn("-runs=1", fuzz_cmds[0])
+            # Interior lines 11, 12, 13, 17, 18 must be propagated as covered; 14 & 15 uncovered
+            self.assertEqual(cov_map, {"src/httprpc.cpp": {10, 11, 12, 13, 16, 17, 18}})
+            self.assertEqual(cov_res["changed_lines_covered"], 7)
+            self.assertEqual(cov_res["uncovered_hunks"], [{"file": "src/httprpc.cpp", "lines": [14, 15]}])
+
 
 if __name__ == "__main__":
     unittest.main()

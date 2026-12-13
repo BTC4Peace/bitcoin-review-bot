@@ -81,7 +81,9 @@ def _http_call(
 class TestParsersAndHelpers(unittest.TestCase):
     def test_version_bumped_to_0_3_0(self) -> None:
         self.assertEqual(__version__, "0.3.0")
-        self.assertEqual(len(DYNAMIC_SUITES), 13)
+        self.assertEqual(len(DYNAMIC_SUITES), 15)
+        self.assertIn("bench_sanity", DYNAMIC_SUITES)
+        self.assertIn("lint_check", DYNAMIC_SUITES)
         cfg = DynamicConfig()
         self.assertEqual(cfg.ccache_max_gb, 80)
         self.assertEqual(cfg.overall_timeout_s, 3600.0)
@@ -1896,6 +1898,103 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(res["status"], "completed", msg=res.get("error") or res.get("failure_summary"))
             self.assertTrue(res["all_passed"])
             self.assertEqual(order, ["build", "flake_stress", "functional_all"])
+
+    def test_lsan_auto_probe_bench_sanity_lint_check_and_candidate_stress(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            probe_lsan_supported,
+            reset_lsan_probe_cache,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                unit_runs=5,
+                flake_runs=10,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            fake_bin = cfg.build_dir / "bin" / "test_bitcoin"
+            fake_bin.write_text("", encoding="utf-8")
+            fake_bench = cfg.build_dir / "bin" / "bench_bitcoin"
+            fake_bench.write_text("", encoding="utf-8")
+
+            # 1. LSan auto-probe disables cleanly on ptrace failure and caches result
+            reset_lsan_probe_cache()
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                return_value=(1, "LeakSanitizer has encountered a fatal error: ptrace failed", False, 0.05),
+            ) as p_blocked:
+                self.assertFalse(probe_lsan_supported(fake_bin, cfg.worktree_dir, cfg))
+                # Cached on second call
+                self.assertFalse(probe_lsan_supported(fake_bin, cfg.worktree_dir, cfg))
+            self.assertEqual(p_blocked.call_count, 1)
+
+            reset_lsan_probe_cache()
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                return_value=(0, "Usage: test_bitcoin", False, 0.05),
+            ):
+                self.assertTrue(probe_lsan_supported(fake_bin, cfg.worktree_dir, cfg))
+            reset_lsan_probe_cache()
+
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            # 2. bench_sanity invokes bench_bitcoin -sanity-check
+            bench_cmds: list[list[str]] = []
+
+            def fake_bench_proc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                bench_cmds.append(list(cmd))
+                return 0, "sanity ok", False, 0.2
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_bench_proc):
+                b_res, b_to = runner._run_bench_sanity(cfg.worktree_dir, time.monotonic() + 60.0)
+            self.assertFalse(b_to)
+            self.assertTrue(b_res["ran"])
+            self.assertTrue(b_res["ok"])
+            self.assertTrue(any("-sanity-check" in c for c in bench_cmds))
+            reset_lsan_probe_cache()
+
+            # 3. lint_check catches real Python syntax errors
+            (cfg.worktree_dir / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            (cfg.worktree_dir / "good.py").write_text("x = 1\n", encoding="utf-8")
+            with mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value=None):
+                l_good, _ = runner._run_lint_check(cfg.worktree_dir, ["good.py"], "", "", time.monotonic() + 30.0)
+                l_bad, _ = runner._run_lint_check(cfg.worktree_dir, ["bad.py"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(l_good["ran"])
+            self.assertTrue(l_good["ok"])
+            self.assertTrue(l_bad["ran"])
+            self.assertFalse(l_bad["ok"])
+            self.assertTrue(bool(l_bad["syntax_errors"]))
+
+            # 4. Candidate unit_stress fallback runs top 3 candidate suites even when no *_tests.cpp changed
+            unit_cmds: list[list[str]] = []
+
+            def fake_unit_proc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                unit_cmds.append(list(cmd))
+                return 0, "No errors detected", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_unit_proc),
+            ):
+                u_res, u_to = runner._run_unit_stress(
+                    cfg.worktree_dir,
+                    ["src/net.cpp"],
+                    time.monotonic() + 60.0,
+                    candidate_unit_tests=["net_tests", "peerman_tests", "txrequest_tests", "extra_ignored_tests"],
+                )
+            self.assertFalse(u_to)
+            self.assertTrue(u_res["ran"])
+            self.assertTrue(u_res["ok"])
+            self.assertEqual(len(u_res["results"]), 3)
+            self.assertEqual([r["suite"] for r in u_res["results"]], ["net_tests", "peerman_tests", "txrequest_tests"])
 
 
 if __name__ == "__main__":

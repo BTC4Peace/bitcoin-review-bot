@@ -283,6 +283,88 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertTrue(res_missing["ok"])
                 self.assertFalse(to_missing)
 
+    def test_mutation_lcov_starvation_fix_and_functional_kill_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "rpc_whitelist.py").write_text("print('ok')\n", encoding="utf-8")
+            (upstream / "src" / "httprpc.cpp").write_text(
+                "\n".join(f"int line_{i} = {i};" for i in range(1, 13)) + "\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add httprpc and rpc_whitelist"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            seen_cmds: list[list[str]] = []
+            seen_lcov_text: list[str] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    lcov_p = Path(cmd_list[cmd_list.index("--cov") + 1])
+                    seen_lcov_text.append(lcov_p.read_text(encoding="utf-8"))
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=3)
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'killed'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=[],
+                        candidate_functional_tests=["rpc_whitelist.py", "feature_dbcrash.py"],
+                        changed_files=["src/httprpc.cpp", "test/functional/rpc_whitelist.py"],
+                        # Only 1 of 12 lines covered by fuzz (<25%) -> must NOT starve the other 11 lines!
+                        cov_covered_lines={"src/httprpc.cpp": {1}},
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_func",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertFalse(res["coverage_guided"])
+            self.assertEqual(res["killed"], 3)
+            # LCOV must include all 12 changed lines (not starved down to 1 fuzz-covered line)
+            self.assertTrue(seen_lcov_text)
+            self.assertIn("DA:12,1", seen_lcov_text[0])
+            # Configure enabled bitcoind/bitcoin-cli and analyze kill_cmd invokes rpc_whitelist.py (not dbcrash)
+            cfg_cmd = next(c for c in seen_cmds if c[:2] == ["cmake", "-S"])
+            self.assertIn("-DBUILD_DAEMON=ON", cfg_cmd)
+            self.assertIn("-DBUILD_CLI=ON", cfg_cmd)
+            analyze_cmd = next(c for c in seen_cmds if c[:2] == ["bcore-mutation", "analyze"])
+            kill_arg = analyze_cmd[analyze_cmd.index("-c") + 1]
+            self.assertIn("rpc_whitelist.py", kill_arg)
+            self.assertNotIn("feature_dbcrash.py", kill_arg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,6 +143,8 @@ _ALLOWED_DYNAMIC_SUITES = frozenset(
         "gcc_compile",
         "valgrind_fuzz",
         "fuzz_coverage",
+        "bench_sanity",
+        "lint_check",
     }
 )
 _DEFAULT_DYNAMIC_SUITES: tuple[str, ...] = (
@@ -159,6 +161,8 @@ _DEFAULT_DYNAMIC_SUITES: tuple[str, ...] = (
     "gcc_compile",
     "valgrind_fuzz",
     "fuzz_coverage",
+    "bench_sanity",
+    "lint_check",
 )
 
 

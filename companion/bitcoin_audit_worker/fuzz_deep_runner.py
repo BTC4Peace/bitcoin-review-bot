@@ -70,10 +70,21 @@ def _resolve_binary(base_path: Path) -> Path:
     return dynamic_runner._resolve_binary(base_path)
 
 
-def _build_sanitizer_env(worktree_dir: Path, config: Any) -> dict[str, str]:
+def _build_sanitizer_env(
+    worktree_dir: Path,
+    config: Any,
+    *,
+    detect_leaks: bool = False,
+) -> dict[str, str]:
     from bitcoin_audit_worker import dynamic_runner
 
-    return dynamic_runner.build_sanitizer_env(worktree_dir, config)
+    return dynamic_runner.build_sanitizer_env(worktree_dir, config, detect_leaks=detect_leaks)
+
+
+def _probe_lsan_supported(probe_binary: Path, worktree_dir: Path, config: Any) -> bool:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner.probe_lsan_supported(probe_binary, worktree_dir, config)
 
 
 def _exec_subproc(
@@ -370,7 +381,8 @@ def run_deep_fuzz(
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
     tmp_job_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    env = _build_sanitizer_env(worktree_dir, config)
+    lsan_ok = _probe_lsan_supported(fuzz_bin, worktree_dir, config)
+    env = _build_sanitizer_env(worktree_dir, config, detect_leaks=lsan_ok)
     primary_fuzz_bin = _resolve_binary(Path(config.build_dir) / "bin" / "fuzz")
     nondeterminism_ok = True
     nondet_lock = threading.Lock()
@@ -893,17 +905,37 @@ def _extract_covered_lines_from_llvm_cov_json(
                 continue
             line_set = covered.setdefault(rel, set())
 
-            # Standard llvm-cov export segments: [line, col, count, has_count, is_region_entry, ...]
+            # Standard llvm-cov export segments: [line, col, count, has_count, is_region_entry, is_gap_region?]
             segments = fentry.get("segments")
             if isinstance(segments, list):
+                active_count = 0
+                prev_line = 0
                 for seg in segments:
                     if not isinstance(seg, (list, tuple)) or len(seg) < 4:
                         continue
                     ln = int(seg[0])
+                    col = int(seg[1])
                     count = int(seg[2])
                     has_count = bool(seg[3])
-                    if has_count and count > 0 and ln > 0:
+                    is_gap = bool(seg[5]) if len(seg) >= 6 else False
+                    if ln <= 0:
+                        continue
+                    if active_count > 0 and prev_line > 0 and ln > prev_line:
+                        # Fill interior lines covered by the active region up to ln - 1,
+                        # and include ln itself when the new segment begins mid-line (col > 1).
+                        end_ln = ln if col > 1 else (ln - 1)
+                        if end_ln - prev_line <= 50_000:
+                            for fill_ln in range(prev_line + 1, end_ln + 1):
+                                line_set.add(fill_ln)
+                    if has_count and not is_gap and count > 0:
                         line_set.add(ln)
+                        active_count = count
+                    elif is_gap or not has_count:
+                        active_count = 0
+                    else:
+                        # has_count=True, count==0
+                        active_count = 0
+                    prev_line = ln
 
             # Optional explicit lines array (for simplified test fixtures)
             lines_arr = fentry.get("lines")
@@ -1017,8 +1049,8 @@ def run_fuzz_coverage(
             t_env["FUZZ"] = target
             t_env["LLVM_PROFILE_FILE"] = str(profraw)
             try:
-                _rc, _out, t_to, _ = _exec_subproc(
-                    [str(cov_fuzz_bin), "-runs=1", *corpus_dirs],
+                f_rc, f_out, t_to, _ = _exec_subproc(
+                    [str(cov_fuzz_bin), *corpus_dirs],
                     cwd=worktree_dir,
                     env=t_env,
                     timeout_s=min(120.0, max(1.0, rem)),
@@ -1028,6 +1060,13 @@ def run_fuzz_coverage(
             if t_to:
                 any_timeout = True
                 break
+            if f_rc != 0:
+                logger.warning(
+                    "fuzz_coverage target %s exited %d: %s",
+                    target,
+                    f_rc,
+                    _tail_utf8(f_out, 400).strip(),
+                )
             # Support wildcard/pid profraw files if runtime expanded them
             if profraw.is_file():
                 profraw_files.append(profraw)

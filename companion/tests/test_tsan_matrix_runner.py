@@ -314,6 +314,36 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertEqual(res_oom["functional_total"], 0)
             self.assertIn("[OOM-GUARD]", res_oom["failure_tail"])
 
+    def test_tsan_expanded_concurrency_prefixes_exclude_ipc_zmq_and_dbcrash(self) -> None:
+        from bitcoin_audit_worker.tsan_matrix_runner import _collect_concurrency_functional_scripts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            tsan_dir = root / "build-tsan"
+            wt.mkdir()
+            tsan_dir.mkdir()
+            scripts = _collect_concurrency_functional_scripts(
+                wt,
+                tsan_dir,
+                [
+                    "test/functional/mining_basic.py",
+                    "test/functional/feature_reindex.py",
+                    "test/functional/interface_ipc_cli.py",
+                    "test/functional/interface_zmq.py",
+                    "test/functional/feature_dbcrash.py",
+                ],
+                {"functional": ["rest_getutxos.py", "interface_http.py", "wallet_migration.py"]},
+            )
+            self.assertIn("mining_basic.py", scripts)
+            self.assertIn("feature_reindex.py", scripts)
+            self.assertIn("rest_getutxos.py", scripts)
+            self.assertIn("interface_http.py", scripts)
+            self.assertNotIn("interface_ipc_cli.py", scripts)
+            self.assertNotIn("interface_zmq.py", scripts)
+            self.assertNotIn("feature_dbcrash.py", scripts)
+            self.assertNotIn("wallet_migration.py", scripts)
+
 
 if __name__ == "__main__":
     unittest.main()

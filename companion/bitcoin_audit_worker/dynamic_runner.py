@@ -43,6 +43,8 @@ DYNAMIC_SUITES = (
     "gcc_compile",
     "valgrind_fuzz",
     "fuzz_coverage",
+    "bench_sanity",
+    "lint_check",
 )
 ADVISORY_DYNAMIC_SUITES = frozenset({"mutation_test", "fuzz_coverage", "clang_tidy"})
 MAX_TAIL_BYTES = 8_192
@@ -58,9 +60,20 @@ RAM_WATCHDOG_POLL_S = 0.5
 _RAM_GUARD_LOCK = threading.Lock()
 _ACTIVE_MAX_RAM_GB: float = 28.0
 _ACTIVE_MIN_HOST_FREE_RAM_GB: float = 12.0
+_LSAN_PROBE_LOCK = threading.Lock()
+_LSAN_PROBE_RESULT: bool | None = None
 
 _BOOST_SUITE_RE = re.compile(
     r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
+)
+_SAFE_UNIT_SUITE_RE = re.compile(r"^[A-Za-z0-9_/-]{1,128}$")
+_CONFLICT_MARKER_RE = re.compile(r"leftover conflict marker", re.IGNORECASE)
+_SLOW_CANDIDATE_FUNC_SUBSTRINGS = (
+    "feature_dbcrash",
+    "migration",
+    "backwards_compatibility",
+    "feature_pruning",
+    "feature_reindex",
 )
 _FUZZ_TARGET_RE = re.compile(
     r"\bFUZZ_TARGET(?:_INIT)?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
@@ -176,6 +189,8 @@ class DynamicConfig:
     mutation_mutant_timeout_s: float = 30.0
     mutation_max_high_risk: int = 100
     mutation_max_normal: int = 50
+    bench_sanity_timeout_s: float = 180.0
+    lint_timeout_s: float = 60.0
     max_worker_ram_gb: int = 28
     min_host_free_ram_gb: int = 12
     startup_warmup_delay_s: float = 30.0
@@ -239,16 +254,77 @@ def _tail_utf8(text: str, max_bytes: int = MAX_TAIL_BYTES) -> str:
     return marker + tail[start:].decode("utf-8", errors="replace")
 
 
-def build_sanitizer_env(worktree_dir: Path, config: DynamicConfig) -> dict[str, str]:
-    """Build runtime environment with ASan/UBSan options, symbolizer, Qt minimal, and ccache."""
+def reset_lsan_probe_cache() -> None:
+    """Reset cached LSan ptrace probe result (used by unit tests)."""
+    global _LSAN_PROBE_RESULT
+    with _LSAN_PROBE_LOCK:
+        _LSAN_PROBE_RESULT = None
+
+
+def probe_lsan_supported(
+    probe_binary: Path,
+    worktree_dir: Path,
+    config: DynamicConfig,
+) -> bool:
+    """Auto-probe once whether LeakSanitizer works in this container (requires ptrace)."""
+    global _LSAN_PROBE_RESULT
+    if "address" not in (config.sanitizers or "").lower():
+        return False
+    with _LSAN_PROBE_LOCK:
+        if _LSAN_PROBE_RESULT is not None:
+            return _LSAN_PROBE_RESULT
+    if not probe_binary.is_file():
+        return False
+    env = build_sanitizer_env(worktree_dir, config, detect_leaks=True)
+    try:
+        rc, out, timed_out, _ = _run_subprocess(
+            [str(probe_binary), "--help"],
+            cwd=worktree_dir,
+            env=env,
+            timeout_s=10.0,
+            low_priority=True,
+        )
+    except OSError:
+        supported = False
+    else:
+        low_out = (out or "").lower()
+        lsan_fatal = (
+            "leaksanitizer has encountered a fatal error" in low_out
+            or "ptrace" in low_out
+            or "stoptheworld" in low_out
+        )
+        supported = (not timed_out) and (rc == 0) and (not lsan_fatal)
+    with _LSAN_PROBE_LOCK:
+        _LSAN_PROBE_RESULT = supported
+    logger.info(
+        "LSan auto-probe (%s): %s",
+        probe_binary.name,
+        "enabled (detect_leaks=1)" if supported else "disabled (container ptrace unavailable)",
+    )
+    return supported
+
+
+def build_sanitizer_env(
+    worktree_dir: Path,
+    config: DynamicConfig,
+    *,
+    detect_leaks: bool = False,
+) -> dict[str, str]:
+    """Build runtime environment with ASan/LSan/UBSan options, symbolizer, Qt minimal, and ccache."""
     env = os.environ.copy()
     env["ASAN_OPTIONS"] = (
-        "detect_leaks=0:"
+        f"detect_leaks={1 if detect_leaks else 0}:"
         "detect_stack_use_after_return=1:"
         "check_initialization_order=1:"
         "strict_init_order=1:"
         "abort_on_error=1"
     )
+    if detect_leaks:
+        lsan_supp = worktree_dir / "test" / "sanitizer_suppressions" / "lsan"
+        if lsan_supp.is_file():
+            env["LSAN_OPTIONS"] = f"suppressions={lsan_supp}:print_suppressions=0"
+        else:
+            env["LSAN_OPTIONS"] = "print_suppressions=0"
     suppressions_path = worktree_dir / "test" / "sanitizer_suppressions" / "ubsan"
     env["UBSAN_OPTIONS"] = (
         f"suppressions={suppressions_path}:"
@@ -269,6 +345,7 @@ def build_sanitizer_env(worktree_dir: Path, config: DynamicConfig) -> dict[str, 
         env["ASAN_SYMBOLIZER_PATH"] = symbolizer
         env["UBSAN_SYMBOLIZER_PATH"] = symbolizer
         env["MSAN_SYMBOLIZER_PATH"] = symbolizer
+        env["LSAN_SYMBOLIZER_PATH"] = symbolizer
 
     env["QT_QPA_PLATFORM"] = "minimal"
     env["CCACHE_DIR"] = str(config.ccache_dir)
@@ -1286,6 +1363,24 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "elapsed_s": 0.0,
             "results": [],
         },
+        "bench_sanity": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "failure_tail": "",
+        },
+        "lint_check": {
+            "ran": False,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 0.0,
+            "files_checked": 0,
+            "syntax_errors": [],
+            "conflict_markers": [],
+            "ruff_warnings": [],
+            "failure_tail": "",
+        },
     }
 
 
@@ -1847,15 +1942,195 @@ class DynamicRunner:
             timed_out,
         )
 
+    def _run_bench_sanity(
+        self,
+        worktree_dir: Path,
+        deadline: float,
+    ) -> tuple[dict[str, Any], bool]:
+        """Run bench_bitcoin -sanity-check using the already-built ASan/UBSan binary."""
+        bench_bin = _resolve_binary(self.config.build_dir / "bin" / "bench_bitcoin")
+        if not bench_bin.exists():
+            return (
+                {
+                    "ran": False,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 0.0,
+                    "failure_tail": "",
+                },
+                False,
+            )
+        rem = self._remaining_s(deadline)
+        if rem <= 0:
+            return (
+                {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": True,
+                    "elapsed_s": 0.0,
+                    "failure_tail": "overall timeout exceeded before bench_sanity",
+                },
+                True,
+            )
+        lsan_ok = probe_lsan_supported(bench_bin, worktree_dir, self.config)
+        env = build_sanitizer_env(worktree_dir, self.config, detect_leaks=lsan_ok)
+        rc, out, timed_out, elapsed = _run_subprocess(
+            [str(bench_bin), "-sanity-check"],
+            cwd=worktree_dir,
+            env=env,
+            timeout_s=min(self.config.bench_sanity_timeout_s, max(1.0, rem)),
+            low_priority=True,
+        )
+        ok = (not timed_out) and (rc == 0)
+        return (
+            {
+                "ran": True,
+                "ok": ok,
+                "timed_out": timed_out,
+                "elapsed_s": elapsed,
+                "failure_tail": "" if ok else _tail_utf8(out, MAX_TAIL_BYTES),
+            },
+            timed_out,
+        )
+
+    def _run_lint_check(
+        self,
+        worktree_dir: Path,
+        changed_files: Sequence[str],
+        base_sha: str,
+        head_sha: str,
+        deadline: float,
+    ) -> tuple[dict[str, Any], bool]:
+        """Run fast Python syntax (py_compile), git conflict-marker, and optional ruff checks."""
+        py_files = [
+            rel
+            for rel in changed_files
+            if rel.lower().endswith(".py") and (worktree_dir / rel).is_file()
+        ]
+        if not py_files:
+            return (
+                {
+                    "ran": False,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 0.0,
+                    "files_checked": 0,
+                    "syntax_errors": [],
+                    "conflict_markers": [],
+                    "ruff_warnings": [],
+                    "failure_tail": "",
+                },
+                False,
+            )
+
+        started = time.monotonic()
+        rem = self._remaining_s(deadline)
+        if rem <= 0:
+            return (
+                {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": True,
+                    "elapsed_s": 0.0,
+                    "files_checked": len(py_files),
+                    "syntax_errors": [],
+                    "conflict_markers": [],
+                    "ruff_warnings": [],
+                    "failure_tail": "overall timeout exceeded before lint_check",
+                },
+                True,
+            )
+
+        syntax_errors: list[str] = []
+        conflict_markers: list[str] = []
+        ruff_warnings: list[str] = []
+        failure_parts: list[str] = []
+        any_timeout = False
+
+        # 1. Hard-gating Python syntax compilation check
+        rc, py_out, py_to, _ = _run_subprocess(
+            [sys.executable, "-m", "py_compile", *py_files],
+            cwd=worktree_dir,
+            timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
+            low_priority=True,
+        )
+        if py_to:
+            any_timeout = True
+            failure_parts.append("py_compile timed out")
+        elif rc != 0:
+            for line in (py_out or "").splitlines():
+                stripped = line.strip()
+                if stripped:
+                    syntax_errors.append(stripped)
+            failure_parts.append(py_out or "py_compile failed")
+
+        # 2. Hard-gating leftover conflict marker check via git diff --check
+        rem = self._remaining_s(deadline)
+        if not any_timeout and rem > 0 and base_sha and head_sha and base_sha != head_sha:
+            try:
+                chk_proc = run_git(
+                    ["diff", "--check", f"{base_sha}..{head_sha}", "--", *py_files],
+                    cwd=worktree_dir,
+                    timeout_s=min(30.0, max(1.0, rem)),
+                    check=False,
+                )
+                if chk_proc.returncode != 0 and chk_proc.stdout:
+                    for line in chk_proc.stdout.splitlines():
+                        if _CONFLICT_MARKER_RE.search(line):
+                            conflict_markers.append(line.strip())
+                    if conflict_markers:
+                        failure_parts.append("\n".join(conflict_markers[:20]))
+            except Exception:
+                pass
+
+        # 3. Advisory ruff check (when installed in image)
+        rem = self._remaining_s(deadline)
+        ruff_bin = shutil.which("ruff")
+        if not any_timeout and rem > 0 and ruff_bin:
+            r_rc, r_out, r_to, _ = _run_subprocess(
+                [ruff_bin, "check", "--output-format=concise", *py_files],
+                cwd=worktree_dir,
+                timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
+                low_priority=True,
+            )
+            if r_to:
+                any_timeout = True
+            elif r_rc != 0 and r_out:
+                for line in r_out.splitlines():
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith(("Found ", "[*]")):
+                        ruff_warnings.append(stripped)
+                        if len(ruff_warnings) >= MAX_DIFF_WARNINGS:
+                            break
+
+        ok = (not any_timeout) and (not syntax_errors) and (not conflict_markers)
+        return (
+            {
+                "ran": True,
+                "ok": ok,
+                "timed_out": any_timeout,
+                "elapsed_s": round(time.monotonic() - started, 3),
+                "files_checked": len(py_files),
+                "syntax_errors": syntax_errors[:25],
+                "conflict_markers": conflict_markers[:25],
+                "ruff_warnings": ruff_warnings[:MAX_DIFF_WARNINGS],
+                "failure_tail": "" if ok else _tail_utf8("\n".join(failure_parts), MAX_TAIL_BYTES),
+            },
+            any_timeout,
+        )
+
     def _run_unit_stress(
         self,
         worktree_dir: Path,
         changed_files: Sequence[str],
         deadline: float,
+        *,
+        candidate_unit_tests: Sequence[str] = (),
     ) -> tuple[dict[str, Any], bool]:
         boost_suites: list[str] = []
         seen_suites: set[str] = set()
         run_qt_tests = False
+        used_candidates = False
 
         for rel in changed_files:
             if _QT_UNIT_CPP_RE.fullmatch(rel):
@@ -1869,6 +2144,18 @@ class DynamicRunner:
                         if suite_name not in seen_suites:
                             seen_suites.add(suite_name)
                             boost_suites.append(suite_name)
+
+        if not boost_suites and not run_qt_tests and candidate_unit_tests:
+            for cand in candidate_unit_tests:
+                sname = str(cand or "").strip()
+                if not sname or not _SAFE_UNIT_SUITE_RE.fullmatch(sname):
+                    continue
+                if sname not in seen_suites:
+                    seen_suites.add(sname)
+                    boost_suites.append(sname)
+                    if len(boost_suites) >= 3:
+                        break
+            used_candidates = bool(boost_suites)
 
         if not boost_suites and not run_qt_tests:
             return (
@@ -1884,18 +2171,21 @@ class DynamicRunner:
             )
 
         started = time.monotonic()
-        env = build_sanitizer_env(worktree_dir, self.config)
+        test_bitcoin_bin = _resolve_binary(self.config.build_dir / "bin" / "test_bitcoin")
+        lsan_ok = probe_lsan_supported(test_bitcoin_bin, worktree_dir, self.config)
+        env_unit = build_sanitizer_env(worktree_dir, self.config, detect_leaks=lsan_ok)
+        env_qt = build_sanitizer_env(worktree_dir, self.config, detect_leaks=False)
+        runs_target = min(self.config.unit_runs, 5) if used_candidates else self.config.unit_runs
         results: list[dict[str, Any]] = []
         any_timeout = False
 
-        test_bitcoin_bin = _resolve_binary(self.config.build_dir / "bin" / "test_bitcoin")
         for suite in boost_suites:
             s_started = time.monotonic()
             runs_done = 0
             passed_cnt = 0
             failed_cnt = 0
             tail = ""
-            for _ in range(self.config.unit_runs):
+            for _ in range(runs_target):
                 rem = self._remaining_s(deadline)
                 if rem <= 0:
                     any_timeout = True
@@ -1914,7 +2204,7 @@ class DynamicRunner:
                 rc, out, timed_out, _ = _run_subprocess(
                     cmd,
                     cwd=worktree_dir,
-                    env=env,
+                    env=env_unit,
                     timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
                 )
                 runs_done += 1
@@ -1959,7 +2249,7 @@ class DynamicRunner:
                 rc, out, timed_out, _ = _run_subprocess(
                     [str(test_qt_bin)],
                     cwd=worktree_dir,
-                    env=env,
+                    env=env_qt,
                     timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
                 )
                 runs_done += 1
@@ -2173,6 +2463,8 @@ class DynamicRunner:
         changed_files: Sequence[str],
         job_id: str,
         deadline: float,
+        *,
+        candidate_functional_tests: Sequence[str] = (),
     ) -> tuple[dict[str, Any], bool]:
         build_runner = self.config.build_dir / "test" / "functional" / "test_runner.py"
         wt_runner = worktree_dir / "test" / "functional" / "test_runner.py"
@@ -2184,6 +2476,7 @@ class DynamicRunner:
 
         scripts: list[str] = []
         seen_scripts: set[str] = set()
+        used_candidates = False
         for rel in changed_files:
             if not _is_standalone_functional_py(rel):
                 continue
@@ -2194,6 +2487,27 @@ class DynamicRunner:
                 seen_scripts.add(short_name)
                 scripts.append(short_name)
 
+        if not scripts and candidate_functional_tests:
+            for cand in candidate_functional_tests:
+                norm_c = _normalize_rel_path(str(cand or ""))
+                short_name = norm_c[len("test/functional/"):] if norm_c.startswith("test/functional/") else norm_c
+                if not short_name.endswith(".py") or "/" in short_name or short_name == "test_runner.py":
+                    continue
+                low_name = short_name.lower()
+                if any(bad in low_name for bad in _SLOW_CANDIDATE_FUNC_SUBSTRINGS):
+                    continue
+                if allowed_scripts and short_name not in allowed_scripts:
+                    continue
+                if not (worktree_dir / "test" / "functional" / short_name).is_file():
+                    continue
+                if short_name not in seen_scripts:
+                    seen_scripts.add(short_name)
+                    scripts.append(short_name)
+                    if len(scripts) >= 2:
+                        break
+            used_candidates = bool(scripts)
+
+        runs_per_file = min(self.config.flake_runs, 5) if used_candidates else self.config.flake_runs
         if not scripts:
             return (
                 {
@@ -2213,7 +2527,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
-                    "runs_per_file": self.config.flake_runs,
+                    "runs_per_file": runs_per_file,
                     "elapsed_s": 0.0,
                     "timed_out": True,
                     "results": [
@@ -2237,7 +2551,7 @@ class DynamicRunner:
         tmp_job_dir.mkdir(parents=True, exist_ok=True)
         csv_path = tmp_job_dir / "flake_results.csv"
         env = build_sanitizer_env(worktree_dir, self.config)
-        repeated_scripts = [s for s in scripts for _ in range(self.config.flake_runs)]
+        repeated_scripts = [s for s in scripts for _ in range(runs_per_file)]
         cmd = [
             sys.executable,
             str(build_runner),
@@ -2811,6 +3125,25 @@ class DynamicRunner:
 
         if not is_draft_compile and change_class in ("empty", "docs"):
             build["skipped_no_cpp_changes"] = True
+            if (
+                change_class == "docs"
+                and "lint_check" in suites_requested
+                and any(p.lower().endswith(".py") for p in norm_changed)
+            ):
+                _notify("suite_start", "lint_check", "checking Python syntax & lint")
+                lint_res, lint_to = self._run_lint_check(wt, norm_changed, base_sha, effective_head, deadline)
+                suite_results["lint_check"] = lint_res
+                if lint_res.get("ran"):
+                    _log_suite_done(
+                        "lint_check",
+                        lint_res,
+                        f"{lint_res.get('files_checked', 0)} py file(s), "
+                        f"{len(lint_res.get('ruff_warnings', []))} ruff warn",
+                    )
+                if lint_to:
+                    return _finalize("timed_out")
+                if lint_res.get("ran") and not lint_res.get("ok"):
+                    return _finalize("failed")
             return _finalize("completed")
 
         # Determine requested suite set per SPEC 3.4
@@ -2957,9 +3290,25 @@ class DynamicRunner:
                 deadline=deadline,
             )
             suite_results["clang_tidy"] = tidy_res
-            _log_suite_done("clang_tidy", tidy_res, f"{len(tidy_res.get('warnings', []))} warn")
+            _log_suite_done("clang_tidy", tidy_res, f"{tidy_res.get('warning_count', 0)} warn")
 
-        # 4. CTest -> unit_stress -> flake_stress -> functional_all
+        # 3b. Fast Python lint_check (py_compile + conflict markers + optional ruff)
+        want_lint = "lint_check" in requested_set and any(p.lower().endswith(".py") for p in norm_changed)
+        if want_lint and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "lint_check", "checking Python syntax & lint")
+            lint_res, lint_to = self._run_lint_check(wt, norm_changed, base_sha, effective_head, deadline)
+            suite_results["lint_check"] = lint_res
+            if lint_res.get("ran"):
+                _log_suite_done(
+                    "lint_check",
+                    lint_res,
+                    f"{lint_res.get('files_checked', 0)} py file(s), "
+                    f"{len(lint_res.get('ruff_warnings', []))} ruff warn",
+                )
+            if lint_to:
+                any_timeout = True
+
+        # 4. CTest -> bench_sanity -> unit_stress -> flake_stress -> functional_all
         # Run flake_stress BEFORE functional_all so 10x concurrent consecutive-portseed
         # stress testing on modified functional tests is never starved by a long functional_all run.
         want_ctest = "ctest_all" in requested_set and (
@@ -2967,6 +3316,7 @@ class DynamicRunner:
             or (change_class == "framework_or_util" and any(p.startswith("test/util/") for p in norm_changed))
             or (is_draft_compile and change_class in ("empty", "docs") and has_prod_cpp_changes)
         )
+        want_bench = "bench_sanity" in requested_set and change_class == "full"
         want_unit = "unit_stress" in requested_set and change_class in ("unit_only", "full")
         want_func = "functional_all" in requested_set and change_class in ("framework_or_util", "full")
         want_flake = "flake_stress" in requested_set and change_class in (
@@ -2989,9 +3339,23 @@ class DynamicRunner:
             if ctest_to:
                 any_timeout = True
 
+        if want_bench and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "bench_sanity", "bench_bitcoin -sanity-check")
+            bench_res, bench_to = self._run_bench_sanity(wt, deadline)
+            suite_results["bench_sanity"] = bench_res
+            if bench_res.get("ran"):
+                _log_suite_done("bench_sanity", bench_res)
+            if bench_to:
+                any_timeout = True
+
         if want_unit and self._remaining_s(deadline) > 0:
             _notify("suite_start", "unit_stress", f"runs={self.config.unit_runs}")
-            unit_res, unit_to = self._run_unit_stress(wt, norm_changed, deadline)
+            unit_res, unit_to = self._run_unit_stress(
+                wt,
+                norm_changed,
+                deadline,
+                candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
+            )
             suite_results["unit_stress"] = unit_res
             if unit_res.get("ran"):
                 _log_suite_done("unit_stress", unit_res, f"{len(unit_res.get('results', []))} suite(s)")
@@ -2999,8 +3363,10 @@ class DynamicRunner:
                 any_timeout = True
 
         if want_flake and self._remaining_s(deadline) > 0:
+            cand_func_list = _normalize_candidate_list(effective_candidates.get("functional"))
             has_standalone_func = any(_is_standalone_functional_py(p) for p in norm_changed)
-            if has_standalone_func:
+            will_maybe_flake = has_standalone_func or bool(cand_func_list)
+            if will_maybe_flake:
                 mem_ok, mem_reason = wait_for_host_memory(
                     self.config.min_host_free_ram_gb,
                     max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
@@ -3029,7 +3395,13 @@ class DynamicRunner:
                         self.config.flake_runs,
                         self.config.flake_jobs,
                     )
-                flake_res, flake_to = self._run_flake_stress(wt, norm_changed, job_id, deadline)
+                flake_res, flake_to = self._run_flake_stress(
+                    wt,
+                    norm_changed,
+                    job_id,
+                    deadline,
+                    candidate_functional_tests=cand_func_list,
+                )
             suite_results["flake_stress"] = flake_res
             if flake_res.get("ran"):
                 _log_suite_done("flake_stress", flake_res, f"{len(flake_res.get('results', []))} script(s)")
@@ -3293,6 +3665,8 @@ class DynamicRunner:
                 patch_text=patch_text,
                 effective_head_sha=effective_head,
                 candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
+                candidate_functional_tests=_normalize_candidate_list(effective_candidates.get("functional")),
+                changed_files=norm_changed,
                 cov_covered_lines=cov_covered_lines or None,
                 config=self.config,
                 git_manager=self.git_manager,
@@ -3304,9 +3678,12 @@ class DynamicRunner:
                 _log_suite_done(
                     "mutation_test",
                     mut_res,
-                    f"killed={mut_res.get('killed', 0)}/{mut_res.get('mutants_tested', 0)} "
-                    f"survived={mut_res.get('survived', 0)}",
+                    f"killed={mut_res.get('killed', 0)}/{mut_res.get('total_mutants', 0)} "
+                    f"survived={mut_res.get('survived', 0)} "
+                    f"timeout={mut_res.get('timeout', 0)} unviable={mut_res.get('unviable', 0)}",
                 )
+            elif mut_res.get("error"):
+                logger.warning("[job %s] mutation_test skipped: %s", job_tag, mut_res.get("error"))
 
         if any_timeout:
             return _finalize("timed_out")

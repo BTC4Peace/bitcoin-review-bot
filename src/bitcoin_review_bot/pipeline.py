@@ -373,7 +373,11 @@ def select_dynamic_suites(
         "gcc_compile",
         "valgrind_fuzz",
         "fuzz_coverage",
+        "bench_sanity",
+        "lint_check",
     ),
+    candidate_unit_tests: Sequence[str] = (),
+    candidate_functional_tests: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """Select Mode B / Phase 3 dynamic suites strictly per the Strict Skip Matrix."""
     norm_files = [
@@ -390,12 +394,15 @@ def select_dynamic_suites(
         return ()
 
     has_candidate_fuzz = any(str(t).strip() for t in candidate_fuzz_targets)
+    has_candidate_unit = any(str(t).strip() for t in candidate_unit_tests)
+    has_candidate_func = any(str(t).strip() for t in candidate_functional_tests)
+    has_py_files = any(p.lower().endswith(".py") for p in norm_files)
 
     # Empty changed_files guard BEFORE any all(...) predicate.
     if not norm_files:
         if not has_prod_cpp_changes:
             return ()
-        selected: list[str] = ["ctest_all", "unit_stress", "functional_all"]
+        selected: list[str] = ["ctest_all", "bench_sanity", "unit_stress", "functional_all"]
         if has_candidate_fuzz:
             selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"))
         selected.extend(
@@ -406,8 +413,12 @@ def select_dynamic_suites(
     code_files = [p for p in norm_files if not _is_non_code_doc(p)]
     if not code_files:
         if not has_prod_cpp_changes:
+            if has_py_files and "lint_check" in allowed:
+                return ("lint_check",)
             return ()
-        selected = ["ctest_all", "functional_all"]
+        selected = ["ctest_all", "bench_sanity", "functional_all"]
+        if has_py_files:
+            selected.insert(0, "lint_check")
         if has_candidate_fuzz:
             selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"))
         selected.extend(
@@ -417,11 +428,13 @@ def select_dynamic_suites(
 
     if not has_prod_cpp_changes:
         if all(_is_standalone_functional_py(p) for p in code_files):
-            selected = ["flake_stress"]
+            selected = ["lint_check", "flake_stress"]
             return tuple(s for s in selected if s in allowed)
 
         if all(_is_framework_or_harness(p) or _is_standalone_functional_py(p) for p in code_files):
             selected = []
+            if has_py_files:
+                selected.append("lint_check")
             if any(p.startswith("test/util/") for p in code_files):
                 selected.append("ctest_all")
             selected.append("functional_all")
@@ -438,11 +451,14 @@ def select_dynamic_suites(
             return tuple(s for s in selected if s in allowed)
 
     # Row 6: Production C++ / headers / build files / fuzz util or headers / unknown / has_prod_cpp_changes
-    selected = ["ctest_all"]
-    if any(_PURE_UNIT_CPP_RE.fullmatch(p) for p in norm_files):
+    selected = []
+    if has_py_files:
+        selected.append("lint_check")
+    selected.extend(("ctest_all", "bench_sanity"))
+    if any(_PURE_UNIT_CPP_RE.fullmatch(p) for p in norm_files) or has_candidate_unit:
         selected.append("unit_stress")
     selected.append("functional_all")
-    if any(_is_standalone_functional_py(p) for p in norm_files):
+    if any(_is_standalone_functional_py(p) for p in norm_files) or has_candidate_func:
         selected.append("flake_stress")
     has_fuzz_cpp = any(
         p.startswith("src/") and "/test/fuzz/" in p and p.endswith(".cpp")
@@ -684,6 +700,8 @@ def run_review_pipeline(
             has_prod_cpp_changes=has_prod_cpp,
             candidate_fuzz_targets=cand_fuzz,
             configured_suites=cfg.audit_worker.dynamic_suites,
+            candidate_unit_tests=cand_unit,
+            candidate_functional_tests=cand_func,
         )
         if dyn_suites:
             dyn_repo_url = dynamic_repo_url or repo_url or cfg.repository.clone_url
