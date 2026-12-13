@@ -1792,6 +1792,124 @@ class PipelineTests(unittest.TestCase):
                 )
             )
 
+    def test_dynamic_callout_injected_into_top_verdict_and_never_duplicates_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/httprpc.cpp": "int a = 1;\n"}, "init")
+            (clone_dir / "src" / "httprpc.cpp").write_text("int a = 2;\n", encoding="utf-8")
+            run_git(["add", "."], cwd=clone_dir)
+            run_git(["commit", "-m", "update rpc"], cwd=clone_dir)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+            cfg = _make_cfg(clone_dir, work_dir)
+            pr = PullRequestInfo(
+                number=80,
+                title="rpc tweak",
+                url="https://github.com/example/repo/pull/80",
+                base_ref="master",
+                base_sha=base_sha,
+                head_ref="pr-80",
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            judge_callout = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n- Small tweak.\n\nTriage: routine"
+            )
+
+            # 1. Passing run merges Line 3 into the Judge's top blockquote without setting res.banner
+            pass_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                build_ok=True,
+                summary_line="ctest 388/388, func 491/506, lint ok in 420.0s",
+                survivors_count=1,
+                uncovered_lines_count=0,
+            )
+            res_pass = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", judge_callout)],
+                    ),
+                },
+                sync_clone=False,
+                allow_dynamic=True,
+                dynamic_result_override=pass_dyn,
+            )
+            self.assertTrue(res_pass.ok)
+            self.assertEqual(res_pass.banner, "")
+            self.assertTrue(
+                res_pass.final_markdown.startswith(
+                    "> **Risk:** Low | **Triage:** `routine`\n"
+                    "> **Findings:** No blocking issues found.\n"
+                    "> **Dynamic:** ✅ ctest 388/388, func 491/506, lint ok in 420.0s | **Deep:** 1 surviving mutant(s)\n\n"
+                    "## Summary"
+                ),
+                msg=res_pass.final_markdown,
+            )
+
+            # 2. Cleanly skipped non-C++ run injects ⏭️ chip inside leading blockquote
+            skip_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=False,
+                all_passed=True,
+                build_ok=True,
+                summary_line="no C++ changes (skipped) in 0.0s",
+            )
+            res_skip = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", judge_callout)],
+                    ),
+                },
+                sync_clone=False,
+                allow_dynamic=True,
+                dynamic_result_override=skip_dyn,
+            )
+            self.assertTrue(res_skip.ok)
+            self.assertEqual(res_skip.banner, "")
+            self.assertIn("> **Dynamic:** ⏭️ no C++ changes (skipped)\n\n## Summary", res_skip.final_markdown)
+
+            # 3. Failed run uses the dedicated ❌ banner and does NOT duplicate `> **Dynamic:**`
+            fail_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=False,
+                build_ok=True,
+                failure_summary="ctest_all failed rpc_tests",
+                summary_line="FAILED (ctest 387/388) in 60.0s",
+            )
+            res_fail = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", judge_callout)],
+                    ),
+                },
+                sync_clone=False,
+                allow_dynamic=True,
+                dynamic_result_override=fail_dyn,
+            )
+            self.assertTrue(res_fail.ok)
+            self.assertTrue(res_fail.help_wanted)
+            self.assertIn("> ❌ **Dynamic Verification Failed:** ctest_all failed rpc_tests", res_fail.banner)
+            self.assertNotIn("> **Dynamic:**", res_fail.final_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,9 @@ from bitcoin_review_bot.prompt import (
     assemble_review_markdown,
     detect_help_wanted,
     format_combined_stats_table,
+    format_dynamic_callout_chip,
     format_stats_table,
+    inject_dynamic_callout,
     neutralize_github_refs,
     sanitize_markdown,
 )
@@ -57,8 +59,12 @@ class PromptTests(unittest.TestCase):
         for judge_prompt in (SYNTHESIZER_PROMPT, PRE_MERGE_SYNTHESIZER_PROMPT):
             self.assertIn("<test_audit>", judge_prompt)
             self.assertIn("Top Verdict Callout", judge_prompt)
+            self.assertIn("Adaptive Length by Verdict", judge_prompt)
+            self.assertIn("No Redundant Dynamic-Stats Prose", judge_prompt)
+            self.assertIn("Minor Nits (N)", judge_prompt)
             self.assertIn("No issues found in:", judge_prompt)
             self.assertIn("<details>", judge_prompt)
+            self.assertIn("**outside** all `<details>`", judge_prompt)
 
         for test_prompt in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
             self.assertIn("MAX_NODES", test_prompt)
@@ -318,6 +324,95 @@ class PromptTests(unittest.TestCase):
         # Tiny max_chars safety clamp
         tiny = assemble_review_markdown("Hello world " * 50, stats, max_chars=400)
         self.assertLessEqual(len(tiny), 400)
+
+    def test_format_and_inject_dynamic_callout(self) -> None:
+        # 1. Passing run with suite summary + deep assurance counts
+        chip_pass = format_dynamic_callout_chip(
+            "ctest 388/388, func 491/506 in 120.0s",
+            ok=True,
+            ran=True,
+            all_passed=True,
+        )
+        self.assertEqual(chip_pass, "✅ ctest 388/388, func 491/506 in 120.0s")
+
+        chip_deep = format_dynamic_callout_chip(
+            "ctest 10/10 in 12.0s",
+            ok=True,
+            ran=True,
+            all_passed=True,
+            survivors_count=2,
+            uncovered_lines_count=4,
+        )
+        self.assertEqual(
+            chip_deep,
+            "✅ ctest 10/10 in 12.0s | **Deep:** 2 surviving mutant(s), 4 uncovered line(s)",
+        )
+
+        # 2. Passing run with empty summary falls back cleanly
+        self.assertEqual(
+            format_dynamic_callout_chip("", ok=True, ran=True, all_passed=True),
+            "✅ all suites passed",
+        )
+
+        # 3. Cleanly skipped non-C++ run strips noisy `in 0.0s`
+        chip_skip = format_dynamic_callout_chip(
+            "no C++ changes (skipped) in 0.0s",
+            ok=True,
+            ran=False,
+            all_passed=True,
+        )
+        self.assertEqual(chip_skip, "⏭️ no C++ changes (skipped)")
+
+        # 4. Failed / unavailable runs return empty chip (dedicated top banner already renders)
+        self.assertEqual(
+            format_dynamic_callout_chip("FAILED (ctest 0/1) in 10.0s", ok=True, ran=True, all_passed=False),
+            "",
+        )
+        self.assertEqual(
+            format_dynamic_callout_chip("connection refused", ok=False, ran=False, all_passed=False),
+            "",
+        )
+
+        # 5. Merges cleanly into the Judge's leading 2-line verdict blockquote as Line 3
+        judge_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Findings:** No blocking issues found.\n\n"
+            "## Summary\n- Tight routine cleanup.\n\n"
+            "<details>\n<summary>Minor Nits (1)</summary>\n\n"
+            "- **`[Nit]`** Typo in comment.\n</details>\n\n"
+            "Triage: routine"
+        )
+        merged = inject_dynamic_callout(judge_body, chip_pass)
+        self.assertTrue(
+            merged.startswith(
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n"
+                "> **Dynamic:** ✅ ctest 388/388, func 491/506 in 120.0s\n\n"
+                "## Summary"
+            ),
+            msg=merged,
+        )
+        self.assertFalse(detect_help_wanted(merged))
+
+        # 6. Replaces any stray model-emitted `> **Dynamic:**` line instead of duplicating
+        dup_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Dynamic:** hallucinated 999/999\n"
+            "> **Findings:** No blocking issues found.\n\n"
+            "## Summary\n- OK\n\nTriage: routine"
+        )
+        replaced = inject_dynamic_callout(dup_body, chip_pass)
+        self.assertEqual(replaced.count("**Dynamic:**"), 1)
+        self.assertNotIn("hallucinated", replaced)
+        self.assertIn("> **Dynamic:** ✅ ctest 388/388, func 491/506 in 120.0s", replaced)
+
+        # 7. Prepends cleanly when body has no leading blockquote (e.g. degraded Audit A/B fallback)
+        plain = "## Summary\n- Clean.\n\nTriage: routine"
+        prepended = inject_dynamic_callout(plain, chip_skip)
+        self.assertTrue(
+            prepended.startswith("> **Dynamic:** ⏭️ no C++ changes (skipped)\n\n## Summary"),
+            msg=prepended,
+        )
 
 
 if __name__ == "__main__":

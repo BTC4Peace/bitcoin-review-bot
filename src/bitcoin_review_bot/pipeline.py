@@ -38,6 +38,8 @@ from bitcoin_review_bot.prompt import (
     assemble_review_markdown,
     detect_help_wanted,
     format_combined_stats_table,
+    format_dynamic_callout_chip,
+    inject_dynamic_callout,
     sanitize_markdown,
     with_audit_lens,
 )
@@ -1007,6 +1009,17 @@ def run_review_pipeline(
                 dyn_res.failure_summary or dyn_res.error or "dynamic verification failed"
             )
             banners.insert(0, f"> ❌ **Dynamic Verification Failed:** {fail_summary}")
+        else:
+            dyn_chip = format_dynamic_callout_chip(
+                redact_secrets(dyn_res.summary_line or ""),
+                ok=dyn_res.ok,
+                ran=dyn_res.ran,
+                all_passed=dyn_res.all_passed,
+                survivors_count=dyn_res.survivors_count,
+                uncovered_lines_count=dyn_res.uncovered_lines_count,
+            )
+            if dyn_chip:
+                clean_body = inject_dynamic_callout(clean_body, dyn_chip)
     banner = "\n".join(banners)
 
     summary_parts: list[str] = []

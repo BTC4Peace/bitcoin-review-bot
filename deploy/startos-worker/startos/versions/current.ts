@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:4',
+  version: '0.3.0:5',
   releaseNotes: {
     en_US:
-      'Scope feature_dbcrash.py under ASan to DB/chainstate/storage PRs (matching upstream ASan CI), run full Phase 3 dynamic verification on target-base patch_text submissions, run 10x concurrent flake_stress before functional_all (with RAM guard) so modified functional tests are never starved, refine non-C++ lint/CI/contrib classification while preserving functional-tested contrib dirs and C++/CMake/suppression files, and split Valgrind build vs replay timeouts while bumping valgrind_timeout_s to 600s.',
+      'Add target-base patch-aware /v1/analyze (capabilities: analyze_patch) and harden Phase 3 dynamic test rigor: fix fuzz_coverage standalone invocation and multi-line llvm-cov region parsing, fix mutation_test logging, sparse-coverage starvation (25% floor), and targeted functional-test mutant killing, fix clang_tidy warning_count logging, auto-probe LSan (detect_leaks=1) on unit/fuzz/bench binaries with Qt leak-safe handling, expand safe TSan functional prefixes (excluding libstdc++ IPC/ZMQ), add bench_sanity and fast ruff/py_compile/conflict-marker lint_check suites, and add candidate unit/functional stress fallback when production C++ changes without modified tests.',
   },
   migrations: {
     up: async () => {},

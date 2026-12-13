@@ -28,6 +28,7 @@ OUTPUT FORMAT:
 - Write a post-merge audit (do not say "safe to merge" or "I would ACK" — this commit is already merged). Focus on explaining what changed, flagging regressions or missed edge cases worth a follow-up PR, and pointing a human auditor to the highest-risk lines.
 - Prefix actionable findings with a severity tag: **`[Bug]`**, **`[Risk]`**, **`[Follow-up]`**, or **`[Nit]`**.
 - If a section has no impact (e.g. Consensus or Locking on a docs-only merge), keep it to a single concise line (`None.`).
+- When `<dynamic_verification>` shows all suites passed (or were cleanly skipped) with no actionable warnings, surviving non-equivalent mutants, or meaningful 0-hit changed lines, do NOT restate passing suite counts or timings in prose (they are already displayed deterministically).
 - Be concrete, cite exact repo-relative file paths in backticks (e.g. `src/validation.cpp:120`), line numbers, and symbol names, and avoid filler. Never emit `file://` links or absolute local filesystem paths.
 
 Structure your final audit in Markdown with these sections:
@@ -63,24 +64,34 @@ OUTPUT FORMAT:
 - Be concrete, cite verified repo-relative file paths in backticks (e.g. `src/validation.cpp:120`), line numbers, and symbol names, and avoid filler. Never emit `file://` links or absolute local filesystem paths.
 
 Structure your final audit in Markdown for fast human scanning without dropping technical depth:
-- **Top Verdict Callout** (right at the top, before `## 1. Summary`) — a compact 2-line blockquote so a reviewer immediately sees the verdict:
-  - Line 1: `> **Risk:** <Low|Medium|High> | **Triage:** `<routine|help-wanted>`` (append ` | **Auto-resolved conflicts:** <verified clean / defect found>` only when `<conflict_resolution>` is present).
+- **Top Verdict Callout** (right at the top, before `## Summary`) — a compact 2-line blockquote so a reviewer immediately sees the verdict:
+  - Line 1: `> **Risk:** <Low|Medium|High> | **Triage:** `<routine|help-wanted>`` (append ` | **Auto-resolved conflicts:** <verified clean / defect found>` only when `<conflict_resolution>` is present). Do NOT emit a `**Dynamic:**` line yourself; dynamic verification status is injected deterministically.
   - Line 2: `> **Findings:** <1-line headline summary of verified [Bug]/[Risk]/[Follow-up] items, or "No actionable bugs or regressions found.">`
-- **## 1. Summary** — Concise overview of what this merge changes, its motivation, and (when `<conflict_resolution>` is present) a brief verification note on the auto-resolved conflicts.
-- **Substantive Category Sections Only** — Emit full `##` headings ONLY for categories with concrete findings or non-trivial analysis (skip empty `None.` headings):
+- **Adaptive Length by Verdict**:
+  - When `Triage: routine` (no verified `[Bug]`, `[Risk]`, or `[Follow-up]`): keep the visible body above `<details>` to a compact ~10–15 line brief — the 2-line Top Verdict Callout, a tight 2–4 bullet `## Summary` (including a 1-line verification note on auto-resolved conflicts when `<conflict_resolution>` is present), and a single `**No issues found in:** ...` line (plus 1–2 concise lines noting non-obvious verified invariants only if helpful).
+  - When `Triage: help-wanted`: keep `## Summary` tight (2–3 bullets) and place the substantive category sections containing verified `[Bug]`/`[Risk]`/`[Follow-up]` findings immediately underneath so actionable issues appear first without scrolling.
+- **No Redundant Dynamic-Stats Prose**: When `<dynamic_verification>` shows all suites passed (or were cleanly skipped for non-C++ changes) with no actionable warnings, surviving non-equivalent mutants, or meaningful 0-hit changed lines, do NOT restate passing suite counts or timings in prose (they are already shown deterministically in the top callout and footer). Mention dynamic verification, `<mutation_testing>`, or `<fuzz_coverage>` in prose ONLY on failure, timeout, actionable `clang-tidy`/`lint_check` warning, verified non-equivalent surviving mutant, or meaningful uncovered changed line.
+- **## Summary** — Concise bullet overview of what this merge changes, its motivation, and (when `<conflict_resolution>` is present) a brief verification note on the auto-resolved conflicts.
+- **Substantive Category Sections Only** — Emit full `##` headings ONLY for categories with concrete `[Bug]`, `[Risk]`, `[Follow-up]` findings or non-trivial analysis (skip empty `None.` headings):
   - **Consensus & Validation** — Consensus rules, script/tx/block validation, chainstate/UTXO, or reorgs.
   - **Security, P2P & DoS** — DoS vectors, resource exhaustion, serialization/deserialization, UB, integer overflows, or RPC safety.
   - **Concurrency & Locking** — Mutex usage, lock ordering (`cs_main`, mempool, wallet), thread-safety annotations, races/deadlocks.
   - **Code Quality & Test Coverage** — Edge cases, invariants with callers in the codebase, and unit/functional/fuzz test coverage.
   Fold any clean/unaffected categories into a single compact line right after the substantive sections (e.g., `**No issues found in:** Consensus & Validation, Concurrency & Locking.`).
-- **## Key Lines to Double-Check** — Concise bullet list of the specific verified `file:line` locations a human auditor should inspect closely.
+- **## Key Lines to Double-Check** (Conditional) — Emit a concise bullet list of verified `file:line` locations ONLY when `Triage: help-wanted`, OR `<conflict_resolution>` is present, OR the diff is medium/large (`>= ~50` changed lines or multi-file `src/` logic). Omit this section on small `Triage: routine` diffs (`< ~50` changed lines with no findings or conflicts).
+- **Collapsible Minor Nits** (omit when there are no `[Nit]`s) — Place optional `[Nit]` items inside a collapsed HTML block so cosmetic nits never crowd actionable findings:
+  <details>
+  <summary>Minor Nits (N)</summary>
+
+  - **`[Nit]`** ...
+  </details>
 - **Collapsible Cross-Audit Reconciliation** — Place the meta reconciliation (what auditors confirmed, what was caught by a single auditor including `<test_audit>` when present and verified, and what was dropped/downgraded/corrected) inside a collapsed HTML block:
   <details>
   <summary>Cross-Audit Reconciliation</summary>
 
   ...
   </details>
-- End the audit with an explicit final standalone line:
+- End the audit with an explicit final standalone line **outside** all `<details>` blocks:
   - `Triage: help-wanted` — if this merge introduces a verified `[Bug]`, a medium/high `[Risk]`, or a concrete `[Follow-up]` fix needed.
   - `Triage: routine` — if there are only `[Nit]`s, optional cosmetic cleanups, or pre-existing limitations not caused by this merge."""
 
@@ -101,6 +112,7 @@ OUTPUT FORMAT:
 - Write a concise, rigorous pre-merge code review focusing on correctness, regressions, missed edge cases, and the highest-risk lines for a human reviewer to inspect before merging.
 - Prefix actionable findings with a severity tag: **`[Bug]`**, **`[Risk]`**, **`[Follow-up]`**, or **`[Nit]`**.
 - If a section has no impact (e.g. Consensus or Locking on a docs-only PR), keep it to a single concise line (`None.`).
+- When `<dynamic_verification>` shows all suites passed (or were cleanly skipped) with no actionable warnings, surviving non-equivalent mutants, or meaningful 0-hit changed lines, do NOT restate passing suite counts or timings in prose (they are already displayed deterministically).
 - Be concrete, cite exact repo-relative file paths in backticks (e.g. `src/validation.cpp:120`), line numbers, and symbol names, and avoid filler. Never emit `file://` links or absolute local filesystem paths.
 
 Structure your final review in Markdown with these sections:
@@ -136,24 +148,34 @@ OUTPUT FORMAT:
 - Be concrete, cite verified repo-relative file paths in backticks (e.g. `src/validation.cpp:120`), line numbers, and symbol names, and avoid filler. Never emit `file://` links or absolute local filesystem paths.
 
 Structure your final review in Markdown for fast human scanning without dropping technical depth:
-- **Top Verdict Callout** (right at the top, before `## 1. Summary`) — a compact 2-line blockquote so a reviewer immediately sees the verdict:
-  - Line 1: `> **Risk:** <Low|Medium|High> | **Triage:** `<routine|help-wanted>`` (append ` | **Auto-resolved conflicts:** <verified clean / defect found>` only when `<conflict_resolution>` is present).
+- **Top Verdict Callout** (right at the top, before `## Summary`) — a compact 2-line blockquote so a reviewer immediately sees the verdict:
+  - Line 1: `> **Risk:** <Low|Medium|High> | **Triage:** `<routine|help-wanted>`` (append ` | **Auto-resolved conflicts:** <verified clean / defect found>` only when `<conflict_resolution>` is present). Do NOT emit a `**Dynamic:**` line yourself; dynamic verification status is injected deterministically.
   - Line 2: `> **Findings:** <1-line headline summary of verified [Bug]/[Risk]/[Follow-up] items, or "No blocking issues found.">`
-- **## 1. Summary** — Concise overview of what this PR changes, its motivation, and (when `<conflict_resolution>` is present) a brief verification note on the auto-resolved conflicts.
-- **Substantive Category Sections Only** — Emit full `##` headings ONLY for categories with concrete findings or non-trivial analysis (skip empty `None.` headings):
+- **Adaptive Length by Verdict**:
+  - When `Triage: routine` (no verified `[Bug]`, `[Risk]`, or `[Follow-up]`): keep the visible body above `<details>` to a compact ~10–15 line brief — the 2-line Top Verdict Callout, a tight 2–4 bullet `## Summary` (including a 1-line verification note on auto-resolved conflicts when `<conflict_resolution>` is present), and a single `**No issues found in:** ...` line (plus 1–2 concise lines noting non-obvious verified invariants only if helpful).
+  - When `Triage: help-wanted`: keep `## Summary` tight (2–3 bullets) and place the substantive category sections containing verified `[Bug]`/`[Risk]`/`[Follow-up]` findings immediately underneath so actionable issues appear first without scrolling.
+- **No Redundant Dynamic-Stats Prose**: When `<dynamic_verification>` shows all suites passed (or were cleanly skipped for non-C++ changes) with no actionable warnings, surviving non-equivalent mutants, or meaningful 0-hit changed lines, do NOT restate passing suite counts or timings in prose (they are already shown deterministically in the top callout and footer). Mention dynamic verification, `<mutation_testing>`, or `<fuzz_coverage>` in prose ONLY on failure, timeout, actionable `clang-tidy`/`lint_check` warning, verified non-equivalent surviving mutant, or meaningful uncovered changed line.
+- **## Summary** — Concise bullet overview of what this PR changes, its motivation, and (when `<conflict_resolution>` is present) a brief verification note on the auto-resolved conflicts.
+- **Substantive Category Sections Only** — Emit full `##` headings ONLY for categories with concrete `[Bug]`, `[Risk]`, `[Follow-up]` findings or non-trivial analysis (skip empty `None.` headings):
   - **Consensus & Validation** — Consensus rules, script/tx/block validation, chainstate/UTXO, or reorgs.
   - **Security, P2P & DoS** — DoS vectors, resource exhaustion, serialization/deserialization, UB, integer overflows, or RPC safety.
   - **Concurrency & Locking** — Mutex usage, lock ordering (`cs_main`, mempool, wallet), thread-safety annotations, races/deadlocks.
   - **Code Quality & Test Coverage** — Edge cases, invariants with callers in the codebase, and unit/functional/fuzz test coverage.
   Fold any clean/unaffected categories into a single compact line right after the substantive sections (e.g., `**No issues found in:** Consensus & Validation, Concurrency & Locking.`).
-- **## Key Lines to Double-Check** — Concise bullet list of the specific verified `file:line` locations a human reviewer should inspect closely before merging.
+- **## Key Lines to Double-Check** (Conditional) — Emit a concise bullet list of verified `file:line` locations ONLY when `Triage: help-wanted`, OR `<conflict_resolution>` is present, OR the diff is medium/large (`>= ~50` changed lines or multi-file `src/` logic). Omit this section on small `Triage: routine` diffs (`< ~50` changed lines with no findings or conflicts).
+- **Collapsible Minor Nits** (omit when there are no `[Nit]`s) — Place optional `[Nit]` items inside a collapsed HTML block so cosmetic nits never crowd actionable findings:
+  <details>
+  <summary>Minor Nits (N)</summary>
+
+  - **`[Nit]`** ...
+  </details>
 - **Collapsible Cross-Review Reconciliation** — Place the meta reconciliation (what auditors confirmed, what was caught by a single auditor including `<test_audit>` when present and verified, and what was dropped/downgraded/corrected) inside a collapsed HTML block:
   <details>
   <summary>Cross-Review Reconciliation</summary>
 
   ...
   </details>
-- End the review with an explicit final standalone line:
+- End the review with an explicit final standalone line **outside** all `<details>` blocks:
   - `Triage: help-wanted` — if this PR introduces a verified `[Bug]`, a medium/high `[Risk]`, or a concrete blocker/fix needed before merging.
   - `Triage: routine` — if there are only `[Nit]`s, optional cosmetic cleanups, or no blocking issues."""
 
@@ -701,6 +723,87 @@ def format_combined_stats_table(
     if clean_worker:
         return f"{table}\n\n{clean_worker}"
     return table
+
+
+_DYNAMIC_CALLOUT_LINE_RE = re.compile(
+    r"^[ \t]*>[ \t]*(?:\*\*|__)?Dynamic(?:\*\*|__)?[ \t]*:",
+    re.IGNORECASE,
+)
+
+
+def format_dynamic_callout_chip(
+    summary_line: str,
+    *,
+    ok: bool,
+    ran: bool,
+    all_passed: bool,
+    survivors_count: int = 0,
+    uncovered_lines_count: int = 0,
+) -> str:
+    """Build a compact deterministic chip for the Top Verdict Callout on passing/skipped dynamic runs.
+
+    Returns an empty string on failed or unavailable runs (which already render dedicated top banners).
+    """
+    if not ok:
+        return ""
+    if ran and not all_passed:
+        return ""
+
+    clean_summary = " ".join((summary_line or "").split()).strip()
+    if ran:
+        base = clean_summary or "all suites passed"
+        chip = f"✅ {base}"
+        deep_bits: list[str] = []
+        if survivors_count > 0:
+            deep_bits.append(f"{survivors_count} surviving mutant(s)")
+        if uncovered_lines_count > 0:
+            deep_bits.append(f"{uncovered_lines_count} uncovered line(s)")
+        if deep_bits:
+            chip = f"{chip} | **Deep:** {', '.join(deep_bits)}"
+        return chip
+
+    if not clean_summary:
+        return ""
+    clean_skipped = re.sub(r"\s+in\s+0\.0s$", "", clean_summary, flags=re.IGNORECASE)
+    return f"⏭️ {clean_skipped}"
+
+
+def inject_dynamic_callout(body: str, dynamic_chip: str) -> str:
+    """Deterministically attach `> **Dynamic:** <chip>` to a review's leading verdict callout.
+
+    If `body` starts with a Markdown blockquote (the Judge's Top Verdict Callout), the dynamic
+    line is appended inside that blockquote (replacing any stray `> **Dynamic:**` line so it never
+    duplicates). Otherwise (e.g. degraded Audit A/B fallback), it is prepended above the body.
+    """
+    clean_chip = " ".join((dynamic_chip or "").split()).strip()
+    if not clean_chip:
+        return body
+    callout_line = f"> **Dynamic:** {clean_chip}"
+    stripped = body.strip()
+    if not stripped:
+        return callout_line
+
+    lines = stripped.splitlines()
+    if lines and lines[0].lstrip().startswith(">"):
+        block_end = 0
+        while block_end < len(lines) and lines[block_end].lstrip().startswith(">"):
+            block_end += 1
+        head = lines[:block_end]
+        tail = lines[block_end:]
+        replaced = False
+        new_head: list[str] = []
+        for ln in head:
+            if _DYNAMIC_CALLOUT_LINE_RE.match(ln):
+                if not replaced:
+                    new_head.append(callout_line)
+                    replaced = True
+            else:
+                new_head.append(ln)
+        if not replaced:
+            new_head.append(callout_line)
+        return "\n".join(new_head + tail)
+
+    return f"{callout_line}\n\n{stripped}"
 
 
 def assemble_review_markdown(

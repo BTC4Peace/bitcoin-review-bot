@@ -70,14 +70,14 @@ class DeployAndConfigTests(unittest.TestCase):
         ):
             self.assertIn(toml_key, builder_ts)
 
-        # Verify Phase 3 bot defaults & all 13 dynamic suites in StartOS configBuilder / store / configureBot
+        # Verify Phase 3 bot defaults & all 15 dynamic suites in StartOS configBuilder / store / configureBot
         self.assertIn("z.number().catch(3600)", store_ts)
         self.assertIn("default: 3600", cfg_bot)
         self.assertIn("max_dynamic_bytes = 20000", builder_ts)
         self.assertIn("max_mutation_bytes = 12000", builder_ts)
         self.assertIn("max_coverage_bytes = 8000", builder_ts)
         self.assertIn("|| 3600", builder_ts)
-        expected_13_suites = (
+        expected_15_suites = (
             "ctest_all",
             "unit_stress",
             "functional_all",
@@ -91,8 +91,10 @@ class DeployAndConfigTests(unittest.TestCase):
             "gcc_compile",
             "valgrind_fuzz",
             "fuzz_coverage",
+            "bench_sanity",
+            "lint_check",
         )
-        for suite in expected_13_suites:
+        for suite in expected_15_suites:
             self.assertIn(f'"{suite}"', builder_ts)
 
         config_example_txt = (_PROJECT_ROOT / "config.example.toml").read_text(encoding="utf-8")
@@ -100,7 +102,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("max_dynamic_bytes = 20000", config_example_txt)
         self.assertIn("max_mutation_bytes = 12000", config_example_txt)
         self.assertIn("max_coverage_bytes = 8000", config_example_txt)
-        for suite in expected_13_suites:
+        for suite in expected_15_suites:
             self.assertIn(f'"{suite}"', config_example_txt)
 
         # Verify every single-quoted i18n('...') call across deploy/startos/startos/**/*.ts exists in default.ts
@@ -118,7 +120,7 @@ class DeployAndConfigTests(unittest.TestCase):
 
         # Verify StartOS version bump, Re-Review action registration & backward-compatible worker dependency range
         current_ts = (startos_dir / "versions" / "current.ts").read_text(encoding="utf-8")
-        self.assertIn("0.4.0:4", current_ts)
+        self.assertIn("0.4.0:5", current_ts)
         actions_index_ts = (startos_dir / "actions" / "index.ts").read_text(encoding="utf-8")
         self.assertIn("reReviewPr", actions_index_ts)
         deps_ts = (startos_dir / "dependencies.ts").read_text(encoding="utf-8")
@@ -227,7 +229,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/dry-run", dry_run_action_ts)
         self.assertIn("runDynamicDryRun", actions_index_ts)
 
-        self.assertIn("0.3.0:4", current_ts)
+        self.assertIn("0.3.0:5", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",
