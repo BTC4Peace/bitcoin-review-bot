@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:6',
+  version: '0.3.0:7',
   releaseNotes: {
     en_US:
-      'Add optional Discord-compatible HTTPS error notification webhook (masked in Configure Worker) alerting on worker/infra errors only (warm-up failures, RAG index errors, HTTP 500s, OOM-GUARD kills, and job timeouts; normal PR test failures do not alert).',
+      'Raise bench_sanity timeout from 180s to 600s so bench_bitcoin -sanity-check completes reliably under -O1 ASan/UBSan/IntegerSan without false timeout failures.',
   },
   migrations: {
     up: async () => {},

@@ -189,7 +189,7 @@ class DynamicConfig:
     mutation_mutant_timeout_s: float = 30.0
     mutation_max_high_risk: int = 100
     mutation_max_normal: int = 50
-    bench_sanity_timeout_s: float = 180.0
+    bench_sanity_timeout_s: float = 600.0
     lint_timeout_s: float = 60.0
     max_worker_ram_gb: int = 28
     min_host_free_ram_gb: int = 12
