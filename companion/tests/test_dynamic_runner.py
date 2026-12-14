@@ -1996,6 +1996,113 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(len(u_res["results"]), 3)
             self.assertEqual([r["suite"] for r in u_res["results"]], ["net_tests", "peerman_tests", "txrequest_tests"])
 
+    def test_candidate_prefix_stripping_empty_fuzz_validation_and_dry_run_suites(self) -> None:
+        from bitcoin_audit_worker import dynamic_runner as dr
+
+        # 1. Strip fuzz:/unit:/functional: prefixes from mutation_planner candidate IDs
+        self.assertEqual(
+            dr._normalize_candidate_list(
+                [{"test_id": "fuzz:rpc"}, "fuzz:i2p", "rpc", {"name": "FUZZ:connman"}]
+            ),
+            ["rpc", "i2p", "connman"],
+        )
+        self.assertEqual(
+            dr._normalize_candidate_list(["unit:net_tests", {"test_id": "unit:peerman_tests/case1"}]),
+            ["net_tests", "peerman_tests/case1"],
+        )
+        self.assertEqual(
+            dr._normalize_candidate_list(["functional:interface_ipc.py", "functional:test/functional/p2p_ibd.py"]),
+            ["interface_ipc.py", "test/functional/p2p_ibd.py"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                fuzz_nosan_build_dir=root / "build-fuzz-nosan",
+                valgrind_build_dir=root / "build-valgrind",
+                tsan_build_dir=root / "build-tsan",
+                nowallet_build_dir=root / "build-nowallet",
+                gcc_build_dir=root / "build-gcc",
+                mutation_dir=root / "mutation",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                qa_assets_url="",
+                tmp_dir=root / "tmp",
+                fuzz_enabled=True,
+                valgrind_fuzz_enabled=True,
+                fuzz_coverage_enabled=True,
+                tsan_enabled=False,
+                clang_tidy_enabled=False,
+                compile_matrix_enabled=False,
+                mutation_enabled=False,
+                idle_fuzz_enabled=False,
+            )
+            git_mgr = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, git_mgr)
+
+            # 2. _collect_fuzz_targets returns bare target names from prefixed candidate dicts
+            collected = runner._collect_fuzz_targets(
+                root / "wt",
+                ["src/ipc/capnp/protocol.cpp"],
+                {"fuzz": [{"test_id": "fuzz:rpc"}, "fuzz:torcontrol"]},
+            )
+            self.assertEqual(collected, ["rpc", "torcontrol"])
+
+            # 3. If fuzz_smoke builds cleanly and finds 0 matching targets, valgrind_fuzz & fuzz_coverage are skipped
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch.object(
+                    runner,
+                    "_run_fuzz_smoke",
+                    return_value=(
+                        {"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""},
+                        {"ran": False, "ok": True, "seconds_per_target": 10, "elapsed_s": 0.0, "timed_out": False, "nondeterminism_ok": True, "results": []},
+                        False,
+                        [],
+                    ),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_valgrind_fuzz") as m_vg,
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage") as m_fc,
+            ):
+                job_res = runner.run_job(
+                    job_id="fuzz_empty_test",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"],
+                    changed_files=["src/wallet/wallet.cpp"],
+                    candidate_tests={"fuzz": ["fuzz:nonexistent_target"]},
+                )
+            self.assertEqual(job_res["status"], "completed", msg=str(job_res))
+            m_vg.assert_not_called()
+            m_fc.assert_not_called()
+
+            # 4. submit_dry_run_job includes bench_sanity and lint_check in enabled suites
+            mgr = DynamicJobManager(cfg, git_mgr)
+            try:
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch.object(git_mgr, "resolve_remote_head", return_value=head_sha),
+                    mock.patch.object(mgr, "submit_job", return_value={"job_id": "dry1", "status": "queued"}) as m_sub,
+                ):
+                    dry = mgr.submit_dry_run_job(mode="full", repo_url=upstream.as_uri())
+                self.assertIn("bench_sanity", dry["suites"])
+                self.assertIn("lint_check", dry["suites"])
+                self.assertEqual(m_sub.call_count, 1)
+            finally:
+                mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1217,6 +1217,18 @@ def _resolve_binary(base_path: Path) -> Path:
     return base_path
 
 
+_CANDIDATE_ID_PREFIXES = ("fuzz:", "unit:", "functional:")
+
+
+def _strip_candidate_prefix(raw: str) -> str:
+    val = raw.strip()
+    low = val.lower()
+    for prefix in _CANDIDATE_ID_PREFIXES:
+        if low.startswith(prefix):
+            return val[len(prefix):].strip()
+    return val
+
+
 def _normalize_candidate_list(items: Any) -> list[str]:
     if not items or not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         return []
@@ -1224,12 +1236,12 @@ def _normalize_candidate_list(items: Any) -> list[str]:
     seen: set[str] = set()
     for item in items:
         if isinstance(item, str):
-            val = item.strip()
+            val = _strip_candidate_prefix(item)
         elif isinstance(item, Mapping):
             raw = item.get("test_id") or item.get("id") or item.get("name") or item.get("target") or ""
-            val = str(raw).strip()
+            val = _strip_candidate_prefix(str(raw))
         else:
-            val = str(item).strip()
+            val = _strip_candidate_prefix(str(item))
         if val and val not in seen:
             seen.add(val)
             out.append(val)
@@ -3587,6 +3599,13 @@ class DynamicRunner:
             suite_results["fuzz_smoke"] = fs_res
             if valid_from_smoke:
                 valid_fuzz_targets = valid_from_smoke
+            elif fb_res.get("ran") and fb_res.get("ok") and fs_res.get("ok") and not fuzz_to:
+                logger.info(
+                    "[job %s] fuzz_smoke -> SKIP (0/%d candidate target(s) present in compiled fuzz binary)",
+                    job_tag,
+                    len(fuzz_targets),
+                )
+                valid_fuzz_targets = []
             if fs_res.get("ran"):
                 _log_suite_done("fuzz_smoke", fs_res, f"{len(fs_res.get('results', []))} target(s)")
             if fuzz_to:
@@ -4298,7 +4317,14 @@ class DynamicJobManager:
                 except Exception as exc:
                     logger.warning("Dry-run static analysis failed (continuing with diff files): %s", exc)
 
-        enabled_suites: list[str] = ["ctest_all", "unit_stress", "functional_all", "flake_stress"]
+        enabled_suites: list[str] = [
+            "ctest_all",
+            "bench_sanity",
+            "unit_stress",
+            "functional_all",
+            "flake_stress",
+            "lint_check",
+        ]
         if self.config.fuzz_enabled:
             enabled_suites.append("fuzz_smoke")
         if self.config.valgrind_fuzz_enabled:

@@ -1,5 +1,6 @@
 import { VersionGraph } from '@start9labs/start-sdk'
 import { current } from './current'
+import { v0_3_0_7 } from './v0_3_0_7'
 import { v0_3_0_6 } from './v0_3_0_6'
 import { v0_3_0_5 } from './v0_3_0_5'
 import { v0_3_0_4 } from './v0_3_0_4'
@@ -14,6 +15,7 @@ import { v0_1_0_0 } from './v0_1_0_0'
 export const versionGraph = VersionGraph.of({
   current,
   other: [
+    v0_3_0_7,
     v0_3_0_6,
     v0_3_0_5,
     v0_3_0_4,
