@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -596,13 +597,20 @@ def _strip_local_paths(text: str, repo_root: Path | str | None = None) -> str:
     repo_posix = ""
     repo_variants: list[str] = []
     if repo_root is not None:
-        raw_root = Path(repo_root)
-        for candidate in {raw_root, raw_root.resolve()}:
-            posix = candidate.as_posix().rstrip("/")
-            if not repo_posix:
-                repo_posix = posix
+        raw_str = str(repo_root).strip()
+        raw_posix = raw_str.replace("\\", "/").rstrip("/")
+        repo_posix = raw_posix
+        candidates_posix: list[str] = [raw_posix]
+        # Only resolve on-OS paths (avoid turning a Windows drive path into /cwd/C:/... on Linux)
+        if not (os.name != "nt" and re.match(r"^[A-Za-z]:/", raw_posix)):
+            resolved_posix = Path(repo_root).resolve().as_posix().rstrip("/")
+            if resolved_posix not in candidates_posix:
+                candidates_posix.append(resolved_posix)
+        for posix in candidates_posix:
+            if not posix:
+                continue
             repo_variants.append(posix + "/")
-            win = str(candidate).rstrip("\\/")
+            win = posix.replace("/", "\\")
             repo_variants.append(win + "\\")
             repo_variants.append(win + "/")
 

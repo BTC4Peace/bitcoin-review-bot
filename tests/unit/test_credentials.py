@@ -144,8 +144,8 @@ class ResolveSecretCredentialManagerTests(unittest.TestCase):
             with (
                 mock.patch.object(credentials.os, "name", "nt"),
                 mock.patch.object(credentials, "_get_advapi32", return_value=fake),
-                mock.patch.object(credentials.ctypes, "set_last_error"),
-                mock.patch.object(credentials.ctypes, "get_last_error", return_value=5),
+                mock.patch.object(credentials.ctypes, "set_last_error", create=True),
+                mock.patch.object(credentials.ctypes, "get_last_error", return_value=5, create=True),
             ):
                 self.assertEqual(credentials.read_windows_credential("bitcoin-review-bot/GH_TOKEN"), "")
                 self.assertTrue(credentials._cred_mgr_unavailable)
