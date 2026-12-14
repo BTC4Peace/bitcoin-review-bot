@@ -136,6 +136,14 @@ const dict = {
   'Hard physical RSS cap in GB for any active build/test subprocess group before OOM-guard terminates it (0 to disable; default 28).': 113,
   'Min Host Free RAM Reserve (GB)': 114,
   'Minimum host MemAvailable in GB always reserved for StartOS, Tor, and Bitcoin Core before OOM-guard terminates worker children (0 to disable; default 12).': 115,
+
+  // Webhook notifications
+  'Error Notification Webhook URL (optional)': 116,
+  'Optional HTTPS Discord-compatible webhook URL for worker/infra errors (warm-up failures, HTTP 500s, OOM-GUARD kills, and job timeouts; normal PR test failures do not alert). Leave blank to keep saved URL.': 117,
+  'Clear Saved Webhook URL': 118,
+  'Webhook HTTP Timeout (seconds)': 119,
+  'HTTP timeout for webhook alert delivery (1 to 30 seconds).': 120,
+  'Error Notification Webhook URL must be a valid https:// URL.': 121,
 } as const
 
 /**

@@ -38,6 +38,8 @@ _ALL_13_SECRETS = {
     "XAI_API_KEY": "sec_xai",
     "ACTIONS_RUNTIME_TOKEN": "sec_act_rt",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "sec_act_id",
+    "WEBHOOK_URL": "https://discord.com/api/webhooks/1/sec_hook",
+    "WORKER_WEBHOOK_URL": "https://discord.com/api/webhooks/2/sec_whook",
 }
 
 

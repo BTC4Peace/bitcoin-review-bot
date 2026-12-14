@@ -255,6 +255,31 @@ const inputSpec = InputSpec.of({
     min: 0,
     max: 256,
   }),
+  webhookUrl: Value.text({
+    name: i18n('Error Notification Webhook URL (optional)'),
+    description: i18n(
+      'Optional HTTPS Discord-compatible webhook URL for worker/infra errors (warm-up failures, HTTP 500s, OOM-GUARD kills, and job timeouts; normal PR test failures do not alert). Leave blank to keep saved URL.',
+    ),
+    required: false,
+    default: null,
+    masked: true,
+    placeholder: 'https://discord.com/api/webhooks/...',
+  }),
+  clearWebhook: Value.toggle({
+    name: i18n('Clear Saved Webhook URL'),
+    default: false,
+  }),
+  webhookTimeoutS: Value.number({
+    name: i18n('Webhook HTTP Timeout (seconds)'),
+    description: i18n(
+      'HTTP timeout for webhook alert delivery (1 to 30 seconds).',
+    ),
+    required: true,
+    default: 10,
+    integer: true,
+    min: 1,
+    max: 30,
+  }),
 })
 
 export const configureWorker = sdk.Action.withInput(
@@ -303,6 +328,8 @@ export const configureWorker = sdk.Action.withInput(
       idleFuzzEnabled: s.idleFuzzEnabled,
       maxWorkerRamGb: s.maxWorkerRamGb,
       minHostFreeRamGb: s.minHostFreeRamGb,
+      clearWebhook: false,
+      webhookTimeoutS: s.webhookTimeoutS,
     }
   },
 
@@ -312,6 +339,17 @@ export const configureWorker = sdk.Action.withInput(
       throw new Error(
         i18n('Default Upstream Git URL must be a valid https:// URL.'),
       )
+    }
+    const existing = await storeJson.read().once()
+    const newWebhook = (input.webhookUrl ?? '').trim()
+    let webhookUrl = input.clearWebhook ? '' : existing?.webhookUrl || ''
+    if (newWebhook) {
+      if (!HTTPS_URL_PATTERN.test(newWebhook)) {
+        throw new Error(
+          i18n('Error Notification Webhook URL must be a valid https:// URL.'),
+        )
+      }
+      webhookUrl = newWebhook
     }
 
     const ragTopK = Math.max(1, Math.min(20, Math.trunc(input.ragTopK)))
@@ -357,6 +395,10 @@ export const configureWorker = sdk.Action.withInput(
       0,
       Math.min(256, Math.trunc(input.minHostFreeRamGb)),
     )
+    const webhookTimeoutS = Math.max(
+      1,
+      Math.min(30, Math.trunc(input.webhookTimeoutS)),
+    )
 
     await storeJson.merge(effects, {
       upstreamUrl,
@@ -385,6 +427,8 @@ export const configureWorker = sdk.Action.withInput(
       idleFuzzEnabled: input.idleFuzzEnabled,
       maxWorkerRamGb,
       minHostFreeRamGb,
+      webhookUrl,
+      webhookTimeoutS,
     })
 
     return {

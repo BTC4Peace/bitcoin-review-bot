@@ -19,6 +19,8 @@ STRIPPED_SECRET_ENV_KEYS: tuple[str, ...] = (
     "XAI_API_KEY",
     "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "WEBHOOK_URL",
+    "WORKER_WEBHOOK_URL",
 )
 
 _STRIPPED_SECRET_UPPER: frozenset[str] = frozenset(k.upper() for k in STRIPPED_SECRET_ENV_KEYS)

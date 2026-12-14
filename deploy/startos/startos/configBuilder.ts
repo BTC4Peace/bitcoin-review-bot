@@ -149,6 +149,14 @@ export function renderBotConfigToml(
           'dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check", "mutation_test", "tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "valgrind_fuzz", "fuzz_coverage", "bench_sanity", "lint_check"]',
         ]
       : []),
+    ...(store.webhookUrl.trim()
+      ? [
+          '',
+          '[webhook]',
+          'url_env = "WEBHOOK_URL"',
+          `timeout_s = ${Math.max(1, Math.min(30, Number(store.webhookTimeoutS) || 10)).toFixed(1)}`,
+        ]
+      : []),
     '',
   ].join('\n')
 }
@@ -167,6 +175,9 @@ export function buildDaemonEnv(
   }
   if (store.geminiApiKey.trim()) {
     env.GEMINI_API_KEY = store.geminiApiKey.trim()
+  }
+  if (store.webhookUrl.trim()) {
+    env.WEBHOOK_URL = store.webhookUrl.trim()
   }
   return env
 }

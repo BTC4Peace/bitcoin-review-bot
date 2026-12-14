@@ -30,6 +30,7 @@ from bitcoin_review_bot.github_app import mint_installation_token, revoke_instal
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.models import DynamicVerificationResult, PipelineResult, PullRequestInfo
 from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipeline
+from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
@@ -961,6 +962,8 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
             "auto_resolved_prs": {},
             "pending_conflicts": {},
             "conflict_tracking_issue_number": None,
+            "webhook_quota_alert_active": False,
+            "webhook_last_detected_ref": "",
         }
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -988,6 +991,8 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "conflict_tracking_issue_number": _normalize_issue_number(
             raw.get("conflict_tracking_issue_number")
         ),
+        "webhook_quota_alert_active": bool(raw.get("webhook_quota_alert_active", False)),
+        "webhook_last_detected_ref": str(raw.get("webhook_last_detected_ref") or "").strip(),
     }
 
 
@@ -1009,6 +1014,8 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "conflict_tracking_issue_number": _normalize_issue_number(
             state.get("conflict_tracking_issue_number")
         ),
+        "webhook_quota_alert_active": bool(state.get("webhook_quota_alert_active", False)),
+        "webhook_last_detected_ref": str(state.get("webhook_last_detected_ref") or "").strip(),
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -2808,6 +2815,81 @@ def _promote_draft_pr_to_ready(
         return False
 
 
+def _is_quota_blocked_result(result: PipelineResult) -> bool:
+    """Return True when a PipelineResult failed specifically due to LLM credit/quota margin."""
+    if bool(getattr(result, "quota_blocked", False)):
+        return True
+    if not bool(result.preflight_failed):
+        return False
+    err = str(result.error or "")
+    return "Pre-audit credit/quota check failed:" in err
+
+
+def _preflight_quota_failure_details(pf_results: Sequence[Any]) -> str:
+    """Format failing non-audit_worker backend credit/quota reasons, or '' if none failed."""
+    reasons = [
+        f"{r.backend_name}: {r.reason or r.summary or 'credit/quota check failed'}"
+        for r in pf_results
+        if (not r.ok) and getattr(r, "backend_name", "") != "audit_worker"
+    ]
+    return "; ".join(reasons)
+
+
+def _update_quota_alert_state(
+    notifier: DiscordWebhookNotifier | None,
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    blocked: bool,
+    details: str = "",
+    dry_run: bool = False,
+) -> None:
+    """Deduplicate quota-margin alerts: notify once per outage, reset when credits recover."""
+    if dry_run:
+        return
+    currently_active = bool(state.get("webhook_quota_alert_active", False))
+    if blocked:
+        if not currently_active:
+            if notifier is not None:
+                notifier.notify_quota_blocked(details=details or "LLM credits/quota below configured margin")
+            state["webhook_quota_alert_active"] = True
+            save_direct_sync_state(state_path, state)
+    elif currently_active:
+        state["webhook_quota_alert_active"] = False
+        save_direct_sync_state(state_path, state)
+
+
+def _notify_pr_detected_once(
+    notifier: DiscordWebhookNotifier | None,
+    state: dict[str, Any],
+    state_path: Path,
+    *,
+    ref_key: str,
+    source: str,
+    ref_label: str,
+    title: str,
+    url: str = "",
+    mode: str = "",
+    dry_run: bool = False,
+) -> None:
+    """Notify once per PR/commit ref (suppressed while quota-blocked or already notified for ref_key)."""
+    if dry_run or notifier is None or not notifier.enabled:
+        return
+    if bool(state.get("webhook_quota_alert_active", False)):
+        return
+    if str(state.get("webhook_last_detected_ref") or "").strip() == ref_key:
+        return
+    notifier.notify_pr_detected(
+        source=source,
+        ref_label=ref_label,
+        title=title,
+        url=url,
+        mode=mode,
+    )
+    state["webhook_last_detected_ref"] = ref_key
+    save_direct_sync_state(state_path, state)
+
+
 def _reconcile_auto_resolved_prs(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -2828,6 +2910,7 @@ def _reconcile_auto_resolved_prs(
     pipeline_runner: Callable[..., PipelineResult],
     worker_client: AuditWorkerClient | None = None,
     open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
+    notifier: DiscordWebhookNotifier | None = None,
 ) -> tuple[int, int, bool, bool]:
     """Auto-drop synthetic conflict resolutions on open Draft PRs once master advances cleanly.
 
@@ -3005,6 +3088,18 @@ def _reconcile_auto_resolved_prs(
             f"[Auto-drop] PR #{pr_num} ({up_head[:12]}) now applies cleanly ({clean_mode}); running fresh audit...",
             secrets,
         )
+        _notify_pr_detected_once(
+            notifier,
+            state,
+            state_path,
+            ref_key=f"auto-drop:{pr_num}:{clean_push_sha}",
+            source="Auto-drop Draft PR re-audit",
+            ref_label=f"#{pr_num} ({up_head[:12]})",
+            title=pr_title_str,
+            url=str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"),
+            mode=clean_mode,
+            dry_run=dry_run,
+        )
         synthetic_pr = PullRequestInfo(
             number=pr_num,
             title=pr_title_str,
@@ -3091,8 +3186,18 @@ def _reconcile_auto_resolved_prs(
             )
             if audit_res.preflight_failed:
                 preflight_blocked = True
+                if _is_quota_blocked_result(audit_res):
+                    _update_quota_alert_state(
+                        notifier,
+                        state,
+                        state_path,
+                        blocked=True,
+                        details=audit_res.error,
+                        dry_run=dry_run,
+                    )
             deferred = True
             continue
+        _update_quota_alert_state(notifier, state, state_path, blocked=False, dry_run=dry_run)
 
         # Force-push clean unmodified upstream commits to the mirror branch.
         fork_url = f"https://github.com/{ds.fork_repo}.git"
@@ -3130,6 +3235,7 @@ def _reconcile_auto_resolved_prs(
             secrets=secrets,
         )
 
+        promoted = False
         if pr_obj.get("draft") is True:
             node_id = str(pr_obj.get("node_id") or "").strip()
             promoted = _promote_draft_pr_to_ready(
@@ -3151,6 +3257,17 @@ def _reconcile_auto_resolved_prs(
             f"Auto-drop: PR #{pr_num} replaced with clean upstream commits ({clean_push_sha[:12]}) and re-audited.",
             secrets,
         )
+        if notifier is not None:
+            notifier.notify_pr_posted(
+                pr_url=str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"),
+                title=pr_title_str,
+                pr_number=pr_num,
+                is_draft=bool(pr_obj.get("draft") is True and not promoted),
+                action="promoted Draft -> Ready" if promoted else "updated",
+                mode=clean_mode,
+                help_wanted=bool(audit_res.help_wanted),
+                degraded=bool(audit_res.degraded),
+            )
 
     if not dry_run and dirty_state:
         save_direct_sync_state(state_path, state)
@@ -3216,6 +3333,7 @@ def _sync_conflict_tracking_issue(
     state_path: Path,
     target_base_sha: str,
     secrets: Sequence[str],
+    notifier: DiscordWebhookNotifier | None = None,
 ) -> None:
     """Create, update, or auto-close the single rolling GitHub tracking issue for pending conflicts."""
     pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
@@ -3274,6 +3392,18 @@ def _sync_conflict_tracking_issue(
             )
             if p_status == 200:
                 save_direct_sync_state(state_path, state)
+                if notifier is not None:
+                    recent_titles = [
+                        str(item.get("pr_title") or sha[:12])
+                        for sha, item in pending_map.items()
+                    ]
+                    notifier.notify_rolling_issue(
+                        target_repo=ds.target_repo,
+                        issue_number=issue_num,
+                        action="updated" if pending_map else "closed",
+                        pending_count=len(pending_map),
+                        recent_titles=recent_titles,
+                    )
                 return
             if not pending_map:
                 state["conflict_tracking_issue_number"] = None
@@ -3302,6 +3432,18 @@ def _sync_conflict_tracking_issue(
                             f"({len(pending_map)} blocked upstream merge(s)).",
                             secrets,
                         )
+                        if notifier is not None:
+                            recent_titles = [
+                                str(item.get("pr_title") or sha[:12])
+                                for sha, item in pending_map.items()
+                            ]
+                            notifier.notify_rolling_issue(
+                                target_repo=ds.target_repo,
+                                issue_number=new_num,
+                                action="created",
+                                pending_count=len(pending_map),
+                                recent_titles=recent_titles,
+                            )
     except Exception as exc:
         _log_err(
             f"Warning: failed to update conflict tracking issue on {ds.target_repo}: {_format_exc(exc)}",
@@ -3332,6 +3474,7 @@ def _reconcile_pending_conflicts(
     resolver_backend_override: ReviewerBackend | None = None,
     worker_client: AuditWorkerClient | None = None,
     open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
+    notifier: DiscordWebhookNotifier | None = None,
 ) -> tuple[int, int, bool, bool, bool]:
     """Retry previously skipped conflicts whenever target_base_sha advances on their conflicted files.
 
@@ -3472,10 +3615,21 @@ def _reconcile_pending_conflicts(
                 continue
 
             if resolver_backend_override is None:
-                pf_ok, _ = run_preflight_checks(cfg, force=False)
+                pf_ok, pf_results = run_preflight_checks(cfg, force=False)
                 if not pf_ok:
                     preflight_blocked = True
+                    quota_details = _preflight_quota_failure_details(pf_results)
+                    if quota_details:
+                        _update_quota_alert_state(
+                            notifier,
+                            state,
+                            state_path,
+                            blocked=True,
+                            details=quota_details,
+                            dry_run=dry_run,
+                        )
                     continue
+                _update_quota_alert_state(notifier, state, state_path, blocked=False, dry_run=dry_run)
 
             resolver_backend = (
                 resolver_backend_override
@@ -3561,6 +3715,18 @@ def _reconcile_pending_conflicts(
         _log_info(
             f"[Pending conflict] Auditing unblocked upstream merge {short_sha} ({mode}): {raw_title}",
             secrets,
+        )
+        _notify_pr_detected_once(
+            notifier,
+            state,
+            state_path,
+            ref_key=f"pending:{sha}:{effective_audit_head}",
+            source="Pending conflict retry",
+            ref_label=short_sha,
+            title=pr_title,
+            url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+            mode=mode,
+            dry_run=dry_run,
         )
         synthetic_pr = PullRequestInfo(
             number=0,
@@ -3661,8 +3827,18 @@ def _reconcile_pending_conflicts(
             )
             if audit_res.preflight_failed:
                 preflight_blocked = True
+                if _is_quota_blocked_result(audit_res):
+                    _update_quota_alert_state(
+                        notifier,
+                        state,
+                        state_path,
+                        blocked=True,
+                        details=audit_res.error,
+                        dry_run=dry_run,
+                    )
             deferred = True
             continue
+        _update_quota_alert_state(notifier, state, state_path, blocked=False, dry_run=dry_run)
 
         tok = get_app_token()
         upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
@@ -3726,6 +3902,17 @@ def _reconcile_pending_conflicts(
             f"[Pending conflict] Published unblocked PR for {short_sha} ({mode}){draft_note}: {pr_url}",
             secrets,
         )
+        if notifier is not None:
+            notifier.notify_pr_posted(
+                pr_url=pr_url,
+                title=pr_title,
+                pr_number=created_pr_num_box[0] if created_pr_num_box else None,
+                is_draft=draft_pr,
+                action="opened (unblocked conflict)",
+                mode=mode,
+                help_wanted=bool(audit_res.help_wanted),
+                degraded=bool(audit_res.degraded),
+            )
 
     if not dry_run and conflicts_changed:
         save_direct_sync_state(state_path, state)
@@ -3743,6 +3930,7 @@ def run_direct_sync_cycle(
     pipeline_runner: Callable[..., PipelineResult] = run_review_pipeline,
     resolver_backend_override: ReviewerBackend | None = None,
     worker_client: AuditWorkerClient | None = None,
+    webhook_notifier: DiscordWebhookNotifier | None = None,
 ) -> bool:
     """Sync upstream bitcoin/bitcoin merges -> audit locally -> open PRs directly on target_repo."""
     if cfg.direct_sync is None:
@@ -3753,6 +3941,13 @@ def run_direct_sync_cycle(
     all_secrets = list(secrets)
     if fork_token and fork_token not in all_secrets:
         all_secrets.append(fork_token)
+    effective_notifier = (
+        webhook_notifier
+        if webhook_notifier is not None
+        else DiscordWebhookNotifier(cfg.webhook, extra_secrets=all_secrets)
+    )
+    if effective_notifier.webhook_url and effective_notifier.webhook_url not in all_secrets:
+        all_secrets.append(effective_notifier.webhook_url)
 
     limit = max_prs if max_prs is not None else ds.max_prs_per_run
     if isinstance(limit, bool) or limit <= 0:
@@ -3995,6 +4190,17 @@ def run_direct_sync_cycle(
                     f"(head={head_sha[:12]}, allow_dynamic={req_allow_dynamic}, collapse_prior={req_collapse_prior}): {pr_title_str}",
                     all_secrets,
                 )
+                _notify_pr_detected_once(
+                    effective_notifier,
+                    state,
+                    state_path,
+                    ref_key=f"p0:{pr_num}:{head_sha}",
+                    source="P0 manual re-review",
+                    ref_label=f"{ds.target_repo}#{pr_num}",
+                    title=pr_title_str,
+                    url=pr_html_url,
+                    dry_run=dry_run,
+                )
                 try:
                     diff_base, resolved_head = _checkout_target_pr_for_review(
                         cfg.repository.clone_dir,
@@ -4069,9 +4275,19 @@ def run_direct_sync_cycle(
                     all_ok = False
                     if result.preflight_failed:
                         preflight_blocked = True
+                        if _is_quota_blocked_result(result):
+                            _update_quota_alert_state(
+                                effective_notifier,
+                                state,
+                                state_path,
+                                blocked=True,
+                                details=result.error,
+                                dry_run=dry_run,
+                            )
                     else:
                         completed_or_dropped_p0.add(pr_num)
                     continue
+                _update_quota_alert_state(effective_notifier, state, state_path, blocked=False, dry_run=dry_run)
 
                 pr_key = str(pr_num)
                 pr_rec = pr_reviews_p0.get(pr_key, {"count": 0, "last_head_sha": ""})
@@ -4121,6 +4337,15 @@ def run_direct_sync_cycle(
                     f"(labels unchanged, collapse_prior={req_collapse_prior}): {pr_html_url}",
                     all_secrets,
                 )
+                effective_notifier.notify_pr_posted(
+                    pr_url=pr_html_url,
+                    title=pr_title_str,
+                    pr_number=pr_num,
+                    is_draft=bool(pr_obj.get("draft", False)),
+                    action="reviewed",
+                    help_wanted=bool(result.help_wanted),
+                    degraded=bool(result.degraded),
+                )
 
             if not dry_run and completed_or_dropped_p0:
                 latest_disk_queue = load_manual_rereview_queue(cfg.repository.work_dir)
@@ -4149,6 +4374,7 @@ def run_direct_sync_cycle(
             pipeline_runner=pipeline_runner,
             worker_client=effective_worker,
             open_pr_index=open_pr_index,
+            notifier=effective_notifier,
         )
         if drop_preflight_blocked:
             preflight_blocked = True
@@ -4182,6 +4408,7 @@ def run_direct_sync_cycle(
             resolver_backend_override=resolver_backend_override,
             worker_client=effective_worker,
             open_pr_index=open_pr_index,
+            notifier=effective_notifier,
         )
         if pending_preflight_blocked:
             preflight_blocked = True
@@ -4446,9 +4673,26 @@ def run_direct_sync_cycle(
                                 + "; ".join(reasons),
                                 all_secrets,
                             )
+                            quota_details = _preflight_quota_failure_details(pf_results)
+                            if quota_details:
+                                _update_quota_alert_state(
+                                    effective_notifier,
+                                    state,
+                                    state_path,
+                                    blocked=True,
+                                    details=quota_details,
+                                    dry_run=dry_run,
+                                )
                             preflight_blocked = True
                             all_ok = False
                             break
+                        _update_quota_alert_state(
+                            effective_notifier,
+                            state,
+                            state_path,
+                            blocked=False,
+                            dry_run=dry_run,
+                        )
 
                     resolver_backend = (
                         resolver_backend_override
@@ -4576,6 +4820,18 @@ def run_direct_sync_cycle(
                 run_git(["clean", "-fdx"], cwd=cfg.repository.clone_dir)
 
                 _log_info(f"[P1 upstream] Auditing upstream merge {short_sha} ({mode}): {raw_title}", all_secrets)
+                _notify_pr_detected_once(
+                    effective_notifier,
+                    state,
+                    state_path,
+                    ref_key=f"p1:{sha}",
+                    source="P1 upstream merge",
+                    ref_label=short_sha,
+                    title=pr_title,
+                    url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+                    mode=mode,
+                    dry_run=dry_run,
+                )
                 synthetic_pr = PullRequestInfo(
                     number=0,
                     title=pr_title,
@@ -4685,8 +4941,18 @@ def run_direct_sync_cycle(
                     )
                     if result.preflight_failed:
                         preflight_blocked = True
+                        if _is_quota_blocked_result(result):
+                            _update_quota_alert_state(
+                                effective_notifier,
+                                state,
+                                state_path,
+                                blocked=True,
+                                details=result.error,
+                                dry_run=dry_run,
+                            )
                     all_ok = False
                     break
+                _update_quota_alert_state(effective_notifier, state, state_path, blocked=False, dry_run=dry_run)
 
                 audit_markdown = result.final_markdown
                 help_wanted = bool(result.help_wanted)
@@ -4787,6 +5053,16 @@ def run_direct_sync_cycle(
                 f"Published audited PR for {short_sha} ({mode}{cache_note}){draft_note}{status_note}: {pr_url} "
                 f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                 all_secrets,
+            )
+            effective_notifier.notify_pr_posted(
+                pr_url=pr_url,
+                title=pr_title,
+                pr_number=created_pr_num_holder[0] if created_pr_num_holder else None,
+                is_draft=draft_pr,
+                action="opened",
+                mode=mode,
+                help_wanted=help_wanted,
+                degraded=degraded,
             )
 
         # --- Priority 2 (trusted_authors) & Priority 3 (needs-audit) open PRs on target_repo ---
@@ -4934,6 +5210,17 @@ def run_direct_sync_cycle(
                         f"(author={author_login}, head={head_sha[:12]}, review {pr_count + 1}/{ds.max_reviews_per_pr}): {pr_title_str}",
                         all_secrets,
                     )
+                    _notify_pr_detected_once(
+                        effective_notifier,
+                        state,
+                        state_path,
+                        ref_key=f"p{tier}:{pr_num}:{head_sha}",
+                        source=f"P{tier} target PR ({reason})",
+                        ref_label=f"{ds.target_repo}#{pr_num}",
+                        title=pr_title_str,
+                        url=pr_html_url,
+                        dry_run=dry_run,
+                    )
                     try:
                         diff_base, resolved_head = _checkout_target_pr_for_review(
                             cfg.repository.clone_dir,
@@ -5001,9 +5288,19 @@ def run_direct_sync_cycle(
                         all_ok = False
                         if result.preflight_failed:
                             preflight_blocked = True
+                            if _is_quota_blocked_result(result):
+                                _update_quota_alert_state(
+                                    effective_notifier,
+                                    state,
+                                    state_path,
+                                    blocked=True,
+                                    details=result.error,
+                                    dry_run=dry_run,
+                                )
                             if not _has_pending_audits(cfg.repository.work_dir):
                                 break
                         continue
+                    _update_quota_alert_state(effective_notifier, state, state_path, blocked=False, dry_run=dry_run)
 
                     audit_markdown = result.final_markdown
                     help_wanted = bool(result.help_wanted)
@@ -5076,6 +5373,15 @@ def run_direct_sync_cycle(
                     f"[PR {pr_count + 1}/{ds.max_reviews_per_pr}, daily {daily_count}/{ds.max_reviews_per_day}]: {pr_html_url}",
                     all_secrets,
                 )
+                effective_notifier.notify_pr_posted(
+                    pr_url=pr_html_url,
+                    title=pr_title_str,
+                    pr_number=pr_num,
+                    is_draft=bool(pr_obj.get("draft", False)),
+                    action="reviewed",
+                    help_wanted=help_wanted,
+                    degraded=degraded,
+                )
 
         if not dry_run and (
             conflicts_changed
@@ -5093,6 +5399,7 @@ def run_direct_sync_cycle(
                 state_path=state_path,
                 target_base_sha=target_base_sha,
                 secrets=all_secrets,
+                notifier=effective_notifier,
             )
 
         _maybe_run_fork_branch_cleanup(

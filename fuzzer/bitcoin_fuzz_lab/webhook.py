@@ -94,6 +94,22 @@ class DiscordWebhookNotifier:
             content = content[: _MAX_DISCORD_CONTENT_CHARS - 3] + "..."
         return {"content": content}
 
+    @staticmethod
+    def format_quota_alert(*, backend: str, reason: str, summary: str = "") -> dict[str, str]:
+        """Format a redacted alert when Part 2 LLM credits/quota drop below configured margin."""
+        safe_backend = redact_secrets(backend or "unknown")[:80]
+        safe_reason = redact_secrets(reason or summary or "credit/quota below margin")[:600]
+        lines = [
+            f"[bitcoin-fuzz-lab] Part 2 LLM credits/quota below configured margin (`{safe_backend}`)",
+            f"- details: {safe_reason}",
+        ]
+        if summary and summary != reason:
+            lines.append(f"- summary: {redact_secrets(summary)[:300]}")
+        content = "\n".join(lines)
+        if len(content) > _MAX_DISCORD_CONTENT_CHARS:
+            content = content[: _MAX_DISCORD_CONTENT_CHARS - 3] + "..."
+        return {"content": content}
+
     def _call_custom_post(
         self, url: str, headers: dict[str, str], body: bytes
     ) -> int:
@@ -146,9 +162,9 @@ class DiscordWebhookNotifier:
         with opener.open(req, timeout=self.timeout_s) as resp:
             return int(getattr(resp, "status", 204))
 
-    def notify_crash(self, record: CrashRecord, *, is_new: bool) -> bool:
-        """Send webhook notification iff is_new is True and webhook_url is configured."""
-        if not is_new or not self.webhook_url:
+    def _post_payload(self, payload: dict[str, str]) -> bool:
+        """Validate webhook URL and POST JSON payload with retries and secret redaction."""
+        if not self.webhook_url:
             return False
 
         try:
@@ -160,7 +176,6 @@ class DiscordWebhookNotifier:
             )
             return False
 
-        payload = self.format_crash_alert(record)
         body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -219,3 +234,17 @@ class DiscordWebhookNotifier:
                 return False
 
         return False
+
+    def notify_crash(self, record: CrashRecord, *, is_new: bool) -> bool:
+        """Send webhook notification iff is_new is True and webhook_url is configured."""
+        if not is_new or not self.webhook_url:
+            return False
+        return self._post_payload(self.format_crash_alert(record))
+
+    def notify_quota_blocked(self, *, backend: str, reason: str, summary: str = "") -> bool:
+        """Send webhook notification when Part 2 LLM credit/quota check fails."""
+        if not self.webhook_url:
+            return False
+        return self._post_payload(
+            self.format_quota_alert(backend=backend, reason=reason, summary=summary)
+        )

@@ -16,6 +16,7 @@ const TEST_AUDITOR_CHOICES = {
 } as const
 
 const REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/
+const HTTPS_URL_PATTERN = /^https:\/\/[^\s/$.?#].[^\s]*$/i
 
 const inputSpec = InputSpec.of({
   targetRepo: Value.text({
@@ -344,6 +345,31 @@ const inputSpec = InputSpec.of({
     min: 120,
     max: 7200,
   }),
+  webhookUrl: Value.text({
+    name: i18n('Notification Webhook URL (optional)'),
+    description: i18n(
+      'Optional HTTPS Discord-compatible webhook URL for new PR detection, PR/Draft PR/Rolling Issue posts, and LLM quota-margin alerts. Leave blank to keep saved URL.',
+    ),
+    required: false,
+    default: null,
+    masked: true,
+    placeholder: 'https://discord.com/api/webhooks/...',
+  }),
+  clearWebhook: Value.toggle({
+    name: i18n('Clear Saved Webhook URL'),
+    default: false,
+  }),
+  webhookTimeoutS: Value.number({
+    name: i18n('Webhook HTTP Timeout (seconds)'),
+    description: i18n(
+      'HTTP timeout for webhook alert delivery (1 to 30 seconds).',
+    ),
+    required: true,
+    default: 10,
+    integer: true,
+    min: 1,
+    max: 30,
+  }),
 })
 
 export const configureBot = sdk.Action.withInput(
@@ -408,6 +434,8 @@ export const configureBot = sdk.Action.withInput(
       workerTimeoutS: s.workerTimeoutS,
       workerDynamicEnabled: s.workerDynamicEnabled,
       workerDynamicTimeoutS: s.workerDynamicTimeoutS,
+      clearWebhook: false,
+      webhookTimeoutS: s.webhookTimeoutS,
     }
   },
 
@@ -420,6 +448,17 @@ export const configureBot = sdk.Action.withInput(
           'Target Repository and Fork Repository must be in owner/repo format.',
         ),
       )
+    }
+    const existing = await storeJson.read().once()
+    const newWebhook = (input.webhookUrl ?? '').trim()
+    let webhookUrl = input.clearWebhook ? '' : existing?.webhookUrl || ''
+    if (newWebhook) {
+      if (!HTTPS_URL_PATTERN.test(newWebhook)) {
+        throw new Error(
+          i18n('Notification Webhook URL must be a valid https:// URL.'),
+        )
+      }
+      webhookUrl = newWebhook
     }
 
     await storeJson.merge(effects, {
@@ -467,6 +506,8 @@ export const configureBot = sdk.Action.withInput(
       workerTimeoutS: input.workerTimeoutS,
       workerDynamicEnabled: input.workerDynamicEnabled,
       workerDynamicTimeoutS: input.workerDynamicTimeoutS,
+      webhookUrl,
+      webhookTimeoutS: Math.max(1, Math.min(30, Math.trunc(input.webhookTimeoutS))),
     })
 
     return {

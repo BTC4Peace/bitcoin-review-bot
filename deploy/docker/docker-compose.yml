@@ -52,6 +52,8 @@ services:
       WORKER_MAX_RAM_GB: "${WORKER_MAX_RAM_GB:-16}"
       WORKER_MIN_HOST_FREE_RAM_GB: "${WORKER_MIN_HOST_FREE_RAM_GB:-4}"
       WORKER_STARTUP_WARMUP_DELAY_S: "${WORKER_STARTUP_WARMUP_DELAY_S:-15}"
+      WORKER_WEBHOOK_URL: "${WORKER_WEBHOOK_URL:-}"
+      WORKER_WEBHOOK_TIMEOUT_S: "${WORKER_WEBHOOK_TIMEOUT_S:-10}"
       HF_HOME: "/opt/audit-worker/hf_cache"
       HF_HUB_OFFLINE: "1"
     volumes:
@@ -89,6 +91,7 @@ services:
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY in deploy/docker/.env}"
       AUDIT_WORKER_API_KEY: "${AUDIT_WORKER_API_KEY:?Set AUDIT_WORKER_API_KEY in deploy/docker/.env}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      WEBHOOK_URL: "${WEBHOOK_URL:-}"
       POLL_INTERVAL: "${POLL_INTERVAL:-300}"
     volumes:
       - bot_data:/data

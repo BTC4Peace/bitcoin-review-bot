@@ -13,6 +13,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Setup Python 3.12 for bot unit tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run bot unit tests
+        shell: bash
+        run: |
+          PYTHONPATH=src python3 -m unittest discover -s tests/unit -p "test_*.py" -v
+
       - name: Setup StartOS build environment
         uses: Start9Labs/start-technologies/.github/actions/setup-build-env@master
         with:
@@ -38,11 +48,22 @@ jobs:
           npm install --no-audit --no-fund
           touch node_modules
 
+      - name: Type-check StartOS package and run container smoke test
+        working-directory: deploy/startos
+        shell: bash
+        run: |
+          npx tsc --noEmit
+          npx prettier --config node_modules/@start9labs/start-sdk/prettier.config.json --write startos
+          make stage-app
+          docker build -t bitcoin-review-bot:smoke .
+          docker run --rm --entrypoint /bin/bash \
+            -v "${GITHUB_WORKSPACE}/scripts/smoke_check_bot_container.sh:/tmp/smoke_check_bot_container.sh:ro" \
+            bitcoin-review-bot:smoke -c "tr -d '\r' < /tmp/smoke_check_bot_container.sh | bash"
+
       - name: Build bitcoin-review-bot_x86_64.s9pk
         working-directory: deploy/startos
         shell: bash
         run: |
-          npx prettier --config node_modules/@start9labs/start-sdk/prettier.config.json --write startos
           make x86_64
 
       - name: Upload s9pk artifact

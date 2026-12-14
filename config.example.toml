@@ -158,3 +158,8 @@ use_g1_credits = false
 # max_mutation_bytes = 12000
 # max_coverage_bytes = 8000
 # dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check", "mutation_test", "tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "valgrind_fuzz", "fuzz_coverage", "bench_sanity", "lint_check"]
+
+# Optional Discord-compatible HTTPS webhook notifications (new PR work, PR/Draft PR/Rolling Issue posts, quota margin):
+# [webhook]
+# url_env = "WEBHOOK_URL"
+# timeout_s = 10.0

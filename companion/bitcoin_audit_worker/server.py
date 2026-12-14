@@ -48,6 +48,7 @@ from bitcoin_audit_worker.rag_engine import (
     RagNotReadyError,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
+from bitcoin_audit_worker.webhook import WorkerWebhookNotifier
 
 MAX_REQUEST_BYTES = 65_536
 MAX_DYNAMIC_REQUEST_BYTES = 2_097_152
@@ -172,6 +173,8 @@ class WorkerConfig:
     max_worker_ram_gb: int = 28
     min_host_free_ram_gb: int = 12
     startup_warmup_delay_s: float = 30.0
+    webhook_url: str = ""
+    webhook_timeout_s: float = 10.0
 
     def to_dynamic_config(self) -> DynamicConfig:
         return DynamicConfig(
@@ -239,18 +242,38 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         static_analyzer: StaticAnalyzer,
         rag_engine: RagEngine,
         dynamic_manager: DynamicJobManager | None = None,
+        webhook_notifier: WorkerWebhookNotifier | None = None,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
         self.static_analyzer = static_analyzer
         self.rag_engine = rag_engine
+        self.webhook_notifier = webhook_notifier or WorkerWebhookNotifier(
+            config.webhook_url,
+            timeout_s=config.webhook_timeout_s,
+            extra_secrets=(config.api_key,) if config.api_key else (),
+        )
         self.dynamic_manager = dynamic_manager or DynamicJobManager(
             config.to_dynamic_config(),
             git_manager,
             static_analyzer=static_analyzer,
+            webhook_notifier=self.webhook_notifier,
         )
         self.trusted_proxy_ips = self._build_trusted_ips(config.gateway_ip)
         super().__init__(server_address, RequestHandlerClass)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc_type, exc_val, _ = sys.exc_info()
+        super().handle_error(request, client_address)
+        if exc_val is not None:
+            token = self.current_auth_token()
+            self.webhook_notifier.notify_error(
+                category="http_unhandled",
+                summary=f"Unhandled HTTP server exception ({exc_type.__name__ if exc_type else 'Error'})",
+                details=redact_secret(str(exc_val), token),
+                dedup_key=f"http_unhandled:{exc_type.__name__ if exc_type else 'Error'}",
+                extra_secrets=(token,) if token else (),
+            )
 
     @staticmethod
     def _build_trusted_ips(gateway_ip: str) -> frozenset[str]:
@@ -737,7 +760,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
         except Exception as exc:
             logger.exception("Dynamic dry-run submission failed: %s", exc)
-            self._send_json(500, {"error": redact_secret(str(exc), token)})
+            redacted_err = redact_secret(str(exc), token)
+            self.server.webhook_notifier.notify_error(
+                category="http_500",
+                summary="POST /v1/dynamic/dry-run returned HTTP 500",
+                details=redacted_err,
+                dedup_key="http_500:/v1/dynamic/dry-run",
+                extra_secrets=(token,) if token else (),
+            )
+            self._send_json(500, {"error": redacted_err})
             return
         self._send_json(202, res)
 
@@ -1174,7 +1205,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(502, {"error": redact_secret(str(exc), token)})
             return
         except Exception as exc:
-            self._send_json(500, {"error": redact_secret(f"Static analysis failed: {exc}", token)})
+            redacted_err = redact_secret(f"Static analysis failed: {exc}", token)
+            self.server.webhook_notifier.notify_error(
+                category="http_500",
+                summary="POST /v1/analyze static analysis returned HTTP 500",
+                details=redacted_err,
+                dedup_key="http_500:/v1/analyze:static",
+                extra_secrets=(token,) if token else (),
+            )
+            self._send_json(500, {"error": redacted_err})
             return
 
         rag_result: dict[str, Any] | None = None
@@ -1190,7 +1229,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(503, {"error": "RAG index is not ready", "state": exc.state})
                 return
             except Exception as exc:
-                self._send_json(500, {"error": redact_secret(f"RAG search failed: {exc}", token)})
+                redacted_err = redact_secret(f"RAG search failed: {exc}", token)
+                self.server.webhook_notifier.notify_error(
+                    category="http_500",
+                    summary="POST /v1/analyze RAG search returned HTTP 500",
+                    details=redacted_err,
+                    dedup_key="http_500:/v1/analyze:rag",
+                    extra_secrets=(token,) if token else (),
+                )
+                self._send_json(500, {"error": redacted_err})
                 return
 
         warnings: list[str] = []
@@ -1215,11 +1262,17 @@ def build_server(
     static_analyzer: StaticAnalyzer | None = None,
     rag_engine: RagEngine | None = None,
     dynamic_manager: DynamicJobManager | None = None,
+    webhook_notifier: WorkerWebhookNotifier | None = None,
     start_rag: bool = True,
     async_rag_start: bool = True,
     start_dynamic_warmup: bool = False,
 ) -> WorkerHTTPServer:
     """Construct WorkerHTTPServer and optionally initialize background RAG/dynamic warmup."""
+    notifier = webhook_notifier or WorkerWebhookNotifier(
+        config.webhook_url,
+        timeout_s=config.webhook_timeout_s,
+        extra_secrets=(config.api_key,) if config.api_key else (),
+    )
     gm = git_manager or GitCloneManager(
         config.clone_dir,
         default_repo_url=config.default_repo_url,
@@ -1231,6 +1284,12 @@ def build_server(
         bugs_jsonl_path=config.bugs_jsonl_path,
         embedder_name=config.embedder_name,
         triage_min_confidence=config.triage_min_confidence,
+        on_error_cb=lambda summary, details: notifier.notify_error(
+            category="rag_error",
+            summary=summary,
+            details=details,
+            dedup_key=f"rag:{summary}",
+        ),
     )
     if start_rag:
         re_engine.start(async_=async_rag_start)
@@ -1239,6 +1298,7 @@ def build_server(
         config.to_dynamic_config(),
         gm,
         static_analyzer=sa,
+        webhook_notifier=notifier,
     )
     if start_dynamic_warmup and config.dynamic_enabled:
         try:
@@ -1254,6 +1314,7 @@ def build_server(
         static_analyzer=sa,
         rag_engine=re_engine,
         dynamic_manager=dm,
+        webhook_notifier=notifier,
     )
 
 
@@ -1558,6 +1619,15 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         type=float,
         default=float(os.environ.get("WORKER_STARTUP_WARMUP_DELAY_S", "30.0")),
     )
+    parser.add_argument(
+        "--webhook-url",
+        default=os.environ.get("WORKER_WEBHOOK_URL", ""),
+    )
+    parser.add_argument(
+        "--webhook-timeout-s",
+        type=float,
+        default=float(os.environ.get("WORKER_WEBHOOK_TIMEOUT_S", "10.0")),
+    )
     ns = parser.parse_args(list(argv) if argv is not None else None)
     return WorkerConfig(
         host=ns.host,
@@ -1616,6 +1686,8 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         max_worker_ram_gb=max(0, min(512, ns.max_worker_ram_gb)),
         min_host_free_ram_gb=max(0, min(256, ns.min_host_free_ram_gb)),
         startup_warmup_delay_s=max(0.0, min(600.0, ns.startup_warmup_delay_s)),
+        webhook_url=str(ns.webhook_url or "").strip(),
+        webhook_timeout_s=max(1.0, min(30.0, ns.webhook_timeout_s)),
     )
 
 

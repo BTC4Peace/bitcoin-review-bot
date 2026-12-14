@@ -604,6 +604,55 @@ class CampaignManagerTests(unittest.TestCase):
             self.assertEqual(res_fresh.rounds[0].round_index, 1)
             self.assertEqual(res_fresh.total_spent_usd, 0.40)
 
+    def test_quota_blocked_webhook_notifies_once_per_outage(self) -> None:
+        from bitcoin_fuzz_lab.webhook import DiscordWebhookNotifier
+
+        sent: list[str] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append(json.loads(body.decode("utf-8"))["content"])
+            return 204
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FuzzerConfig(
+                data_dir=root / "data",
+                llm_enabled=True,
+                llm_max_rounds=1,
+                llm_max_usd=1.0,
+                webhook_url="https://discord.com/api/webhooks/1/abc",
+            )
+            vault = CrashVault(cfg.crashes_dir)
+            notifier = DiscordWebhookNotifier(cfg, http_post_fn=fake_post, sleep_fn=lambda _: None)
+            backend = _StubBackend(credit_ok=False)
+
+            def ok_cmd(cmd, *, cwd, env, **kwargs):
+                if cmd[:2] == ["llvm-cov", "export"]:
+                    return SubprocessResult(0, json.dumps({"coverage_pct": 12.0}), False, False, False, 0.02)
+                return SubprocessResult(0, "ok", False, False, False, 0.02)
+
+            mgr = CampaignManager(cfg, vault, webhook=notifier, backend=backend, run_cmd_fn=ok_cmd)
+
+            # First blocked campaign fires once
+            r1 = mgr.run_campaign(subsystem="txgraph")
+            self.assertEqual(r1.status, "blocked")
+            self.assertEqual(len(sent), 1)
+            self.assertIn("below configured margin", sent[0])
+
+            # Second consecutive blocked campaign is deduplicated
+            r2 = mgr.run_campaign(subsystem="txgraph")
+            self.assertEqual(r2.status, "blocked")
+            self.assertEqual(len(sent), 1)
+
+            # Recovery clears latch; next outage alerts again
+            backend.credit_ok = True
+            r3 = mgr.run_campaign(subsystem="txgraph")
+            self.assertEqual(r3.status, "promoted")
+            backend.credit_ok = False
+            r4 = mgr.run_campaign(subsystem="txgraph")
+            self.assertEqual(r4.status, "blocked")
+            self.assertEqual(len(sent), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

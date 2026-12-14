@@ -425,6 +425,7 @@ class CampaignManager:
         self._run_cmd = run_cmd_fn or run_guarded_subprocess
         self._lock = threading.Lock()
         self._active = False
+        self._quota_alert_active = False
         self._status: dict[str, Any] = {
             "active": False,
             "campaign_id": "",
@@ -796,6 +797,17 @@ class CampaignManager:
             credit_res = backend.check_credits(force=True)
             if not credit_res.ok:
                 reason = f"Credit/quota check failed: {credit_res.reason or credit_res.summary}"
+                should_notify = False
+                with self._lock:
+                    if not self._quota_alert_active:
+                        self._quota_alert_active = True
+                        should_notify = True
+                if should_notify and self.webhook is not None:
+                    self.webhook.notify_quota_blocked(
+                        backend=backend.name,
+                        reason=credit_res.reason,
+                        summary=credit_res.summary,
+                    )
                 self._update_status(
                     active=False,
                     campaign_id=campaign_id,
@@ -817,6 +829,8 @@ class CampaignManager:
                     stop_reason=reason,
                     staging_dir=str(staging_root / chosen_subsystem),
                 )
+            with self._lock:
+                self._quota_alert_active = False
 
             workspace = StagedWorkspace(staging_root, chosen_subsystem)
             workspace.ensure_initialized()

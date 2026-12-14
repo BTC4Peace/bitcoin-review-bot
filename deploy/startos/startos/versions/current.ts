@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.4.0:5',
+  version: '0.4.0:6',
   releaseNotes: {
     en_US:
-      'Upgrade audit quality, test coverage integration, and review readability: add <overlapping_open_prs> prerequisite hints, target-base patch-aware static analysis with automatic upstream SHA fallback, specialized Audit A/B adversarial lenses, smart Test Auditor gating, bench_sanity + lint_check dynamic suite support (15 suites), adaptive routine vs help-wanted review length with collapsible Minor Nits, conditional Key Lines to Double-Check, no redundant passing dynamic-stats prose, and deterministic Line-3 Dynamic status callout injection.',
+      'Add optional Discord-compatible HTTPS webhook notifications (masked in Configure Pipeline & Sync) for new PR/merge pickup, Ready PR / Draft PR / Rolling Conflict Issue posts, and deduplicated once-per-outage LLM credit/quota margin alerts.',
   },
   migrations: {
     up: async () => {},

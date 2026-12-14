@@ -183,6 +183,7 @@ class PipelineResult:
     ok: bool = True
     error: str = ""
     preflight_failed: bool = False
+    quota_blocked: bool = False
     test_auditor: StageResult | None = None
     target_compile_failed: bool = False
     target_compile_error: str = ""

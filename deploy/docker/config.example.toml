@@ -108,3 +108,7 @@ dynamic_suites = [
     "bench_sanity",
     "lint_check",
 ]
+
+[webhook]
+url_env = "WEBHOOK_URL"
+timeout_s = 10.0

@@ -553,6 +553,10 @@ def run_review_pipeline(
                 for r in preflight_results
                 if not r.ok
             ]
+            llm_quota_failed = any(
+                (not r.ok) and r.backend_name != "audit_worker"
+                for r in preflight_results
+            )
             msg = redact_secrets("Pre-audit credit/quota check failed: " + "; ".join(reasons))
             _log_pipeline(f"PR #{pr.number}: {msg}")
             return PipelineResult(
@@ -561,6 +565,7 @@ def run_review_pipeline(
                 ok=False,
                 error=msg,
                 preflight_failed=True,
+                quota_blocked=llm_quota_failed,
             )
 
     if sync_clone:

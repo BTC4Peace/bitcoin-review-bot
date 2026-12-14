@@ -54,12 +54,22 @@ jobs:
           npm install --no-audit --no-fund
           touch node_modules
 
-      - name: Type-check and build bitcoin-audit-worker_x86_64.s9pk
+      - name: Type-check StartOS package and run container compile smoke test
         working-directory: deploy/startos-worker
         shell: bash
         run: |
           npx tsc --noEmit
           npx prettier --config node_modules/@start9labs/start-sdk/prettier.config.json --write startos
+          make stage-app
+          docker build -t bitcoin-audit-worker:smoke .
+          docker run --rm --user worker --entrypoint /bin/bash \
+            -v "${GITHUB_WORKSPACE}/companion/scripts/smoke_check_container.sh:/tmp/smoke_check_container.sh:ro" \
+            bitcoin-audit-worker:smoke -c "tr -d '\r' < /tmp/smoke_check_container.sh | bash"
+
+      - name: Build bitcoin-audit-worker_x86_64.s9pk
+        working-directory: deploy/startos-worker
+        shell: bash
+        run: |
           make x86_64
 
       - name: Upload worker s9pk artifact

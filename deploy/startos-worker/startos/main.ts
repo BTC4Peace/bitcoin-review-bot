@@ -69,6 +69,11 @@ export const main = sdk.setupMain(async ({ effects }) => {
     0,
     Math.min(256, Math.trunc(store.minHostFreeRamGb)),
   )
+  const webhookTimeoutS = Math.max(
+    1,
+    Math.min(30, Math.trunc(store.webhookTimeoutS)),
+  )
+  const webhookUrl = store.webhookUrl.trim()
 
   return sdk.Daemons.of(effects).addDaemon('worker-api', {
     subcontainer: workerSub,
@@ -136,6 +141,8 @@ export const main = sdk.setupMain(async ({ effects }) => {
         WORKER_MAX_RAM_GB: String(maxWorkerRamGb),
         WORKER_MIN_HOST_FREE_RAM_GB: String(minHostFreeRamGb),
         WORKER_STARTUP_WARMUP_DELAY_S: '30',
+        WORKER_WEBHOOK_TIMEOUT_S: String(webhookTimeoutS),
+        ...(webhookUrl ? { WORKER_WEBHOOK_URL: webhookUrl } : {}),
         HF_HOME: '/opt/audit-worker/hf_cache',
         HF_HUB_OFFLINE: '1',
       },

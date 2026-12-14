@@ -312,9 +312,11 @@ class RagEngine:
         triage_min_confidence: float | None = None,
         use_hashing_embedder: bool = False,
         mutant_rag_mod: Any | None = None,
+        on_error_cb: Any | None = None,
     ) -> None:
         self.index_dir = Path(index_dir)
         self.bugs_jsonl_path = Path(bugs_jsonl_path) if bugs_jsonl_path else None
+        self._on_error_cb = on_error_cb
         self.embedder_name = (
             embedder_name
             or os.environ.get("WORKER_EMBEDDER", "").strip()
@@ -368,6 +370,11 @@ class RagEngine:
             with self._state_lock:
                 self._state = "error"
                 self._error = str(exc)
+            if self._on_error_cb is not None:
+                try:
+                    self._on_error_cb("RAG dataset resolution failed", str(exc))
+                except Exception:
+                    pass
             return self.status()
 
         manifest_path = self.index_dir / WORKER_MANIFEST_FILE
@@ -488,6 +495,11 @@ class RagEngine:
             with self._state_lock:
                 self._error = str(exc)
                 self._state = "error"
+            if self._on_error_cb is not None:
+                try:
+                    self._on_error_cb("RAG index build failed", str(exc))
+                except Exception:
+                    pass
         finally:
             if staging_dir is not None and staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)

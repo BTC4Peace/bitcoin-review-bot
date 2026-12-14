@@ -58,6 +58,10 @@ export const storeSchema = z.looseObject({
     .string()
     .catch('src/consensus/,src/script/,src/validation.cpp'),
   pollIntervalSeconds: z.number().catch(300),
+
+  // Optional Discord-compatible HTTPS webhook notifications
+  webhookUrl: z.string().catch(''),
+  webhookTimeoutS: z.number().catch(10),
 })
 
 export type BotStore = z.infer<typeof storeSchema>

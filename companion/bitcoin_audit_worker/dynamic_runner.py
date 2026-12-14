@@ -3706,9 +3706,11 @@ class DynamicJobManager:
         git_manager: GitCloneManager,
         runner: DynamicRunner | None = None,
         static_analyzer: StaticAnalyzer | None = None,
+        webhook_notifier: Any | None = None,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
+        self.webhook_notifier = webhook_notifier
         self.runner = runner or DynamicRunner(
             config,
             git_manager,
@@ -3882,6 +3884,12 @@ class DynamicJobManager:
                     self._warming_active = False
                     self._busy_or_warming = bool(self._active_job_id or self._high_queue or self._low_queue)
                     self._cond.notify_all()
+                self._notify_infra_error(
+                    category="warmup_error",
+                    summary="Dynamic primary warm-up failed",
+                    details=str(exc),
+                    dedup_key="warmup:primary",
+                )
                 return
 
             try:
@@ -3898,6 +3906,12 @@ class DynamicJobManager:
                         logger.warning("Skipping %s warm-up due to low host memory: %s", label, mem_reason)
                         with self._lock:
                             self._last_error = mem_reason
+                        self._notify_infra_error(
+                            category="oom_guard",
+                            summary=f"Skipped {label} warm-up due to low host memory",
+                            details=mem_reason,
+                            dedup_key=f"warmup_oom:{label}",
+                        )
                         continue
                     t_stage = time.monotonic()
                     logger.info("[warmup] Stage %d/%d: %s...", idx, total_stages, label)
@@ -3910,6 +3924,12 @@ class DynamicJobManager:
                         logger.warning("Dynamic %s warm-up failed (primary remains ready): %s", label, exc)
                         with self._lock:
                             self._last_error = f"{label} warm-up failed: {exc}"
+                        self._notify_infra_error(
+                            category="warmup_error",
+                            summary=f"Dynamic {label} warm-up failed (primary remains ready)",
+                            details=str(exc),
+                            dedup_key=f"warmup:{label}",
+                        )
             finally:
                 logger.info(
                     "[warmup] Finished %d-stage warm-up in %.1fs (ccache=%.1f MB)",
@@ -4369,6 +4389,87 @@ class DynamicJobManager:
             "suite_timings": timings,
         }
 
+    def _notify_infra_error(
+        self,
+        *,
+        category: str,
+        summary: str,
+        details: str = "",
+        dedup_key: str = "",
+    ) -> None:
+        notifier = self.webhook_notifier
+        if notifier is None:
+            return
+        try:
+            notifier.notify_error(
+                category=category,
+                summary=summary,
+                details=details,
+                dedup_key=dedup_key,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _extract_oom_guard_detail(result: Mapping[str, Any]) -> str:
+        """Return first [OOM-GUARD] diagnostic found in job result, or '' if none."""
+        for key in ("error", "failure_summary"):
+            val = str(result.get(key) or "")
+            if "[OOM-GUARD]" in val:
+                return val
+        for section_key in ("build", "fuzz_build"):
+            sec = result.get(section_key)
+            if isinstance(sec, Mapping):
+                tail = str(sec.get("error_tail") or "")
+                if "[OOM-GUARD]" in tail:
+                    return f"{section_key}: {tail}"
+        suites = result.get("suites")
+        if isinstance(suites, Mapping):
+            for sname, sres in suites.items():
+                if not isinstance(sres, Mapping):
+                    continue
+                for fld in ("error_tail", "error", "details"):
+                    txt = str(sres.get(fld) or "")
+                    if "[OOM-GUARD]" in txt:
+                        return f"{sname}: {txt}"
+        return ""
+
+    def _notify_job_infra_outcome(
+        self,
+        job_id: str,
+        result: Mapping[str, Any],
+        *,
+        unhandled_exc: Exception | None = None,
+    ) -> None:
+        """Fire infra error alerts ONLY for unhandled exceptions, OOM-GUARD kills, or job timeouts."""
+        head_short = str(result.get("head_sha") or "")[:12]
+        if unhandled_exc is not None:
+            self._notify_infra_error(
+                category="job_exception",
+                summary=f"Unhandled exception in dynamic job {job_id[:8]} ({head_short})",
+                details=str(unhandled_exc),
+                dedup_key=f"job_exc:{job_id}",
+            )
+            return
+
+        oom_detail = self._extract_oom_guard_detail(result)
+        if oom_detail:
+            self._notify_infra_error(
+                category="oom_guard",
+                summary=f"Dynamic job {job_id[:8]} ({head_short}) triggered OOM-GUARD",
+                details=oom_detail,
+                dedup_key=f"job_oom:{job_id}",
+            )
+            return
+
+        if str(result.get("status") or "").strip().lower() == "timed_out":
+            self._notify_infra_error(
+                category="job_timeout",
+                summary=f"Dynamic job {job_id[:8]} ({head_short}) timed out",
+                details=str(result.get("failure_summary") or result.get("error") or ""),
+                dedup_key=f"job_timeout:{job_id}",
+            )
+
     def _worker_loop(self) -> None:
         while True:
             with self._lock:
@@ -4416,6 +4517,7 @@ class DynamicJobManager:
 
             self.idle_fuzzer.pause_and_wait()
             job_kind = params.get("_job_kind", "pr_audit")
+            unhandled_exc: Exception | None = None
             try:
                 if job_kind == "eval_harness":
                     result = fuzz_deep_runner.run_eval_harness(
@@ -4452,6 +4554,7 @@ class DynamicJobManager:
                     run_params = {k: v for k, v in params.items() if k != "_job_kind"}
                     result = self.runner.run_job(job_id=job_id, progress_cb=_on_progress, **run_params)
             except Exception as exc:
+                unhandled_exc = exc
                 logger.exception("Unhandled error in dynamic job %s: %s", job_id, exc)
                 result = {
                     "job_id": job_id,
@@ -4509,5 +4612,6 @@ class DynamicJobManager:
                         and bool(self._fuzz_nosan_warmed_sha)
                     )
                 self._cond.notify_all()
+            self._notify_job_infra_outcome(job_id, result, unhandled_exc=unhandled_exc)
             if can_resume_idle:
                 self.idle_fuzzer.resume()

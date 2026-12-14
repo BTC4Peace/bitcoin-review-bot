@@ -154,6 +154,14 @@ const dict = {
   'Pull request number must be a positive integer.': 130,
   'PR Re-Review Queued': 131,
   'Queued PR for Priority-0 re-review on the next sync cycle (PR labels will not be modified).': 132,
+
+  // Webhook notifications
+  'Notification Webhook URL (optional)': 133,
+  'Optional HTTPS Discord-compatible webhook URL for new PR detection, PR/Draft PR/Rolling Issue posts, and LLM quota-margin alerts. Leave blank to keep saved URL.': 134,
+  'Clear Saved Webhook URL': 135,
+  'Webhook HTTP Timeout (seconds)': 136,
+  'HTTP timeout for webhook alert delivery (1 to 30 seconds).': 137,
+  'Notification Webhook URL must be a valid https:// URL.': 138,
 } as const
 
 /**

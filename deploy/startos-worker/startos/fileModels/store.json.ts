@@ -29,6 +29,8 @@ export const storeSchema = z.looseObject({
   idleFuzzEnabled: z.boolean().catch(true),
   maxWorkerRamGb: z.number().catch(28),
   minHostFreeRamGb: z.number().catch(12),
+  webhookUrl: z.string().catch(''),
+  webhookTimeoutS: z.number().catch(10),
 })
 
 export type WorkerStore = z.infer<typeof storeSchema>

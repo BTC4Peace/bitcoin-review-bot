@@ -24,7 +24,7 @@ _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DOS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
 
-_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends", "direct_sync", "audit_worker"})
+_TOP_LEVEL_KEYS = frozenset({"repository", "pipeline", "backends", "direct_sync", "audit_worker", "webhook"})
 _REPO_KEYS = frozenset(
     {
         "owner_repo",
@@ -127,6 +127,7 @@ _AUDIT_WORKER_KEYS = frozenset(
         "dynamic_suites",
     }
 )
+_WEBHOOK_KEYS = frozenset({"url", "url_env", "timeout_s"})
 _ALLOWED_WORKER_SUITES = frozenset({"static", "rag"})
 _ALLOWED_DYNAMIC_SUITES = frozenset(
     {
@@ -276,12 +277,20 @@ class AuditWorkerConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WebhookConfig:
+    url: str = ""
+    url_env: str = "WEBHOOK_URL"
+    timeout_s: float = 10.0
+
+
+@dataclass(frozen=True, slots=True)
 class BotConfig:
     repository: RepositoryConfig
     pipeline: PipelineConfig
     backends: dict[str, BackendConfig]
     direct_sync: DirectSyncConfig | None = None
     audit_worker: AuditWorkerConfig | None = None
+    webhook: WebhookConfig | None = None
 
 
 def _require_table(data: Mapping[str, Any], key: str, *, required: bool = True) -> dict[str, Any]:
@@ -503,6 +512,20 @@ def resolve_secret(
             )
         raise ConfigError(f"Required secret environment variable {cleaned!r} is not set or empty.")
     return secret
+
+
+def resolve_webhook_url(
+    cfg: WebhookConfig | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve an optional webhook URL from WebhookConfig.url or its configured env var."""
+    if cfg is not None and cfg.url.strip():
+        return cfg.url.strip()
+    env_name = cfg.url_env.strip() if cfg is not None else "WEBHOOK_URL"
+    if not env_name:
+        return ""
+    return resolve_secret(env_name, environ=environ, required=False)
 
 
 def load_config(path: Path) -> BotConfig:
@@ -1099,12 +1122,46 @@ def load_config(path: Path) -> BotConfig:
             dynamic_suites=dynamic_suites,
         )
 
+    webhook: WebhookConfig | None = None
+    if "webhook" in raw:
+        wh_tbl = _require_table(raw, "webhook", required=True)
+        _check_unknown_keys(wh_tbl, _WEBHOOK_KEYS, "webhook")
+        raw_wh_url = _as_str(wh_tbl.get("url", ""), "webhook.url")
+        if raw_wh_url:
+            wh_url = _validate_url(
+                raw_wh_url,
+                "webhook.url",
+                allowed_schemes=("https",),
+                allow_query_fragment=True,
+            )
+        else:
+            wh_url = ""
+        wh_url_env = _validate_env_name(
+            wh_tbl.get("url_env", "WEBHOOK_URL"),
+            "webhook.url_env",
+            allow_empty=True,
+        )
+        wh_timeout_s = _as_positive_float(
+            wh_tbl.get("timeout_s", 10.0),
+            "webhook.timeout_s",
+        )
+        if not (1.0 <= wh_timeout_s <= 30.0):
+            raise ConfigError(
+                f"webhook.timeout_s must be between 1.0 and 30.0 (got {wh_timeout_s})."
+            )
+        webhook = WebhookConfig(
+            url=wh_url,
+            url_env=wh_url_env,
+            timeout_s=wh_timeout_s,
+        )
+
     return BotConfig(
         repository=repository,
         pipeline=pipeline,
         backends=backends,
         direct_sync=direct_sync,
         audit_worker=audit_worker,
+        webhook=webhook,
     )
 
 

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "==> Checking bitcoin-audit-worker core toolchain binaries..."
+python3 --version
+clang --version
+clang++ --version
+g++ --version
+clang-tidy --version
+llvm-cov --version
+llvm-profdata --version
+ld.lld --version
+cmake --version
+ninja --version
+ccache --version
+valgrind --version
+ruff --version
+bcore-mutation --help >/dev/null
+bitcoin-audit-worker --help >/dev/null
+bash -n /usr/local/bin/entrypoint.sh
+
+echo "==> Checking bundled RAG assets, TSan libc++, and Python imports..."
+test -f /opt/audit-worker/data/bugs.jsonl
+test -d /opt/audit-worker/hf_cache
+test -d /opt/tsan-libcxx/lib
+test -d /opt/tsan-libcxx/include/c++/v1
+python3 - <<'PY'
+import capnp
+import faiss
+import sentence_transformers
+import tree_sitter_cpp
+import zmq
+import bitcoin_audit_worker.dynamic_runner
+import bitcoin_audit_worker.rag_engine
+import bitcoin_audit_worker.server
+import bitcoin_audit_worker.webhook
+print("bitcoin_audit_worker imports OK")
+PY
+
+echo "==> Running C++20 live compile & link smoke tests (ASan/UBSan, TSan+libc++, GCC)..."
+TMP_SMOKE="$(mktemp -d /tmp/audit-worker-smoke.XXXXXX)"
+trap 'rm -rf "$TMP_SMOKE"' EXIT
+
+cat > "$TMP_SMOKE/smoke.cpp" <<'EOF'
+#include <iostream>
+#include <string_view>
+#include <vector>
+
+int main() {
+    std::vector<int> v{1, 2, 3};
+    std::string_view sv = "ok";
+    return (v.size() == 3 && sv == "ok") ? 0 : 1;
+}
+EOF
+
+clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fuse-ld=lld \
+    "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_asan"
+"$TMP_SMOKE/smoke_asan"
+
+clang++ -std=c++20 -O1 -g -fsanitize=thread -fuse-ld=lld \
+    -stdlib=libc++ -nostdinc++ -isystem /opt/tsan-libcxx/include/c++/v1 \
+    -L/opt/tsan-libcxx/lib -Wl,-rpath,/opt/tsan-libcxx/lib \
+    "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_tsan"
+test -x "$TMP_SMOKE/smoke_tsan"
+
+g++ -std=c++20 -O1 "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_gcc"
+"$TMP_SMOKE/smoke_gcc"
+
+echo "==> bitcoin-audit-worker container toolchain & compile smoke check PASSED."
