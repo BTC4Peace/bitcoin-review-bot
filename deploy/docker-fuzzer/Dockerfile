@@ -59,7 +59,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/ld.lld-20 /usr/local/bin/ld.lld \
     && ln -sf /usr/bin/lld-20 /usr/local/bin/lld \
-    && git clone --depth=1 --branch v4.31c https://github.com/AFLplusplus/AFLplusplus.git /tmp/aflpp \
+    && git clone --depth=1 --branch v5.03c https://github.com/AFLplusplus/AFLplusplus.git /tmp/aflpp \
     && make -C /tmp/aflpp -j"$(nproc)" CC=clang-20 CXX=clang++-20 LLVM_CONFIG=llvm-config-20 source-only \
     && make -C /tmp/aflpp DESTDIR=/opt/aflpp-rootfs PREFIX=/usr/local install \
     && test -x /opt/aflpp-rootfs/usr/local/bin/afl-clang-lto \

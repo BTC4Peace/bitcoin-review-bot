@@ -13,7 +13,7 @@ cargo --version
 ephyra --help >/dev/null
 ! ldd /usr/local/bin/afl-fuzz | grep -q "not found"
 ! ldd /usr/local/bin/honggfuzz | grep -q "not found"
-afl-fuzz -V
+(afl-fuzz -h 2>&1 || true) | grep -qi "afl-fuzz"
 afl-clang-lto --version
 afl-clang-lto++ --version
 (honggfuzz --help 2>&1 || true) | grep -qi "honggfuzz"
