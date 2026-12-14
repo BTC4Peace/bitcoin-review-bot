@@ -439,11 +439,12 @@ class GitRepoManager:
         return wt_path
 
     def sync_qa_assets(self) -> Path:
-        """Sparse-clone or update qa-assets (fuzz_corpora/ and fuzz_dicts/) into qa_assets_dir."""
+        """Shallow-clone or update qa-assets (fuzz_corpora/ and fuzz_dicts/) into qa_assets_dir."""
         qa_url = validate_repo_url(
             self.config.qa_assets_url,
             allow_local_repos=self.allow_local_repos,
         )
+        qa_timeout_s = max(float(self.git_timeout_s), 1800.0)
         with self._qa_lock:
             if self.qa_assets_dir.exists() and not self._is_valid_git_repo(self.qa_assets_dir):
                 _remove_tree(self.qa_assets_dir)
@@ -451,43 +452,36 @@ class GitRepoManager:
             if not (self.qa_assets_dir / ".git").exists():
                 self.qa_assets_dir.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    clone_proc = run_git(
+                    # Single shallow packfile clone without --filter=blob:none: fuzz_corpora +
+                    # fuzz_dicts represent almost the entire qa-assets repo, so lazy promisor
+                    # fetches only add extra round-trips and slow down sparse-checkout set.
+                    run_git(
                         [
                             "clone",
                             "--depth=1",
-                            "--filter=blob:none",
+                            "--no-checkout",
                             "--sparse",
                             "--",
                             qa_url,
                             str(self.qa_assets_dir),
                         ],
                         cwd=self.qa_assets_dir.parent,
-                        timeout_s=self.git_timeout_s,
-                        check=False,
+                        timeout_s=qa_timeout_s,
                     )
-                    if clone_proc.returncode != 0:
-                        _remove_tree(self.qa_assets_dir)
-                        run_git(
-                            [
-                                "clone",
-                                "--depth=1",
-                                "--sparse",
-                                "--",
-                                qa_url,
-                                str(self.qa_assets_dir),
-                            ],
-                            cwd=self.qa_assets_dir.parent,
-                            timeout_s=self.git_timeout_s,
-                        )
                     run_git(
                         ["sparse-checkout", "init", "--cone"],
                         cwd=self.qa_assets_dir,
-                        timeout_s=60.0,
+                        timeout_s=120.0,
                     )
                     run_git(
                         ["sparse-checkout", "set", "fuzz_corpora", "fuzz_dicts"],
                         cwd=self.qa_assets_dir,
-                        timeout_s=120.0,
+                        timeout_s=qa_timeout_s,
+                    )
+                    run_git(
+                        ["checkout", "--force", "HEAD"],
+                        cwd=self.qa_assets_dir,
+                        timeout_s=qa_timeout_s,
                     )
                 except Exception:
                     _remove_tree(self.qa_assets_dir)
@@ -497,18 +491,18 @@ class GitRepoManager:
                 run_git(
                     ["fetch", "--depth=1", "--no-tags", "origin"],
                     cwd=self.qa_assets_dir,
-                    timeout_s=self.git_timeout_s,
-                )
-                run_git(
-                    ["checkout", "--force", "FETCH_HEAD"],
-                    cwd=self.qa_assets_dir,
-                    timeout_s=self.git_timeout_s,
+                    timeout_s=qa_timeout_s,
                 )
                 run_git(
                     ["sparse-checkout", "set", "fuzz_corpora", "fuzz_dicts"],
                     cwd=self.qa_assets_dir,
-                    timeout_s=120.0,
+                    timeout_s=qa_timeout_s,
                     check=False,
+                )
+                run_git(
+                    ["checkout", "--force", "FETCH_HEAD"],
+                    cwd=self.qa_assets_dir,
+                    timeout_s=qa_timeout_s,
                 )
         return self.qa_assets_dir
 

@@ -387,6 +387,7 @@ class EnginesTests(unittest.TestCase):
             self.assertEqual(cmd_t2, ["cargo", "test", "--release", "--offline", "--test", "mempool_cluster"])
             self.assertEqual(env_t2["CLUSTER_WORKER_MODE"], "san")
             self.assertEqual(env_t2["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(env_t2["CARGO_BUILD_JOBS"], str(cfg.build_jobs))
             self.assertEqual(env_t2["CARGO_HOME"], str(ephyra_dir / ".cargo"))
             self.assertNotIn("GH_TOKEN", env_t2)
             self.assertNotIn("DEEPSEEK_API_KEY", env_t2)
@@ -631,6 +632,36 @@ class EnginesTests(unittest.TestCase):
             self.assertTrue(afl_rec.deterministic)
             self.assertIn("replay_nondeterminism", {r.engine for r in crashes})
             self.assertIn("valgrind", {r.engine for r in crashes})
+
+    def test_sync_qa_assets_uses_single_pack_and_long_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FuzzerConfig(
+                data_dir=root / "data",
+                qa_assets_url="https://github.com/bitcoin-core/qa-assets.git",
+            )
+            mgr = GitRepoManager(cfg, git_timeout_s=300.0)
+            calls: list[tuple[list[str], float]] = []
+
+            def fake_run_git(args, *, cwd, timeout_s=300.0, **kwargs):
+                calls.append((list(args), float(timeout_s)))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("bitcoin_fuzz_lab.git_builder.run_git", side_effect=fake_run_git):
+                mgr.sync_qa_assets()
+
+            clone_args, clone_to = calls[0]
+            self.assertEqual(clone_args[0], "clone")
+            self.assertIn("--no-checkout", clone_args)
+            self.assertIn("--sparse", clone_args)
+            self.assertNotIn("--filter=blob:none", clone_args)
+            self.assertGreaterEqual(clone_to, 1800.0)
+
+            sparse_set = [c for c in calls if c[0][:2] == ["sparse-checkout", "set"]]
+            self.assertEqual(len(sparse_set), 1)
+            self.assertGreaterEqual(sparse_set[0][1], 1800.0)
+            self.assertEqual(calls[-1][0][:3], ["checkout", "--force", "HEAD"])
+            self.assertGreaterEqual(calls[-1][1], 1800.0)
 
 
 if __name__ == "__main__":

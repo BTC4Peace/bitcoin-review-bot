@@ -421,6 +421,7 @@ def run_ephyra_slot(
         "LD_LIBRARY_PATH": lib_paths,
         "CARGO_HOME": str(Path(config.ephyra_dir) / ".cargo"),
         "CARGO_NET_OFFLINE": "true",
+        "CARGO_BUILD_JOBS": str(max(1, int(config.build_jobs))),
         "HOME": str(temp_home),
         "CARGO_TARGET_DIR": str(cargo_target_dir),
         "EPHYRA_BUDGET_MS": str(duration_budget_s * 1000),

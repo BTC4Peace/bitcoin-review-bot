@@ -493,7 +493,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("FUZZ_LAB_AUTH_MODE: 'proxy'", main_ts)
         self.assertIn("STARTOS_GATEWAY_IP", main_ts)
 
-        self.assertIn("0.1.0:1", current_ts)
+        self.assertIn("0.1.0:2", current_ts)
 
         self.assertIn("bindPort(8790", interfaces_ts)
         self.assertIn("createInterface", interfaces_ts)
