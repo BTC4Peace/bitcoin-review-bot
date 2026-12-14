@@ -37,6 +37,10 @@ class _FakeTargetPlanner:
             return list(self._libfuzzer)
         return [*self._ephyra, *self._libfuzzer]
 
+    def refresh(self, *args, **kwargs):
+        del args, kwargs
+        return self.all_targets()
+
     def select_next(self, *, kind: str | None = None, override_targets=None):
         pool = self.all_targets(kind=kind)
         if override_targets is not None:
@@ -294,6 +298,98 @@ class SchedulerTests(unittest.TestCase):
                 )
                 sched.run_once()
                 self.assertEqual(m_sync.call_count, 3)
+
+    def test_build_failure_backoff_error_surfacing_and_skipped_slot_sleep(self) -> None:
+        from bitcoin_fuzz_lab.dashboard_html import render_dashboard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            cfg = FuzzerConfig(
+                data_dir=root / "data",
+                target_repo_url="https://github.com/example-org/fork.git",
+                qa_assets_url="",
+                poll_interval_s=3600,
+            )
+            fake_git = mock.MagicMock()
+            fake_git.sync_repos.return_value = "a" * 40
+            fake_git.prepare_worktree.return_value = wt
+            fake_git.compute_cpp_tree_hash.return_value = "treehash_fail"
+
+            fake_builder = mock.MagicMock()
+            fake_builder.build_all.return_value = {
+                "build_fuzz_nosan": BuildResult(
+                    preset="build_fuzz_nosan",
+                    build_dir=cfg.data_dir / "build_fuzz_nosan",
+                    ok=False,
+                    error="CMake Error: Could NOT find CapnProto (missing: CAPNP_EXECUTABLE)",
+                )
+            }
+
+            skip_runner = lambda *a, **kw: EngineSlotResult(
+                engine=kw.get("engine", "afl"),
+                target=kw.get("target", "script"),
+                ok=True,
+                skipped_reason="missing_fuzz_bin",
+            )
+            ok_runner = lambda *a, **kw: EngineSlotResult(
+                engine="ephyra",
+                target=kw.get("target", "txgraph_model"),
+                ok=True,
+                execs=25,
+                duration_s=5.0,
+            )
+
+            sched = FuzzLabScheduler(
+                cfg,
+                git_manager=fake_git,
+                build_manager=fake_builder,
+                target_planner=_FakeTargetPlanner(),  # type: ignore[arg-type]
+                ephyra_runner=skip_runner,
+                afl_runner=skip_runner,
+                honggfuzz_runner=skip_runner,
+                libfuzzer_runner=skip_runner,
+                replay_runner=skip_runner,
+                hfuzz_probe_fn=lambda: (False, "unavailable_seccomp"),
+            )
+
+            # First tick triggers sync_and_build -> fails, enters degraded backoff, surfaces error
+            sched.run_once()
+            self.assertEqual(fake_builder.build_all.call_count, 1)
+            st = sched.status()
+            self.assertEqual(st["status"], "degraded")
+            self.assertIn("CapnProto", st["last_error"])
+            self.assertIn("build_fuzz_nosan", st["build_errors"])
+            self.assertIn("CapnProto", st["build_errors"]["build_fuzz_nosan"])
+
+            html_out = render_dashboard(st, authorized=True)
+            self.assertIn("Build error details", html_out)
+            self.assertIn("CapnProto", html_out)
+
+            # Immediate second tick MUST NOT spin-retry build_all while inside backoff
+            sched.run_once()
+            self.assertEqual(fake_builder.build_all.call_count, 1)
+            self.assertGreaterEqual(sched._loop_sleep_seconds(), 10.0)
+
+            # Once backoff expires, next run_once retries build_all; succeeding clears errors & resets sleep
+            sched._next_retry_monotonic = 0.001
+            fake_builder.build_all.return_value = {
+                "build_fuzz_nosan": BuildResult(
+                    preset="build_fuzz_nosan",
+                    build_dir=cfg.data_dir / "build_fuzz_nosan",
+                    ok=True,
+                )
+            }
+            sched._ephyra_runner = ok_runner
+            sched._afl_runner = ok_runner
+            sched._libfuzzer_runner = ok_runner
+            sched.run_once()
+            self.assertEqual(fake_builder.build_all.call_count, 2)
+            st2 = sched.status()
+            self.assertEqual(st2["build_errors"], {})
+            self.assertEqual(st2["last_error"], "")
+            self.assertEqual(sched._loop_sleep_seconds(), 0.5)
 
 
 class HTTPServerAndCLITests(unittest.TestCase):

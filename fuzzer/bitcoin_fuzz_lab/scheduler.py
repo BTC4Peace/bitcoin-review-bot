@@ -175,6 +175,30 @@ def _safe_remove_dir(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _summarize_build_error(raw: str, *, max_chars: int = 240) -> str:
+    """Extract a concise, redacted single-line tail from a CMake/compiler error."""
+    cleaned = redact_secrets((raw or "").strip())
+    if not cleaned:
+        return "build failed"
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return "build failed"
+    # Prefer the last few meaningful lines (often CMake Error / compiler error summary)
+    tail = " | ".join(lines[-4:])
+    if len(tail) > max_chars:
+        tail = "..." + tail[-(max_chars - 3) :]
+    return tail
+
+
+def _bounded_build_error(raw: str, *, max_chars: int = 800) -> str:
+    cleaned = redact_secrets((raw or "").strip())
+    if not cleaned:
+        return "build failed"
+    if len(cleaned) > max_chars:
+        return cleaned[-max_chars:]
+    return cleaned
+
+
 class FuzzLabScheduler:
     """Continuous multi-engine fuzzing scheduler with hourly sync, overrides, and preemption."""
 
@@ -229,9 +253,12 @@ class FuzzLabScheduler:
         self._ready = False
         self._state = "starting"
         self._last_error = ""
+        self._build_errors: dict[str, str] = {}
         self._last_sync_at = ""
         self._last_sync_monotonic = 0.0
+        self._next_retry_monotonic = 0.0
         self._sync_needed: bool = True
+        self._consecutive_skipped_slots = 0
         self._target_sha = ""
         self._tree_hash = ""
         self._ref_label = config.target_branch
@@ -378,6 +405,7 @@ class FuzzLabScheduler:
             self._ref_label = self.config.target_branch
             self._persist_override_state(None)
             self._last_sync_monotonic = 0.0
+            self._next_retry_monotonic = 0.0
             self._sync_needed = True
             return True
 
@@ -438,6 +466,7 @@ class FuzzLabScheduler:
             if resolved_sha:
                 self._target_sha = resolved_sha
             self._last_sync_monotonic = 0.0
+            self._next_retry_monotonic = 0.0
             self._sync_needed = True
             self._persist_override_state(updated)
             return updated.to_dict(active=True)
@@ -448,6 +477,7 @@ class FuzzLabScheduler:
             self._override = None
             self._ref_label = self.config.target_branch
             self._last_sync_monotonic = 0.0
+            self._next_retry_monotonic = 0.0
             self._sync_needed = True
             self._persist_override_state(None)
             return _empty_override_dict()
@@ -489,9 +519,14 @@ class FuzzLabScheduler:
         except (GitSyncError, ConfigError, ValueError, OSError) as exc:
             err = redact_secrets(str(exc))
             logger.warning("Git sync failed: %s", err)
+            retry_delay = min(600.0, max(30.0, float(self.config.poll_interval_s)))
+            now_mono = time.monotonic()
             with self._lock:
                 self._last_error = err
                 self._state = "error"
+                self._sync_needed = False
+                self._last_sync_monotonic = now_mono
+                self._next_retry_monotonic = now_mono + retry_delay
             return False
 
         nosan_bin = resolve_binary(Path(self.config.data_dir) / "build_fuzz_nosan" / "bin" / "fuzz")
@@ -544,6 +579,8 @@ class FuzzLabScheduler:
             with self._lock:
                 self._build_skipped_unchanged = True
                 self._sync_needed = False
+                self._next_retry_monotonic = 0.0
+                self._build_errors = {}
                 self._ready = True
                 self._state = "running"
                 self._last_error = ""
@@ -563,6 +600,9 @@ class FuzzLabScheduler:
         san_bin = resolve_binary(Path(self.config.data_dir) / "build_fuzz_san" / "bin" / "fuzz")
         if san_bin.is_file():
             self._lsan_supported = bool(self._lsan_probe_fn(san_bin, wt_path))
+        nosan_bin_after = resolve_binary(Path(self.config.data_dir) / "build_fuzz_nosan" / "bin" / "fuzz")
+        if nosan_bin_after.is_file() and not nosan_bin.is_file():
+            self.target_planner.refresh(wt_path, fuzz_bin=nosan_bin_after)
 
         preempted = any(r.preempted for r in build_results.values())
         failed = [name for name, r in build_results.items() if not r.ok and not r.preempted]
@@ -573,16 +613,31 @@ class FuzzLabScheduler:
             and not self.pause_event.is_set()
             and not self._stop_event.is_set()
         )
+        failed_errors: dict[str, str] = {}
+        for name in failed:
+            bounded = _bounded_build_error(build_results[name].error)
+            failed_errors[name] = bounded
+            logger.warning("Build preset %s failed: %s", name, _summarize_build_error(bounded, max_chars=400))
+
+        now_mono = time.monotonic()
+        retry_delay = min(600.0, max(30.0, float(self.config.poll_interval_s)))
         with self._lock:
             if build_clean:
                 self._tree_hash = tree_hash
                 self._sync_needed = False
+                self._next_retry_monotonic = 0.0
+                self._build_errors = {}
             self._ready = True
             if preempted or self.pause_event.is_set():
                 self._state = "paused"
             elif failed:
                 self._state = "degraded"
-                self._last_error = f"Build failures: {', '.join(failed)}"
+                self._sync_needed = False
+                self._next_retry_monotonic = now_mono + retry_delay
+                self._build_errors = failed_errors
+                first_name = failed[0]
+                first_snippet = _summarize_build_error(failed_errors[first_name])
+                self._last_error = f"Build failures: {', '.join(failed)} ({first_name}: {first_snippet})"
             elif not build_results:
                 self._state = "running"
             else:
@@ -733,6 +788,11 @@ class FuzzLabScheduler:
             else:
                 eng_stats["status"] = "ready" if result.ok else "error"
 
+            if result.skipped_reason:
+                self._consecutive_skipped_slots += 1
+            elif not result.preempted:
+                self._consecutive_skipped_slots = 0
+
             self._last_slot = {
                 "engine": result.engine,
                 "target": result.target,
@@ -745,7 +805,7 @@ class FuzzLabScheduler:
                 "skipped_reason": result.skipped_reason,
                 "finished_at": _utc_iso(),
             }
-            self._state = "paused" if self.pause_event.is_set() else "running"
+            self._state = "paused" if self.pause_event.is_set() else ("degraded" if self._build_errors else "running")
         return result
 
     def _maybe_run_daily_campaign(self) -> None:
@@ -782,9 +842,12 @@ class FuzzLabScheduler:
 
         self.check_override_expiry()
         now_mono = time.monotonic()
+        retry_due = bool(self._next_retry_monotonic and now_mono >= self._next_retry_monotonic)
+        in_backoff = bool(self._next_retry_monotonic and now_mono < self._next_retry_monotonic)
         due_sync = (
             self._sync_needed
-            or self._current_worktree is None
+            or retry_due
+            or (self._current_worktree is None and not in_backoff)
             or (now_mono - self._last_sync_monotonic) >= float(self.config.poll_interval_s)
         )
         if due_sync and self.config.target_repo_url.strip():
@@ -796,10 +859,20 @@ class FuzzLabScheduler:
             return
 
         if not self.pause_event.is_set() and not self._stop_event.is_set():
-            self.run_next_slot()
+            slot_res = self.run_next_slot()
+            if slot_res is None:
+                with self._lock:
+                    self._consecutive_skipped_slots += 1
 
         if not self._stop_event.is_set():
             self._maybe_run_daily_campaign()
+
+    def _loop_sleep_seconds(self) -> float:
+        with self._lock:
+            skips = self._consecutive_skipped_slots
+        if skips <= 0:
+            return 0.5
+        return min(30.0, 5.0 * float(skips))
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -824,7 +897,7 @@ class FuzzLabScheduler:
                     self._state = "error"
                 self._stop_event.wait(timeout=5.0)
 
-            self._stop_event.wait(timeout=0.5)
+            self._stop_event.wait(timeout=self._loop_sleep_seconds())
 
     def start(self) -> None:
         """Start AuditWorkerWatcher and background fuzzing scheduler loop."""
@@ -894,6 +967,8 @@ class FuzzLabScheduler:
                     cleared.append(flag_name)
                     if flag_name.endswith("_build"):
                         self._tree_hash = ""
+                        self._sync_needed = True
+                        self._next_retry_monotonic = 0.0
                 else:
                     preserved.append(flag_name)
 
@@ -957,6 +1032,7 @@ class FuzzLabScheduler:
                 "lsan_supported": self._lsan_supported,
                 "last_sync_at": self._last_sync_at,
                 "last_error": self._last_error,
+                "build_errors": dict(self._build_errors),
                 "override": ov_dict,
                 "engines": engines_copy,
                 "last_slot": dict(self._last_slot),

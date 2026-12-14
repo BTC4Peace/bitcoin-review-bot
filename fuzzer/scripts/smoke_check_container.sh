@@ -23,6 +23,8 @@ valgrind --version
 cmake --version
 ninja --version
 ccache --version
+capnp --version
+pkg-config --modversion capnp libzmq
 /usr/local/bin/agy --version
 bitcoin-fuzz-lab --help >/dev/null
 
@@ -58,8 +60,29 @@ clang++-20 -std=c++20 -O1 -g -fprofile-instr-generate -fcoverage-mapping -fuse-l
 LLVM_PROFILE_FILE="$TMP_SMOKE/smoke.profraw" "$TMP_SMOKE/smoke_cov"
 test -f "$TMP_SMOKE/smoke.profraw"
 
-afl-clang-lto++ -std=c++20 "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_afl"
+afl-clang-lto++ -std=c++20 -O1 -g -fuse-ld=lld "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_afl"
 test -x "$TMP_SMOKE/smoke_afl"
+
+CCACHE_DIR="$TMP_SMOKE/ccache" ccache afl-clang-lto++ -std=c++20 -O1 -g -fuse-ld=lld \
+    "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_afl_ccache"
+test -x "$TMP_SMOKE/smoke_afl_ccache"
+
+CCACHE_DIR="$TMP_SMOKE/ccache" AFL_LLVM_CMPLOG=1 ccache afl-clang-lto++ -std=c++20 -O1 -g -fuse-ld=lld \
+    "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_afl_cmplog"
+test -x "$TMP_SMOKE/smoke_afl_cmplog"
+
+cat > "$TMP_SMOKE/fuzz_smoke.cpp" <<'EOF'
+#include <cstddef>
+#include <cstdint>
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    return (data != nullptr && size > 0 && data[0] == 0x42) ? 0 : 0;
+}
+EOF
+
+clang++-20 -std=c++20 -O1 -g -fsanitize=fuzzer,address,undefined -fuse-ld=lld \
+    "$TMP_SMOKE/fuzz_smoke.cpp" -o "$TMP_SMOKE/smoke_libfuzzer"
+test -x "$TMP_SMOKE/smoke_libfuzzer"
 
 hfuzz-clang++ -std=c++20 "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_hfuzz"
 test -x "$TMP_SMOKE/smoke_hfuzz"

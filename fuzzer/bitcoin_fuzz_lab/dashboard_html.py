@@ -52,6 +52,8 @@ def render_dashboard(
     tree_hash = str(status_payload.get("tree_hash") or "")
     last_sync_at = str(status_payload.get("last_sync_at") or "")
     last_error = str(status_payload.get("last_error") or "")
+    raw_build_errors = status_payload.get("build_errors")
+    build_errors = raw_build_errors if isinstance(raw_build_errors, Mapping) else {}
     crashes_count = int(status_payload.get("crashes_count") or 0)
     llm_enabled = bool(status_payload.get("llm_enabled"))
 
@@ -183,8 +185,19 @@ def render_dashboard(
         )
     )
 
+    build_err_details = ""
+    if build_errors:
+        items = [
+            f"<li><strong>{_esc(preset)}</strong>: <code>{_esc(msg)}</code></li>"
+            for preset, msg in sorted(build_errors.items())
+        ]
+        build_err_details = (
+            "<details style=\"margin-top:8px;\"><summary>Build error details</summary>"
+            f"<ul>{''.join(items)}</ul></details>"
+        )
+
     err_banner = (
-        f"<div class=\"alert\">Last error: <code>{_esc(last_error)}</code></div>"
+        f"<div class=\"alert\">Last error: <code>{_esc(last_error)}</code>{build_err_details}</div>"
         if last_error
         else ""
     )

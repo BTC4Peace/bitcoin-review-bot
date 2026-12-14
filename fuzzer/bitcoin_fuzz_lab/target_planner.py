@@ -158,7 +158,8 @@ def discover_ephyra_suites(
 ) -> list[TargetDescriptor]:
     """Discover built-in cluster-mempool suites and custom /data/harnesses/custom/* crates."""
     suites: list[TargetDescriptor] = []
-    cluster_dir = Path(ephyra_dir) / "cluster-mempool"
+    nested_cluster_dir = Path(ephyra_dir) / "case-studies" / "bitcoin" / "cluster-mempool"
+    cluster_dir = nested_cluster_dir if nested_cluster_dir.is_dir() else (Path(ephyra_dir) / "cluster-mempool")
     if cluster_dir.is_dir():
         for name in BUILTIN_CLUSTER_MEMPOOL_SUITES:
             suites.append(

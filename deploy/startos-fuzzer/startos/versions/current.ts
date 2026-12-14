@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.0:2',
+  version: '0.1.0:3',
   releaseNotes: {
     en_US:
-      'Fix qa-assets initial sync timeout (replace --filter=blob:none lazy promisor clone with single shallow --no-checkout --sparse clone and 1800s timeout for fuzz_corpora/fuzz_dicts) and pin CARGO_BUILD_JOBS to buildJobs during Ephyra compiles.',
+      'Install capnproto, libcapnp-dev, and libzmq3-dev so all C++ fuzz presets build cleanly; fix Ephyra suite discovery for case-studies/bitcoin/cluster-mempool; add build-failure & skipped-slot backoff and expose per-preset build_errors in /v1/status and the dashboard.',
   },
   migrations: {
     up: async () => {},

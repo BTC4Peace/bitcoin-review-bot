@@ -322,6 +322,20 @@ class TargetPlannerTests(unittest.TestCase):
             ov_picks = [planner.select_next(kind="libfuzzer", override_targets=ov_targets) for _ in range(3)]
             self.assertTrue(all(p is not None and p.name == "script_eval" for p in ov_picks))
 
+    def test_discover_ephyra_suites_prefers_nested_case_studies_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ephyra_dir = root / "ephyra"
+            nested = ephyra_dir / "case-studies" / "bitcoin" / "cluster-mempool"
+            nested.mkdir(parents=True)
+            custom_dir = root / "custom"
+
+            suites = discover_ephyra_suites(ephyra_dir, custom_dir)
+            suite_names = [s.name for s in suites]
+            self.assertIn("txgraph_model", suite_names)
+            self.assertIn("mini_miner_prop", suite_names)
+            self.assertTrue(all(s.suite_path == str(nested) for s in suites))
+
 
 class EnginesTests(unittest.TestCase):
     def setUp(self) -> None:

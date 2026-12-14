@@ -90,6 +90,7 @@ RUN apt-get update \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         binutils \
+        capnproto \
         ccache \
         clang-20 \
         cmake \
@@ -98,10 +99,12 @@ RUN apt-get update \
         gosu \
         libblocksruntime0 \
         libboost-dev \
+        libcapnp-dev \
         libclang-rt-20-dev \
         libevent-dev \
         libsqlite3-dev \
         libunwind8 \
+        libzmq3-dev \
         lld-20 \
         llvm-20 \
         llvm-20-linker-tools \

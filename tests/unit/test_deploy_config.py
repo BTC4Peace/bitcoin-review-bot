@@ -493,7 +493,15 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("FUZZ_LAB_AUTH_MODE: 'proxy'", main_ts)
         self.assertIn("STARTOS_GATEWAY_IP", main_ts)
 
-        self.assertIn("0.1.0:2", current_ts)
+        self.assertIn("0.1.0:3", current_ts)
+
+        for df_path in (
+            _PROJECT_ROOT / "deploy" / "startos-fuzzer" / "Dockerfile",
+            _PROJECT_ROOT / "deploy" / "docker-fuzzer" / "Dockerfile",
+        ):
+            df_txt = df_path.read_text(encoding="utf-8")
+            for pkg in ("capnproto", "libcapnp-dev", "libzmq3-dev"):
+                self.assertIn(pkg, df_txt, f"Missing {pkg} in {df_path}")
 
         self.assertIn("bindPort(8790", interfaces_ts)
         self.assertIn("createInterface", interfaces_ts)
@@ -521,7 +529,14 @@ class DeployAndConfigTests(unittest.TestCase):
         smoke_sh = _PROJECT_ROOT / "fuzzer" / "scripts" / "smoke_check_container.sh"
         self.assertTrue(smoke_sh.is_file())
         smoke_txt = smoke_sh.read_text(encoding="utf-8")
-        for tool_check in ("clang++-20", "afl-clang-lto++", "hfuzz-clang++", "ephyra --help", "bitcoin-fuzz-lab --help"):
+        for tool_check in (
+            "clang++-20",
+            "afl-clang-lto++",
+            "hfuzz-clang++",
+            "capnp --version",
+            "ephyra --help",
+            "bitcoin-fuzz-lab --help",
+        ):
             self.assertIn(tool_check, smoke_txt)
         wf_txt = (_PROJECT_ROOT / ".github" / "workflows" / "build-fuzzer-s9pk.yml").read_text(encoding="utf-8")
         self.assertIn("smoke_check_container.sh", wf_txt)
