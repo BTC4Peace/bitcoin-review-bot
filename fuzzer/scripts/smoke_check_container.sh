@@ -11,10 +11,12 @@ ld.lld --version
 rustc --version
 cargo --version
 ephyra --help >/dev/null
-afl-fuzz -h >/dev/null 2>&1 || true
+! ldd /usr/local/bin/afl-fuzz | grep -q "not found"
+! ldd /usr/local/bin/honggfuzz | grep -q "not found"
+afl-fuzz -V
 afl-clang-lto --version
 afl-clang-lto++ --version
-honggfuzz --help >/dev/null 2>&1 || true
+(honggfuzz --help 2>&1 || true) | grep -qi "honggfuzz"
 hfuzz-clang --version
 hfuzz-clang++ --version
 valgrind --version

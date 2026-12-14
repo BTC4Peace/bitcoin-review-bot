@@ -30,7 +30,8 @@ RUN apt-get update \
 # Stage 2: Build Clang-20 AFL++ (source-only + LTO + CMPLOG) and Honggfuzz
 FROM debian:trixie-slim AS fuzz-engines-builder
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/usr/lib/llvm-20/bin:${PATH}"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -52,12 +53,17 @@ RUN apt-get update \
         lld-20 \
         llvm-20 \
         llvm-20-dev \
+        llvm-20-linker-tools \
         pkg-config \
         python3 \
     && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/ld.lld-20 /usr/local/bin/ld.lld \
+    && ln -sf /usr/bin/lld-20 /usr/local/bin/lld \
     && git clone --depth=1 --branch v4.31c https://github.com/AFLplusplus/AFLplusplus.git /tmp/aflpp \
     && make -C /tmp/aflpp -j"$(nproc)" CC=clang-20 CXX=clang++-20 LLVM_CONFIG=llvm-config-20 source-only \
     && make -C /tmp/aflpp DESTDIR=/opt/aflpp-rootfs PREFIX=/usr/local install \
+    && test -x /opt/aflpp-rootfs/usr/local/bin/afl-clang-lto \
+    && test -x /opt/aflpp-rootfs/usr/local/bin/afl-clang-lto++ \
     && rm -rf /tmp/aflpp \
     && git clone --depth=1 --branch 2.6 https://github.com/google/honggfuzz.git /opt/honggfuzz \
     && make -C /opt/honggfuzz -j"$(nproc)" CC=clang-20 CXX=clang++-20 \
@@ -72,7 +78,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     EPHYRA_DIR=/opt/ephyra \
     CARGO_HOME=/opt/ephyra/.cargo \
     CARGO_NET_OFFLINE=true \
-    PATH="/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+    PATH="/usr/lib/llvm-20/bin:/usr/local/cargo/bin:/usr/local/bin:${PATH}"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -83,18 +89,22 @@ RUN apt-get update \
     && printf 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/trixie/ llvm-toolchain-trixie-20 main\n' > /etc/apt/sources.list.d/llvm-20.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
+        binutils \
         ccache \
         clang-20 \
         cmake \
         g++ \
         git \
         gosu \
+        libblocksruntime0 \
         libboost-dev \
         libclang-rt-20-dev \
         libevent-dev \
         libsqlite3-dev \
+        libunwind8 \
         lld-20 \
         llvm-20 \
+        llvm-20-linker-tools \
         ninja-build \
         pkg-config \
         procps \
