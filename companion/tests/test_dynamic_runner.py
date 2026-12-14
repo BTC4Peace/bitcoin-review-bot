@@ -743,6 +743,15 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                         }
                     )
                     ids.append(q["job_id"])
+                # Wait for the FIFO worker to finish the last submitted job so completion
+                # of ids[0] cannot race after ids[-1] is queued and re-insert ids[0] at the tail.
+                rb_deadline = time.monotonic() + 10.0
+                while time.monotonic() < rb_deadline:
+                    last_job = mgr.get_job(ids[-1])
+                    if last_job is not None and last_job.get("status") == "completed":
+                        break
+                    time.sleep(0.01)
+                self.assertLessEqual(len(mgr._jobs), JOB_RING_BUFFER_SIZE)
                 self.assertIsNone(mgr.get_job(ids[0]))
                 self.assertIsNotNone(mgr.get_job(ids[-1]))
             finally:
