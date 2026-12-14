@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:8',
+  version: '0.3.0:9',
   releaseNotes: {
     en_US:
-      'Strip fuzz:/unit:/functional: prefixes from mutation_planner candidate test IDs so fuzz_smoke, valgrind_fuzz, fuzz_coverage, unit_stress, flake_stress, tsan_verify, and mutation_test execute mapped candidates cleanly; avoid forwarding unvalidated fuzz targets when 0 targets match; include bench_sanity and lint_check in Run Dynamic Dry-Run.',
+      'Fix standalone FUZZ_NONDETERMINISM=1 check in fuzz_smoke (pass explicit seed files up to 128 seeds without libFuzzer -runs=* flags to primary /data/build/bin/fuzz) and log per-target/nondeterminism failure tails in suite completion logs.',
   },
   migrations: {
     up: async () => {},

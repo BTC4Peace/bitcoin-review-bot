@@ -150,7 +150,13 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertIn("-rss_limit_mb=4096", calls[stage_b_idx][0])
             self.assertIn("-reload=0", calls[stage_b_idx][0])
             self.assertTrue(any(a.startswith("-dict=") for a in calls[stage_b_idx][0]))
-            self.assertTrue(any((e or {}).get("FUZZ_NONDETERMINISM") == "1" for _, e in calls))
+            nd_calls = [(c, e) for c, e in calls if (e or {}).get("FUZZ_NONDETERMINISM") == "1"]
+            self.assertEqual(len(nd_calls), 1)
+            nd_cmd = nd_calls[0][0]
+            # Standalone primary /data/build/bin/fuzz must NOT be invoked with libFuzzer -runs=* flags
+            self.assertFalse(any(a.startswith("-runs=") for a in nd_cmd), f"Unexpected libFuzzer flag in {nd_cmd}")
+            self.assertGreaterEqual(len(nd_cmd), 2)
+            self.assertEqual(res["nondeterminism_tail"], "")
 
     def test_crash_reproduce_minimize_and_private_storage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

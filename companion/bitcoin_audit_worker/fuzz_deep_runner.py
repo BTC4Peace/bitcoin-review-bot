@@ -27,6 +27,7 @@ logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
 MAX_TAIL_BYTES = 8_192
 MAX_MINIMIZED_B64_BYTES = 2048
 MAX_VALGRIND_SEEDS_PER_TARGET = 64
+MAX_NONDET_SEEDS_PER_TARGET = 128
 _EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
@@ -385,7 +386,52 @@ def run_deep_fuzz(
     env = _build_sanitizer_env(worktree_dir, config, detect_leaks=lsan_ok)
     primary_fuzz_bin = _resolve_binary(Path(config.build_dir) / "bin" / "fuzz")
     nondeterminism_ok = True
+    nondeterminism_tails: list[str] = []
     nondet_lock = threading.Lock()
+
+    def _collect_nondet_seeds(
+        work_corpus: Path,
+        replay_dirs: Sequence[str],
+        fallback_dir: Path,
+        limit: int = MAX_NONDET_SEEDS_PER_TARGET,
+    ) -> list[Path]:
+        chosen: list[Path] = []
+        seen_paths: set[Path] = set()
+
+        def _add_from_dir(d: Path) -> None:
+            if len(chosen) >= limit or not d.is_dir():
+                return
+            files: list[tuple[int, str, Path]] = []
+            try:
+                for entry in d.iterdir():
+                    if not entry.is_file() or entry.is_symlink():
+                        continue
+                    try:
+                        sz = entry.stat().st_size
+                    except OSError:
+                        continue
+                    files.append((sz, entry.name, entry))
+            except OSError:
+                return
+            files.sort(key=lambda item: (item[0], item[1]))
+            for _sz, _nm, p in files:
+                if len(chosen) >= limit:
+                    break
+                if p not in seen_paths:
+                    seen_paths.add(p)
+                    chosen.append(p)
+
+        # Prioritize fresh Stage B seeds first, then fill with smallest corpus seeds
+        _add_from_dir(work_corpus)
+        for d_str in replay_dirs:
+            _add_from_dir(Path(d_str))
+
+        if not chosen:
+            fallback_dir.mkdir(parents=True, exist_ok=True)
+            seed0 = fallback_dir / "seed0"
+            seed0.write_bytes(b"\x00" * 16)
+            chosen.append(seed0)
+        return chosen
 
     def _exec_target(target: str) -> tuple[dict[str, Any], bool]:
         nonlocal nondeterminism_ok
@@ -512,22 +558,34 @@ def run_deep_fuzz(
                     after_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
                     new_seeds_merged = max(0, after_cnt - before_cnt)
 
-        # Non-determinism check guarded on primary /data/build/bin/fuzz existence
+        # Non-determinism check guarded on primary /data/build/bin/fuzz existence.
+        # Note: primary /data/build/bin/fuzz is built with -DBUILD_FUZZ_BINARY=ON (standalone
+        # driver without libFuzzer), so pass explicit seed file paths (never -runs=1/-runs=10).
         if not stage_a_failed and not stage_b_failed and primary_fuzz_bin.exists():
             n_rem = deadline - time.monotonic()
             if n_rem > 1.0:
                 nd_env = dict(t_env)
                 nd_env["FUZZ_NONDETERMINISM"] = "1"
-                nd_cmd = [str(primary_fuzz_bin), "-runs=1", *replay_dirs] if replay_dirs else [str(primary_fuzz_bin), "-runs=10"]
-                nd_rc, _nd_out, nd_to, _ = _exec_subproc(
+                nd_seeds = _collect_nondet_seeds(
+                    work_corpus,
+                    replay_dirs,
+                    tmp_job_dir / "nondet_fallback" / target,
+                )
+                nd_cmd = [str(primary_fuzz_bin), *(str(p) for p in nd_seeds)]
+                nd_rc, nd_out, nd_to, _ = _exec_subproc(
                     nd_cmd,
                     cwd=worktree_dir,
                     env=nd_env,
-                    timeout_s=min(30.0, n_rem),
+                    timeout_s=min(60.0, n_rem),
                 )
                 if nd_to or nd_rc != 0:
+                    reason = "timed out" if nd_to else f"exited {nd_rc}"
+                    snippet = _tail_utf8((nd_out or "").strip(), 1024)
+                    msg = f"[{target}] FUZZ_NONDETERMINISM=1 {reason}" + (f": {snippet}" if snippet else "")
+                    logger.warning("fuzz_smoke nondeterminism check failed: %s", msg)
                     with nondet_lock:
                         nondeterminism_ok = False
+                        nondeterminism_tails.append(msg)
 
         # Crash reproduction & minimization
         minimized_reproducer = _default_minimized_reproducer()
@@ -618,6 +676,7 @@ def run_deep_fuzz(
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "timed_out": any_timeout,
                 "nondeterminism_ok": nondeterminism_ok,
+                "nondeterminism_tail": _tail_utf8("\n".join(nondeterminism_tails), MAX_TAIL_BYTES),
                 "results": results,
             },
             any_timeout,

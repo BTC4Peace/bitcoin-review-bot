@@ -2902,6 +2902,22 @@ class DynamicRunner:
             logger.info("[job %s] %s -> %s (%s%.1fs, rem=%ds)", job_tag, name, st, extra, el, rem_s)
             if st in ("FAIL", "TIMEOUT", "OOM-GUARD"):
                 raw_tail = str(res.get("failure_tail") or res.get("error_tail") or "").strip()
+                if not raw_tail:
+                    parts: list[str] = []
+                    nd_tail = str(res.get("nondeterminism_tail") or "").strip()
+                    if nd_tail:
+                        parts.append(nd_tail)
+                    elif res.get("nondeterminism_ok") is False:
+                        parts.append("FUZZ_NONDETERMINISM=1 check failed")
+                    sub_results = res.get("results")
+                    if isinstance(sub_results, Sequence) and not isinstance(sub_results, (str, bytes)):
+                        for item in sub_results:
+                            if not isinstance(item, Mapping) or item.get("ok", True):
+                                continue
+                            label = str(item.get("target") or item.get("suite") or item.get("script") or "item")
+                            sub_tail = str(item.get("failure_tail") or item.get("error_tail") or "").strip()
+                            parts.append(f"[{label}] {sub_tail}" if sub_tail else f"[{label}] failed")
+                    raw_tail = "\n".join(parts).strip()
                 if raw_tail:
                     tail_lines = [ln for ln in raw_tail.splitlines() if ln.strip()][-20:]
                     if tail_lines:
