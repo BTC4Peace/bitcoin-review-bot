@@ -12,6 +12,8 @@ on:
           - publish-both
           - publish-bot
           - publish-worker
+          - publish-fuzzer
+          - publish-all
 
 permissions:
   contents: write
@@ -132,9 +134,12 @@ jobs:
             rm -rf "/tmp/reg_${pkg_name}"
           }
 
-          if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-bot" ]; then
+          if [ "$ACTION" = "publish-all" ] || [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-bot" ]; then
             publish_one "bitcoin-review-bot" "deploy/startos/startos/versions/current.ts" "bot" "bitcoin-review-bot_x86_64.s9pk"
           fi
-          if [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-worker" ]; then
+          if [ "$ACTION" = "publish-all" ] || [ "$ACTION" = "publish-both" ] || [ "$ACTION" = "publish-worker" ]; then
             publish_one "bitcoin-audit-worker" "deploy/startos-worker/startos/versions/current.ts" "worker" "bitcoin-audit-worker_x86_64.s9pk"
+          fi
+          if [ "$ACTION" = "publish-all" ] || [ "$ACTION" = "publish-fuzzer" ]; then
+            publish_one "bitcoin-fuzz-lab" "deploy/startos-fuzzer/startos/versions/current.ts" "fuzzer" "bitcoin-fuzz-lab_x86_64.s9pk"
           fi

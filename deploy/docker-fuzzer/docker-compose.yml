@@ -1,0 +1,53 @@
+name: bitcoin-fuzz-lab
+
+services:
+  bitcoin-fuzz-lab:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-fuzzer/Dockerfile
+    image: bitcoin-fuzz-lab:local
+    container_name: bitcoin-fuzz-lab
+    restart: unless-stopped
+    init: true
+    mem_limit: ${FUZZ_LAB_MEM_LIMIT:-16g}
+    ports:
+      - "127.0.0.1:${FUZZ_LAB_LOCAL_PORT:-8790}:8790"
+    command: ["bitcoin-fuzz-lab", "--config", "/data/config.toml", "serve"]
+    environment:
+      HOME: "/data/home"
+      EPHYRA_DIR: "/opt/ephyra"
+      CARGO_HOME: "/opt/ephyra/.cargo"
+      CARGO_NET_OFFLINE: "true"
+      FUZZ_LAB_HOST: "0.0.0.0"
+      FUZZ_LAB_PORT: "8790"
+      FUZZ_LAB_AUTH_MODE: "${FUZZ_LAB_AUTH_MODE:-bearer}"
+      FUZZ_LAB_API_KEY: "${FUZZ_LAB_API_KEY:?Set FUZZ_LAB_API_KEY in deploy/docker-fuzzer/.env}"
+      FUZZ_LAB_AUDIT_WORKER_URL: "${FUZZ_LAB_AUDIT_WORKER_URL:-}"
+      AUDIT_WORKER_API_KEY: "${AUDIT_WORKER_API_KEY:-}"
+      FUZZ_LAB_WEBHOOK_URL: "${FUZZ_LAB_WEBHOOK_URL:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      - fuzz_main:/data
+      - fuzz_crashes:/data/crashes
+      - fuzz_harnesses:/data/harnesses
+      - fuzz_home:/data/home
+      - ./config.toml:/data/config.toml:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import json, sys, urllib.request; data = json.loads(urllib.request.urlopen('http://127.0.0.1:8790/v1/health', timeout=5).read().decode()); sys.exit(0 if data.get('status') in ('ok', 'starting', 'paused') else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+volumes:
+  fuzz_main:
+  fuzz_crashes:
+  fuzz_harnesses:
+  fuzz_home:

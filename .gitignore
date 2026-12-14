@@ -20,6 +20,8 @@ config.toml
 !deploy/systemd/env.example
 !deploy/docker/.env.example
 !deploy/docker/config.example.toml
+!deploy/docker-fuzzer/.env.example
+!deploy/docker-fuzzer/config.example.toml
 *.pem
 *.key
 secrets/
@@ -49,4 +51,10 @@ deploy/startos-worker/javascript/
 deploy/startos-worker/app/
 deploy/startos-worker/.startos/
 deploy/startos-worker/*.s9pk
+deploy/startos-fuzzer/node_modules/
+deploy/startos-fuzzer/javascript/
+deploy/startos-fuzzer/app/
+deploy/startos-fuzzer/.startos/
+deploy/startos-fuzzer/*.s9pk
 companion/*.egg-info/
+fuzzer/*.egg-info/

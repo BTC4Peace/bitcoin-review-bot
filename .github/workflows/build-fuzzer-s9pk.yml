@@ -1,0 +1,181 @@
+name: Build Fuzzer StartOS s9pk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-fuzzer-s9pk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free disk space on runner
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12 for fuzzer and deploy unit tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run fuzzer and deploy config tests
+        shell: bash
+        run: |
+          PYTHONPATH=fuzzer python3 -m unittest discover -s fuzzer/tests -p "test_*.py" -v
+          PYTHONPATH=src BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1 python3 -m unittest discover -s tests/unit -p "test_deploy_config.py" -v
+
+      - name: Setup StartOS build environment
+        uses: Start9Labs/start-technologies/.github/actions/setup-build-env@master
+        with:
+          start-cli-channel: release
+
+      - name: Provision signing key
+        shell: bash
+        run: |
+          KEY_EXT="pem"
+          if [ -n "${{ secrets.STARTOS_DEV_KEY }}" ]; then
+            mkdir -p ~/.startos
+            printf '%s' "${{ secrets.STARTOS_DEV_KEY }}" > ~/.startos/id.key.${KEY_EXT}
+            chmod 600 ~/.startos/id.key.${KEY_EXT}
+          else
+            start-cli init-key
+          fi
+          mkdir -p deploy/startos-fuzzer/.startos
+          cp ~/.startos/id.key.${KEY_EXT} deploy/startos-fuzzer/.startos/build.key.${KEY_EXT}
+
+      - name: Install StartOS SDK dependencies
+        working-directory: deploy/startos-fuzzer
+        shell: bash
+        run: |
+          npm install --no-audit --no-fund
+          touch node_modules
+
+      - name: Type-check StartOS package and run container compile smoke test
+        working-directory: deploy/startos-fuzzer
+        shell: bash
+        run: |
+          npx tsc --noEmit
+          npx prettier --config node_modules/@start9labs/start-sdk/prettier.config.json --write startos
+          make stage-app
+          docker build -t bitcoin-fuzz-lab:smoke .
+          docker run --rm --user fuzzer --entrypoint /bin/bash \
+            -v "${GITHUB_WORKSPACE}/fuzzer/scripts/smoke_check_container.sh:/tmp/smoke_check_container.sh:ro" \
+            bitcoin-fuzz-lab:smoke -c "tr -d '\r' < /tmp/smoke_check_container.sh | bash"
+
+      - name: Build bitcoin-fuzz-lab_x86_64.s9pk
+        working-directory: deploy/startos-fuzzer
+        shell: bash
+        run: |
+          make x86_64
+
+      - name: Upload fuzzer s9pk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitcoin-fuzz-lab-startos-x86_64
+          path: deploy/startos-fuzzer/bitcoin-fuzz-lab_x86_64.s9pk
+          retention-days: 14
+
+      - name: Publish fuzzer s9pk to GitHub Releases (versioned + latest)
+        id: publish_release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VERSION=$(sed -nE "s/.*version:[[:space:]]*'([^']+)'.*/\1/p" deploy/startos-fuzzer/startos/versions/current.ts | head -n1)
+          SAFE_VERSION="${PKG_VERSION//:/-}"
+          VER_TAG="fuzzer-v${SAFE_VERSION}"
+          VER_FILE="bitcoin-fuzz-lab_${SAFE_VERSION}_x86_64.s9pk"
+          cp deploy/startos-fuzzer/bitcoin-fuzz-lab_x86_64.s9pk "deploy/startos-fuzzer/${VER_FILE}"
+
+          sha256sum deploy/startos-fuzzer/bitcoin-fuzz-lab_x86_64.s9pk \
+            | awk '{print $1 "  bitcoin-fuzz-lab_x86_64.s9pk"}' \
+            > deploy/startos-fuzzer/bitcoin-fuzz-lab_x86_64.s9pk.sha256
+          sha256sum "deploy/startos-fuzzer/${VER_FILE}" \
+            | awk -v f="${VER_FILE}" '{print $1 "  " f}' \
+            > "deploy/startos-fuzzer/${VER_FILE}.sha256"
+
+          # 1. Immutable versioned release (used by StartOS Registry so checksums never drift)
+          if ! gh release view "${VER_TAG}" >/dev/null 2>&1; then
+            gh release create "${VER_TAG}" \
+              --title "bitcoin-fuzz-lab ${PKG_VERSION}" \
+              --notes "Signed StartOS package for bitcoin-fuzz-lab ${PKG_VERSION}." \
+              --latest=false || true
+          fi
+          gh release upload "${VER_TAG}" \
+            "deploy/startos-fuzzer/${VER_FILE}" \
+            "deploy/startos-fuzzer/${VER_FILE}.sha256" \
+            --clobber
+
+          # 2. Rolling latest release (convenience direct URLs)
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --title "Latest StartOS Packages" \
+              --notes "Rolling signed StartOS (.s9pk) builds for bitcoin-review-bot, bitcoin-audit-worker, and bitcoin-fuzz-lab." \
+              --latest || true
+          fi
+          gh release upload latest \
+            deploy/startos-fuzzer/bitcoin-fuzz-lab_x86_64.s9pk \
+            deploy/startos-fuzzer/bitcoin-fuzz-lab_x86_64.s9pk.sha256 \
+            --clobber
+
+          echo "pkg_version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ver_file=deploy/startos-fuzzer/${VER_FILE}" >> "$GITHUB_OUTPUT"
+          echo "ver_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${VER_TAG}/${VER_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Register fuzzer package in custom StartOS Registry
+        if: github.ref == 'refs/heads/main'
+        env:
+          STARTOS_REGISTRY_URL: ${{ secrets.STARTOS_REGISTRY_URL }}
+          VER_FILE: ${{ steps.publish_release.outputs.ver_file }}
+          VER_URL: ${{ steps.publish_release.outputs.ver_url }}
+          PKG_VERSION: ${{ steps.publish_release.outputs.pkg_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${STARTOS_REGISTRY_URL:-}" ]; then
+            echo "STARTOS_REGISTRY_URL secret not configured; skipping StartOS Registry registration."
+            exit 0
+          fi
+          PROXY_ARGS=()
+          PROXY_ENV=()
+          ONION_SUFFIX="onion"
+          if [[ "$STARTOS_REGISTRY_URL" == *".${ONION_SUFFIX}"* ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tor >/dev/null
+            mkdir -p /tmp/tor-data
+            chmod 700 /tmp/tor-data
+            tor --RunAsDaemon 1 --SocksPort 127.0.0.1:9055 --DataDirectory /tmp/tor-data --Log "notice file /tmp/tor.log"
+            for i in $(seq 1 45); do
+              if grep -q "Bootstrapped 100%" /tmp/tor.log 2>/dev/null; then
+                echo "Tor bootstrapped in ${i}s."
+                break
+              fi
+              sleep 1
+            done
+            PROXY_ARGS=(--proxy socks5h://127.0.0.1:9055)
+            PROXY_ENV=(ALL_PROXY=socks5h://127.0.0.1:9055)
+          fi
+
+          ok=0
+          for attempt in 1 2 3; do
+            echo "Registering bitcoin-fuzz-lab ${PKG_VERSION} in StartOS Registry (attempt ${attempt}/3)..."
+            if timeout 900 env "${PROXY_ENV[@]}" start-cli --registry "$STARTOS_REGISTRY_URL" "${PROXY_ARGS[@]}" \
+              registry package add "$VER_FILE" --url "$VER_URL" < /dev/null; then
+              ok=1
+              break
+            fi
+            sleep 10
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::Failed to register bitcoin-fuzz-lab ${PKG_VERSION} in StartOS Registry after 3 attempts. Re-run 'Publish to StartOS Registry' workflow once your server is reachable."
+            exit 1
+          fi
+          echo "Registered bitcoin-fuzz-lab ${PKG_VERSION} -> ${VER_URL}" >> "$GITHUB_STEP_SUMMARY"

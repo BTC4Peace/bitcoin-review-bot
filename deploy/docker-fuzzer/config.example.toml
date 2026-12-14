@@ -1,0 +1,67 @@
+# Copy this file to deploy/docker-fuzzer/config.toml (gitignored) and set target_repo_url.
+
+[target]
+target_repo_url = "https://github.com/your-owner/your-fork.git"
+target_branch = "master"
+upstream_repo_url = "https://github.com/bitcoin/bitcoin.git"
+upstream_branch = "master"
+qa_assets_url = "https://github.com/bitcoin-core/qa-assets.git"
+poll_interval_s = 3600
+fork_tier_a_weight = 0.60
+
+[engines]
+ephyra_enabled = true
+afl_enabled = true
+honggfuzz_enabled = true
+libfuzzer_enabled = true
+valgrind_replay_enabled = true
+slot_duration_s = 900
+replay_interval_slots = 4
+ephyra_tests_per_slot = 2000
+ephyra_failures_cap = 5
+
+[resources]
+fuzz_cores = 2
+build_jobs = 4
+link_jobs = 2
+ccache_max_gb = 40
+max_ram_gb = 12
+min_host_free_ram_gb = 12
+fuzz_rss_limit_mb = 4096
+
+[audit_worker]
+audit_worker_url = ""
+audit_worker_token_env = "AUDIT_WORKER_API_KEY"
+audit_worker_poll_s = 5.0
+
+[server]
+http_host = "0.0.0.0"
+http_port = 8790
+auth_mode = "bearer"
+api_token_env = "FUZZ_LAB_API_KEY"
+
+[webhook]
+webhook_url = ""
+webhook_url_env = "FUZZ_LAB_WEBHOOK_URL"
+webhook_timeout_s = 10.0
+
+[llm]
+llm_enabled = false
+llm_backend = "deepseek_api"
+llm_model = "deepseek-reasoner"
+llm_api_url = "https://api.deepseek.com/chat/completions"
+llm_api_key_env = "DEEPSEEK_API_KEY"
+llm_agy_cli_path = "/usr/local/bin/agy"
+llm_max_rounds = 8
+llm_max_usd = 3.00
+llm_flat_rounds_stop = 2
+llm_min_balance = 1.00
+llm_min_quota_5h = 0.60
+llm_min_quota_weekly = 0.30
+llm_use_g1_credits = false
+llm_daily_schedule_enabled = false
+llm_daily_hour_utc = 4
+
+[paths]
+data_dir = "/data"
+ephyra_dir = "/opt/ephyra"

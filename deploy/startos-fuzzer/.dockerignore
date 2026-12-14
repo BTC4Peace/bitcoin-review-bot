@@ -1,0 +1,15 @@
+.git
+.startos
+node_modules
+javascript
+*.s9pk
+startos
+Makefile
+package.json
+package-lock.json
+tsconfig.json
+icon.svg
+instructions.md
+README.md
+LICENSE
+CHANGELOG.md

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitcoin-fuzz-lab"
+version = "0.1.0"
+description = "24/7 continuous multi-engine fuzzing and opt-in bounded LLM Ephyra harness hill-climbing for Bitcoin Core forks"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+bitcoin-fuzz-lab = "bitcoin_fuzz_lab.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bitcoin_fuzz_lab*"]

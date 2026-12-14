@@ -373,6 +373,204 @@ class DeployAndConfigTests(unittest.TestCase):
         for prefix in ("ghp_", "github_pat_", "sk-", "tk_"):
             self.assertNotIn(prefix, env_txt)
 
+    def test_fuzzer_pyproject_and_docker_templates(self) -> None:
+        pyproject_path = _PROJECT_ROOT / "fuzzer" / "pyproject.toml"
+        self.assertTrue(pyproject_path.is_file(), f"Missing {pyproject_path}")
+        py_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        self.assertEqual(py_data["project"]["name"], "bitcoin-fuzz-lab")
+        self.assertEqual(py_data["project"]["dependencies"], [])
+        self.assertIn(">=3.12", py_data["project"]["requires-python"])
+        self.assertEqual(
+            py_data["project"]["scripts"]["bitcoin-fuzz-lab"],
+            "bitcoin_fuzz_lab.cli:main",
+        )
+
+        docker_dir = _PROJECT_ROOT / "deploy" / "docker-fuzzer"
+        for fname in ("Dockerfile", "docker-compose.yml", ".env.example", "config.example.toml", "README.md"):
+            self.assertTrue((docker_dir / fname).is_file(), f"Missing {docker_dir / fname}")
+
+        cfg_example_txt = (docker_dir / "config.example.toml").read_text(encoding="utf-8")
+        cfg_parsed = tomllib.loads(cfg_example_txt)
+        self.assertFalse(cfg_parsed["llm"]["llm_enabled"])
+        self.assertEqual(cfg_parsed["target"]["upstream_repo_url"], "https://github.com/bitcoin/bitcoin.git")
+        self.assertEqual(cfg_parsed["server"]["http_port"], 8790)
+
+        compose_txt = (docker_dir / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("bitcoin-fuzz-lab", compose_txt)
+        self.assertIn("8790}:8790", compose_txt)
+        self.assertIn("fuzz_crashes:/data/crashes", compose_txt)
+
+        env_txt = (docker_dir / ".env.example").read_text(encoding="utf-8")
+        for key in ("FUZZ_LAB_API_KEY", "FUZZ_LAB_AUDIT_WORKER_URL", "DEEPSEEK_API_KEY"):
+            self.assertIn(key, env_txt)
+        for prefix in ("gh" + "p_", "github_" + "pat_", "sk" + "-", "tk" + "_"):
+            self.assertNotIn(prefix, env_txt)
+            self.assertNotIn(prefix, cfg_example_txt)
+
+        # Verify entrypoint avoids slow recursive `chown -R fuzzer:fuzzer /data` and
+        # Dockerfiles grant fuzzer ownership on offline CARGO_HOME `/opt/ephyra/.cargo`.
+        import re
+
+        entrypoint_sh = (_PROJECT_ROOT / "deploy" / "startos-fuzzer" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"chown\s+-R\s+fuzzer:fuzzer\s+/data(?:\s|$)", entrypoint_sh),
+            "entrypoint.sh must not recursively chown /data on startup",
+        )
+        self.assertIn("chown fuzzer:fuzzer /data", entrypoint_sh)
+        for sub in ("/data/clone", "/data/crashes", "/data/harnesses", "/data/home"):
+            self.assertIn(sub, entrypoint_sh)
+
+        for df_path in (
+            _PROJECT_ROOT / "deploy" / "startos-fuzzer" / "Dockerfile",
+            _PROJECT_ROOT / "deploy" / "docker-fuzzer" / "Dockerfile",
+        ):
+            df_txt = df_path.read_text(encoding="utf-8")
+            self.assertIn("chown -R fuzzer:fuzzer /opt/ephyra/.cargo", df_txt)
+
+    def test_startos_fuzzer_i18n_backups_dependencies_and_actions(self) -> None:
+        import re
+
+        fuzzer_dir = _PROJECT_ROOT / "deploy" / "startos-fuzzer" / "startos"
+        default_ts = (fuzzer_dir / "i18n" / "dictionaries" / "default.ts").read_text(encoding="utf-8")
+        backups_ts = (fuzzer_dir / "backups.ts").read_text(encoding="utf-8")
+        deps_ts = (fuzzer_dir / "dependencies.ts").read_text(encoding="utf-8")
+        init_index_ts = (fuzzer_dir / "init" / "index.ts").read_text(encoding="utf-8")
+        watch_cfg_ts = (fuzzer_dir / "init" / "watchConfig.ts").read_text(encoding="utf-8")
+        main_ts = (fuzzer_dir / "main.ts").read_text(encoding="utf-8")
+        current_ts = (fuzzer_dir / "versions" / "current.ts").read_text(encoding="utf-8")
+        interfaces_ts = (fuzzer_dir / "interfaces.ts").read_text(encoding="utf-8")
+        actions_index_ts = (fuzzer_dir / "actions" / "index.ts").read_text(encoding="utf-8")
+
+        dict_match = re.search(
+            r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",
+            default_ts,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(dict_match, "Could not locate `const dict = { ... } as const` in fuzzer default.ts")
+        assert dict_match is not None
+
+        dict_entries: dict[str, int] = {}
+        ids_seen: list[int] = []
+        for entry_match in re.finditer(
+            r"'((?:[^'\\]|\\.)+)'\s*:\s*(\d+)\s*,?",
+            dict_match.group("body"),
+        ):
+            label = entry_match.group(1).replace("\\'", "'")
+            idx = int(entry_match.group(2))
+            self.assertNotIn(label, dict_entries, f"Duplicate i18n key in fuzzer default.ts: {label!r}")
+            dict_entries[label] = idx
+            ids_seen.append(idx)
+
+        self.assertGreater(len(dict_entries), 0)
+        self.assertEqual(len(set(ids_seen)), len(ids_seen), "Duplicate integer IDs in fuzzer default.ts")
+        self.assertEqual(
+            sorted(ids_seen),
+            list(range(len(ids_seen))),
+            "Fuzzer default.ts i18n IDs must be sequential 0..N-1",
+        )
+
+        for ts_path in fuzzer_dir.rglob("*.ts"):
+            ts_text = ts_path.read_text(encoding="utf-8")
+            for match in re.finditer(r"i18n\(\s*'((?:[^'\\]|\\.)+)'", ts_text):
+                key = match.group(1).replace("\\'", "'")
+                self.assertIn(
+                    key,
+                    dict_entries,
+                    f"Missing i18n key in fuzzer default.ts from {ts_path.name}: {key!r}",
+                )
+
+        self.assertIn("ofVolumes('startos', 'crashes', 'harnesses')", backups_ts)
+        self.assertNotIn("'main'", backups_ts)
+
+        self.assertIn("Dependency.optional('bitcoin-audit-worker'", deps_ts)
+        self.assertIn("kind: 'exists'", deps_ts)
+
+        self.assertIn("sdk.action.createOwnTask(effects, configureFuzzer, 'critical'", watch_cfg_ts)
+        self.assertIn("initCredentials", init_index_ts)
+        self.assertIn("watchConfig", init_index_ts)
+
+        self.assertIn("!store || !store.targetRepoUrl.trim()", main_ts)
+        self.assertIn("FUZZ_LAB_AUTH_MODE: 'proxy'", main_ts)
+        self.assertIn("STARTOS_GATEWAY_IP", main_ts)
+
+        self.assertIn("0.1.0:0", current_ts)
+
+        self.assertIn("bindPort(8790", interfaces_ts)
+        self.assertIn("createInterface", interfaces_ts)
+        self.assertIn("origin.export", interfaces_ts)
+
+        for action_name in (
+            "configureFuzzer",
+            "configureLlmAuthor",
+            "fuzzStatusAndCrashes",
+            "fuzzSpecificRef",
+            "runEphyraCampaign",
+            "checkCredits",
+            "clearCache",
+        ):
+            self.assertIn(action_name, actions_index_ts)
+
+        # Verify optional dependency includes required StartOS SDK v4 `enabled:` callback
+        deps_ts = (_PROJECT_ROOT / "deploy" / "startos-fuzzer" / "startos" / "dependencies.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Dependency.optional", deps_ts)
+        self.assertIn("enabled:", deps_ts)
+
+        # Verify container compile & toolchain smoke script exists and is wired into CI workflow
+        smoke_sh = _PROJECT_ROOT / "fuzzer" / "scripts" / "smoke_check_container.sh"
+        self.assertTrue(smoke_sh.is_file())
+        smoke_txt = smoke_sh.read_text(encoding="utf-8")
+        for tool_check in ("clang++-20", "afl-clang-lto++", "hfuzz-clang++", "ephyra --help", "bitcoin-fuzz-lab --help"):
+            self.assertIn(tool_check, smoke_txt)
+        wf_txt = (_PROJECT_ROOT / ".github" / "workflows" / "build-fuzzer-s9pk.yml").read_text(encoding="utf-8")
+        self.assertIn("smoke_check_container.sh", wf_txt)
+        self.assertIn("npx tsc --noEmit", wf_txt)
+
+    def test_fuzzer_privacy_and_zero_forbidden_identifiers(self) -> None:
+        import re
+
+        scan_roots = (
+            _PROJECT_ROOT / "fuzzer",
+            _PROJECT_ROOT / "deploy" / "startos-fuzzer",
+            _PROJECT_ROOT / "deploy" / "docker-fuzzer",
+            _PROJECT_ROOT / ".github" / "workflows" / "build-fuzzer-s9pk.yml",
+        )
+        skip_dirs = {"node_modules", "__pycache__", ".git", ".pytest_cache"}
+        files_to_scan: list[Path] = []
+        for root in scan_roots:
+            if root.is_file():
+                files_to_scan.append(root)
+            elif root.is_dir():
+                for p in root.rglob("*"):
+                    if any(part in skip_dirs for part in p.parts):
+                        continue
+                    if p.is_file() and p.suffix not in (".pyc", ".pyo"):
+                        files_to_scan.append(p)
+
+        self.assertGreater(len(files_to_scan), 10)
+        token_re = re.compile(
+            r"(?:" + "gh" + r"[pousr]_[A-Za-z0-9]{10,}|" + "github_" + r"pat_[A-Za-z0-9_]{10,}|"
+            r"sk" + r"-[A-Za-z0-9]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+        )
+        push_word = "nt" + "fy"
+        onion_suffix = ".oni" + "on"
+        forbidden_handles = ("btc" + "4peace", "bitcoin" + "-core-fork")
+
+        for path in files_to_scan:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            low = text.lower()
+            self.assertNotIn(onion_suffix, low, f"Forbidden onion address in {path}")
+            self.assertNotIn(push_word, low, f"Forbidden push notification ref in {path}")
+            self.assertIsNone(token_re.search(text), f"Token or PEM material found in {path}")
+            # Allow BTC4Peace only as repo owner in StartOS manifest/dependencies URLs if configured,
+            # while disallowing personal fork URLs in fuzzer Python/Docker code.
+            if path.is_relative_to(_PROJECT_ROOT / "fuzzer") or path.is_relative_to(
+                _PROJECT_ROOT / "deploy" / "docker-fuzzer"
+            ):
+                for handle in forbidden_handles:
+                    self.assertNotIn(handle, low, f"Forbidden handle {handle!r} in {path}")
+
 
 if __name__ == "__main__":
     unittest.main()
