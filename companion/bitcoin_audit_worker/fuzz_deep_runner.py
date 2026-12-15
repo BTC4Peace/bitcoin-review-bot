@@ -27,6 +27,12 @@ logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
 MAX_TAIL_BYTES = 8_192
 MAX_MINIMIZED_B64_BYTES = 2048
 MAX_VALGRIND_SEEDS_PER_TARGET = 64
+MIN_VALGRIND_SEEDS_PER_TARGET = 16
+VALGRIND_TOTAL_SEED_BUDGET = 640
+MIN_FUZZ_LIVE_SECONDS_PER_TARGET = 15
+FUZZ_DOWNSTREAM_RESERVE_MAX_S = 900.0
+FUZZ_DOWNSTREAM_RESERVE_FRAC = 0.35
+FUZZ_PER_TARGET_OVERHEAD_S = 15.0
 MAX_NONDET_SEEDS_PER_TARGET = 128
 _EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
@@ -366,6 +372,45 @@ def _default_minimized_reproducer() -> dict[str, Any]:
     }
 
 
+def compute_effective_fuzz_seconds(
+    requested_seconds: int,
+    num_targets: int,
+    *,
+    workers: int = 1,
+    remaining_s: float = 3600.0,
+    reserve_downstream: bool = True,
+) -> int:
+    """Auto-budget Stage B live fuzz time across all valid targets without dropping coverage.
+
+    Normal PRs keep their full requested_seconds (e.g. 60s or 180s). Wide header PRs with
+    many targets scale Stage B evenly so every target still runs Stage A + Stage B + nondet
+    while preserving budget for downstream valgrind_fuzz / fuzz_coverage / mutation_test.
+    """
+    req = max(1, int(requested_seconds))
+    if num_targets <= 0:
+        return req
+    eff_workers = max(1, int(workers))
+    rem = max(0.0, float(remaining_s))
+    reserve_s = min(FUZZ_DOWNSTREAM_RESERVE_MAX_S, rem * FUZZ_DOWNSTREAM_RESERVE_FRAC) if reserve_downstream else 0.0
+    overhead_s = (float(num_targets) * FUZZ_PER_TARGET_OVERHEAD_S) / float(eff_workers)
+    live_budget_s = rem - reserve_s - overhead_s
+    per_target_cap = int((live_budget_s * float(eff_workers)) // float(num_targets))
+    if per_target_cap >= req:
+        return req
+    floor_s = MIN_FUZZ_LIVE_SECONDS_PER_TARGET if rem >= 60.0 else 5
+    return max(min(req, floor_s), min(req, per_target_cap))
+
+
+def compute_valgrind_seeds_per_target(num_targets: int) -> int:
+    """Scale Valgrind seeds per target smoothly when a wide PR maps >10 fuzz targets."""
+    if num_targets <= 10:
+        return MAX_VALGRIND_SEEDS_PER_TARGET
+    return max(
+        MIN_VALGRIND_SEEDS_PER_TARGET,
+        min(MAX_VALGRIND_SEEDS_PER_TARGET, VALGRIND_TOTAL_SEED_BUDGET // num_targets),
+    )
+
+
 def run_deep_fuzz(
     worktree_dir: Path,
     targets: Sequence[str],
@@ -377,6 +422,7 @@ def run_deep_fuzz(
     job_id: str,
     deadline: float,
     corpora_lock: threading.Lock,
+    reserve_downstream: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Execute 2-stage PR fuzzing (Stage A -runs=1 replay + Stage B live burst + merge + crash minimization)."""
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
@@ -388,6 +434,32 @@ def run_deep_fuzz(
     nondeterminism_ok = True
     nondeterminism_tails: list[str] = []
     nondet_lock = threading.Lock()
+
+    workers = max(1, int(config.fuzz_jobs))
+    rem_at_start = max(0.0, deadline - time.monotonic())
+    effective_seconds = compute_effective_fuzz_seconds(
+        seconds_per_target,
+        len(targets),
+        workers=workers,
+        remaining_s=rem_at_start,
+        reserve_downstream=reserve_downstream,
+    )
+    if effective_seconds < int(seconds_per_target):
+        res_s = (
+            min(FUZZ_DOWNSTREAM_RESERVE_MAX_S, rem_at_start * FUZZ_DOWNSTREAM_RESERVE_FRAC)
+            if reserve_downstream
+            else 0.0
+        )
+        logger.info(
+            "fuzz_smoke: auto-budgeted Stage B from %ds -> %ds/target across %d target(s) "
+            "(jobs=%d, rem=%.0fs, downstream_reserve=%.0fs)",
+            int(seconds_per_target),
+            effective_seconds,
+            len(targets),
+            workers,
+            rem_at_start,
+            res_s,
+        )
 
     def _collect_nondet_seeds(
         work_corpus: Path,
@@ -511,9 +583,14 @@ def run_deep_fuzz(
                 stage_b_timed_out = True
                 failure_out = "overall timeout exceeded before live fuzz burst"
             else:
+                target_live_secs = (
+                    min(effective_seconds, max(5, int(t_rem - 20.0)))
+                    if t_rem > 25.0
+                    else min(effective_seconds, max(1, int(t_rem - 2.0)))
+                )
                 stage_b_cmd = [
                     str(fuzz_bin),
-                    f"-max_total_time={seconds_per_target}",
+                    f"-max_total_time={target_live_secs}",
                     "-max_len=65536",
                     f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
                     "-reload=0",
@@ -665,7 +742,7 @@ def run_deep_fuzz(
         )
 
     try:
-        with ThreadPoolExecutor(max_workers=max(1, int(config.fuzz_jobs))) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             outcomes = list(pool.map(_exec_target, targets))
         results = [item[0] for item in outcomes]
         any_timeout = any(item[1] for item in outcomes)
@@ -674,7 +751,7 @@ def run_deep_fuzz(
             {
                 "ran": True,
                 "ok": ok,
-                "seconds_per_target": seconds_per_target,
+                "seconds_per_target": effective_seconds,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "timed_out": any_timeout,
                 "nondeterminism_ok": nondeterminism_ok,
@@ -844,6 +921,15 @@ def run_valgrind_fuzz(
 
     tmp_vg_dir = Path(config.tmp_dir) / f"{job_id}_vg"
     tmp_vg_dir.mkdir(parents=True, exist_ok=True)
+    seeds_per_target = compute_valgrind_seeds_per_target(len(valid_targets))
+    if seeds_per_target < MAX_VALGRIND_SEEDS_PER_TARGET:
+        logger.info(
+            "valgrind_fuzz: scaling seeds/target from %d -> %d across %d target(s) (timeout=%.0fs)",
+            MAX_VALGRIND_SEEDS_PER_TARGET,
+            seeds_per_target,
+            len(valid_targets),
+            float(config.valgrind_timeout_s),
+        )
     # Start the Valgrind replay budget AFTER configure/build so cold header rebuilds
     # do not starve seed replay (still bounded by the overall job deadline).
     vg_deadline = min(deadline, time.monotonic() + float(config.valgrind_timeout_s))
@@ -875,7 +961,7 @@ def run_valgrind_fuzz(
                         if f.is_file():
                             all_seeds.append(f)
             all_seeds.sort(key=lambda p: (p.stat().st_size, p.name))
-            subset = all_seeds[:MAX_VALGRIND_SEEDS_PER_TARGET]
+            subset = all_seeds[:seeds_per_target]
 
             subset_dir = tmp_vg_dir / target
             subset_dir.mkdir(parents=True, exist_ok=True)

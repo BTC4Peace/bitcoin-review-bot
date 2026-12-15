@@ -125,7 +125,7 @@ class TestFuzzDeepRunner(unittest.TestCase):
                     fuzz_bin=fuzz_bin,
                     config=cfg,
                     job_id="fz1",
-                    deadline=time.monotonic() + 120.0,
+                    deadline=time.monotonic() + 600.0,
                     corpora_lock=lock,
                 )
 
@@ -260,8 +260,8 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(vg_res["results"][0]["seeds_checked"], 64)
             self.assertIn("uninitialised value", vg_res["results"][0]["failure_tail"])
 
-    def test_valgrind_build_timeout_split_and_default_600s(self) -> None:
-        self.assertEqual(DynamicConfig().valgrind_timeout_s, 600.0)
+    def test_valgrind_build_timeout_split_and_default_900s(self) -> None:
+        self.assertEqual(DynamicConfig().valgrind_timeout_s, 900.0)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = DynamicConfig(
@@ -571,6 +571,41 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(cov_map, {"src/httprpc.cpp": {10, 11, 12, 13, 16, 17, 18}})
             self.assertEqual(cov_res["changed_lines_covered"], 7)
             self.assertEqual(cov_res["uncovered_hunks"], [{"file": "src/httprpc.cpp", "lines": [14, 15]}])
+
+    def test_fuzz_auto_budgeting_and_valgrind_seed_scaling(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            compute_effective_fuzz_seconds,
+            compute_valgrind_seeds_per_target,
+        )
+
+        # Normal PR with 4 targets keeps full requested 180s/target
+        self.assertEqual(
+            compute_effective_fuzz_seconds(180, 4, workers=2, remaining_s=2400.0, reserve_downstream=True),
+            180,
+        )
+        # Wide 28-target header PR at jobs=1 with 2460s remaining scales down smoothly (preserving downstream reserve)
+        eff_28_j1 = compute_effective_fuzz_seconds(180, 28, workers=1, remaining_s=2460.0, reserve_downstream=True)
+        self.assertLess(eff_28_j1, 180)
+        self.assertGreaterEqual(eff_28_j1, 35)
+        self.assertLessEqual(eff_28_j1, 55)
+        # Same 28 targets at jobs=2 doubles per-target live fuzz time (~95-115s/target)
+        eff_28_j2 = compute_effective_fuzz_seconds(180, 28, workers=2, remaining_s=2460.0, reserve_downstream=True)
+        self.assertGreater(eff_28_j2, eff_28_j1)
+        self.assertLessEqual(eff_28_j2, 120)
+        # Tight remaining time still floors at 15s (or 5s when <60s left)
+        self.assertEqual(
+            compute_effective_fuzz_seconds(180, 40, workers=1, remaining_s=120.0, reserve_downstream=True),
+            15,
+        )
+        self.assertEqual(
+            compute_effective_fuzz_seconds(180, 40, workers=1, remaining_s=30.0, reserve_downstream=True),
+            5,
+        )
+        # Valgrind seeds per target stay 64 for <=10 targets, scale down smoothly for >10 targets, floor 16
+        self.assertEqual(compute_valgrind_seeds_per_target(1), 64)
+        self.assertEqual(compute_valgrind_seeds_per_target(10), 64)
+        self.assertEqual(compute_valgrind_seeds_per_target(28), 22)
+        self.assertEqual(compute_valgrind_seeds_per_target(100), 16)
 
 
 if __name__ == "__main__":

@@ -185,7 +185,7 @@ class DynamicConfig:
     tsan_timeout_s: float = 1200.0
     clang_tidy_timeout_s: float = 120.0
     compile_matrix_timeout_s: float = 600.0
-    valgrind_timeout_s: float = 600.0
+    valgrind_timeout_s: float = 900.0
     mutation_timeout_s: float = 900.0
     mutation_mutant_timeout_s: float = 30.0
     mutation_max_high_risk: int = 100
@@ -2706,6 +2706,7 @@ class DynamicRunner:
         head_sha: str,
         job_id: str,
         deadline: float,
+        reserve_downstream: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any], bool, list[str]]:
         if not self.config.fuzz_enabled or not targets:
             return (
@@ -2854,6 +2855,7 @@ class DynamicRunner:
             job_id=job_id,
             deadline=deadline,
             corpora_lock=self._corpora_lock,
+            reserve_downstream=reserve_downstream,
         )
         return fuzz_build, fs_res, fuzz_to, valid_targets
 
@@ -3632,6 +3634,11 @@ class DynamicRunner:
                     self.config.fuzz_rss_limit_mb,
                     fuzz_secs,
                 )
+                has_downstream = bool(
+                    ("valgrind_fuzz" in requested_set and self.config.valgrind_fuzz_enabled)
+                    or ("fuzz_coverage" in requested_set and self.config.fuzz_coverage_enabled)
+                    or ("mutation_test" in requested_set and self.config.mutation_enabled and change_class == "full")
+                )
                 fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
                     wt,
                     fuzz_targets,
@@ -3639,6 +3646,7 @@ class DynamicRunner:
                     head_sha=effective_head,
                     job_id=job_id,
                     deadline=deadline,
+                    reserve_downstream=has_downstream,
                 )
             fuzz_build.update(fb_res)
             suite_results["fuzz_smoke"] = fs_res

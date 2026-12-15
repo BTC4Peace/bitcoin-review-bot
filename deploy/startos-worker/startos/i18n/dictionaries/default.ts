@@ -37,7 +37,7 @@ const dict = {
   'Deep Fuzz Seconds Per Target': 30,
   'libFuzzer max_total_time in seconds per target for high-risk subsystems and fuzz-only PRs (5 to 600).': 31,
   'Dynamic Job Overall Timeout (seconds)': 32,
-  'Maximum wall-clock seconds allowed for a single dynamic verification job (120 to 7200).': 33,
+  'Maximum wall-clock seconds allowed for a single dynamic verification job (120 to 10800).': 33,
   'Enable Diff-Scoped C++ Mutation Testing': 34,
   'Run coverage-guided bcore-mutation testing across changed production C++ hunks (advisory).': 35,
   'Enable True ThreadSanitizer (TSan)': 36,

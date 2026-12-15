@@ -51,7 +51,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
   )
   const dynamicTimeoutS = Math.max(
     120,
-    Math.min(7200, Math.trunc(store.dynamicTimeoutS)),
+    Math.min(10800, Math.trunc(store.dynamicTimeoutS)),
   )
   const tsanCtestJobs = Math.max(
     1,

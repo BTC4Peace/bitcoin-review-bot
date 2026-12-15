@@ -154,13 +154,13 @@ const inputSpec = InputSpec.of({
   dynamicTimeoutS: Value.number({
     name: i18n('Dynamic Job Overall Timeout (seconds)'),
     description: i18n(
-      'Maximum wall-clock seconds allowed for a single dynamic verification job (120 to 7200).',
+      'Maximum wall-clock seconds allowed for a single dynamic verification job (120 to 10800).',
     ),
     required: true,
     default: 3600,
     integer: true,
     min: 120,
-    max: 7200,
+    max: 10800,
   }),
   mutationEnabled: Value.toggle({
     name: i18n('Enable Diff-Scoped C++ Mutation Testing'),
@@ -377,7 +377,7 @@ export const configureWorker = sdk.Action.withInput(
     )
     const dynamicTimeoutS = Math.max(
       120,
-      Math.min(7200, Math.trunc(input.dynamicTimeoutS)),
+      Math.min(10800, Math.trunc(input.dynamicTimeoutS)),
     )
     const tsanCtestJobs = Math.max(
       1,
