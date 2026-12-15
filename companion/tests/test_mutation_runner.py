@@ -237,7 +237,7 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertIn("1.0", ac)
                 timeout_val = ac[ac.index("--timeout") + 1]
                 self.assertTrue(timeout_val.isdigit(), f"expected integer --timeout, got {timeout_val!r}")
-                self.assertEqual(timeout_val, "30")
+                self.assertEqual(timeout_val, "90")
                 kill_cmd = ac[ac.index("-c") + 1]
                 self.assertIn("--catch_system_error=no", kill_cmd)
                 self.assertIn("--run_test=validation_tests", kill_cmd)
@@ -366,7 +366,7 @@ class TestMutationRunner(unittest.TestCase):
             analyze_cmd = next(c for c in seen_cmds if c[:2] == ["bcore-mutation", "analyze"])
             timeout_val = analyze_cmd[analyze_cmd.index("--timeout") + 1]
             self.assertTrue(timeout_val.isdigit(), f"expected integer --timeout, got {timeout_val!r}")
-            self.assertEqual(timeout_val, "60")
+            self.assertEqual(timeout_val, "90")
             kill_arg = analyze_cmd[analyze_cmd.index("-c") + 1]
             self.assertIn("rpc_whitelist.py", kill_arg)
             self.assertNotIn("feature_dbcrash.py", kill_arg)
