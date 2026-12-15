@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:9',
+  version: '0.3.0:10',
   releaseNotes: {
     en_US:
-      'Fix standalone FUZZ_NONDETERMINISM=1 check in fuzz_smoke (pass explicit seed files up to 128 seeds without libFuzzer -runs=* flags to primary /data/build/bin/fuzz) and log per-target/nondeterminism failure tails in suite completion logs.',
+      'Run standalone /data/build/bin/fuzz replay in fuzz_smoke with Bitcoin Core dynamic fuzz determinism active (unset FUZZ_NONDETERMINISM so CheckGlobals does not false-positive SIGABRT on clean upstream targets like i2p/rpc).',
   },
   migrations: {
     up: async () => {},

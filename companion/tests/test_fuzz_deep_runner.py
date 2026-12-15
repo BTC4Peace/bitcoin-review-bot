@@ -150,11 +150,14 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertIn("-rss_limit_mb=4096", calls[stage_b_idx][0])
             self.assertIn("-reload=0", calls[stage_b_idx][0])
             self.assertTrue(any(a.startswith("-dict=") for a in calls[stage_b_idx][0]))
-            nd_calls = [(c, e) for c, e in calls if (e or {}).get("FUZZ_NONDETERMINISM") == "1"]
-            self.assertEqual(len(nd_calls), 1)
-            nd_cmd = nd_calls[0][0]
-            # Standalone primary /data/build/bin/fuzz must NOT be invoked with libFuzzer -runs=* flags
+            primary_fuzz = cfg.build_dir / "bin" / "fuzz"
+            primary_calls = [(c, e) for c, e in calls if Path(c[0]) == primary_fuzz]
+            self.assertEqual(len(primary_calls), 1)
+            nd_cmd, nd_env = primary_calls[0]
+            # Standalone primary /data/build/bin/fuzz must NOT pass libFuzzer -runs=* flags
+            # and must NOT set FUZZ_NONDETERMINISM=1 (which disables dynamic fuzz determinism).
             self.assertFalse(any(a.startswith("-runs=") for a in nd_cmd), f"Unexpected libFuzzer flag in {nd_cmd}")
+            self.assertNotIn("FUZZ_NONDETERMINISM", nd_env or {})
             self.assertGreaterEqual(len(nd_cmd), 2)
             self.assertEqual(res["nondeterminism_tail"], "")
 

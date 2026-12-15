@@ -558,14 +558,16 @@ def run_deep_fuzz(
                     after_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
                     new_seeds_merged = max(0, after_cnt - before_cnt)
 
-        # Non-determinism check guarded on primary /data/build/bin/fuzz existence.
-        # Note: primary /data/build/bin/fuzz is built with -DBUILD_FUZZ_BINARY=ON (standalone
-        # driver without libFuzzer), so pass explicit seed file paths (never -runs=1/-runs=10).
+        # Standalone primary /data/build/bin/fuzz replay (non-BUILD_FOR_FUZZING binary with
+        # Bitcoin Core's dynamic fuzz determinism + CheckGlobals active).
+        # Note: Do NOT set FUZZ_NONDETERMINISM=1 (that disables g_enable_dynamic_fuzz_determinism
+        # and causes CheckGlobals to abort with -6 on clean upstream targets like i2p/rpc), and
+        # pass explicit seed file paths (never libFuzzer -runs=1/-runs=10 flags).
         if not stage_a_failed and not stage_b_failed and primary_fuzz_bin.exists():
             n_rem = deadline - time.monotonic()
             if n_rem > 1.0:
                 nd_env = dict(t_env)
-                nd_env["FUZZ_NONDETERMINISM"] = "1"
+                nd_env.pop("FUZZ_NONDETERMINISM", None)
                 nd_seeds = _collect_nondet_seeds(
                     work_corpus,
                     replay_dirs,
@@ -581,8 +583,8 @@ def run_deep_fuzz(
                 if nd_to or nd_rc != 0:
                     reason = "timed out" if nd_to else f"exited {nd_rc}"
                     snippet = _tail_utf8((nd_out or "").strip(), 1024)
-                    msg = f"[{target}] FUZZ_NONDETERMINISM=1 {reason}" + (f": {snippet}" if snippet else "")
-                    logger.warning("fuzz_smoke nondeterminism check failed: %s", msg)
+                    msg = f"[{target}] standalone primary fuzz replay {reason}" + (f": {snippet}" if snippet else "")
+                    logger.warning("fuzz_smoke standalone replay failed: %s", msg)
                     with nondet_lock:
                         nondeterminism_ok = False
                         nondeterminism_tails.append(msg)
