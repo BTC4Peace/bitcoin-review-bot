@@ -607,6 +607,96 @@ class TestFuzzDeepRunner(unittest.TestCase):
         self.assertEqual(compute_valgrind_seeds_per_target(28), 22)
         self.assertEqual(compute_valgrind_seeds_per_target(100), 16)
 
+    def test_stage_a_max_len_diff_scoped_checkaddrman_and_iwyu_high_risk_guard(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _is_iwyu_or_comment_only_diff
+        from bitcoin_audit_worker.fuzz_deep_runner import _pr_touches_addrman
+        from bitcoin_audit_worker.git_sync import run_git
+
+        # 1. Diff-scoped addrman detection
+        self.assertTrue(_pr_touches_addrman(None))
+        self.assertTrue(_pr_touches_addrman(["src/addrman.cpp"]))
+        self.assertTrue(_pr_touches_addrman(["src/netaddress.h"]))
+        self.assertFalse(_pr_touches_addrman(["src/merkleblock.h", "src/chain.h"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_build_dir / "bin" / "fuzz").write_text("", encoding="utf-8")
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "addrman"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "s0").write_bytes(b"abc")
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                captured_cmds.append(list(cmd))
+                return 0, "Done 10 runs in 0 second(s)\n", False, 0.05
+
+            # Stage A includes -max_len=65536 and omits --checkaddrman=5 when PR didn't touch addrman
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                res, to = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["addrman"],
+                    seconds_per_target=60,
+                    head_sha="a" * 40,
+                    fuzz_bin=cfg.fuzz_build_dir / "bin" / "fuzz",
+                    config=cfg,
+                    job_id="am_skip",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                    changed_files=["src/merkleblock.h", "src/chain.h"],
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            stage_a_cmd = next(c for c in captured_cmds if "-runs=1" in c)
+            self.assertIn("-max_len=65536", stage_a_cmd)
+            self.assertNotIn("--checkaddrman=5", stage_a_cmd)
+
+            # 2. _is_iwyu_or_comment_only_diff distinguishes pure IWYU from real consensus constant edits
+            repo = root / "iwyu_repo"
+            repo.mkdir()
+            run_git(["init"], cwd=repo)
+            run_git(["config", "user.name", "Test"], cwd=repo)
+            run_git(["config", "user.email", "t@example.com"], cwd=repo)
+            (repo / "src").mkdir()
+            (repo / "src" / "chain.h").write_text(
+                "#include <consensus/params.h>\nstatic constexpr int MAX_X = 10;\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=repo)
+            run_git(["commit", "-m", "base"], cwd=repo)
+            sha_base = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # Pure IWYU change -> True (skips 180s escalation)
+            (repo / "src" / "chain.h").write_text(
+                "#include <util/check.h>\nnamespace Consensus {\nstruct Params;\n}\nstatic constexpr int MAX_X = 10;\n",
+                encoding="utf-8",
+            )
+            run_git(["commit", "-am", "iwyu"], cwd=repo)
+            sha_iwyu = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            self.assertTrue(_is_iwyu_or_comment_only_diff(repo, sha_base, sha_iwyu, ["src/chain.h"]))
+
+            # Consensus constant edit -> False (keeps 180s deep fuzzing)
+            (repo / "src" / "chain.h").write_text(
+                "#include <util/check.h>\nnamespace Consensus {\nstruct Params;\n}\nstatic constexpr int MAX_X = 20;\n",
+                encoding="utf-8",
+            )
+            run_git(["commit", "-am", "const change"], cwd=repo)
+            sha_const = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            self.assertFalse(_is_iwyu_or_comment_only_diff(repo, sha_base, sha_const, ["src/chain.h"]))
+
 
 if __name__ == "__main__":
     unittest.main()

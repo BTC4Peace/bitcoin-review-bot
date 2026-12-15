@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:13',
+  version: '0.3.0:14',
   releaseNotes: {
     en_US:
-      'Keep 100% of valid fuzz targets on wide header PRs while auto-budgeting Stage B live fuzz time across targets (preserving downstream valgrind_fuzz/fuzz_coverage/mutation_test budget), raise valgrind_timeout_s to 900s with smooth seed scaling for >10 targets, and raise StartOS max Dynamic Job Overall Timeout to 10800s (3h).',
+      'Add -max_len=65536 to fuzz_smoke Stage A corpus replay, scope --checkaddrman=5 to PRs that touch addrman/netaddress files, and skip 180s deep-fuzz escalation when high-risk header diffs contain only #include/forward-declaration/comment (IWYU) edits.',
   },
   migrations: {
     up: async () => {},

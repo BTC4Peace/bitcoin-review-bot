@@ -291,6 +291,17 @@ def _is_addrman_target(target: str) -> bool:
     return "addrman" in target or target.startswith("address_")
 
 
+def _pr_touches_addrman(changed_files: Sequence[str] | None) -> bool:
+    """Return True if changed_files is unspecified (default) or touches addrman/address files."""
+    if changed_files is None:
+        return True
+    for raw in changed_files:
+        low = str(raw or "").replace("\\", "/").lower()
+        if "addrman" in low or "/address_" in low or low.endswith("/netaddress.cpp") or low.endswith("/netaddress.h"):
+            return True
+    return False
+
+
 def _save_private_crash(
     *,
     fuzz_crashes_dir: Path,
@@ -423,6 +434,7 @@ def run_deep_fuzz(
     deadline: float,
     corpora_lock: threading.Lock,
     reserve_downstream: bool = True,
+    changed_files: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute 2-stage PR fuzzing (Stage A -runs=1 replay + Stage B live burst + merge + crash minimization)."""
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
@@ -434,6 +446,7 @@ def run_deep_fuzz(
     nondeterminism_ok = True
     nondeterminism_tails: list[str] = []
     nondet_lock = threading.Lock()
+    check_addrman_enabled = _pr_touches_addrman(changed_files)
 
     workers = max(1, int(config.fuzz_jobs))
     rem_at_start = max(0.0, deadline - time.monotonic())
@@ -536,7 +549,11 @@ def run_deep_fuzz(
 
         t_env = dict(env)
         t_env["FUZZ"] = target
-        extra_target_args = ["--", "--checkaddrman=5"] if _is_addrman_target(target) else []
+        extra_target_args = (
+            ["--", "--checkaddrman=5"]
+            if (_is_addrman_target(target) and check_addrman_enabled)
+            else []
+        )
 
         replay_dirs: list[str] = []
         if seed_dir is not None:
@@ -549,11 +566,12 @@ def run_deep_fuzz(
         stage_a_timed_out = False
         failure_out = ""
 
-        # Stage A: Deterministic -runs=1 replay across 100% of qa-assets + fuzz_discovered
+        # Stage A: Deterministic -runs=1 replay across qa-assets + fuzz_discovered (capped at -max_len=65536)
         if replay_dirs:
             stage_a_cmd = [
                 str(fuzz_bin),
                 "-runs=1",
+                "-max_len=65536",
                 f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
                 f"-artifact_prefix={art_dir}/",
                 *replay_dirs,

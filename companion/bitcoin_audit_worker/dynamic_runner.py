@@ -953,6 +953,65 @@ def _is_contrib_code_or_build(path: str) -> bool:
     return name == "cmakelists.txt" or lowered.endswith(_CONTRIB_CODE_OR_BUILD_SUFFIXES)
 
 
+_IWYU_INCLUDE_RE = re.compile(r'^#\s*include\s*(?:<[^>\n]+>|"[^"\n]+")\s*(?://.*|/\*.*\*/)?$')
+_IWYU_FWD_DECL_RE = re.compile(
+    r"^(?:namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{\s*)?"
+    r"(?:class|struct|enum\s+class)\s+[A-Za-z_][A-Za-z0-9_]*\s*;\s*\}?\s*(?://.*|/\*.*\*/)?$"
+)
+_IWYU_NS_OPEN_RE = re.compile(r"^namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{\s*(?://.*|/\*.*\*/)?$")
+_IWYU_NS_CLOSE_RE = re.compile(r"^\}\s*;?\s*(?://.*|/\*.*\*/)?$")
+_IWYU_SINGLE_COMMENT_RE = re.compile(r"^(?://.*|/\*.*\*/)$")
+
+
+def _is_benign_iwyu_diff_line(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return bool(
+        _IWYU_INCLUDE_RE.fullmatch(stripped)
+        or _IWYU_FWD_DECL_RE.fullmatch(stripped)
+        or _IWYU_NS_OPEN_RE.fullmatch(stripped)
+        or _IWYU_NS_CLOSE_RE.fullmatch(stripped)
+        or _IWYU_SINGLE_COMMENT_RE.fullmatch(stripped)
+    )
+
+
+def _is_iwyu_or_comment_only_diff(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    files: Sequence[str],
+) -> bool:
+    """Return True iff every changed line in `files` is strictly #include / forward decl / comment.
+
+    Fails safe (returns False) if diff cannot be read, is empty, or touches any constant,
+    macro, struct field, enum value, or function body so high-risk header edits keep deep fuzzing.
+    """
+    norm_files = [_normalize_rel_path(p) for p in files if _normalize_rel_path(p)]
+    if not norm_files or not base_sha or not head_sha or base_sha == head_sha:
+        return False
+    try:
+        proc = run_git(
+            ["-c", "core.quotePath=false", "diff", "-U0", f"{base_sha}..{head_sha}", "--", *norm_files],
+            cwd=worktree_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0 or not proc.stdout:
+        return False
+    saw_change = False
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith(("+++", "---", "@@", "diff --git", "index ", "new file", "deleted file", "rename ", "similarity ")):
+            continue
+        if raw_line.startswith(("+", "-")):
+            saw_change = True
+            if not _is_benign_iwyu_diff_line(raw_line[1:]):
+                return False
+    return saw_change
+
+
 def _is_doc_or_non_code_path(path: str) -> bool:
     lowered = path.lower()
     name = path.rsplit("/", 1)[-1]
@@ -2707,6 +2766,7 @@ class DynamicRunner:
         job_id: str,
         deadline: float,
         reserve_downstream: bool = True,
+        changed_files: Sequence[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], bool, list[str]]:
         if not self.config.fuzz_enabled or not targets:
             return (
@@ -2856,6 +2916,7 @@ class DynamicRunner:
             deadline=deadline,
             corpora_lock=self._corpora_lock,
             reserve_downstream=reserve_downstream,
+            changed_files=changed_files,
         )
         return fuzz_build, fs_res, fuzz_to, valid_targets
 
@@ -3174,7 +3235,13 @@ class DynamicRunner:
             draft_compile_check=False,
             has_patch=False,
         )
-        is_high_risk_pr = any(mutation_runner.is_high_risk_cpp_path(p) for p in norm_changed)
+        high_risk_files = [p for p in norm_changed if mutation_runner.is_high_risk_cpp_path(p)]
+        is_high_risk_pr = bool(high_risk_files) and not _is_iwyu_or_comment_only_diff(
+            wt,
+            base_sha,
+            effective_head,
+            high_risk_files,
+        )
         fuzz_secs = (
             self.config.fuzz_deep_seconds
             if (change_class == "fuzz_only" and not is_draft_compile) or is_high_risk_pr
@@ -3647,6 +3714,7 @@ class DynamicRunner:
                     job_id=job_id,
                     deadline=deadline,
                     reserve_downstream=has_downstream,
+                    changed_files=norm_changed,
                 )
             fuzz_build.update(fb_res)
             suite_results["fuzz_smoke"] = fs_res
