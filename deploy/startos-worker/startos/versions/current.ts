@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:11',
+  version: '0.3.0:12',
   releaseNotes: {
     en_US:
-      'Add read-only CPU/system thermal, load, and memory telemetry (inline on suite/warm-up logs, active-only 60s sampling into bounded /data/telemetry.jsonl, per-job peak summaries, and recent_summary stats in /v1/health and the Check Worker Health & Index action).',
+      'Treat depends/-only PRs as non-src (skipping system-library dynamic C++ builds/tests while keeping cmake/, CMakeLists.txt, and mixed depends+src PRs in full verification).',
   },
   migrations: {
     up: async () => {},

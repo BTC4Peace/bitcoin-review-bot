@@ -290,8 +290,30 @@ class TestParsersAndHelpers(unittest.TestCase):
             "contrib/utxo-tools/utxo_to_sqlite.py",
         ):
             self.assertEqual(classify_changed_files([tested_contrib]), "framework_or_util", msg=tested_contrib)
-        # C++/CMake/suppression contrib files, .clang-tidy, and sanitizer suppressions stay full
+        # Pure depends/ PRs skip system-package dynamic suites (verified by GitHub Actions depends CI)
+        self.assertEqual(
+            classify_changed_files(
+                [
+                    "depends/packages/capnp.mk",
+                    "depends/packages/native_capnp.mk",
+                    "depends/patches/capnp/macos_accept_dead_socket.patch",
+                ]
+            ),
+            "docs",
+        )
+        # Mixed depends/ + src/ or cmake/ stays full
+        self.assertEqual(
+            classify_changed_files(["depends/packages/capnp.mk", "src/ipc/capnp/protocol.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["depends/packages/capnp.mk", "cmake/module/FindCapnp.cmake"]),
+            "full",
+        )
+        # C++/CMake/suppression contrib files, cmake/, .clang-tidy, and sanitizer suppressions stay full
         for full_path in (
+            "cmake/module/FindCapnp.cmake",
+            "CMakeLists.txt",
             "contrib/devtools/bitcoin-tidy/bitcoin-tidy.cpp",
             "contrib/devtools/bitcoin-tidy/CMakeLists.txt",
             "contrib/valgrind.supp",

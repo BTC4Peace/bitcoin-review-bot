@@ -956,7 +956,7 @@ def _is_contrib_code_or_build(path: str) -> bool:
 def _is_doc_or_non_code_path(path: str) -> bool:
     lowered = path.lower()
     name = path.rsplit("/", 1)[-1]
-    if path.startswith(("doc/", ".github/", "test/lint/", "ci/")):
+    if path.startswith(("doc/", ".github/", "test/lint/", "ci/", "depends/")):
         return True
     if lowered.endswith(".md"):
         return True
@@ -1010,7 +1010,7 @@ def _is_framework_util_or_share_path(path: str) -> bool:
 def _touches_build_or_prod(path: str) -> bool:
     if path == "CMakeLists.txt" or path.endswith("/CMakeLists.txt"):
         return True
-    if path.startswith(("cmake/", "depends/")):
+    if path.startswith("cmake/"):
         return True
     if _is_contrib_code_or_build(path):
         return True
