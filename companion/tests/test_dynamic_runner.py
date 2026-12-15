@@ -2112,6 +2112,118 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             finally:
                 mgr.shutdown()
 
+    def test_telemetry_snapshot_rolling_jsonl_trim_reload_and_health(self) -> None:
+        from bitcoin_audit_worker import telemetry as tel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Synthetic /sys/class/hwmon parsing (k10temp + nvme + labels)
+            hwmon = root / "hwmon"
+            h0 = hwmon / "hwmon0"
+            h0.mkdir(parents=True)
+            (h0 / "name").write_text("k10temp\n", encoding="utf-8")
+            (h0 / "temp1_input").write_text("91400\n", encoding="utf-8")
+            (h0 / "temp1_label").write_text("Tctl\n", encoding="utf-8")
+            h1 = hwmon / "hwmon1"
+            h1.mkdir(parents=True)
+            (h1 / "name").write_text("nvme\n", encoding="utf-8")
+            (h1 / "temp1_input").write_text("47500\n", encoding="utf-8")
+            (h1 / "temp1_label").write_text("Composite\n", encoding="utf-8")
+
+            snap = tel.read_system_snapshot(hwmon_root=hwmon, thermal_root=root / "none")
+            self.assertEqual(snap["cpu_temp_c"], 91.4)
+            self.assertEqual(snap["cpu_sensor"], "k10temp")
+            self.assertEqual(snap["nvme_temp_c"], 47.5)
+            self.assertEqual(snap["sys_max_temp_c"], 91.4)
+            self.assertIn("k10temp:tctl", snap["sensors"])
+            self.assertIn("nvme:composite", snap["sensors"])
+            inline = tel.format_snapshot_inline(snap)
+            self.assertIn("cpu=91.4C(k10temp)", inline)
+            self.assertIn("nvme=47.5C", inline)
+
+            # 2. Rolling JSONL trimming, persistence/reload, and recent_summary / by_phase
+            jsonl = root / "telemetry.jsonl"
+            rec = tel.TelemetryRecorder(jsonl, sample_interval_s=60.0, max_lines=100, trim_to_lines=60)
+            try:
+                base_seq = rec.current_seq()
+                fake_hot = {
+                    "cpu_temp_c": 92.5,
+                    "cpu_sensor": "k10temp",
+                    "nvme_temp_c": 48.0,
+                    "sys_max_temp_c": 92.5,
+                    "sensors": {"k10temp:tctl": 92.5, "nvme:composite": 48.0},
+                    "load_1m": 4.5,
+                    "load_5m": 3.8,
+                    "mem_total_mb": 32768.0,
+                    "mem_avail_mb": 18432.0,
+                }
+                fake_warm = {
+                    **fake_hot,
+                    "cpu_temp_c": 78.0,
+                    "sys_max_temp_c": 78.0,
+                    "sensors": {"k10temp:tctl": 78.0, "nvme:composite": 46.0},
+                    "nvme_temp_c": 46.0,
+                    "load_1m": 2.0,
+                    "mem_avail_mb": 20480.0,
+                }
+                with mock.patch.object(tel, "read_system_snapshot", return_value=fake_hot):
+                    for _ in range(60):
+                        rec.record_sample("functional_all", target="jobs=4", event="sample")
+                with mock.patch.object(tel, "read_system_snapshot", return_value=fake_warm):
+                    for _ in range(55):
+                        rec.record_sample("ctest_all", target="jobs=4", event="done")
+
+                # Exceeded 100 lines -> trimmed cleanly <= 100
+                lines_on_disk = [ln for ln in jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertLessEqual(len(lines_on_disk), 100)
+                self.assertGreaterEqual(len(lines_on_disk), 60)
+
+                summary = rec.recent_summary()
+                self.assertTrue(summary["sensor_readable"])
+                self.assertEqual(summary["peak_cpu_temp_c"], 92.5)
+                self.assertEqual(summary["peak_nvme_temp_c"], 48.0)
+                self.assertEqual(summary["max_load_1m"], 4.5)
+                self.assertEqual(summary["min_mem_avail_mb"], 18432.0)
+                self.assertIn("functional_all", summary["by_phase"])
+                self.assertIn("ctest_all", summary["by_phase"])
+
+                since = rec.summarize_since(base_seq)
+                self.assertGreater(since["samples_count"], 0)
+                self.assertEqual(since["peak_cpu_temp_c"], 92.5)
+            finally:
+                rec.shutdown()
+
+            # Reload from disk preserves summary across restart
+            reloaded = tel.TelemetryRecorder(jsonl, sample_interval_s=60.0, max_lines=100, trim_to_lines=60)
+            try:
+                rs = reloaded.recent_summary()
+                self.assertEqual(rs["peak_cpu_temp_c"], 92.5)
+                self.assertGreaterEqual(rs["samples_count"], 60)
+            finally:
+                reloaded.shutdown()
+
+            # 3. DynamicJobManager.status() exposes telemetry (surfaced in /v1/health & StartOS Check Health)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            mgr = DynamicJobManager(
+                DynamicConfig(
+                    worktree_dir=root / "wt",
+                    build_dir=root / "build",
+                    fuzz_build_dir=root / "build-fuzz",
+                    ccache_dir=root / "ccache",
+                    fuzz_corpora_dir=root / "corpora",
+                    tmp_dir=root / "tmp",
+                ),
+                gm,
+            )
+            try:
+                with mock.patch.object(tel, "read_system_snapshot", return_value=fake_hot):
+                    st = mgr.status()
+                self.assertIn("telemetry", st)
+                self.assertEqual(st["telemetry"]["current"]["cpu_temp_c"], 92.5)
+                self.assertIn("recent_summary", st["telemetry"])
+            finally:
+                mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

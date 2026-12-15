@@ -64,6 +64,34 @@ def render_dashboard(
     aw = status_payload.get("audit_worker")
     aw_map = aw if isinstance(aw, Mapping) else {}
 
+    tel = status_payload.get("telemetry")
+    tel_map = tel if isinstance(tel, Mapping) else {}
+    tel_cur = tel_map.get("current")
+    tel_cur_map = tel_cur if isinstance(tel_cur, Mapping) else {}
+    tel_rec = tel_map.get("recent_summary")
+    tel_rec_map = tel_rec if isinstance(tel_rec, Mapping) else {}
+    tel_bits: list[str] = []
+    cur_cpu = tel_cur_map.get("cpu_temp_c")
+    cur_sensor = str(tel_cur_map.get("cpu_sensor") or "")
+    if isinstance(cur_cpu, (int, float)):
+        tel_bits.append(
+            f"CPU <code>{float(cur_cpu):.1f}&deg;C</code>"
+            + (f" ({_esc(cur_sensor)})" if cur_sensor else "")
+        )
+    peak_cpu = tel_rec_map.get("peak_cpu_temp_c")
+    if isinstance(peak_cpu, (int, float)):
+        tel_bits.append(f"peak <code>{float(peak_cpu):.1f}&deg;C</code>")
+    cur_nvme = tel_cur_map.get("nvme_temp_c")
+    if isinstance(cur_nvme, (int, float)):
+        tel_bits.append(f"NVMe <code>{float(cur_nvme):.1f}&deg;C</code>")
+    cur_load = tel_cur_map.get("load_1m")
+    if isinstance(cur_load, (int, float)):
+        tel_bits.append(f"load <code>{float(cur_load):.2f}</code>")
+    cur_avail = tel_cur_map.get("mem_avail_mb")
+    if isinstance(cur_avail, (int, float)):
+        tel_bits.append(f"avail <code>{float(cur_avail) / 1024.0:.1f} GB</code>")
+    telemetry_html = " | ".join(tel_bits) if tel_bits else '<span class="muted">n/a</span>'
+
     engines = status_payload.get("engines")
     eng_map = engines if isinstance(engines, Mapping) else {}
 
@@ -250,6 +278,7 @@ def render_dashboard(
     <div class="card">
       <h2>Co-Location &amp; Resources</h2>
       <p>Audit Worker: {aw_badge}</p>
+      <p>System Telemetry: {telemetry_html}</p>
       <p>Active Job: <code>{_esc(aw_map.get('active_job_id') or 'none')}</code></p>
       <p>Queued Jobs: {int(aw_map.get('queued_jobs') or 0)}</p>
       <p>Tier A / B Targets: {int(tier_map.get('tier_a_targets') or 0)} / {int(tier_map.get('tier_b_targets') or 0)}</p>

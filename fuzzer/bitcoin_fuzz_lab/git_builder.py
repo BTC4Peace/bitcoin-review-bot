@@ -28,6 +28,7 @@ from bitcoin_fuzz_lab.process_guard import (
     clean_fuzz_env,
     run_guarded_subprocess,
 )
+from bitcoin_fuzz_lab.telemetry import format_snapshot_inline
 
 logger = logging.getLogger("bitcoin_fuzz_lab.git_builder")
 
@@ -1004,6 +1005,7 @@ class BuildManager:
         commit_sha: str = "",
         preempt_event: threading.Event | None = None,
         stop_event: threading.Event | None = None,
+        telemetry: Any | None = None,
     ) -> dict[str, BuildResult]:
         """Build all enabled presets in dependency order."""
         builders: list[tuple[str, Any]] = []
@@ -1027,11 +1029,33 @@ class BuildManager:
                 stop_event is not None and stop_event.is_set()
             ):
                 break
-            results[name] = fn(
+            if telemetry is not None:
+                try:
+                    telemetry.update_activity(f"build:{name}", target=commit_sha[:12], event="start")
+                except Exception:
+                    pass
+            res = fn(
                 worktree_dir,
                 tree_hash=tree_hash,
                 commit_sha=commit_sha,
                 preempt_event=preempt_event,
                 stop_event=stop_event,
             )
+            results[name] = res
+            if not res.skipped:
+                tel_str = ""
+                if telemetry is not None:
+                    try:
+                        snap = telemetry.record_sample(f"build:{name}", target=commit_sha[:12], event="done")
+                        tel_str = format_snapshot_inline(snap)
+                    except Exception:
+                        tel_str = ""
+                st = "PREEMPTED" if res.preempted else ("OK" if res.ok else "FAIL")
+                logger.info(
+                    "Build preset %s -> %s (%.1fs%s)",
+                    name,
+                    st,
+                    float(res.elapsed_s),
+                    f", {tel_str}" if tel_str else "",
+                )
         return results

@@ -229,7 +229,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/dry-run", dry_run_action_ts)
         self.assertIn("runDynamicDryRun", actions_index_ts)
 
-        self.assertIn("0.3.0:10", current_ts)
+        self.assertIn("0.3.0:11", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",
@@ -493,7 +493,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("FUZZ_LAB_AUTH_MODE: 'proxy'", main_ts)
         self.assertIn("STARTOS_GATEWAY_IP", main_ts)
 
-        self.assertIn("0.1.0:3", current_ts)
+        self.assertIn("0.1.0:4", current_ts)
 
         for df_path in (
             _PROJECT_ROOT / "deploy" / "startos-fuzzer" / "Dockerfile",

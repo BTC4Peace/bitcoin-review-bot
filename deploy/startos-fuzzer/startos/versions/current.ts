@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.1.0:3',
+  version: '0.1.0:4',
   releaseNotes: {
     en_US:
-      'Install capnproto, libcapnp-dev, and libzmq3-dev so all C++ fuzz presets build cleanly; fix Ephyra suite discovery for case-studies/bitcoin/cluster-mempool; add build-failure & skipped-slot backoff and expose per-preset build_errors in /v1/status and the dashboard.',
+      'Add read-only CPU/system thermal, load, and memory telemetry (inline on build preset & fuzz slot logs, active-only 60s sampling into bounded /data/telemetry.jsonl, live & recent_summary stats in /v1/status, the web dashboard, and the Fuzz Status & Private Crashes action).',
   },
   migrations: {
     up: async () => {},

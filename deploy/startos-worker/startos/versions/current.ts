@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:10',
+  version: '0.3.0:11',
   releaseNotes: {
     en_US:
-      'Run standalone /data/build/bin/fuzz replay in fuzz_smoke with Bitcoin Core dynamic fuzz determinism active (unset FUZZ_NONDETERMINISM so CheckGlobals does not false-positive SIGABRT on clean upstream targets like i2p/rpc).',
+      'Add read-only CPU/system thermal, load, and memory telemetry (inline on suite/warm-up logs, active-only 60s sampling into bounded /data/telemetry.jsonl, per-job peak summaries, and recent_summary stats in /v1/health and the Check Worker Health & Index action).',
   },
   migrations: {
     up: async () => {},

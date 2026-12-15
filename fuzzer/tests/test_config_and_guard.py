@@ -345,6 +345,64 @@ class ProcessGuardTests(unittest.TestCase):
             self.assertTrue(pre_res.preempted)
             self.assertLess(elapsed, 4.0)
 
+    def test_telemetry_snapshot_rolling_jsonl_status_and_dashboard(self) -> None:
+        from unittest import mock
+
+        from bitcoin_fuzz_lab import telemetry as tel
+        from bitcoin_fuzz_lab.dashboard_html import render_dashboard
+        from bitcoin_fuzz_lab.scheduler import FuzzLabScheduler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hwmon = root / "hwmon"
+            h0 = hwmon / "hwmon0"
+            h0.mkdir(parents=True)
+            (h0 / "name").write_text("k10temp\n", encoding="utf-8")
+            (h0 / "temp1_input").write_text("89200\n", encoding="utf-8")
+            (h0 / "temp1_label").write_text("Tctl\n", encoding="utf-8")
+            h1 = hwmon / "hwmon1"
+            h1.mkdir(parents=True)
+            (h1 / "name").write_text("nvme\n", encoding="utf-8")
+            (h1 / "temp1_input").write_text("45000\n", encoding="utf-8")
+
+            snap = tel.read_system_snapshot(hwmon_root=hwmon, thermal_root=root / "none")
+            self.assertEqual(snap["cpu_temp_c"], 89.2)
+            self.assertEqual(snap["cpu_sensor"], "k10temp")
+            self.assertEqual(snap["nvme_temp_c"], 45.0)
+            inline = tel.format_snapshot_inline(snap)
+            self.assertIn("cpu=89.2C(k10temp)", inline)
+            self.assertIn("nvme=45.0C", inline)
+
+            fake_snap = {
+                "cpu_temp_c": 89.2,
+                "cpu_sensor": "k10temp",
+                "nvme_temp_c": 45.0,
+                "sys_max_temp_c": 89.2,
+                "sensors": {"k10temp:tctl": 89.2, "nvme": 45.0},
+                "load_1m": 3.15,
+                "load_5m": 2.9,
+                "mem_total_mb": 32768.0,
+                "mem_avail_mb": 19456.0,
+            }
+            sched = FuzzLabScheduler(FuzzerConfig(data_dir=root / "data"))
+            try:
+                with mock.patch.object(tel, "read_system_snapshot", return_value=fake_snap):
+                    sched.telemetry.record_sample("slot:afl", target="tx_pool", event="end")
+                    st = sched.status()
+                self.assertIn("telemetry", st)
+                self.assertEqual(st["telemetry"]["current"]["cpu_temp_c"], 89.2)
+                self.assertEqual(st["telemetry"]["recent_summary"]["peak_cpu_temp_c"], 89.2)
+                self.assertIn("slot:afl", st["telemetry"]["recent_summary"]["by_phase"])
+                self.assertTrue((root / "data" / "telemetry.jsonl").is_file())
+
+                html = render_dashboard(st, crashes=[], authorized=False)
+                self.assertIn("System Telemetry", html)
+                self.assertIn("89.2&deg;C", html)
+                self.assertIn("k10temp", html)
+                self.assertIn("45.0&deg;C", html)
+            finally:
+                sched.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

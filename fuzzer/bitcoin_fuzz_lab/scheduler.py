@@ -43,6 +43,7 @@ from bitcoin_fuzz_lab.git_builder import (
 from bitcoin_fuzz_lab.llm_author.campaign import CampaignManager
 from bitcoin_fuzz_lab.process_guard import redact_secrets
 from bitcoin_fuzz_lab.target_planner import TargetPlanner
+from bitcoin_fuzz_lab.telemetry import TelemetryRecorder, format_snapshot_inline
 from bitcoin_fuzz_lab.webhook import DiscordWebhookNotifier
 
 logger = logging.getLogger("bitcoin_fuzz_lab.scheduler")
@@ -213,6 +214,7 @@ class FuzzLabScheduler:
         webhook: DiscordWebhookNotifier | None = None,
         watcher: AuditWorkerWatcher | None = None,
         campaign_manager: CampaignManager | None = None,
+        telemetry: TelemetryRecorder | None = None,
         pause_event: threading.Event | None = None,
         ephyra_runner: Callable[..., EngineSlotResult] = run_ephyra_slot,
         afl_runner: Callable[..., EngineSlotResult] = run_afl_slot,
@@ -230,6 +232,7 @@ class FuzzLabScheduler:
         self.crash_vault = crash_vault or CrashVault(config.crashes_dir)
         self.webhook = webhook or DiscordWebhookNotifier(config)
         self.watcher = watcher or AuditWorkerWatcher(config, pause_event=self.pause_event)
+        self.telemetry = telemetry or TelemetryRecorder(Path(config.data_dir) / "telemetry.jsonl")
         self.campaign_manager = campaign_manager or CampaignManager(
             config,
             self.crash_vault,
@@ -590,13 +593,27 @@ class FuzzLabScheduler:
             self._build_skipped_unchanged = False
             self._state = "building"
 
-        build_results = self.build_manager.build_all(
-            wt_path,
-            tree_hash=tree_hash,
-            commit_sha=sha,
-            preempt_event=self.pause_event,
-            stop_event=self._stop_event,
-        )
+        self.telemetry.start_activity("build_all", target=sha[:12])
+        try:
+            try:
+                build_results = self.build_manager.build_all(
+                    wt_path,
+                    tree_hash=tree_hash,
+                    commit_sha=sha,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                    telemetry=self.telemetry,
+                )
+            except TypeError:
+                build_results = self.build_manager.build_all(
+                    wt_path,
+                    tree_hash=tree_hash,
+                    commit_sha=sha,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                )
+        finally:
+            self.telemetry.stop_activity(phase="build_all", target=sha[:12], event="end")
         san_bin = resolve_binary(Path(self.config.data_dir) / "build_fuzz_san" / "bin" / "fuzz")
         if san_bin.is_file():
             self._lsan_supported = bool(self._lsan_probe_fn(san_bin, wt_path))
@@ -712,61 +729,84 @@ class FuzzLabScheduler:
         with self._lock:
             self._state = f"fuzzing:{engine}"
 
+        self.telemetry.start_activity(f"slot:{engine}", target=target_desc.name)
         result: EngineSlotResult
-        if engine == "ephyra":
-            result = self._ephyra_runner(
-                self.config,
+        try:
+            if engine == "ephyra":
+                result = self._ephyra_runner(
+                    self.config,
+                    target=target_desc.name,
+                    suite_path=Path(target_desc.suite_path) if target_desc.suite_path else None,
+                    worktree_dir=wt,
+                    target_sha=target_sha,
+                    ref_label=ref_label,
+                    crash_vault=self.crash_vault,
+                    webhook=self.webhook,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                )
+                self._slots_since_replay += 1
+            elif engine == "afl":
+                result = self._afl_runner(
+                    self.config,
+                    target=target_desc.name,
+                    worktree_dir=wt,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                )
+                self._slots_since_replay += 1
+            elif engine == "honggfuzz":
+                result = self._honggfuzz_runner(
+                    self.config,
+                    target=target_desc.name,
+                    worktree_dir=wt,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                )
+                self._slots_since_replay += 1
+            elif engine == "libfuzzer":
+                result = self._libfuzzer_runner(
+                    self.config,
+                    target=target_desc.name,
+                    worktree_dir=wt,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                )
+                self._slots_since_replay += 1
+            else:
+                result = self._replay_runner(
+                    self.config,
+                    target=target_desc.name,
+                    worktree_dir=wt,
+                    target_sha=target_sha,
+                    ref_label=ref_label,
+                    crash_vault=self.crash_vault,
+                    webhook=self.webhook,
+                    preempt_event=self.pause_event,
+                    stop_event=self._stop_event,
+                )
+                self._slots_since_replay = 0
+        finally:
+            slot_end_snap = self.telemetry.stop_activity(
+                phase=f"slot:{engine}",
                 target=target_desc.name,
-                suite_path=Path(target_desc.suite_path) if target_desc.suite_path else None,
-                worktree_dir=wt,
-                target_sha=target_sha,
-                ref_label=ref_label,
-                crash_vault=self.crash_vault,
-                webhook=self.webhook,
-                preempt_event=self.pause_event,
-                stop_event=self._stop_event,
+                event="end",
             )
-            self._slots_since_replay += 1
-        elif engine == "afl":
-            result = self._afl_runner(
-                self.config,
-                target=target_desc.name,
-                worktree_dir=wt,
-                preempt_event=self.pause_event,
-                stop_event=self._stop_event,
+
+        if not result.skipped_reason:
+            tel_str = format_snapshot_inline(slot_end_snap)
+            slot_st = "PREEMPTED" if result.preempted else ("OK" if result.ok else "FAIL")
+            logger.info(
+                "Slot %s:%s -> %s (%.1fs, execs=%d, new_seeds=%d, crashes=%d%s)",
+                engine,
+                result.target,
+                slot_st,
+                float(result.duration_s),
+                int(result.execs),
+                int(result.new_seeds),
+                int(result.crashes_found),
+                f", {tel_str}" if tel_str else "",
             )
-            self._slots_since_replay += 1
-        elif engine == "honggfuzz":
-            result = self._honggfuzz_runner(
-                self.config,
-                target=target_desc.name,
-                worktree_dir=wt,
-                preempt_event=self.pause_event,
-                stop_event=self._stop_event,
-            )
-            self._slots_since_replay += 1
-        elif engine == "libfuzzer":
-            result = self._libfuzzer_runner(
-                self.config,
-                target=target_desc.name,
-                worktree_dir=wt,
-                preempt_event=self.pause_event,
-                stop_event=self._stop_event,
-            )
-            self._slots_since_replay += 1
-        else:
-            result = self._replay_runner(
-                self.config,
-                target=target_desc.name,
-                worktree_dir=wt,
-                target_sha=target_sha,
-                ref_label=ref_label,
-                crash_vault=self.crash_vault,
-                webhook=self.webhook,
-                preempt_event=self.pause_event,
-                stop_event=self._stop_event,
-            )
-            self._slots_since_replay = 0
 
         with self._lock:
             eng_stats = self._engines[engine]
@@ -916,6 +956,7 @@ class FuzzLabScheduler:
     def stop(self, timeout_s: float = 10.0) -> None:
         """Signal cooperative shutdown and wait for scheduler and watcher threads."""
         self._stop_event.set()
+        self.telemetry.shutdown()
         self.watcher.stop(timeout_s=min(5.0, timeout_s))
         with self._lock:
             thread = self._thread
@@ -1002,6 +1043,7 @@ class FuzzLabScheduler:
         tier_stats = self.target_planner.stats()
         campaign_status = self.campaign_manager.status()
         cov_summary = self.coverage_summary()
+        telemetry_status = self.telemetry.status_payload()
 
         with self._lock:
             engines_copy = {k: dict(v) for k, v in self._engines.items()}
@@ -1012,6 +1054,7 @@ class FuzzLabScheduler:
                 "version": __version__,
                 "paused_for_audit_worker": paused,
                 "pause_reason": watcher_status.reason if paused else "",
+                "telemetry": telemetry_status,
                 "audit_worker": {
                     "configured": watcher_status.configured,
                     "reachable": watcher_status.reachable,

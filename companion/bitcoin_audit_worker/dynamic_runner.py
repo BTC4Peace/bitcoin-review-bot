@@ -26,6 +26,7 @@ from typing import Any
 from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, tsan_matrix_runner
 from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, isolated_git_env, run_git
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
+from bitcoin_audit_worker.telemetry import TelemetryRecorder, format_snapshot_inline
 
 logger = logging.getLogger("bitcoin_audit_worker.dynamic")
 
@@ -1508,10 +1509,12 @@ class DynamicRunner:
         config: DynamicConfig,
         git_manager: GitCloneManager,
         static_analyzer: StaticAnalyzer | None = None,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
         self.static_analyzer = static_analyzer
+        self.telemetry = telemetry or TelemetryRecorder(Path(config.tmp_dir).parent / "telemetry.jsonl")
         self._corpora_lock = threading.Lock()
         configure_ram_guard(config.max_worker_ram_gb, config.min_host_free_ram_gb)
 
@@ -2876,8 +2879,15 @@ class DynamicRunner:
         suites_requested = list(dict.fromkeys(suites))
         is_draft_compile = "draft_compile_check" in suites_requested
         job_tag = job_id[:8]
+        tel_start_seq = self.telemetry.current_seq()
+        self.telemetry.start_activity("job_prep", target=head_sha[:12])
 
         def _notify(event: str, suite_name: str, detail: str = "", meta: dict[str, Any] | None = None) -> None:
+            if event == "suite_start":
+                try:
+                    self.telemetry.update_activity(suite_name, target=detail[:48], event="start")
+                except Exception:
+                    pass
             if progress_cb is not None:
                 try:
                     progress_cb(event, suite_name, detail, meta)
@@ -2898,8 +2908,15 @@ class DynamicRunner:
             st = _suite_status_label(res)
             el = float(res.get("elapsed_s", 0.0) or 0.0)
             rem_s = max(0, int(self._remaining_s(deadline)))
+            tel_str = ""
+            try:
+                snap = self.telemetry.record_sample(name, target=detail[:48], event="done")
+                tel_str = format_snapshot_inline(snap)
+            except Exception:
+                tel_str = ""
             extra = f"{detail}, " if detail else ""
-            logger.info("[job %s] %s -> %s (%s%.1fs, rem=%ds)", job_tag, name, st, extra, el, rem_s)
+            tel_suffix = f", {tel_str}" if tel_str else ""
+            logger.info("[job %s] %s -> %s (%s%.1fs, rem=%ds%s)", job_tag, name, st, extra, el, rem_s, tel_suffix)
             if st in ("FAIL", "TIMEOUT", "OOM-GUARD"):
                 raw_tail = str(res.get("failure_tail") or res.get("error_tail") or "").strip()
                 if not raw_tail:
@@ -2984,14 +3001,25 @@ class DynamicRunner:
                 if sres.get("ran"):
                     timing_bits.append(f"{sname}={sres.get('elapsed_s', 0):.0f}s")
             timings_str = " ".join(timing_bits)
+            end_snap = self.telemetry.stop_activity(
+                phase=f"job:{status}",
+                target=head_sha[:12],
+                event="end",
+            )
+            job_tel = self.telemetry.summarize_since(tel_start_seq)
+            peak_c = job_tel.get("peak_cpu_temp_c")
+            end_tel_str = format_snapshot_inline(end_snap)
+            peak_str = f" peak_cpu={peak_c:.1f}C" if isinstance(peak_c, (int, float)) else ""
+            tel_note = f" [{end_tel_str}{peak_str}]" if (end_tel_str or peak_str) else ""
             logger.info(
-                "[job %s] DONE status=%s all_passed=%s elapsed=%.1fs/%.0fs%s",
+                "[job %s] DONE status=%s all_passed=%s elapsed=%.1fs/%.0fs%s%s",
                 job_tag,
                 status,
                 all_passed,
                 elapsed_total,
                 self.config.overall_timeout_s,
                 f" ({timings_str})" if timings_str else "",
+                tel_note,
             )
             return {
                 "job_id": job_id,
@@ -3008,6 +3036,7 @@ class DynamicRunner:
                 "patch_applied": patch_applied,
                 "elapsed_s": elapsed_total,
                 "error": error,
+                "telemetry": job_tel,
                 "build": build,
                 "fuzz_build": fuzz_build,
                 "suites": suite_results,
@@ -3751,6 +3780,7 @@ class DynamicJobManager:
             git_manager,
             static_analyzer=static_analyzer,
         )
+        self.telemetry = self.runner.telemetry
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._state = "idle" if config.enabled else "disabled"
@@ -3806,6 +3836,7 @@ class DynamicJobManager:
 
     def status(self) -> dict[str, Any]:
         idle_st = self.idle_fuzzer.status()
+        telemetry_st = self.telemetry.status_payload()
         with self._lock:
             active_prog: dict[str, Any] | None = None
             if self._active_job_progress is not None:
@@ -3842,6 +3873,7 @@ class DynamicJobManager:
                 "overall_timeout_s": self.config.overall_timeout_s,
                 "functional_timeout_s": self.config.functional_timeout_s,
                 "ram_guard": ram_guard_info,
+                "telemetry": telemetry_st,
                 "active_job_id": self._active_job_id,
                 "active_job_progress": active_prog,
                 "last_completed_job": last_done,
@@ -3905,13 +3937,21 @@ class DynamicJobManager:
                 )
                 t0 = time.monotonic()
                 logger.info("[warmup] Stage 1/%d: primary (ASan/UBSan) @ %s...", total_stages, sha[:12])
+                self.telemetry.start_activity("warmup:primary", target=sha[:12])
                 self.runner.warm_stage_primary(self.config.warmup_repo_url, sha)
-                logger.info("[warmup] Stage 1/%d: primary DONE (%.1fs)", total_stages, time.monotonic() - t0)
+                w1_tel = format_snapshot_inline(self.telemetry.record_sample("warmup:primary", target=sha[:12], event="done"))
+                logger.info(
+                    "[warmup] Stage 1/%d: primary DONE (%.1fs%s)",
+                    total_stages,
+                    time.monotonic() - t0,
+                    f", {w1_tel}" if w1_tel else "",
+                )
                 with self._lock:
                     self._warmed_sha = sha
                     if not self._active_job_id:
                         self._state = "ready"
             except Exception as exc:
+                self.telemetry.stop_activity(phase="warmup:primary", event="error")
                 logger.exception("Dynamic primary warm-up failed: %s", exc)
                 with self._lock:
                     self._state = "error"
@@ -3950,9 +3990,20 @@ class DynamicJobManager:
                         continue
                     t_stage = time.monotonic()
                     logger.info("[warmup] Stage %d/%d: %s...", idx, total_stages, label)
+                    self.telemetry.update_activity(f"warmup:{label}", target=sha[:12], event="start")
                     try:
                         fn()
-                        logger.info("[warmup] Stage %d/%d: %s DONE (%.1fs)", idx, total_stages, label, time.monotonic() - t_stage)
+                        st_tel = format_snapshot_inline(
+                            self.telemetry.record_sample(f"warmup:{label}", target=sha[:12], event="done")
+                        )
+                        logger.info(
+                            "[warmup] Stage %d/%d: %s DONE (%.1fs%s)",
+                            idx,
+                            total_stages,
+                            label,
+                            time.monotonic() - t_stage,
+                            f", {st_tel}" if st_tel else "",
+                        )
                         with self._lock:
                             setattr(self, attr, sha)
                     except Exception as exc:
@@ -3966,6 +4017,7 @@ class DynamicJobManager:
                             dedup_key=f"warmup:{label}",
                         )
             finally:
+                self.telemetry.stop_activity(phase="warmup", target=sha[:12], event="end")
                 logger.info(
                     "[warmup] Finished %d-stage warm-up in %.1fs (ccache=%.1f MB)",
                     total_stages,
@@ -4222,6 +4274,7 @@ class DynamicJobManager:
 
     def shutdown(self) -> None:
         self.idle_fuzzer.shutdown()
+        self.telemetry.shutdown()
         with self._lock:
             self._stop = True
             self._cond.notify_all()
@@ -4418,7 +4471,20 @@ class DynamicJobManager:
                     entry["survived"] = int(sres.get("survived", 0) or 0)
                     entry["tested"] = int(sres.get("mutants_tested", 0) or 0)
                 timings[sname] = entry
-        return {
+        job_tel = result.get("telemetry")
+        tel_compact: dict[str, Any] | None = None
+        if isinstance(job_tel, Mapping):
+            tel_compact = {
+                "samples_count": int(job_tel.get("samples_count", 0) or 0),
+                "peak_cpu_temp_c": job_tel.get("peak_cpu_temp_c"),
+                "avg_cpu_temp_c": job_tel.get("avg_cpu_temp_c"),
+                "peak_nvme_temp_c": job_tel.get("peak_nvme_temp_c"),
+                "peak_sys_temp_c": job_tel.get("peak_sys_temp_c"),
+                "samples_above_85c": int(job_tel.get("samples_above_85c", 0) or 0),
+                "max_load_1m": job_tel.get("max_load_1m"),
+                "min_mem_avail_mb": job_tel.get("min_mem_avail_mb"),
+            }
+        summary: dict[str, Any] = {
             "job_id": str(result.get("job_id") or ""),
             "job_type": str(result.get("job_type") or "pr_audit"),
             "dry_run": bool(result.get("dry_run", False)),
@@ -4430,6 +4496,9 @@ class DynamicJobManager:
             "overall_timeout_s": self.config.overall_timeout_s,
             "suite_timings": timings,
         }
+        if tel_compact is not None:
+            summary["telemetry"] = tel_compact
+        return summary
 
     def _notify_infra_error(
         self,
@@ -4597,6 +4666,7 @@ class DynamicJobManager:
                     result = self.runner.run_job(job_id=job_id, progress_cb=_on_progress, **run_params)
             except Exception as exc:
                 unhandled_exc = exc
+                self.telemetry.stop_activity(phase="job:error", event="error")
                 logger.exception("Unhandled error in dynamic job %s: %s", job_id, exc)
                 result = {
                     "job_id": job_id,
