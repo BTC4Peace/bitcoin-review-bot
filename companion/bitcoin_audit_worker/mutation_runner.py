@@ -300,6 +300,54 @@ def _mutation_env(config: Any) -> dict[str, str]:
     return env
 
 
+def _parse_boost_list_content(output: str) -> set[str]:
+    """Parse `test_bitcoin --list_content` indented output into valid suite and suite/case names."""
+    valid: set[str] = set()
+    stack: list[tuple[int, str]] = []
+    for raw_line in (output or "").splitlines():
+        if not raw_line.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
+        token = raw_line.strip().split()[0].rstrip("*:")
+        if not token:
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if stack:
+            full = "/".join([*(name for _, name in stack), token])
+            valid.add(full)
+        else:
+            valid.add(token)
+        stack.append((indent, token))
+    return valid
+
+
+def _filter_and_format_boost_run_tests(
+    mapped_suites: Sequence[str],
+    valid_names: set[str] | None,
+) -> list[str]:
+    """Filter candidate Boost.Test filters against --list_content and drop redundant suite/case entries."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in mapped_suites:
+        item = str(raw or "").strip()
+        if not item or item in seen:
+            continue
+        if valid_names is not None and item not in valid_names:
+            continue
+        seen.add(item)
+        cleaned.append(item)
+
+    # Drop suite/case entries when the entire parent suite is already selected
+    top_suites = {item for item in cleaned if "/" not in item}
+    deduped = [
+        item
+        for item in cleaned
+        if ("/" not in item) or (item.split("/", 1)[0] not in top_suites)
+    ]
+    return deduped
+
+
 def _fallback_unit_suites(mutation_wt: Path, changed_files: Sequence[str]) -> list[str]:
     suites: list[str] = []
     seen: set[str] = set()
@@ -607,7 +655,35 @@ def run_mutation_test(
 
             test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
             if mapped_suites:
-                test_cmd_parts.append(f"--run_test={','.join(mapped_suites)}")
+                valid_boost_names: set[str] | None = None
+                try:
+                    lc_rc, lc_out, lc_to, _ = _exec_subproc(
+                        [str(test_bitcoin_bin), "--list_content"],
+                        cwd=mutation_wt,
+                        env=env,
+                        timeout_s=min(30.0, max(1.0, deadline - time.monotonic())),
+                        low_priority=True,
+                    )
+                    if not lc_to and lc_rc == 0 and lc_out.strip():
+                        parsed_names = _parse_boost_list_content(lc_out)
+                        if parsed_names:
+                            valid_boost_names = parsed_names
+                except OSError:
+                    valid_boost_names = None
+
+                filtered_suites = _filter_and_format_boost_run_tests(mapped_suites, valid_boost_names)
+                if not filtered_suites and valid_boost_names is not None:
+                    logger.warning(
+                        "mutation_test skipped: none of mapped unit suites %s exist in %s",
+                        mapped_suites,
+                        test_bitcoin_bin,
+                    )
+                    res = _default_mutation_result(coverage_guided=coverage_guided)
+                    res["elapsed_s"] = round(time.monotonic() - started, 3)
+                    return res, False
+                if filtered_suites:
+                    # Boost.Test requires ':' between independent filter paths (',' breaks paths with '/')
+                    test_cmd_parts.append(f"--run_test={':'.join(filtered_suites)}")
 
             kill_cmd = (
                 f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
@@ -753,7 +829,7 @@ def run_mutation_test(
                 analyze_errors.append(f"bcore-mutation analyze failed: {exc}")
                 break
             if a_rc != 0 and not a_to:
-                err_tail = (a_out or "").strip()[-400:]
+                err_tail = (a_out or "").strip()[-800:]
                 logger.warning(
                     "bcore-mutation analyze exited %d for run_id=%d: %s",
                     a_rc,

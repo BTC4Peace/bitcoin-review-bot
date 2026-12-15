@@ -433,6 +433,44 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertEqual(env.get("CCACHE_COMPILERCHECK"), "content")
                 self.assertEqual(env.get("CCACHE_DIR"), str(cfg.ccache_dir))
 
+    def test_boost_run_test_list_content_filtering_and_colon_separator(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import (
+            _filter_and_format_boost_run_tests,
+            _parse_boost_list_content,
+        )
+
+        list_out = (
+            "wallet_tests*\n"
+            "    LoadReceiveRequests*\n"
+            "    CreateWallet*\n"
+            "feebumper_tests*\n"
+            "    bumpfee_test*\n"
+            "rpc_tests*\n"
+            "    rpc_rawparams*\n"
+            "    rpc_rawsign*\n"
+        )
+        valid = _parse_boost_list_content(list_out)
+        self.assertIn("wallet_tests", valid)
+        self.assertIn("wallet_tests/LoadReceiveRequests", valid)
+        self.assertIn("rpc_tests/rpc_rawparams", valid)
+        self.assertNotIn("interfaces_tests", valid)
+
+        # Drops missing interfaces_tests, drops redundant wallet_tests/* when wallet_tests is included,
+        # and keeps valid rpc_tests/rpc_rawparams for ':' joining.
+        filtered = _filter_and_format_boost_run_tests(
+            [
+                "wallet_tests/LoadReceiveRequests",
+                "wallet_tests/CreateWallet",
+                "feebumper_tests",
+                "interfaces_tests",
+                "rpc_tests/rpc_rawparams",
+                "wallet_tests",
+            ],
+            valid,
+        )
+        self.assertEqual(filtered, ["feebumper_tests", "rpc_tests/rpc_rawparams", "wallet_tests"])
+        self.assertEqual(":".join(filtered), "feebumper_tests:rpc_tests/rpc_rawparams:wallet_tests")
+
 
 if __name__ == "__main__":
     unittest.main()

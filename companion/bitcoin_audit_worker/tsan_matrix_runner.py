@@ -230,6 +230,10 @@ def _collect_concurrency_functional_scripts(
     return candidates
 
 
+def _pr_touches_secp256k1(changed_files: Sequence[str]) -> bool:
+    return any(_normalize_rel_path(rel).startswith("src/secp256k1/") for rel in changed_files)
+
+
 def run_tsan_verify(
     worktree_dir: Path,
     changed_files: Sequence[str],
@@ -371,12 +375,16 @@ def run_tsan_verify(
         "--no-tests=error",
         f"-j{tsan_ctest_jobs}",
     ]
+    exclude_secp = not _pr_touches_secp256k1(changed_files)
+    if exclude_secp:
+        ctest_cmd.extend(["-E", r"^secp256k1\."])
     _emit_progress(f"ctest starting (jobs={tsan_ctest_jobs})")
     logger.info(
-        "[job %s] tsan_verify: ctest starting (build=%.1fs, jobs=%d)...",
+        "[job %s] tsan_verify: ctest starting (build=%.1fs, jobs=%d%s)...",
         tag,
         build_elapsed_s,
         tsan_ctest_jobs,
+        ", excluding secp256k1.*" if exclude_secp else "",
     )
     ctest_started = time.monotonic()
     ctest_last_log = ctest_started

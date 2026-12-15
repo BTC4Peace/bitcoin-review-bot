@@ -117,11 +117,31 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertEqual(res["functional_passed"], 2)
             runner_cmds = [c for c in seen_cmds if len(c) > 1 and "test_runner.py" in str(c[1])]
             self.assertEqual(len(runner_cmds), 1)
+            # Non-secp256k1 PR must exclude single-threaded secp256k1.* from TSan ctest
+            ctest_cmds = [c for c in seen_cmds if Path(c[0]).name == "ctest"]
+            self.assertEqual(len(ctest_cmds), 1)
+            self.assertIn("-E", ctest_cmds[0])
+            self.assertIn(r"^secp256k1\.", ctest_cmds[0])
             # Must invoke <tsan_build_dir>/test/functional/test_runner.py
             self.assertIn(str(cfg.tsan_build_dir), runner_cmds[0][1])
             self.assertIn("p2p_handshake.py", runner_cmds[0])
             self.assertIn("mempool_limit.py", runner_cmds[0])
             self.assertNotIn("feature_other.py", runner_cmds[0])
+
+            # PR touching src/secp256k1/ must NOT exclude secp256k1.*
+            seen_cmds.clear()
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_pass):
+                res_secp, _ = run_tsan_verify(
+                    cfg.worktree_dir,
+                    ["src/secp256k1/src/secp256k1.c"],
+                    {},
+                    cfg,
+                    job_id="tsan_secp",
+                    deadline=time.monotonic() + 120.0,
+                )
+            self.assertTrue(res_secp["ok"])
+            secp_ctest = next(c for c in seen_cmds if Path(c[0]).name == "ctest")
+            self.assertNotIn("-E", secp_ctest)
 
             # Data race failure in ctest -> ok=False
             def fake_race(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):

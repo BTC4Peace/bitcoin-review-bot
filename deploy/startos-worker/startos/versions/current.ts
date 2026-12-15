@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:15',
+  version: '0.3.0:16',
   releaseNotes: {
     en_US:
-      'Fix bcore-mutation analyze integer --timeout flag (preventing exit code 2 on float strings) and surface non-zero analyze CLI errors; set CCACHE_COMPILERCHECK=content across all build environments to preserve ccache across container rebuilds; reuse git worktrees in-place to preserve file mtimes and drastically cut warm-up and incremental PR build times.',
+      'Fix mutation_test Boost.Test --run_test filter (probe --list_content, drop missing/redundant suites, join with colon); collapse fuzz_smoke into single-pass libFuzzer replay+mutation with 1200s per-target cap; raise fuzz_coverage per-target timeout to 300s and preserve partial .profraw results; exclude single-threaded secp256k1.* from tsan_verify unless src/secp256k1/ changed.',
   },
   migrations: {
     up: async () => {},

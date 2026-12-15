@@ -168,7 +168,7 @@ class DynamicConfig:
     fuzz_pure_seconds_per_target: int = 180
     fuzz_deep_seconds: int = 180
     fuzz_rss_limit_mb: int = 4096
-    fuzz_timeout_s: float = 900.0
+    fuzz_timeout_s: float = 1200.0
     qa_assets_url: str = "https://github.com/bitcoin-core/qa-assets.git"
     overall_timeout_s: float = 3600.0
     warmup_repo_url: str = "https://github.com/bitcoin/bitcoin.git"
@@ -783,13 +783,19 @@ def _run_subprocess(
         try:
             tail_out, _ = proc.communicate(timeout=3.0)
             if tail_out:
-                chunks.append(tail_out)
+                if chunks and tail_out.startswith(chunks[0]):
+                    tail_out = tail_out[len(chunks[0]):]
+                if tail_out:
+                    chunks.append(tail_out)
         except subprocess.TimeoutExpired:
             _kill_process_group(proc, force=True)
             try:
                 tail_out, _ = proc.communicate(timeout=3.0)
                 if tail_out:
-                    chunks.append(tail_out)
+                    if chunks and tail_out.startswith(chunks[0]):
+                        tail_out = tail_out[len(chunks[0]):]
+                    if tail_out:
+                        chunks.append(tail_out)
             except (subprocess.TimeoutExpired, OSError):
                 pass
 

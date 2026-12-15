@@ -106,13 +106,16 @@ class TestFuzzDeepRunner(unittest.TestCase):
                     # Simulate discovering a new seed in work_corpus
                     work_dir = next(Path(a) for a in cmd_list if "work" in a and not a.startswith("-"))
                     (work_dir / "new_seed").write_bytes(b"xyz")
-                    return 0, "Done 5000 runs in 2 second(s)\n", False, 1.0
+                    return (
+                        0,
+                        "INFO: seed corpus: files: 10 min: 1b max: 5b total: 50b\nDone 5000 runs in 2 second(s)\n",
+                        False,
+                        1.0,
+                    )
                 if "-merge=1" in cmd_list:
                     disc_dir = Path(cmd_list[cmd_list.index("-prefer_small=1") + 1])
                     (disc_dir / "merged_seed").write_bytes(b"xyz")
                     return 0, "", False, 0.1
-                if "-runs=1" in cmd_list:
-                    return 0, "Done 10 runs in 0 second(s)\n", False, 0.1
                 return 0, "", False, 0.05
 
             lock = threading.Lock()
@@ -141,15 +144,15 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(r0["runs"], 5000)
             self.assertEqual(r0["new_seeds_merged"], 1)
 
-            # Verify Stage A ran BEFORE Stage B and passed --checkaddrman=5
-            stage_a_idx = next(i for i, (c, e) in enumerate(calls) if "-runs=1" in c and not (e or {}).get("FUZZ_NONDETERMINISM"))
-            stage_b_idx = next(i for i, (c, _) in enumerate(calls) if "-max_total_time=180" in c)
-            self.assertLess(stage_a_idx, stage_b_idx)
-            self.assertIn("--checkaddrman=5", calls[stage_a_idx][0])
-            self.assertIn("-max_len=65536", calls[stage_b_idx][0])
-            self.assertIn("-rss_limit_mb=4096", calls[stage_b_idx][0])
-            self.assertIn("-reload=0", calls[stage_b_idx][0])
-            self.assertTrue(any(a.startswith("-dict=") for a in calls[stage_b_idx][0]))
+            # Verify single-pass libFuzzer run (no redundant -runs=1 replay pass) with --checkaddrman=5
+            self.assertFalse(any("-runs=1" in c for c, _ in calls))
+            fuzz_idx = next(i for i, (c, _) in enumerate(calls) if "-max_total_time=180" in c)
+            self.assertIn("--checkaddrman=5", calls[fuzz_idx][0])
+            self.assertIn("-max_len=65536", calls[fuzz_idx][0])
+            self.assertIn("-rss_limit_mb=4096", calls[fuzz_idx][0])
+            self.assertIn("-reload=0", calls[fuzz_idx][0])
+            self.assertTrue(any(a.startswith("-dict=") for a in calls[fuzz_idx][0]))
+            self.assertIn(str(seed_dir), calls[fuzz_idx][0])
             primary_fuzz = cfg.build_dir / "bin" / "fuzz"
             primary_calls = [(c, e) for c, e in calls if Path(c[0]) == primary_fuzz]
             self.assertEqual(len(primary_calls), 1)
@@ -660,9 +663,11 @@ class TestFuzzDeepRunner(unittest.TestCase):
                 )
             self.assertFalse(to)
             self.assertTrue(res["ok"])
-            stage_a_cmd = next(c for c in captured_cmds if "-runs=1" in c)
-            self.assertIn("-max_len=65536", stage_a_cmd)
-            self.assertNotIn("--checkaddrman=5", stage_a_cmd)
+            self.assertEqual(DynamicConfig().fuzz_timeout_s, 1200.0)
+            self.assertFalse(any("-runs=1" in c for c in captured_cmds))
+            fuzz_cmd = next(c for c in captured_cmds if any(a.startswith("-max_total_time=") for a in c))
+            self.assertIn("-max_len=65536", fuzz_cmd)
+            self.assertNotIn("--checkaddrman=5", fuzz_cmd)
 
             # 2. _is_iwyu_or_comment_only_diff distinguishes pure IWYU from real consensus constant edits
             repo = root / "iwyu_repo"

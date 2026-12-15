@@ -229,7 +229,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("/v1/dynamic/dry-run", dry_run_action_ts)
         self.assertIn("runDynamicDryRun", actions_index_ts)
 
-        self.assertIn("0.3.0:15", current_ts)
+        self.assertIn("0.3.0:16", current_ts)
 
         dict_match = re.search(
             r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",

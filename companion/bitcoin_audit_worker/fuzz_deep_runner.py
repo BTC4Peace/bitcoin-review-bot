@@ -94,6 +94,19 @@ def _probe_lsan_supported(probe_binary: Path, worktree_dir: Path, config: Any) -
     return dynamic_runner.probe_lsan_supported(probe_binary, worktree_dir, config)
 
 
+_SEED_CORPUS_FILES_RE = re.compile(r"INFO:\s+seed corpus:\s+files:\s+(\d+)")
+
+
+def _parse_libfuzzer_seed_count(output: str) -> int:
+    m = _SEED_CORPUS_FILES_RE.search(output or "")
+    if not m:
+        return 0
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return 0
+
+
 def _exec_subproc(
     cmd: Sequence[str],
     *,
@@ -562,103 +575,90 @@ def run_deep_fuzz(
             replay_dirs.append(str(discovered_dir))
 
         replay_runs = 0
-        stage_a_failed = False
-        stage_a_timed_out = False
+        live_runs = 0
+        fuzz_failed = False
+        fuzz_timed_out = False
+        new_seeds_merged = 0
         failure_out = ""
 
-        # Stage A: Deterministic -runs=1 replay across qa-assets + fuzz_discovered (capped at -max_len=65536)
-        if replay_dirs:
-            stage_a_cmd = [
+        # Single-pass libFuzzer run: replays 100% of qa-assets + fuzz_discovered once,
+        # then immediately mutates for effective_seconds with dict & -max_len=65536
+        # (avoids re-loading slow multi-thousand-seed corpora twice back-to-back).
+        t_rem = deadline - time.monotonic()
+        if t_rem <= 0:
+            fuzz_failed = True
+            fuzz_timed_out = True
+            failure_out = "overall timeout exceeded before live fuzz burst"
+        else:
+            target_live_secs = (
+                min(effective_seconds, max(5, int(t_rem - 20.0)))
+                if t_rem > 25.0
+                else min(effective_seconds, max(1, int(t_rem - 2.0)))
+            )
+            fuzz_cmd = [
                 str(fuzz_bin),
-                "-runs=1",
+                f"-max_total_time={target_live_secs}",
                 "-max_len=65536",
                 f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
+                "-reload=0",
                 f"-artifact_prefix={art_dir}/",
-                *replay_dirs,
-                *extra_target_args,
             ]
-            a_rc, a_out, a_to, _ = _exec_subproc(
-                stage_a_cmd,
+            if dict_file is not None:
+                fuzz_cmd.append(f"-dict={dict_file}")
+            fuzz_cmd.append(str(work_corpus))
+            fuzz_cmd.extend(replay_dirs)
+            fuzz_cmd.extend(extra_target_args)
+
+            b_rc, b_out, b_to, _ = _exec_subproc(
+                fuzz_cmd,
                 cwd=worktree_dir,
                 env=t_env,
-                timeout_s=min(float(config.fuzz_timeout_s), max(1.0, deadline - time.monotonic())),
+                timeout_s=min(float(config.fuzz_timeout_s), max(1.0, t_rem)),
             )
-            replay_runs = _parse_libfuzzer_runs(a_out)
-            if a_to or a_rc != 0:
-                stage_a_failed = True
-                stage_a_timed_out = a_to
-                failure_out = a_out
-
-        # Stage B: Live parallel burst with dict & -max_len=65536
-        live_runs = 0
-        stage_b_failed = False
-        stage_b_timed_out = False
-        new_seeds_merged = 0
-        if not stage_a_failed:
-            t_rem = deadline - time.monotonic()
-            if t_rem <= 0:
-                stage_b_failed = True
-                stage_b_timed_out = True
-                failure_out = "overall timeout exceeded before live fuzz burst"
-            else:
-                target_live_secs = (
-                    min(effective_seconds, max(5, int(t_rem - 20.0)))
-                    if t_rem > 25.0
-                    else min(effective_seconds, max(1, int(t_rem - 2.0)))
+            live_runs = _parse_libfuzzer_runs(b_out)
+            parsed_seeds = _parse_libfuzzer_seed_count(b_out)
+            if parsed_seeds > 0:
+                replay_runs = parsed_seeds
+            elif replay_dirs and (not b_to and b_rc == 0):
+                replay_runs = sum(
+                    1
+                    for d_str in replay_dirs
+                    if Path(d_str).is_dir()
+                    for p in Path(d_str).iterdir()
+                    if p.is_file()
                 )
-                stage_b_cmd = [
+            if b_to or b_rc != 0:
+                fuzz_failed = True
+                fuzz_timed_out = b_to
+                failure_out = b_out
+            elif any(work_corpus.iterdir()):
+                # Merge newly discovered coverage inputs permanently into /data/fuzz_discovered/<target>
+                before_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
+                merge_cmd = [
                     str(fuzz_bin),
-                    f"-max_total_time={target_live_secs}",
-                    "-max_len=65536",
-                    f"-rss_limit_mb={config.fuzz_rss_limit_mb}",
-                    "-reload=0",
-                    f"-artifact_prefix={art_dir}/",
+                    "-merge=1",
+                    "-set_cover_merge=1",
+                    "-prefer_small=1",
+                    str(discovered_dir),
+                    str(work_corpus),
                 ]
-                if dict_file is not None:
-                    stage_b_cmd.append(f"-dict={dict_file}")
-                stage_b_cmd.append(str(work_corpus))
-                stage_b_cmd.extend(replay_dirs)
-                stage_b_cmd.extend(extra_target_args)
-
-                b_rc, b_out, b_to, _ = _exec_subproc(
-                    stage_b_cmd,
-                    cwd=worktree_dir,
-                    env=t_env,
-                    timeout_s=min(float(config.fuzz_timeout_s), max(1.0, t_rem)),
-                )
-                live_runs = _parse_libfuzzer_runs(b_out)
-                if b_to or b_rc != 0:
-                    stage_b_failed = True
-                    stage_b_timed_out = b_to
-                    failure_out = b_out
-                elif any(work_corpus.iterdir()):
-                    # Merge newly discovered coverage inputs permanently into /data/fuzz_discovered/<target>
-                    before_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
-                    merge_cmd = [
-                        str(fuzz_bin),
-                        "-merge=1",
-                        "-set_cover_merge=1",
-                        "-prefer_small=1",
-                        str(discovered_dir),
-                        str(work_corpus),
-                    ]
-                    m_rem = deadline - time.monotonic()
-                    if m_rem > 1.0:
-                        _exec_subproc(
-                            merge_cmd,
-                            cwd=worktree_dir,
-                            env=t_env,
-                            timeout_s=min(60.0, m_rem),
-                        )
-                    after_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
-                    new_seeds_merged = max(0, after_cnt - before_cnt)
+                m_rem = deadline - time.monotonic()
+                if m_rem > 1.0:
+                    _exec_subproc(
+                        merge_cmd,
+                        cwd=worktree_dir,
+                        env=t_env,
+                        timeout_s=min(60.0, m_rem),
+                    )
+                after_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
+                new_seeds_merged = max(0, after_cnt - before_cnt)
 
         # Standalone primary /data/build/bin/fuzz replay (non-BUILD_FOR_FUZZING binary with
         # Bitcoin Core's dynamic fuzz determinism + CheckGlobals active).
         # Note: Do NOT set FUZZ_NONDETERMINISM=1 (that disables g_enable_dynamic_fuzz_determinism
         # and causes CheckGlobals to abort with -6 on clean upstream targets like i2p/rpc), and
         # pass explicit seed file paths (never libFuzzer -runs=1/-runs=10 flags).
-        if not stage_a_failed and not stage_b_failed and primary_fuzz_bin.exists():
+        if not fuzz_failed and primary_fuzz_bin.exists():
             n_rem = deadline - time.monotonic()
             if n_rem > 1.0:
                 nd_env = dict(t_env)
@@ -686,7 +686,7 @@ def run_deep_fuzz(
 
         # Crash reproduction & minimization
         minimized_reproducer = _default_minimized_reproducer()
-        if stage_a_failed or stage_b_failed:
+        if fuzz_failed:
             artifacts = sorted(p for p in art_dir.iterdir() if p.is_file()) if art_dir.is_dir() else []
             if artifacts:
                 raw_art = artifacts[0]
@@ -741,8 +741,8 @@ def run_deep_fuzz(
                     "base64_payload": crash_rec["base64_payload"],
                 }
 
-        any_to = stage_a_timed_out or stage_b_timed_out
-        t_ok = (not stage_a_failed) and (not stage_b_failed) and (not any_to)
+        any_to = fuzz_timed_out
+        t_ok = (not fuzz_failed) and (not any_to)
         return (
             {
                 "target": target,
@@ -1218,13 +1218,16 @@ def run_fuzz_coverage(
                     [str(cov_fuzz_bin), *corpus_dirs],
                     cwd=worktree_dir,
                     env=t_env,
-                    timeout_s=min(120.0, max(1.0, rem)),
+                    timeout_s=min(300.0, max(1.0, rem)),
                 )
             except OSError:
                 return default_res, {}, False
             if t_to:
+                logger.warning("fuzz_coverage target %s timed out; continuing with remaining targets", target)
                 any_timeout = True
-                break
+                if deadline - time.monotonic() <= 5.0:
+                    break
+                continue
             if f_rc != 0:
                 logger.warning(
                     "fuzz_coverage target %s exited %d: %s",
