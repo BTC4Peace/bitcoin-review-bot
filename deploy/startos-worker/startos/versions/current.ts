@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.3.0:14',
+  version: '0.3.0:15',
   releaseNotes: {
     en_US:
-      'Add -max_len=65536 to fuzz_smoke Stage A corpus replay, scope --checkaddrman=5 to PRs that touch addrman/netaddress files, and skip 180s deep-fuzz escalation when high-risk header diffs contain only #include/forward-declaration/comment (IWYU) edits.',
+      'Fix bcore-mutation analyze integer --timeout flag (preventing exit code 2 on float strings) and surface non-zero analyze CLI errors; set CCACHE_COMPILERCHECK=content across all build environments to preserve ccache across container rebuilds; reuse git worktrees in-place to preserve file mtimes and drastically cut warm-up and incremental PR build times.',
   },
   migrations: {
     up: async () => {},

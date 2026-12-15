@@ -229,12 +229,15 @@ class TestMutationRunner(unittest.TestCase):
             self.assertNotIn("--one-mutant", val_cmd)
             self.assertIn("--one-mutant", hlp_cmd)
 
-            # Analyze kill command includes --catch_system_error=no and --survival-threshold 1.0
+            # Analyze kill command includes --catch_system_error=no, integer --timeout, and --survival-threshold 1.0
             analyze_cmds = [c for c in seen_cmds if c[:2] == ["bcore-mutation", "analyze"]]
             self.assertEqual(len(analyze_cmds), 2)
             for ac in analyze_cmds:
                 self.assertIn("--survival-threshold", ac)
                 self.assertIn("1.0", ac)
+                timeout_val = ac[ac.index("--timeout") + 1]
+                self.assertTrue(timeout_val.isdigit(), f"expected integer --timeout, got {timeout_val!r}")
+                self.assertEqual(timeout_val, "30")
                 kill_cmd = ac[ac.index("-c") + 1]
                 self.assertIn("--catch_system_error=no", kill_cmd)
                 self.assertIn("--run_test=validation_tests", kill_cmd)
@@ -361,9 +364,74 @@ class TestMutationRunner(unittest.TestCase):
             self.assertIn("-DBUILD_DAEMON=ON", cfg_cmd)
             self.assertIn("-DBUILD_CLI=ON", cfg_cmd)
             analyze_cmd = next(c for c in seen_cmds if c[:2] == ["bcore-mutation", "analyze"])
+            timeout_val = analyze_cmd[analyze_cmd.index("--timeout") + 1]
+            self.assertTrue(timeout_val.isdigit(), f"expected integer --timeout, got {timeout_val!r}")
+            self.assertEqual(timeout_val, "60")
             kill_arg = analyze_cmd[analyze_cmd.index("-c") + 1]
             self.assertIn("rpc_whitelist.py", kill_arg)
             self.assertNotIn("feature_dbcrash.py", kill_arg)
+
+    def test_analyze_cli_failure_surfaces_error_instead_of_silent_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=2)
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    return 2, "error: invalid value for '--timeout'", False, 0.05
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), base_sha, head_sha, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_err",
+                        deadline=time.monotonic() + 60.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["total_mutants"], 0)
+            self.assertIn("exited 2", res["error"])
+
+    def test_ccache_compilercheck_content_set_in_all_env_builders(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import build_sanitizer_env
+        from bitcoin_audit_worker.mutation_runner import _mutation_env
+        from bitcoin_audit_worker.tsan_matrix_runner import _base_ccache_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(tmp_dir=root / "tmp", build_dir=root / "build", ccache_dir=root / "ccache")
+            for env in (
+                build_sanitizer_env(root / "wt", cfg),
+                _base_ccache_env(cfg),
+                _mutation_env(cfg),
+            ):
+                self.assertEqual(env.get("CCACHE_COMPILERCHECK"), "content")
+                self.assertEqual(env.get("CCACHE_DIR"), str(cfg.ccache_dir))
 
 
 if __name__ == "__main__":

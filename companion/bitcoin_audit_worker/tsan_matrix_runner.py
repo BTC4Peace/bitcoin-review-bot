@@ -115,6 +115,7 @@ def _base_ccache_env(config: Any) -> dict[str, str]:
     env = os.environ.copy()
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
+    env["CCACHE_COMPILERCHECK"] = "content"
     return env
 
 

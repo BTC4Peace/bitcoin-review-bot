@@ -193,8 +193,7 @@ class GitCloneManager:
         )
         return obj_probe.returncode == 0
 
-    def _clean_stale_locks(self) -> None:
-        git_dir = self.clone_dir / ".git"
+    def _clean_stale_locks_in(self, git_dir: Path) -> None:
         for lock_name in ("index.lock", "HEAD.lock", "shallow.lock"):
             lock_path = git_dir / lock_name
             if lock_path.exists():
@@ -202,6 +201,9 @@ class GitCloneManager:
                     lock_path.unlink()
                 except OSError:
                     pass
+
+    def _clean_stale_locks(self) -> None:
+        self._clean_stale_locks_in(self.clone_dir / ".git")
 
     def _has_commit(self, sha: str) -> bool:
         probe = run_git(
@@ -363,6 +365,77 @@ class GitCloneManager:
                     pr_number=pr_number,
                 )
 
+    def _try_reuse_worktree(self, wt_path: Path, validated_head: str) -> bool:
+        """Reset, clean, and checkout an existing worktree in-place to preserve unchanged file mtimes."""
+        if not wt_path.exists() or not (wt_path / ".git").exists():
+            return False
+        inside = run_git(
+            ["rev-parse", "--is-inside-work-tree"],
+            cwd=wt_path,
+            timeout_s=30.0,
+            check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
+            return False
+        common = run_git(
+            ["rev-parse", "--git-common-dir"],
+            cwd=wt_path,
+            timeout_s=30.0,
+            check=False,
+        )
+        if common.returncode != 0 or not common.stdout.strip():
+            return False
+        try:
+            wt_common = Path(common.stdout.strip())
+            if not wt_common.is_absolute():
+                wt_common = (wt_path / wt_common).resolve()
+            else:
+                wt_common = wt_common.resolve()
+            expected_common = (self.clone_dir / ".git").resolve()
+        except OSError:
+            return False
+        if wt_common != expected_common:
+            return False
+
+        git_dir_probe = run_git(
+            ["rev-parse", "--git-dir"],
+            cwd=wt_path,
+            timeout_s=30.0,
+            check=False,
+        )
+        if git_dir_probe.returncode == 0 and git_dir_probe.stdout.strip():
+            wt_git_dir = Path(git_dir_probe.stdout.strip())
+            if not wt_git_dir.is_absolute():
+                wt_git_dir = wt_path / wt_git_dir
+            self._clean_stale_locks_in(wt_git_dir)
+
+        for args, timeout in (
+            (["reset", "--hard", "--quiet"], 60.0),
+            (["clean", "-ffdx"], 120.0),
+        ):
+            res = run_git(args, cwd=wt_path, timeout_s=timeout, check=False)
+            if res.returncode != 0:
+                return False
+
+        cur_head = run_git(["rev-parse", "HEAD"], cwd=wt_path, timeout_s=30.0, check=False)
+        if cur_head.returncode != 0:
+            return False
+        if cur_head.stdout.strip().lower() != validated_head:
+            co = run_git(
+                ["checkout", "--detach", validated_head],
+                cwd=wt_path,
+                timeout_s=self.git_timeout_s,
+                check=False,
+            )
+            if co.returncode != 0:
+                return False
+
+        head_check = run_git(["rev-parse", "HEAD"], cwd=wt_path, timeout_s=30.0, check=False)
+        if head_check.returncode != 0 or head_check.stdout.strip().lower() != validated_head:
+            return False
+        status_check = run_git(["status", "--porcelain"], cwd=wt_path, timeout_s=30.0, check=False)
+        return status_check.returncode == 0 and not status_check.stdout.strip()
+
     def _prepare_worktree_once(
         self,
         validated_url: str,
@@ -380,6 +453,9 @@ class GitCloneManager:
             pr_number=pr_number,
             allow_pr_fallback=True,
         )
+
+        if self._try_reuse_worktree(wt_path, validated_head):
+            return
 
         run_git(["worktree", "prune"], cwd=self.clone_dir, timeout_s=30.0, check=False)
         if wt_path.exists():

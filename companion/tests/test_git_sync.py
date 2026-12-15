@@ -290,6 +290,58 @@ class TestGitCloneManager(unittest.TestCase):
             t2.join(timeout=5.0)
             self.assertEqual(events, ["t1_enter", "t1_exit", "t2_enter", "t2_exit"])
 
+    def test_prepare_worktree_reuses_in_place_preserves_mtimes_and_recovers_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            repo_uri = upstream.as_uri()
+            clone_dir = root / "clone"
+            wt_dir = root / "wt"
+            mgr = GitCloneManager(clone_dir, allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = mgr.prepare_worktree(repo_uri, base_sha, head_sha, wt_dir)
+                self.assertEqual(wt, wt_dir)
+                self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), head_sha)
+
+                # Record the original mtime of an untouched tracked file; after a short delay,
+                # in-place reuse must leave its mtime completely unchanged (unlike worktree remove+add).
+                tracked_files = [
+                    p for p in wt_dir.rglob("*") if p.is_file() and ".git" not in p.parts
+                ]
+                self.assertTrue(tracked_files)
+                sentinel_file = tracked_files[0]
+                orig_mtime = sentinel_file.stat().st_mtime
+                time.sleep(0.05)
+
+                # Add untracked junk + stale index.lock inside the worktree's gitdir.
+                junk = wt_dir / "leftover_untracked.tmp"
+                junk.write_text("junk", encoding="utf-8")
+                wt_git_dir = Path(_git(wt_dir, "rev-parse", "--git-dir"))
+                if not wt_git_dir.is_absolute():
+                    wt_git_dir = wt_dir / wt_git_dir
+                lock_file = wt_git_dir / "index.lock"
+                lock_file.write_text("stale", encoding="utf-8")
+
+                # Second prepare_worktree at the same HEAD must reuse in-place, clean junk/lock, and keep mtime.
+                mgr.prepare_worktree(repo_uri, base_sha, head_sha, wt_dir)
+                self.assertFalse(junk.exists())
+                self.assertFalse(lock_file.exists())
+                self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), head_sha)
+                self.assertEqual(sentinel_file.stat().st_mtime, orig_mtime)
+
+                # Switching to another commit in-place updates HEAD cleanly.
+                mgr.prepare_worktree(repo_uri, base_sha, base_sha, wt_dir)
+                self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), base_sha)
+
+                # Corrupting wt/.git falls back cleanly to remove+add recreation.
+                wt_dot_git = wt_dir / ".git"
+                os.chmod(wt_dot_git, 0o666)
+                wt_dot_git.unlink()
+                wt_dot_git.write_text("gitdir: /nonexistent/broken/path\n", encoding="utf-8")
+                mgr.prepare_worktree(repo_uri, base_sha, head_sha, wt_dir)
+                self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), head_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

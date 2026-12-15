@@ -296,6 +296,7 @@ def _mutation_env(config: Any) -> dict[str, str]:
     env = os.environ.copy()
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
+    env["CCACHE_COMPILERCHECK"] = "content"
     return env
 
 
@@ -712,6 +713,8 @@ def run_mutation_test(
             return res, any_timeout
 
         # Step 3: Analyze mutants per run_id
+        mutant_timeout_int = max(1, int(round(mutant_timeout_s)))
+        analyze_errors: list[str] = []
         for rid in run_ids:
             if any_timeout:
                 break
@@ -731,7 +734,7 @@ def run_mutation_test(
                 "--jobs",
                 str(config.build_jobs),
                 "--timeout",
-                str(mutant_timeout_s),
+                str(mutant_timeout_int),
                 "--survival-threshold",
                 "1.0",
                 "-c",
@@ -747,14 +750,17 @@ def run_mutation_test(
                 )
             except OSError as exc:
                 logger.warning("bcore-mutation analyze failed: %s", exc)
+                analyze_errors.append(f"bcore-mutation analyze failed: {exc}")
                 break
             if a_rc != 0 and not a_to:
+                err_tail = (a_out or "").strip()[-400:]
                 logger.warning(
                     "bcore-mutation analyze exited %d for run_id=%d: %s",
                     a_rc,
                     rid,
-                    (a_out or "").strip()[-400:],
+                    err_tail,
                 )
+                analyze_errors.append(f"bcore-mutation analyze exited {a_rc} (run_id={rid}): {err_tail}")
             if a_to:
                 any_timeout = True
                 break
@@ -804,11 +810,16 @@ def run_mutation_test(
         total_mutants = killed + survived + timeout_cnt + unviable
         denom = killed + survived
         mutation_score = round(killed / denom, 3) if denom > 0 else 1.0
+        error_msg = ""
+        if any_timeout:
+            error_msg = "mutation analysis timed out"
+        elif analyze_errors and total_mutants == 0:
+            error_msg = analyze_errors[0]
 
         return (
             {
                 "ran": True,
-                "ok": True,  # Advisory suite: survivors never fail dynamic gate
+                "ok": not bool(analyze_errors and total_mutants == 0),  # Advisory suite: survivors never fail dynamic gate
                 "timed_out": any_timeout,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "total_mutants": total_mutants,
@@ -819,7 +830,7 @@ def run_mutation_test(
                 "mutation_score": mutation_score,
                 "coverage_guided": coverage_guided,
                 "survivors": survivors,
-                "error": "mutation analysis timed out" if any_timeout else "",
+                "error": error_msg,
             },
             any_timeout,
         )

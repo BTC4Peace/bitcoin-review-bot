@@ -351,6 +351,7 @@ def build_sanitizer_env(
     env["QT_QPA_PLATFORM"] = "minimal"
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
+    env["CCACHE_COMPILERCHECK"] = "content"
     return env
 
 
