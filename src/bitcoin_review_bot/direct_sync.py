@@ -24,6 +24,8 @@ from bitcoin_review_bot.conflict_resolver import (
     ConflictResolution,
     _cleanup_clone,
     cherry_pick_with_auto_resolve,
+    is_subtree_merge_range,
+    select_replay_commits,
 )
 from bitcoin_review_bot.git_ops import isolated_git_env, run_git
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
@@ -939,6 +941,8 @@ def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
         last_att = str(val.get("last_attempted_base_sha") or "").strip()
         if last_att and _SHA40_RE.fullmatch(last_att):
             entry["last_attempted_base_sha"] = last_att
+        if bool(val.get("subtree_checked", False)):
+            entry["subtree_checked"] = True
         cleaned[norm_sha] = entry
     return cleaned
 
@@ -1182,17 +1186,11 @@ def _prepare_mirror_commit(
                     run_git(["reset", "--hard", "HEAD"], cwd=clone_dir, check=False)
                     run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
 
-    # Case 3: Replay each individual original commit onto target_base_sha, preserving original authors/dates/messages.
+    # Case 3: Replay upstream commit(s) onto target_base_sha (subtree merges replay head_sha via -m 1).
     run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
     run_git(["clean", "-fdx"], cwd=clone_dir)
 
-    raw_list = run_git(
-        ["rev-list", "--reverse", "--no-merges", f"{base_sha}..{head_sha}"],
-        cwd=clone_dir,
-    ).stdout
-    replay_shas = [ln.strip() for ln in raw_list.splitlines() if ln.strip()]
-    if not replay_shas:
-        replay_shas = [head_sha]
+    replay_shas = select_replay_commits(clone_dir, base_sha, head_sha)
 
     applied_count = 0
     for orig_sha in replay_shas:
@@ -3451,6 +3449,28 @@ def _sync_conflict_tracking_issue(
         )
 
 
+def _has_unretried_subtree_conflict(
+    clone_dir: Path,
+    pending_map: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Return True if any cached pending conflict is a git-subtree merge not yet retried with -m 1."""
+    if not pending_map or not (clone_dir / ".git").exists():
+        return False
+    for sha, entry in pending_map.items():
+        if entry.get("subtree_checked"):
+            continue
+        up_base = str(entry.get("upstream_base_sha") or "").strip()
+        if not up_base:
+            continue
+        if (
+            run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=clone_dir, check=False).returncode == 0
+            and run_git(["cat-file", "-e", f"{up_base}^{{commit}}"], cwd=clone_dir, check=False).returncode == 0
+            and is_subtree_merge_range(clone_dir, up_base, sha)
+        ):
+            return True
+    return False
+
+
 def _reconcile_pending_conflicts(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -3486,7 +3506,9 @@ def _reconcile_pending_conflicts(
         return daily_count, processed_new, False, False, False
 
     old_base = prev_target_base_sha.strip()
-    if old_base and old_base.lower() == target_base_sha.lower():
+    same_base = bool(old_base and old_base.lower() == target_base_sha.lower())
+    has_unretried_subtree = _has_unretried_subtree_conflict(cfg.repository.clone_dir, pending_map)
+    if same_base and not has_unretried_subtree:
         return daily_count, processed_new, False, False, False
 
     changed_on_master: set[str] = set()
@@ -3537,15 +3559,6 @@ def _reconcile_pending_conflicts(
                 save_direct_sync_state(state_path, state)
             continue
 
-        is_semantic_entry = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
-        if is_semantic_entry:
-            if entry.get("last_attempted_base_sha", "").lower() == target_base_sha.lower():
-                continue
-            if changed_on_master and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master):
-                continue
-        elif changed_on_master and cfiles and not (changed_on_master & cfiles):
-            continue
-
         has_up_head = (
             run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False).returncode
             == 0
@@ -3556,6 +3569,27 @@ def _reconcile_pending_conflicts(
         )
         if not (has_up_head and has_up_base):
             continue
+
+        subtree_retry = bool(
+            not entry.get("subtree_checked")
+            and is_subtree_merge_range(cfg.repository.clone_dir, up_base, sha)
+        )
+        if same_base and not subtree_retry:
+            continue
+
+        is_semantic_entry = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
+        if not subtree_retry:
+            if is_semantic_entry:
+                if entry.get("last_attempted_base_sha", "").lower() == target_base_sha.lower():
+                    continue
+                if changed_on_master and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master):
+                    continue
+            elif changed_on_master and cfiles and not (changed_on_master & cfiles):
+                continue
+
+        if subtree_retry and not dry_run:
+            entry["subtree_checked"] = True
+            save_direct_sync_state(state_path, state)
 
         mode, cherry_commit_sha, cherry_tree_sha, cherry_msg = _prepare_mirror_commit(
             cfg.repository.clone_dir,
@@ -3592,7 +3626,10 @@ def _reconcile_pending_conflicts(
             can_retry_ai = bool(
                 ds.auto_resolve_conflicts
                 and (resolver_backend_override is not None or resolver_name)
-                and entry.get("last_attempted_base_sha", "").lower() != target_base_sha.lower()
+                and (
+                    subtree_retry
+                    or entry.get("last_attempted_base_sha", "").lower() != target_base_sha.lower()
+                )
             )
             if not can_retry_ai:
                 continue
@@ -4020,7 +4057,9 @@ def run_direct_sync_cycle(
     state["pending_conflicts"] = pending_conflicts_map
     base_advanced = prev_target_base_sha.lower() != target_base_sha.lower()
     has_auto_resolved_to_check = bool(auto_resolved_map) and base_advanced
-    has_pending_conflicts_to_check = bool(pending_conflicts_map) and base_advanced
+    has_pending_conflicts_to_check = bool(pending_conflicts_map) and (
+        base_advanced or _has_unretried_subtree_conflict(cfg.repository.clone_dir, pending_conflicts_map)
+    )
 
     if commits:
         _log_info(
@@ -4610,6 +4649,7 @@ def run_direct_sync_cycle(
                             "conflict_files": cfiles_raw,
                             "reason": "Auto conflict resolution disabled; cherry-pick conflicted.",
                             "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "subtree_checked": True,
                         }
                         conflicts_changed = True
                         state["last_seen_sha"] = sha
@@ -4750,6 +4790,7 @@ def run_direct_sync_cycle(
                             "reason": (resolution.error or "Auto conflict resolution bailed out.")[:800],
                             "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                             "last_attempted_base_sha": target_base_sha,
+                            "subtree_checked": True,
                         }
                         conflicts_changed = True
                         state["last_seen_sha"] = sha
@@ -4928,6 +4969,7 @@ def run_direct_sync_cycle(
                         "reason": sem_reason,
                         "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "last_attempted_base_sha": target_base_sha,
+                        "subtree_checked": True,
                     }
                     conflicts_changed = True
                     state["last_seen_sha"] = sha

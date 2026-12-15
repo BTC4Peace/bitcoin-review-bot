@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.4.0:6',
+  version: '0.4.0:7',
   releaseNotes: {
     en_US:
-      'Add optional Discord-compatible HTTPS webhook notifications (masked in Configure Pipeline & Sync) for new PR/merge pickup, Ready PR / Draft PR / Rolling Conflict Issue posts, and deduplicated once-per-outage LLM credit/quota margin alerts.',
+      'Handle git-subtree upstream merges (such as libmultiprocess, secp256k1, minisketch, and leveldb updates) by replaying the merge commit with cherry-pick -m 1 across both direct_sync and conflict_resolver (with -m --first-parent diff extraction and one-time auto-retry for previously blocked subtree entries).',
   },
   migrations: {
     up: async () => {},

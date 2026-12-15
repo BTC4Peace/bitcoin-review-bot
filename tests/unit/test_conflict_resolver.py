@@ -895,6 +895,164 @@ class ConflictResolverUnitTests(unittest.TestCase):
             inner_end = seen_contents[1].index("\n</compile_error>")
             self.assertLessEqual(len(seen_contents[1][inner_start:inner_end].encode("utf-8")), 8_500)
 
+    def test_git_subtree_merge_replay_direct_sync_and_conflict_resolver(self) -> None:
+        from bitcoin_review_bot.conflict_resolver import is_subtree_merge_range, select_replay_commits
+        from bitcoin_review_bot.direct_sync import _has_unretried_subtree_conflict, _prepare_mirror_commit
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            work = root / "work"
+            work.mkdir()
+
+            c_base = _init_repo(
+                repo,
+                {
+                    "CMakeLists.txt": "project(BitcoinCore)\n",
+                    ".github/workflows/ci.yml": "name: BitcoinCI\n",
+                    "src/ipc/libmultiprocess/CMakeLists.txt": "project(LibMP 1.0)\n",
+                    "src/ipc/libmultiprocess/proxy.cpp": "int mp_ver() {\n    return 1;\n}\n",
+                },
+            )
+
+            # Diverged fork target branch (clean vs subtree, plus a second target with a genuine conflict inside subtree)
+            run_git(["checkout", "-b", "target_clean", c_base], cwd=repo)
+            c_target_clean = _git_commit(repo, {"src/fork_feature.cpp": "int fork_only = 1;\n"}, "fork feature")
+
+            run_git(["checkout", "-b", "target_conflict", c_target_clean], cwd=repo)
+            c_target_conflict = _git_commit(
+                repo,
+                {"src/ipc/libmultiprocess/proxy.cpp": "int mp_ver() {\n    return 99;\n}\n"},
+                "fork tweak inside subtree",
+            )
+
+            # Orphan subtree squash commit (paths relative to subtree root, colliding with Bitcoin root filenames)
+            run_git(["checkout", "--orphan", "subtree_squash"], cwd=repo)
+            run_git(["rm", "-rf", "."], cwd=repo)
+            c_squash = _git_commit(
+                repo,
+                {
+                    "CMakeLists.txt": "project(LibMP 2.0)\n",
+                    ".github/workflows/ci.yml": "name: LibMPCI\n",
+                    "proxy.cpp": "int mp_ver() {\n    return 2;\n}\n",
+                },
+                "Squashed 'src/ipc/libmultiprocess/' changes from aaa..bbb\n\n"
+                "git-subtree-dir: src/ipc/libmultiprocess\n"
+                "git-subtree-split: 1111111111111111111111111111111111111111\n",
+            )
+
+            # Upstream merge commit shifting the subtree files under src/ipc/libmultiprocess/
+            run_git(["checkout", "-b", "upstream_main", c_base], cwd=repo)
+            run_git(["merge", "--allow-unrelated-histories", "-s", "ours", "--no-commit", c_squash], cwd=repo)
+            (repo / "src/ipc/libmultiprocess/CMakeLists.txt").write_text("project(LibMP 2.0)\n", encoding="utf-8")
+            (repo / "src/ipc/libmultiprocess/proxy.cpp").write_text(
+                "int mp_ver() {\n    return 2;\n}\n", encoding="utf-8"
+            )
+            run_git(
+                ["add", "src/ipc/libmultiprocess/CMakeLists.txt", "src/ipc/libmultiprocess/proxy.cpp"],
+                cwd=repo,
+            )
+            run_git(
+                [
+                    "-c",
+                    "user.name=Maintainer",
+                    "-c",
+                    "user.email=m@example.com",
+                    "commit",
+                    "-m",
+                    "Merge bitcoin/bitcoin#37168: Update libmultiprocess subtree",
+                ],
+                cwd=repo,
+            )
+            c_subtree_merge = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # 1. Subtree detection & replay selection
+            self.assertTrue(is_subtree_merge_range(repo, c_base, c_subtree_merge))
+            self.assertEqual(select_replay_commits(repo, c_base, c_subtree_merge), [c_subtree_merge])
+            self.assertFalse(is_subtree_merge_range(repo, c_base, c_target_clean))
+
+            # 2. _prepare_mirror_commit applies cleanly onto diverged fork without touching root CMakeLists/ci.yml
+            status, new_sha, _tree, _msg = _prepare_mirror_commit(
+                repo,
+                base_sha=c_base,
+                head_sha=c_subtree_merge,
+                target_base_sha=c_target_clean,
+            )
+            self.assertEqual(status, "cherry_picked")
+            self.assertTrue(new_sha)
+            self.assertEqual(
+                run_git(["show", f"{new_sha}:CMakeLists.txt"], cwd=repo).stdout,
+                "project(BitcoinCore)\n",
+            )
+            self.assertEqual(
+                run_git(["show", f"{new_sha}:.github/workflows/ci.yml"], cwd=repo).stdout,
+                "name: BitcoinCI\n",
+            )
+            self.assertEqual(
+                run_git(["show", f"{new_sha}:src/ipc/libmultiprocess/CMakeLists.txt"], cwd=repo).stdout,
+                "project(LibMP 2.0)\n",
+            )
+            self.assertEqual(
+                run_git(["show", f"{new_sha}:src/ipc/libmultiprocess/proxy.cpp"], cwd=repo).stdout,
+                "int mp_ver() {\n    return 2;\n}\n",
+            )
+
+            # 3. Genuine conflict inside subtree feeds first-parent patch (-m --first-parent) to resolver
+            seen_prompts: list[str] = []
+
+            def _resolve_subtree(req: StageRequest) -> StageResult:
+                seen_prompts.append(req.user_content)
+                return StageResult(
+                    stage_name=req.stage_name,
+                    backend_name="agy_cli",
+                    model="fake",
+                    body=json.dumps(
+                        {
+                            "abort": False,
+                            "reason": "",
+                            "resolutions": [
+                                {"id": "hunk_0", "replacement": "    return 2;\n", "rationale": "Take subtree 2.0"}
+                            ],
+                        }
+                    ),
+                    usage=TokenUsage(),
+                    elapsed_s=0.1,
+                    rounds_used=1,
+                    help_wanted=False,
+                    ok=True,
+                )
+
+            res = cherry_pick_with_auto_resolve(
+                repo,
+                base_sha=c_base,
+                head_sha=c_subtree_merge,
+                target_base_sha=c_target_conflict,
+                backend=_FakeResolverBackend(_resolve_subtree),
+                work_dir=work,
+            )
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(res.conflict_files, ("src/ipc/libmultiprocess/proxy.cpp",))
+            self.assertEqual(len(seen_prompts), 1)
+            self.assertIn("+    return 2;", seen_prompts[0])
+            self.assertEqual(
+                run_git(["show", f"{res.resolved_head_sha}:CMakeLists.txt"], cwd=repo).stdout,
+                "project(BitcoinCore)\n",
+            )
+
+            # 4. Pending-conflict retry detector flags legacy unretried subtree entries once
+            self.assertTrue(
+                _has_unretried_subtree_conflict(
+                    repo,
+                    {c_subtree_merge: {"upstream_base_sha": c_base}},
+                )
+            )
+            self.assertFalse(
+                _has_unretried_subtree_conflict(
+                    repo,
+                    {c_subtree_merge: {"upstream_base_sha": c_base, "subtree_checked": True}},
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

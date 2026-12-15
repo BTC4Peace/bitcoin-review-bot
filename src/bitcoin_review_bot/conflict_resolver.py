@@ -636,6 +636,49 @@ def _cleanup_clone(clone_dir: Path) -> None:
     run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
 
 
+_SUBTREE_TRAILER_RE = re.compile(r"(?m)^\s*git-subtree-(?:dir|split):\s+\S+")
+
+
+def is_subtree_merge_range(clone_dir: Path, base_sha: str, head_sha: str) -> bool:
+    """Return True if head_sha is a merge commit whose range base_sha..head_sha includes a git-subtree update.
+
+    Git-subtree squash commits carry paths relative to the subtree root (e.g. CMakeLists.txt
+    instead of src/ipc/libmultiprocess/CMakeLists.txt); replaying individual --no-merges commits
+    misapplies them onto the repository root. Replaying head_sha with `cherry-pick -m 1` preserves
+    the shifted repository-root paths cleanly.
+    """
+    clone_path = Path(clone_dir)
+    parents_proc = run_git(["rev-list", "--parents", "-n", "1", head_sha], cwd=clone_path, check=False)
+    if parents_proc.returncode != 0:
+        return False
+    parents = parents_proc.stdout.strip().split()[1:]
+    if len(parents) < 2:
+        return False
+
+    log_proc = run_git(["log", "--format=%B", f"{base_sha}..{head_sha}"], cwd=clone_path, check=False)
+    if log_proc.returncode == 0 and _SUBTREE_TRAILER_RE.search(log_proc.stdout):
+        return True
+
+    roots_proc = run_git(["rev-list", "--max-parents=0", f"{base_sha}..{head_sha}"], cwd=clone_path, check=False)
+    if roots_proc.returncode == 0 and roots_proc.stdout.strip():
+        return True
+
+    return False
+
+
+def select_replay_commits(clone_dir: Path, base_sha: str, head_sha: str) -> list[str]:
+    """Select commit SHAs to cherry-pick for base_sha..head_sha (subtree-aware)."""
+    clone_path = Path(clone_dir)
+    if is_subtree_merge_range(clone_path, base_sha, head_sha):
+        return [head_sha]
+    raw_list = run_git(
+        ["rev-list", "--reverse", "--no-merges", f"{base_sha}..{head_sha}"],
+        cwd=clone_path,
+    ).stdout
+    replay_shas = [ln.strip() for ln in raw_list.splitlines() if ln.strip()]
+    return replay_shas or [head_sha]
+
+
 def cherry_pick_with_auto_resolve(
     clone_dir: Path,
     *,
@@ -658,13 +701,7 @@ def cherry_pick_with_auto_resolve(
     run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_path)
     run_git(["clean", "-fdx"], cwd=clone_path)
 
-    raw_list = run_git(
-        ["rev-list", "--reverse", "--no-merges", f"{base_sha}..{head_sha}"],
-        cwd=clone_path,
-    ).stdout
-    replay_shas = [ln.strip() for ln in raw_list.splitlines() if ln.strip()]
-    if not replay_shas:
-        replay_shas = [head_sha]
+    replay_shas = select_replay_commits(clone_path, base_sha, head_sha)
 
     all_conflict_files: set[str] = set()
     all_rationales: list[str] = []
@@ -768,10 +805,11 @@ def cherry_pick_with_auto_resolve(
                 )
 
             commit_msg = run_git(["log", "-1", "--format=%B", orig_sha], cwd=clone_path).stdout.rstrip("\r\n")
-            upstream_patch = run_git(
-                ["-c", "core.quotePath=false", "show", "--format=", "--patch", orig_sha, "--", *commit_files],
-                cwd=clone_path,
-            ).stdout
+            show_cmd = ["-c", "core.quotePath=false", "show"]
+            if len(orig_parents) >= 2:
+                show_cmd.extend(["-m", "--first-parent"])
+            show_cmd.extend(["--format=", "--patch", orig_sha, "--", *commit_files])
+            upstream_patch = run_git(show_cmd, cwd=clone_path).stdout
 
             user_content = _format_resolver_user_content(
                 orig_sha,
