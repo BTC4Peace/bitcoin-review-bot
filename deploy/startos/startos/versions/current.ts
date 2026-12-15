@@ -1,10 +1,10 @@
 import { IMPOSSIBLE, VersionInfo } from '@start9labs/start-sdk'
 
 export const current = VersionInfo.of({
-  version: '0.4.0:7',
+  version: '0.4.0:8',
   releaseNotes: {
     en_US:
-      'Handle git-subtree upstream merges (such as libmultiprocess, secp256k1, minisketch, and leveldb updates) by replaying the merge commit with cherry-pick -m 1 across both direct_sync and conflict_resolver (with -m --first-parent diff extraction and one-time auto-retry for previously blocked subtree entries).',
+      'Pause dynamic_timeout_s while an audit-worker job is queued or warming up so cold/warm startup builds never eat into PR verification budgets, bounded by a separate 4-hour queue wait safety cap (dynamic_queue_wait_timeout_s) with periodic wait status logging.',
   },
   migrations: {
     up: async () => {},

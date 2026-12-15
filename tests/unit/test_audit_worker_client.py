@@ -974,6 +974,119 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("bench ok", one_line)
         self.assertIn("lint ok, 1 ruff", one_line)
 
+    def test_run_dynamic_job_pauses_execution_timeout_while_queued_or_warming(self) -> None:
+        cfg = AuditWorkerConfig(
+            url="http://127.0.0.1:8787",
+            dynamic_enabled=True,
+            dynamic_timeout_s=600.0,
+            dynamic_queue_wait_timeout_s=14400.0,
+            dynamic_poll_interval_s=5.0,
+        )
+        client = AuditWorkerClient(cfg)
+
+        # Spend 3000s (> 5x dynamic_timeout_s) in warming/queued, then run 550s and pass.
+        clock_vals = iter([
+            0.0,     # submitted_at
+            100.0,   # poll 1 pre-get (warming)
+            100.0,   # poll 1 post-get
+            2000.0,  # poll 2 pre-get (queued)
+            2000.0,  # poll 2 post-get
+            3000.0,  # poll 3 pre-get (running -> starts 600s + 30s grace clock)
+            3000.0,  # poll 3 post-get
+            3550.0,  # poll 4 pre-get (completed 550s after running started)
+        ])
+        poll_responses = [
+            {"job_id": "jq1", "status": "warming"},
+            {"job_id": "jq1", "status": "queued"},
+            {"job_id": "jq1", "status": "running"},
+            {
+                "job_id": "jq1",
+                "status": "completed",
+                "all_passed": True,
+                "elapsed_s": 550.0,
+                "build": {"ran": True, "ok": True},
+                "suites": {"ctest_all": {"ran": True, "ok": True, "total": 10, "passed": 10, "failed": 0}},
+            },
+        ]
+        with (
+            mock.patch("bitcoin_review_bot.audit_worker.time.monotonic", side_effect=lambda: next(clock_vals)),
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep"),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "jq1", "status": "queued"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=poll_responses),
+        ):
+            res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+
+        self.assertTrue(res.ok)
+        self.assertTrue(res.ran)
+        self.assertTrue(res.all_passed)
+        self.assertFalse(res.timed_out)
+
+    def test_run_dynamic_job_enforces_execution_timeout_after_leaving_queue(self) -> None:
+        cfg = AuditWorkerConfig(
+            url="http://127.0.0.1:8787",
+            dynamic_enabled=True,
+            dynamic_timeout_s=600.0,  # +30s grace => 630s exec budget
+            dynamic_queue_wait_timeout_s=14400.0,
+            dynamic_poll_interval_s=5.0,
+        )
+        client = AuditWorkerClient(cfg)
+
+        clock_vals = iter([
+            0.0,     # submitted_at
+            2000.0,  # poll 1 pre-get (queued)
+            2000.0,  # poll 1 post-get
+            2100.0,  # poll 2 pre-get (running -> run_deadline = 2100 + 630 = 2730)
+            2100.0,  # poll 2 post-get
+            2735.0,  # poll 3 pre-get (past run_deadline -> timeout)
+        ])
+        poll_responses = [
+            {"job_id": "jq2", "status": "queued"},
+            {"job_id": "jq2", "status": "running"},
+        ]
+        with (
+            mock.patch("bitcoin_review_bot.audit_worker.time.monotonic", side_effect=lambda: next(clock_vals)),
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep"),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "jq2", "status": "queued"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=poll_responses),
+        ):
+            res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+
+        self.assertTrue(res.ok)
+        self.assertTrue(res.ran)
+        self.assertFalse(res.all_passed)
+        self.assertTrue(res.timed_out)
+        self.assertIn("polling deadline exceeded", res.failure_summary.lower())
+
+    def test_run_dynamic_job_enforces_queue_wait_cap_when_stuck_queued(self) -> None:
+        cfg = AuditWorkerConfig(
+            url="http://127.0.0.1:8787",
+            dynamic_enabled=True,
+            dynamic_timeout_s=60.0,
+            dynamic_queue_wait_timeout_s=300.0,
+            dynamic_poll_interval_s=5.0,
+        )
+        client = AuditWorkerClient(cfg)
+
+        clock_vals = iter([
+            0.0,    # submitted_at (queue_deadline = 300.0)
+            150.0,  # poll 1 pre-get (queued)
+            150.0,  # poll 1 post-get
+            305.0,  # poll 2 pre-get (exceeds queue_deadline)
+        ])
+        with (
+            mock.patch("bitcoin_review_bot.audit_worker.time.monotonic", side_effect=lambda: next(clock_vals)),
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep"),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "jq3", "status": "queued"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value={"job_id": "jq3", "status": "queued"}),
+        ):
+            res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+
+        self.assertTrue(res.ok)
+        self.assertTrue(res.ran)
+        self.assertFalse(res.all_passed)
+        self.assertTrue(res.timed_out)
+        self.assertIn("queue/warm-up wait deadline exceeded", res.failure_summary.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

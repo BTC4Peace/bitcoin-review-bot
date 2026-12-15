@@ -392,6 +392,7 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(cfg_dis.audit_worker.fail_open)
             self.assertFalse(cfg_dis.audit_worker.dynamic_enabled)
             self.assertEqual(cfg_dis.audit_worker.dynamic_timeout_s, 3600.0)
+            self.assertEqual(cfg_dis.audit_worker.dynamic_queue_wait_timeout_s, 14400.0)
             self.assertEqual(cfg_dis.audit_worker.dynamic_poll_interval_s, 5.0)
             self.assertEqual(cfg_dis.audit_worker.max_dynamic_bytes, 20_000)
             self.assertEqual(cfg_dis.audit_worker.max_mutation_bytes, 12_000)
@@ -446,6 +447,7 @@ rag_top_k = 12
 suites = ["static"]
 dynamic_enabled = true
 dynamic_timeout_s = 1800.0
+dynamic_queue_wait_timeout_s = 7200.0
 dynamic_poll_interval_s = 2.5
 max_dynamic_bytes = 12000
 max_mutation_bytes = 10000
@@ -469,6 +471,7 @@ dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "mutation_test", "ctest_all"]
                     self.assertEqual(cfg_ok.audit_worker.suites, ("static",))
                     self.assertTrue(cfg_ok.audit_worker.dynamic_enabled)
                     self.assertEqual(cfg_ok.audit_worker.dynamic_timeout_s, 1800.0)
+                    self.assertEqual(cfg_ok.audit_worker.dynamic_queue_wait_timeout_s, 7200.0)
                     self.assertEqual(cfg_ok.audit_worker.dynamic_poll_interval_s, 2.5)
                     self.assertEqual(cfg_ok.audit_worker.max_dynamic_bytes, 12_000)
                     self.assertEqual(cfg_ok.audit_worker.max_mutation_bytes, 10_000)
@@ -493,6 +496,7 @@ dynamic_suites = ["CTEST_ALL", "fuzz_smoke", "mutation_test", "ctest_all"]
                 ("invalid_token_env", _BASE_VALID_TOML + '\n[audit_worker]\ntoken_env = "sk-bad-secret"\n'),
                 ("dyn_enabled_str", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_enabled = "yes"\n'),
                 ("dyn_timeout_bool", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_timeout_s = true\n'),
+                ("dyn_queue_wait_zero", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_queue_wait_timeout_s = 0\n'),
                 ("dyn_poll_zero", _BASE_VALID_TOML + '\n[audit_worker]\ndynamic_poll_interval_s = 0\n'),
                 ("dyn_bytes_bool", _BASE_VALID_TOML + '\n[audit_worker]\nmax_dynamic_bytes = false\n'),
                 ("mut_bytes_zero", _BASE_VALID_TOML + '\n[audit_worker]\nmax_mutation_bytes = 0\n'),

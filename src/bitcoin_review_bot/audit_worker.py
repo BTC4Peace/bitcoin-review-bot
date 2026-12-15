@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from bitcoin_review_bot.backends.base import redact_secrets
@@ -17,6 +19,12 @@ from bitcoin_review_bot.models import DynamicVerificationResult, PreflightResult
 ADVISORY_DYNAMIC_SUITES: frozenset[str] = frozenset(
     {"mutation_test", "fuzz_coverage", "clang_tidy"}
 )
+_WAITING_JOB_STATUSES: frozenset[str] = frozenset({"queued", "warming"})
+
+
+def _log_worker(message: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{ts}] audit_worker: {redact_secrets(message)}", file=sys.stdout, flush=True)
 
 _TRUNCATION_NOTICE = "\n... [truncated]"
 _HTTP_CODE_RE = re.compile(r"^HTTP\s+(\d{3}):\s*(.*)$", re.DOTALL)
@@ -1160,7 +1168,11 @@ class AuditWorkerClient:
         # dynamic_timeout_s matches the worker's overall_timeout_s, the worker can finish
         # finalizing and return completed partial suites before the client stops polling.
         poll_grace_s = min(120.0, dyn_timeout_s * 0.05) if dyn_timeout_s >= 300.0 else 0.0
-        deadline = time.monotonic() + dyn_timeout_s + poll_grace_s
+        exec_budget_s = dyn_timeout_s + poll_grace_s
+        queue_wait_cap_s = max(float(self.config.dynamic_queue_wait_timeout_s), exec_budget_s)
+        submitted_at = time.monotonic()
+        queue_deadline = submitted_at + queue_wait_cap_s
+        submit_deadline = submitted_at + max(30.0, exec_budget_s)
 
         def _submit_dynamic_job() -> dict[str, Any]:
             return post_json(
@@ -1170,7 +1182,7 @@ class AuditWorkerClient:
                 provider_label="audit_worker",
                 timeout=30.0,
                 max_attempts=1,
-                deadline_monotonic=deadline,
+                deadline_monotonic=submit_deadline,
                 allow_local_http=True,
             )
 
@@ -1256,10 +1268,27 @@ class AuditWorkerClient:
         poll_url = f"{base_url}/v1/dynamic/jobs/{job_id}"
         poll_interval = float(self.config.dynamic_poll_interval_s)
 
-        def _timeout_result() -> DynamicVerificationResult:
+        def _timeout_result(*, queued_only: bool = False) -> DynamicVerificationResult:
+            if queued_only:
+                msg = (
+                    f"Dynamic verification queue/warm-up wait deadline exceeded after "
+                    f"{queue_wait_cap_s:.0f}s while job {job_id} remained queued."
+                )
+                return DynamicVerificationResult(
+                    ok=True,
+                    ran=True,
+                    all_passed=False,
+                    build_ok=True,
+                    failure_summary=msg,
+                    markdown=f"Summary: status=`timed_out`; all_passed=`false`\nFailure summary: {msg}",
+                    summary_line=f"TIMED OUT waiting in queue after {queue_wait_cap_s:.0f}s",
+                    elapsed_s=queue_wait_cap_s,
+                    error=msg,
+                    timed_out=True,
+                )
             msg = (
                 f"Dynamic verification polling deadline exceeded after "
-                f"{float(self.config.dynamic_timeout_s):.0f}s (job {job_id})."
+                f"{dyn_timeout_s:.0f}s (job {job_id})."
             )
             return DynamicVerificationResult(
                 ok=True,
@@ -1268,16 +1297,26 @@ class AuditWorkerClient:
                 build_ok=True,
                 failure_summary=msg,
                 markdown=f"Summary: status=`timed_out`; all_passed=`false`\nFailure summary: {msg}",
-                summary_line=f"TIMED OUT after {float(self.config.dynamic_timeout_s):.0f}s",
-                elapsed_s=float(self.config.dynamic_timeout_s),
+                summary_line=f"TIMED OUT after {dyn_timeout_s:.0f}s",
+                elapsed_s=dyn_timeout_s,
                 error=msg,
                 timed_out=True,
             )
 
+        submit_status = str(submit_resp.get("status") or "").strip().lower()
+        run_deadline: float | None = (
+            submitted_at + exec_budget_s if submit_status == "running" else None
+        )
+        waiting_logged = False
+        waited_in_queue = False
+        last_wait_log_at = submitted_at
+
         while True:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            active_deadline = run_deadline if run_deadline is not None else queue_deadline
+            remaining = active_deadline - now
             if remaining <= 0:
-                return _timeout_result()
+                return _timeout_result(queued_only=(run_deadline is None))
             try:
                 job_data = get_json(
                     poll_url,
@@ -1285,15 +1324,15 @@ class AuditWorkerClient:
                     provider_label="audit_worker",
                     timeout=30.0,
                     max_attempts=1,
-                    deadline_monotonic=deadline,
+                    deadline_monotonic=active_deadline,
                     allow_local_http=True,
                 )
             except TimeoutError:
-                return _timeout_result()
+                return _timeout_result(queued_only=(run_deadline is None))
             except Exception as exc:
                 err_text = redact_secrets(str(exc), [token])
-                if time.monotonic() >= deadline:
-                    return _timeout_result()
+                if time.monotonic() >= active_deadline:
+                    return _timeout_result(queued_only=(run_deadline is None))
                 return DynamicVerificationResult(
                     ok=False,
                     ran=False,
@@ -1306,9 +1345,38 @@ class AuditWorkerClient:
             if status in ("completed", "failed", "timed_out"):
                 break
 
-            remaining_after = deadline - time.monotonic()
+            now_after = time.monotonic()
+            if status in _WAITING_JOB_STATUSES and run_deadline is None:
+                waited_in_queue = True
+                if not waiting_logged:
+                    _log_worker(
+                        f"job {job_id[:8]} is {status} "
+                        f"(waiting for worker warm-up or active job; execution timeout paused)"
+                    )
+                    waiting_logged = True
+                    last_wait_log_at = now_after
+                elif now_after - last_wait_log_at >= 60.0:
+                    waited_s = max(0.0, now_after - submitted_at)
+                    _log_worker(
+                        f"job {job_id[:8]} still {status} "
+                        f"(waited {waited_s:.0f}s / cap {queue_wait_cap_s:.0f}s)"
+                    )
+                    last_wait_log_at = now_after
+                active_deadline = queue_deadline
+            else:
+                if run_deadline is None:
+                    run_deadline = now_after + exec_budget_s
+                    if waited_in_queue:
+                        waited_s = max(0.0, now_after - submitted_at)
+                        _log_worker(
+                            f"job {job_id[:8]} started ({status or 'running'}) after "
+                            f"{waited_s:.0f}s wait; execution timeout ({dyn_timeout_s:.0f}s) now active"
+                        )
+                active_deadline = run_deadline
+
+            remaining_after = active_deadline - now_after
             if remaining_after <= 0:
-                return _timeout_result()
+                return _timeout_result(queued_only=(run_deadline is None))
             time.sleep(min(poll_interval, remaining_after))
 
         build_map = job_data.get("build") if isinstance(job_data.get("build"), Mapping) else {}

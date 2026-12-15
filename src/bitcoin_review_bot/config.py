@@ -120,6 +120,7 @@ _AUDIT_WORKER_KEYS = frozenset(
         "suites",
         "dynamic_enabled",
         "dynamic_timeout_s",
+        "dynamic_queue_wait_timeout_s",
         "dynamic_poll_interval_s",
         "max_dynamic_bytes",
         "max_mutation_bytes",
@@ -269,6 +270,7 @@ class AuditWorkerConfig:
     suites: tuple[str, ...] = ("static", "rag")
     dynamic_enabled: bool = False
     dynamic_timeout_s: float = 3600.0
+    dynamic_queue_wait_timeout_s: float = 14400.0
     dynamic_poll_interval_s: float = 5.0
     max_dynamic_bytes: int = 20_000
     max_mutation_bytes: int = 12_000
@@ -1064,6 +1066,10 @@ def load_config(path: Path) -> BotConfig:
             aw_tbl.get("dynamic_timeout_s", 3600.0),
             "audit_worker.dynamic_timeout_s",
         )
+        dynamic_queue_wait_timeout_s = _as_positive_float(
+            aw_tbl.get("dynamic_queue_wait_timeout_s", 14400.0),
+            "audit_worker.dynamic_queue_wait_timeout_s",
+        )
         dynamic_poll_interval_s = _as_positive_float(
             aw_tbl.get("dynamic_poll_interval_s", 5.0),
             "audit_worker.dynamic_poll_interval_s",
@@ -1115,6 +1121,7 @@ def load_config(path: Path) -> BotConfig:
             suites=suites,
             dynamic_enabled=dynamic_enabled,
             dynamic_timeout_s=dynamic_timeout_s,
+            dynamic_queue_wait_timeout_s=dynamic_queue_wait_timeout_s,
             dynamic_poll_interval_s=dynamic_poll_interval_s,
             max_dynamic_bytes=max_dynamic_bytes,
             max_mutation_bytes=max_mutation_bytes,

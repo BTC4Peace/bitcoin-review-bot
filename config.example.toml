@@ -153,6 +153,7 @@ use_g1_credits = false
 # Optional Mode B / Phase 3 dynamic sanitizer, TSan, Valgrind, mutation, coverage, and Draft PR compile verification:
 # dynamic_enabled = false
 # dynamic_timeout_s = 3600.0
+# dynamic_queue_wait_timeout_s = 14400.0
 # dynamic_poll_interval_s = 5.0
 # max_dynamic_bytes = 20000
 # max_mutation_bytes = 12000
