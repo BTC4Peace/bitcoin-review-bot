@@ -636,6 +636,7 @@ sys.stdout.write(json.dumps({{"status": "success", "response": "reconciled"}}))
             self.assertIn("<commit_metadata>", msg_content)
             self.assertIn("<diff_stat>", msg_content)
             self.assertIn("<staged_context_files>", msg_content)
+            self.assertIn("NEVER cite `read_file` line numbers", msg_content)
             self.assertEqual(cap["cwd_files"], [])
             # Both repo_root and context dir were passed via repeatable --add-dir
             self.assertGreaterEqual(len(cap["add_dirs"]), 2)
