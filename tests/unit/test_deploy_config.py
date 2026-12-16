@@ -586,6 +586,21 @@ class DeployAndConfigTests(unittest.TestCase):
                 for handle in forbidden_handles:
                     self.assertNotIn(handle, low, f"Forbidden handle {handle!r} in {path}")
 
+    def test_entrypoints_git_clone_probe_uses_safe_directory_and_nonroot_owner(self) -> None:
+        for rel, gosu_user in (
+            ("deploy/startos-worker/entrypoint.sh", "worker"),
+            ("deploy/startos-fuzzer/entrypoint.sh", "fuzzer"),
+            ("deploy/startos/entrypoint.sh", None),
+        ):
+            path = _PROJECT_ROOT / rel
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("-c safe.directory=/data/clone", text, msg=rel)
+            if gosu_user is not None:
+                self.assertIn(f"gosu {gosu_user} git -c safe.directory=/data/clone", text, msg=rel)
+                chown_idx = text.index(f"chown -R {gosu_user}:{gosu_user}")
+                probe_idx = text.index("rev-parse --git-dir")
+                self.assertLess(chown_idx, probe_idx, msg=f"{rel} must chown before git rev-parse")
+
 
 if __name__ == "__main__":
     unittest.main()

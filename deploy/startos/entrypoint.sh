@@ -7,7 +7,8 @@ mkdir -p /data/work /data/secrets "$HOME"
 chmod 700 /data/secrets
 
 # Recover cleanly if a previous initial git clone was interrupted before .git finished initializing
-if [ -e /data/clone ] && ! git -C /data/clone rev-parse --git-dir >/dev/null 2>&1; then
+if [ -e /data/clone ] && ! git -c safe.directory=/data/clone -C /data/clone rev-parse --git-dir >/dev/null 2>&1; then
+    echo "WARNING: /data/clone is not a valid git repo; cleaning before startup." >&2
     rm -rf /data/clone
 fi
 
