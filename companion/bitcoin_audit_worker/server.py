@@ -352,13 +352,16 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 payload["error"] = redact_secret(payload["error"], token)
         body = (json.dumps(payload) + "\n").encode("utf-8")
         self.close_connection = True
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
 
         if status_code == 413 or (
             status_code >= 400 and not getattr(self, "_body_consumed", False)

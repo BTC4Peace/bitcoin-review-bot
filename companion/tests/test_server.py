@@ -572,6 +572,23 @@ class TestWorkerServer(unittest.TestCase):
                 stop.set()
                 t.join(timeout=5.0)
 
+    def test_send_json_ignores_client_disconnect(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from bitcoin_audit_worker.server import WorkerRequestHandler
+
+        for exc_cls in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            handler = WorkerRequestHandler.__new__(WorkerRequestHandler)
+            handler.server = SimpleNamespace(_resolved_token=lambda: None)
+            handler.send_response = mock.MagicMock()
+            handler.send_header = mock.MagicMock()
+            handler.end_headers = mock.MagicMock()
+            handler.wfile = SimpleNamespace(write=mock.MagicMock(side_effect=exc_cls("peer closed")))
+            handler.connection = SimpleNamespace(shutdown=mock.MagicMock())
+            # Must swallow client disconnect cleanly without raising or shutting down an already-closed peer
+            handler._send_json(200, {"ready": True})
+            handler.connection.shutdown.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

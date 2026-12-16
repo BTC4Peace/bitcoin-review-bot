@@ -3885,6 +3885,10 @@ class DynamicJobManager:
         self._low_queue: deque[tuple[str, dict[str, Any]]] = deque()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._stop = False
+        self._ccache_size_mb_cached = 0.0
+        self._ccache_size_cached_at = 0.0
+        self._ccache_refresh_in_flight = False
+        self._ccache_cache_gen = 0
 
         self.idle_fuzzer = fuzz_deep_runner.IdleFuzzerController(
             config,
@@ -3917,9 +3921,47 @@ class DynamicJobManager:
             )
             return can_run, self._fuzz_warmed_sha, self._fuzz_nosan_warmed_sha
 
+    def _refresh_ccache_size_async(self) -> None:
+        with self._lock:
+            if self._stop or self._ccache_refresh_in_flight:
+                return
+            self._ccache_refresh_in_flight = True
+            gen = self._ccache_cache_gen
+        ccache_dir = self.config.ccache_dir
+
+        def _worker() -> None:
+            try:
+                size_mb = _ccache_size_mb(ccache_dir)
+                with self._lock:
+                    if self._ccache_cache_gen == gen:
+                        self._ccache_size_mb_cached = size_mb
+                        self._ccache_size_cached_at = time.monotonic()
+            finally:
+                with self._lock:
+                    self._ccache_refresh_in_flight = False
+
+        threading.Thread(target=_worker, name="ccache-size-refresh", daemon=True).start()
+
+    def _get_ccache_size_mb_cached(self, *, ttl_s: float = 60.0) -> float:
+        if not self.config.enabled:
+            return 0.0
+        now = time.monotonic()
+        with self._lock:
+            cached = self._ccache_size_mb_cached
+            cached_at = self._ccache_size_cached_at
+        if cached_at > 0.0:
+            if (now - cached_at) >= ttl_s:
+                self._refresh_ccache_size_async()
+            return cached
+        # First call (or after clear_cache): trigger non-blocking refresh so /v1/health stays fast
+        self._refresh_ccache_size_async()
+        return cached
+
     def status(self) -> dict[str, Any]:
         idle_st = self.idle_fuzzer.status()
         telemetry_st = self.telemetry.status_payload()
+        ccache_mb = self._get_ccache_size_mb_cached()
+        mem_info = read_host_memory_mb()
         with self._lock:
             active_prog: dict[str, Any] | None = None
             if self._active_job_progress is not None:
@@ -3930,7 +3972,6 @@ class DynamicJobManager:
             last_done = dict(self._last_completed_job) if self._last_completed_job is not None else None
             if last_done is not None and isinstance(last_done.get("suite_timings"), dict):
                 last_done["suite_timings"] = dict(last_done["suite_timings"])
-            mem_info = read_host_memory_mb()
             ram_guard_info: dict[str, Any] = {
                 "max_worker_ram_gb": self.config.max_worker_ram_gb,
                 "min_host_free_ram_gb": self.config.min_host_free_ram_gb,
@@ -3952,7 +3993,7 @@ class DynamicJobManager:
                 "nowallet_warmed_sha": self._nowallet_warmed_sha,
                 "gcc_warmed_sha": self._gcc_warmed_sha,
                 "sanitizers": self.config.sanitizers,
-                "ccache_size_mb": _ccache_size_mb(self.config.ccache_dir) if self.config.enabled else 0.0,
+                "ccache_size_mb": ccache_mb,
                 "overall_timeout_s": self.config.overall_timeout_s,
                 "functional_timeout_s": self.config.functional_timeout_s,
                 "ram_guard": ram_guard_info,
@@ -4101,14 +4142,17 @@ class DynamicJobManager:
                         )
             finally:
                 self.telemetry.stop_activity(phase="warmup", target=sha[:12], event="end")
+                ccache_now_mb = _ccache_size_mb(self.config.ccache_dir)
                 logger.info(
                     "[warmup] Finished %d-stage warm-up in %.1fs (ccache=%.1f MB)",
                     total_stages,
                     time.monotonic() - warmup_started,
-                    _ccache_size_mb(self.config.ccache_dir),
+                    ccache_now_mb,
                 )
                 can_resume_idle = False
                 with self._lock:
+                    self._ccache_size_mb_cached = ccache_now_mb
+                    self._ccache_size_cached_at = time.monotonic()
                     self._warming_active = False
                     self._busy_or_warming = bool(self._active_job_id or self._high_queue or self._low_queue)
                     can_resume_idle = (
@@ -4165,6 +4209,9 @@ class DynamicJobManager:
             if clear_ccache:
                 _remove_tree(self.config.ccache_dir)
                 self.config.ccache_dir.mkdir(parents=True, exist_ok=True)
+                self._ccache_cache_gen += 1
+                self._ccache_size_mb_cached = 0.0
+                self._ccache_size_cached_at = 0.0
             if clear_fuzz_corpora:
                 _remove_tree(self.config.fuzz_corpora_dir)
                 self.config.fuzz_corpora_dir.mkdir(parents=True, exist_ok=True)

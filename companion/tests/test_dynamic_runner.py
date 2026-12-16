@@ -2246,6 +2246,67 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             finally:
                 mgr.shutdown()
 
+    def test_status_caches_ccache_size_asynchronously(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            mgr = DynamicJobManager(cfg, gm)
+            started = threading.Event()
+            release = threading.Event()
+            calls = 0
+
+            def fake_ccache_size(_path: Path) -> float:
+                nonlocal calls
+                calls += 1
+                started.set()
+                release.wait(timeout=5.0)
+                return 123.4
+
+            try:
+                with mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._ccache_size_mb",
+                    side_effect=fake_ccache_size,
+                ):
+                    t0 = time.monotonic()
+                    st1 = mgr.status()
+                    elapsed = time.monotonic() - t0
+                    # Must return immediately without blocking on the slow ccache walk
+                    self.assertLess(elapsed, 1.0)
+                    self.assertEqual(st1["ccache_size_mb"], 0.0)
+                    self.assertTrue(started.wait(timeout=2.0))
+
+                    # Second call while refresh is in flight must not spawn a duplicate scan
+                    _ = mgr.status()
+                    release.set()
+
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if mgr.status()["ccache_size_mb"] == 123.4:
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(mgr.status()["ccache_size_mb"], 123.4)
+                    # Within 60s TTL, repeated status() calls reuse cached value (single scan)
+                    self.assertEqual(mgr.status()["ccache_size_mb"], 123.4)
+                    self.assertEqual(calls, 1)
+
+                    # clear_cache(clear_ccache=True) resets cached size
+                    mgr.clear_cache(clear_ccache=True)
+                    with mgr._lock:
+                        self.assertEqual(mgr._ccache_size_mb_cached, 0.0)
+                        self.assertEqual(mgr._ccache_size_cached_at, 0.0)
+            finally:
+                release.set()
+                mgr.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
