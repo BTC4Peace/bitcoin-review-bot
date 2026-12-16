@@ -1087,6 +1087,38 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertTrue(res.timed_out)
         self.assertIn("queue/warm-up wait deadline exceeded", res.failure_summary.lower())
 
+    def test_analyze_waits_and_retries_on_503_busy_or_indexing(self) -> None:
+        cfg = AuditWorkerConfig(url="http://127.0.0.1:8787")
+        client = AuditWorkerClient(cfg)
+        responses: list[Any] = [
+            RuntimeError('HTTP 503: {"error": "Worker git clone/sync in progress", "status": "busy", "retryable": true}'),
+            RuntimeError('HTTP 503: {"error": "RAG index is not ready", "state": "indexing"}'),
+            {"schema_version": "1.0", "elapsed_s": 1.2, "static": {"has_prod_cpp_changes": False}, "rag": None},
+        ]
+        clock_vals = iter([0.0, 10.0, 20.0, 30.0])
+        with (
+            mock.patch("bitcoin_review_bot.audit_worker.time.monotonic", side_effect=lambda: next(clock_vals)),
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep") as sleep_mock,
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", side_effect=responses) as post_mock,
+        ):
+            res = client.analyze("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+
+        self.assertTrue(res.ok)
+        self.assertEqual(post_mock.call_count, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+        # Permanent HTTP 503 error state must fail immediately without waiting
+        with (
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep") as sleep_mock2,
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.post_json",
+                side_effect=RuntimeError('HTTP 503: {"status": "error", "error": "corrupt index"}'),
+            ),
+        ):
+            res_err = client.analyze("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+        self.assertFalse(res_err.ok)
+        sleep_mock2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

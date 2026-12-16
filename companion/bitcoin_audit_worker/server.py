@@ -34,6 +34,7 @@ from bitcoin_audit_worker.dynamic_runner import (
     DynamicJobManager,
 )
 from bitcoin_audit_worker.git_sync import (
+    GitCloneBusyError,
     GitCloneManager,
     GitSyncError,
     isolated_git_env,
@@ -53,6 +54,7 @@ from bitcoin_audit_worker.webhook import WorkerWebhookNotifier
 MAX_REQUEST_BYTES = 65_536
 MAX_DYNAMIC_REQUEST_BYTES = 2_097_152
 MAX_EVAL_REQUEST_BYTES = 524_288
+ANALYZE_CLONE_LOCK_TIMEOUT_S = 10.0
 MAX_EVAL_PAYLOAD_BYTES = 262_144
 MAX_EVAL_SEEDS = 256
 _EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -1126,7 +1128,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         patch_applied = False
         effective_head = head_sha
         try:
-            with self.server.git_manager.clone_lock():
+            with self.server.git_manager.clone_lock(timeout_s=ANALYZE_CLONE_LOCK_TIMEOUT_S):
                 repo_path = self.server.git_manager.sync_and_checkout(
                     repo_url,
                     base_sha,
@@ -1203,6 +1205,16 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                         )
         except ValueError as exc:
             self._send_json(400, {"error": redact_secret(str(exc), token)})
+            return
+        except GitCloneBusyError:
+            self._send_json(
+                503,
+                {
+                    "error": "Worker git clone/sync in progress; retry shortly.",
+                    "status": "busy",
+                    "retryable": True,
+                },
+            )
             return
         except GitSyncError as exc:
             self._send_json(502, {"error": redact_secret(str(exc), token)})

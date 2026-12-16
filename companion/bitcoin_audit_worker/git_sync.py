@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -12,6 +13,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+
+logger = logging.getLogger("bitcoin_audit_worker.git_sync")
 
 SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
@@ -33,6 +36,28 @@ _STRIPPED_GIT_ENV_KEYS = (
 
 class GitSyncError(RuntimeError):
     """Raised when git synchronization or verification fails."""
+
+
+class GitCloneBusyError(GitSyncError):
+    """Raised when clone_lock cannot be acquired within the requested timeout."""
+
+
+class GitCommitNotFoundError(GitSyncError):
+    """Raised when a commit SHA does not exist on the remote (clone itself is healthy)."""
+
+
+_CORRUPTION_ERROR_MARKERS = (
+    "not a git repository",
+    "corrupt",
+    "bad object",
+    "invalid object",
+    "unable to read tree",
+    "loose object",
+    "packfile",
+    "bad signature",
+    "index file",
+    "broken",
+)
 
 
 def validate_sha(sha: str, label: str = "sha") -> str:
@@ -162,13 +187,27 @@ class GitCloneManager:
         self._lock = threading.RLock()
 
     @contextmanager
-    def clone_lock(self) -> Iterator[None]:
+    def clone_lock(self, *, timeout_s: float | None = None) -> Iterator[None]:
         """Acquire exclusive access to clone_dir across fetch, checkout, and analysis."""
-        self._lock.acquire()
+        if timeout_s is None:
+            self._lock.acquire()
+        else:
+            acquired = self._lock.acquire(timeout=max(0.0, float(timeout_s)))
+            if not acquired:
+                raise GitCloneBusyError("git clone/sync already in progress")
         try:
             yield
         finally:
             self._lock.release()
+
+    def _should_reclone_on_error(self, exc: Exception) -> bool:
+        """Only wipe and re-clone /data/clone when the repo appears genuinely corrupt."""
+        if isinstance(exc, (subprocess.TimeoutExpired, GitCommitNotFoundError, GitCloneBusyError)):
+            return False
+        if not self._is_valid_git_repo():
+            return True
+        low = str(exc).lower()
+        return any(marker in low for marker in _CORRUPTION_ERROR_MARKERS)
 
     def has_clone(self) -> bool:
         """Return True if a .git directory exists inside clone_dir."""
@@ -252,10 +291,14 @@ class GitCloneManager:
             check=False,
         )
         if not self._has_commit(sha):
-            raise GitSyncError(f"Commit {sha} not found in {repo_url} after fetch.")
+            raise GitCommitNotFoundError(f"Commit {sha} not found in {repo_url} after fetch.")
 
     def _ensure_clone_ready(self, validated_url: str) -> None:
         if self.clone_dir.exists() and not self._is_valid_git_repo():
+            logger.warning(
+                "Pre-existing clone at %s failed git repo validity check; removing and re-cloning.",
+                self.clone_dir,
+            )
             _remove_tree(self.clone_dir)
 
         if not (self.clone_dir / ".git").exists():
@@ -353,10 +396,16 @@ class GitCloneManager:
                     validated_head,
                     pr_number=pr_number,
                 )
-            except (GitSyncError, subprocess.SubprocessError):
-                if not had_existing:
+            except (GitSyncError, subprocess.SubprocessError) as exc:
+                if not had_existing or not self._should_reclone_on_error(exc):
                     raise
                 # Automatic recovery from corrupt or incomplete pre-existing clone.
+                logger.warning(
+                    "sync_and_checkout failed with suspected clone corruption (%s); "
+                    "removing %s and re-cloning.",
+                    exc,
+                    self.clone_dir,
+                )
                 _remove_tree(self.clone_dir)
                 return self._sync_once(
                     validated_url,
@@ -502,9 +551,15 @@ class GitCloneManager:
                     wt_path,
                     pr_number=pr_number,
                 )
-            except (GitSyncError, subprocess.SubprocessError):
-                if not had_existing:
+            except (GitSyncError, subprocess.SubprocessError) as exc:
+                if not had_existing or not self._should_reclone_on_error(exc):
                     raise
+                logger.warning(
+                    "prepare_worktree failed with suspected clone corruption (%s); "
+                    "removing %s and re-cloning.",
+                    exc,
+                    self.clone_dir,
+                )
                 _remove_tree(self.clone_dir)
                 self._prepare_worktree_once(
                     validated_url,

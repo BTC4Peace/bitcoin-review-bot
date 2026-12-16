@@ -342,6 +342,56 @@ class TestGitCloneManager(unittest.TestCase):
                 mgr.prepare_worktree(repo_uri, base_sha, head_sha, wt_dir)
                 self.assertEqual(_git(wt_dir, "rev-parse", "HEAD"), head_sha)
 
+    def test_transient_error_and_missing_commit_do_not_wipe_valid_clone(self) -> None:
+        from bitcoin_audit_worker.git_sync import GitCloneBusyError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            repo_uri = upstream.as_uri()
+            clone_dir = root / "clone"
+            mgr = GitCloneManager(clone_dir, allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                mgr.sync_and_checkout(repo_uri, base_sha, head_sha)
+                marker = clone_dir / ".git" / "keep_me_marker"
+                marker.write_text("ok", encoding="utf-8")
+
+                # 1. Missing commit SHA must NOT delete the valid clone
+                with self.assertRaises(GitSyncError):
+                    mgr.sync_and_checkout(repo_uri, base_sha, "f" * 40)
+                self.assertTrue(marker.exists())
+
+                # 2. Transient network error or TimeoutExpired must NOT delete the valid clone
+                for exc in (
+                    GitSyncError("git fetch failed: Could not resolve host: github.com"),
+                    subprocess.TimeoutExpired(["git", "fetch"], 60),
+                ):
+                    with mock.patch.object(mgr, "_sync_once", side_effect=exc):
+                        with self.assertRaises(type(exc)):
+                            mgr.sync_and_checkout(repo_uri, base_sha, head_sha)
+                    self.assertTrue(marker.exists())
+
+                # 3. clone_lock(timeout_s=...) raises GitCloneBusyError when lock is held
+                held = threading.Event()
+                release = threading.Event()
+
+                def holder() -> None:
+                    with mgr.clone_lock():
+                        held.set()
+                        release.wait(timeout=5.0)
+
+                th = threading.Thread(target=holder, daemon=True)
+                th.start()
+                try:
+                    self.assertTrue(held.wait(timeout=2.0))
+                    with self.assertRaises(GitCloneBusyError):
+                        with mgr.clone_lock(timeout_s=0.05):
+                            pass
+                finally:
+                    release.set()
+                    th.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

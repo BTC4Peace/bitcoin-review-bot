@@ -589,6 +589,78 @@ class TestWorkerServer(unittest.TestCase):
             handler._send_json(200, {"ready": True})
             handler.connection.shutdown.assert_not_called()
 
+    def test_analyze_returns_503_busy_when_clone_lock_held(self) -> None:
+        from unittest import mock
+
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            rag = RagEngine(
+                root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="proxy",
+                gateway_ip="10.0.3.1",
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+            )
+            gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
+            server = build_server(cfg, git_manager=gm, rag_engine=rag, start_rag=False)
+            port = server.server_address[1]
+            stop = threading.Event()
+            t = threading.Thread(
+                target=serve_until_stopped,
+                args=(server,),
+                kwargs={"stop_event": stop, "install_signals": False},
+                daemon=True,
+            )
+            t.start()
+            held = threading.Event()
+            release = threading.Event()
+
+            def hold_clone() -> None:
+                with gm.clone_lock():
+                    held.set()
+                    release.wait(timeout=5.0)
+
+            holder = threading.Thread(target=hold_clone, daemon=True)
+            holder.start()
+            try:
+                self.assertTrue(held.wait(timeout=2.0))
+                with mock.patch("bitcoin_audit_worker.server.ANALYZE_CLONE_LOCK_TIMEOUT_S", 0.05):
+                    code, body = _http_call(
+                        port,
+                        "POST",
+                        "/v1/analyze",
+                        body=json.dumps(
+                            {
+                                "repo_url": "https://github.com/bitcoin/bitcoin.git",
+                                "base_sha": "a" * 40,
+                                "head_sha": "b" * 40,
+                                "suites": ["static"],
+                            }
+                        ).encode("utf-8"),
+                    )
+                self.assertEqual(code, 503)
+                self.assertEqual(body.get("status"), "busy")
+                self.assertTrue(body.get("retryable"))
+            finally:
+                release.set()
+                holder.join(timeout=5.0)
+                stop.set()
+                t.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,26 @@ def _log_worker(message: str) -> None:
 _TRUNCATION_NOTICE = "\n... [truncated]"
 _HTTP_CODE_RE = re.compile(r"^HTTP\s+(\d{3}):\s*(.*)$", re.DOTALL)
 _INDEXING_FIELD_RE = re.compile(r'"(?:status|state)"\s*:\s*"indexing"', re.IGNORECASE)
+_BUSY_FIELD_RE = re.compile(r'"(?:status|state)"\s*:\s*"busy"|"retryable"\s*:\s*true', re.IGNORECASE)
 _ERROR_FIELD_RE = re.compile(r'"(?:status|state)"\s*:\s*"error"', re.IGNORECASE)
+_ANALYZE_BUSY_WAIT_CAP_S = 600.0
+_ANALYZE_BUSY_POLL_INTERVAL_S = 10.0
+
+
+def _classify_waitable_analyze_error(err_text: str) -> str | None:
+    """Return a wait reason when POST /v1/analyze failed due to worker indexing or git sync."""
+    m = _HTTP_CODE_RE.match(err_text.strip())
+    if not m or int(m.group(1)) != 503:
+        return None
+    body = m.group(2)
+    if _ERROR_FIELD_RE.search(body):
+        return None
+    low = body.lower()
+    if _INDEXING_FIELD_RE.search(body) or "rag index is not ready" in low:
+        return "RAG indexing"
+    if _BUSY_FIELD_RE.search(body) or "git clone/sync" in low:
+        return "git clone/sync in progress"
+    return None
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -1009,15 +1028,49 @@ class AuditWorkerClient:
             if patch_text:
                 payload["patch_text"] = patch_text
             url = f"{self.config.url.rstrip('/')}/v1/analyze"
-            data = post_json(
-                url,
-                headers,
-                payload,
-                provider_label="audit_worker",
-                timeout=self.config.timeout_s,
-                max_attempts=2,
-                allow_local_http=True,
-            )
+            wait_started: float | None = None
+            last_wait_log = 0.0
+            while True:
+                try:
+                    data = post_json(
+                        url,
+                        headers,
+                        payload,
+                        provider_label="audit_worker",
+                        timeout=self.config.timeout_s,
+                        max_attempts=1 if wait_started is not None else 2,
+                        allow_local_http=True,
+                    )
+                    if wait_started is not None:
+                        _log_worker(
+                            f"/v1/analyze succeeded after {int(time.monotonic() - wait_started)}s wait."
+                        )
+                    break
+                except Exception as exc:
+                    err_text = redact_secrets(str(exc), [token])
+                    wait_reason = _classify_waitable_analyze_error(err_text)
+                    if wait_reason is None:
+                        raise
+                    now = time.monotonic()
+                    if wait_started is None:
+                        wait_started = now
+                        last_wait_log = now
+                        _log_worker(
+                            f"/v1/analyze waiting ({wait_reason}; will retry for up to "
+                            f"{int(_ANALYZE_BUSY_WAIT_CAP_S)}s)..."
+                        )
+                    waited = now - wait_started
+                    if waited >= _ANALYZE_BUSY_WAIT_CAP_S:
+                        raise
+                    if (now - last_wait_log) >= 60.0:
+                        last_wait_log = now
+                        _log_worker(
+                            f"/v1/analyze still waiting ({wait_reason}, "
+                            f"waited {int(waited)}s / cap {int(_ANALYZE_BUSY_WAIT_CAP_S)}s)"
+                        )
+                    sleep_s = min(_ANALYZE_BUSY_POLL_INTERVAL_S, max(0.0, _ANALYZE_BUSY_WAIT_CAP_S - waited))
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
         except Exception as exc:
             return WorkerAnalysisResult(
                 ok=False,
