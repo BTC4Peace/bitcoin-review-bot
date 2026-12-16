@@ -23,6 +23,7 @@ from bitcoin_review_bot.prompt import (
     inject_dynamic_callout,
     neutralize_github_refs,
     sanitize_markdown,
+    strip_leading_review_preamble,
 )
 
 
@@ -413,6 +414,38 @@ class PromptTests(unittest.TestCase):
             prepended.startswith("> **Dynamic:** ⏭️ no C++ changes (skipped)\n\n## Summary"),
             msg=prepended,
         )
+
+    def test_strip_leading_review_preamble(self) -> None:
+        # 1. Strips stray subagent-wait chatter before `> **Risk:**` so Dynamic callout merges cleanly
+        noisy = (
+            "I am waiting for the codebase grep verifier to finish checking for any references.\n"
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Findings:** No actionable bugs or regressions found.\n\n"
+            "## Summary\n- Clean.\n\nTriage: routine"
+        )
+        cleaned = strip_leading_review_preamble(noisy)
+        self.assertTrue(cleaned.startswith("> **Risk:** Low | **Triage:** `routine`"), msg=cleaned)
+        self.assertNotIn("waiting for the codebase grep verifier", cleaned)
+
+        chip = format_dynamic_callout_chip("func 491/506, lint ok in 828.7s", ok=True, ran=True, all_passed=True)
+        merged = inject_dynamic_callout(cleaned, chip)
+        self.assertTrue(
+            merged.startswith(
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No actionable bugs or regressions found.\n"
+                "> **Dynamic:** ✅ func 491/506, lint ok in 828.7s\n\n"
+                "## Summary"
+            ),
+            msg=merged,
+        )
+
+        # 2. Strips plain-prose preamble before fallback `## Summary` when no `> **Risk:**` exists
+        fallback_noisy = "Let me now write the final audit.\n\n## Summary\n- Clean.\n\nTriage: routine"
+        self.assertTrue(strip_leading_review_preamble(fallback_noisy).startswith("## Summary"))
+
+        # 3. Never strips real structured Markdown before a later `> **Risk:**` mention
+        structured = "## Findings\n- Something important\n\n> **Risk:** Medium"
+        self.assertEqual(strip_leading_review_preamble(structured), structured)
 
 
 if __name__ == "__main__":

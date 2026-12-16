@@ -737,6 +737,54 @@ _DYNAMIC_CALLOUT_LINE_RE = re.compile(
     r"^[ \t]*>[ \t]*(?:\*\*|__)?Dynamic(?:\*\*|__)?[ \t]*:",
     re.IGNORECASE,
 )
+_VERDICT_RISK_LINE_RE = re.compile(
+    r"^[ \t]*>[ \t]*(?:\*\*|__)?Risk(?:\*\*|__)?[ \t]*:",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SUMMARY_HEADING_RE = re.compile(
+    r"^[ \t]*##[ \t]+Summary\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PREAMBLE_STRUCTURAL_RE = re.compile(
+    r"(?:^[ \t]*#{1,6}[ \t]|^[ \t]*```|^[ \t]*>[ \t]*(?:\*\*|__))",
+    re.MULTILINE,
+)
+_PREAMBLE_MARKDOWN_RE = re.compile(
+    r"(?:^[ \t]*#{1,6}[ \t]|^[ \t]*```|^[ \t]*>|^[ \t]*[-*+][ \t]|^[ \t]*\d+[.)][ \t])",
+    re.MULTILINE,
+)
+
+
+def strip_leading_review_preamble(body: str) -> str:
+    """Strip conversational/status chatter before the canonical review header.
+
+    Multi-turn CLI agents (such as `agy` when spawning a subagent) occasionally
+    concatenate an intermediate status line (e.g. "I am waiting for the verifier...")
+    before the final review. This trims plain-prose preambles preceding either
+    `> **Risk:**` (up to 2,000 chars) or a fallback `## Summary` heading (up to
+    600 chars) while never removing structured Markdown content.
+    """
+    stripped = (body or "").strip()
+    if not stripped:
+        return stripped
+
+    risk_match = _VERDICT_RISK_LINE_RE.search(stripped)
+    if risk_match is not None:
+        if risk_match.start() == 0:
+            return stripped
+        if risk_match.start() <= 2000:
+            prefix = stripped[: risk_match.start()]
+            if not _PREAMBLE_STRUCTURAL_RE.search(prefix):
+                return stripped[risk_match.start() :].lstrip("\r\n")
+        return stripped
+
+    summary_match = _SUMMARY_HEADING_RE.search(stripped)
+    if summary_match is not None and 0 < summary_match.start() <= 600:
+        prefix = stripped[: summary_match.start()]
+        if not _PREAMBLE_MARKDOWN_RE.search(prefix):
+            return stripped[summary_match.start() :].lstrip("\r\n")
+
+    return stripped
 
 
 def format_dynamic_callout_chip(

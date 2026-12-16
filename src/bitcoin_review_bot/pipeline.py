@@ -41,6 +41,7 @@ from bitcoin_review_bot.prompt import (
     format_dynamic_callout_chip,
     inject_dynamic_callout,
     sanitize_markdown,
+    strip_leading_review_preamble,
     with_audit_lens,
 )
 
@@ -1002,7 +1003,9 @@ def run_review_pipeline(
             error="; ".join(err_parts) or "Review pipeline failed.",
         )
 
-    clean_body = sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir).strip()
+    clean_body = strip_leading_review_preamble(
+        sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir)
+    ).strip()
     help_wanted = detect_help_wanted(clean_body)
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
