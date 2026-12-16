@@ -1773,15 +1773,27 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         self.assertEqual(dcfg.min_host_free_ram_gb, 14)
         self.assertEqual(dcfg.startup_warmup_delay_s, 45.0)
 
-        # DB-scoped feature_dbcrash.py exclusion under ASan (matching Bitcoin Core ASan CI)
+        # Unconditional feature_dbcrash.py exclusion under ASan (matching Bitcoin Core ASan CI),
+        # with non-ASan GCC offload when DB/chainstate/coins files changed.
         self.assertTrue(dr.should_exclude_dbcrash_under_asan(["src/bench/tx.cpp"], "address,undefined"))
-        self.assertTrue(dr.should_exclude_dbcrash_under_asan(["src/wallet/spend.cpp"], "address,undefined"))
-        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/txdb.cpp"], "address,undefined"))
-        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/validation.cpp"], "address,undefined"))
-        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/leveldb/db/db_impl.cc"], "address,undefined"))
-        self.assertFalse(dr.should_exclude_dbcrash_under_asan(["test/functional/feature_dbcrash.py"], "address,undefined"))
-        self.assertFalse(dr.should_exclude_dbcrash_under_asan([], "address,undefined"))
+        self.assertTrue(dr.should_exclude_dbcrash_under_asan(["src/txdb.cpp"], "address,undefined"))
+        self.assertTrue(dr.should_exclude_dbcrash_under_asan(["src/coins.cpp"], "address,undefined"))
+        self.assertTrue(dr.should_exclude_dbcrash_under_asan([], "address,undefined"))
         self.assertFalse(dr.should_exclude_dbcrash_under_asan(["src/bench/tx.cpp"], "undefined"))
+
+        self.assertFalse(dr.is_dbcrash_relevant(["src/bench/tx.cpp"]))
+        self.assertFalse(dr.is_dbcrash_relevant(["src/wallet/spend.cpp"]))
+        self.assertFalse(dr.is_dbcrash_relevant([]))
+        self.assertTrue(dr.is_dbcrash_relevant(["src/txdb.cpp"]))
+        self.assertTrue(dr.is_dbcrash_relevant(["src/coins.cpp"]))
+        self.assertTrue(dr.is_dbcrash_relevant(["src/validation.cpp"]))
+        self.assertTrue(dr.is_dbcrash_relevant(["src/leveldb/db/db_impl.cc"]))
+        self.assertTrue(dr.is_dbcrash_relevant(["test/functional/feature_dbcrash.py"]))
+
+        self.assertTrue(dr.should_run_gcc_dbcrash(["src/coins.cpp"], "address,undefined", gcc_build_ready=True))
+        self.assertFalse(dr.should_run_gcc_dbcrash(["src/coins.cpp"], "address,undefined", gcc_build_ready=False))
+        self.assertFalse(dr.should_run_gcc_dbcrash(["src/wallet/spend.cpp"], "address,undefined", gcc_build_ready=True))
+        self.assertFalse(dr.should_run_gcc_dbcrash(["src/coins.cpp"], "undefined", gcc_build_ready=True))
 
     def test_patch_text_without_draft_compile_runs_full_phase3_and_fails_fast_on_build_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2306,6 +2318,118 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             finally:
                 release.set()
                 mgr.shutdown()
+
+    def test_functional_all_offloads_dbcrash_to_non_asan_gcc_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                gcc_build_dir=root / "build-gcc",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+            (cfg.gcc_build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (cfg.gcc_build_dir / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+            (cfg.gcc_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.gcc_build_dir / "bin" / "bitcoind").write_text("", encoding="utf-8")
+
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            # 1. DB/coins PR with GCC build ready: excludes from ASan, runs on GCC without ASAN_OPTIONS
+            seen: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_call(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                cmd_list = list(cmd)
+                seen.append((cmd_list, dict(env or {})))
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                csv_path = Path(res_arg.split("=", 1)[1])
+                if "feature_dbcrash.py" in cmd_list:
+                    csv_path.write_text(
+                        "test,status,duration(seconds)\nfeature_dbcrash.py,Passed,12.3\nALL,Passed,12.3\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "1/1 - feature_dbcrash.py passed, 12 s\n", False, 12.3
+                csv_path.write_text(
+                    "test,status,duration(seconds)\nmempool_limit.py,Passed,1.0\nALL,Passed,1.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "1/1 - mempool_limit.py passed, 1 s\n", False, 1.0
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_call):
+                res, timed_out = runner._run_functional_all(
+                    cfg.worktree_dir,
+                    "jobdb001",
+                    time.monotonic() + 600.0,
+                    changed_files=["src/coins.cpp"],
+                    gcc_build_ready=True,
+                )
+            self.assertFalse(timed_out)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["total"], 2)
+            self.assertEqual(res["passed"], 2)
+            self.assertTrue(res["dbcrash_gcc"]["ran"])
+            self.assertTrue(res["dbcrash_gcc"]["ok"])
+            self.assertEqual(len(seen), 2)
+            self.assertIn("--exclude=feature_dbcrash.py", seen[0][0])
+            self.assertIn("ASAN_OPTIONS", seen[0][1])
+            self.assertEqual(seen[1][0][1], str(cfg.gcc_build_dir / "test" / "functional" / "test_runner.py"))
+            self.assertIn("feature_dbcrash.py", seen[1][0])
+            self.assertNotIn("ASAN_OPTIONS", seen[1][1])
+
+            # 2. Non-DB PR with GCC build ready: excludes from ASan and does NOT run GCC dbcrash
+            seen.clear()
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_call):
+                res2, timed_out2 = runner._run_functional_all(
+                    cfg.worktree_dir,
+                    "jobdb002",
+                    time.monotonic() + 600.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    gcc_build_ready=True,
+                )
+            self.assertFalse(timed_out2)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["total"], 1)
+            self.assertNotIn("dbcrash_gcc", res2)
+            self.assertEqual(len(seen), 1)
+            self.assertIn("--exclude=feature_dbcrash.py", seen[0][0])
+
+            # 3. GCC feature_dbcrash.py failure fails functional_all
+            def fake_call_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                cmd_list = list(cmd)
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                csv_path = Path(res_arg.split("=", 1)[1])
+                if "feature_dbcrash.py" in cmd_list:
+                    csv_path.write_text(
+                        "test,status,duration(seconds)\nfeature_dbcrash.py,Failed,5.0\nALL,Failed,5.0\n",
+                        encoding="utf-8",
+                    )
+                    return 1, "AssertionError: utxo hash mismatch\n", False, 5.0
+                csv_path.write_text(
+                    "test,status,duration(seconds)\nmempool_limit.py,Passed,1.0\nALL,Passed,1.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "OK\n", False, 1.0
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_call_fail):
+                res3, timed_out3 = runner._run_functional_all(
+                    cfg.worktree_dir,
+                    "jobdb003",
+                    time.monotonic() + 600.0,
+                    changed_files=["src/txdb.cpp"],
+                    gcc_build_ready=True,
+                )
+            self.assertFalse(timed_out3)
+            self.assertFalse(res3["ok"])
+            self.assertEqual(res3["failed"], 1)
+            self.assertEqual(res3["failed_results"][0]["test"], "feature_dbcrash.py (gcc)")
+            self.assertIn("utxo hash mismatch", res3["failure_tail"])
 
 
 if __name__ == "__main__":
