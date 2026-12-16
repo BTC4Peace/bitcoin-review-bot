@@ -577,6 +577,7 @@ class TestFuzzDeepRunner(unittest.TestCase):
 
     def test_fuzz_auto_budgeting_and_valgrind_seed_scaling(self) -> None:
         from bitcoin_audit_worker.fuzz_deep_runner import (
+            _prepare_inline_seed_dir,
             compute_effective_fuzz_seconds,
             compute_valgrind_seeds_per_target,
         )
@@ -586,15 +587,19 @@ class TestFuzzDeepRunner(unittest.TestCase):
             compute_effective_fuzz_seconds(180, 4, workers=2, remaining_s=2400.0, reserve_downstream=True),
             180,
         )
-        # Wide 28-target header PR at jobs=1 with 2460s remaining scales down smoothly (preserving downstream reserve)
+        # Wide 25-target PR even with huge 9000s overall timeout stays capped (~15 min wall budget)
+        eff_25_big_rem = compute_effective_fuzz_seconds(180, 25, workers=2, remaining_s=4738.0, reserve_downstream=True)
+        self.assertGreaterEqual(eff_25_big_rem, 45)
+        self.assertLessEqual(eff_25_big_rem, 65)
+        # Wide 28-target header PR at jobs=1 scales down smoothly within total wall budget
         eff_28_j1 = compute_effective_fuzz_seconds(180, 28, workers=1, remaining_s=2460.0, reserve_downstream=True)
         self.assertLess(eff_28_j1, 180)
-        self.assertGreaterEqual(eff_28_j1, 35)
-        self.assertLessEqual(eff_28_j1, 55)
-        # Same 28 targets at jobs=2 doubles per-target live fuzz time (~95-115s/target)
+        self.assertGreaterEqual(eff_28_j1, 15)
+        self.assertLessEqual(eff_28_j1, 30)
+        # Same 28 targets at jobs=2 increases per-target live fuzz time (~45-55s/target)
         eff_28_j2 = compute_effective_fuzz_seconds(180, 28, workers=2, remaining_s=2460.0, reserve_downstream=True)
         self.assertGreater(eff_28_j2, eff_28_j1)
-        self.assertLessEqual(eff_28_j2, 120)
+        self.assertLessEqual(eff_28_j2, 60)
         # Tight remaining time still floors at 15s (or 5s when <60s left)
         self.assertEqual(
             compute_effective_fuzz_seconds(180, 40, workers=1, remaining_s=120.0, reserve_downstream=True),
@@ -609,6 +614,28 @@ class TestFuzzDeepRunner(unittest.TestCase):
         self.assertEqual(compute_valgrind_seeds_per_target(10), 64)
         self.assertEqual(compute_valgrind_seeds_per_target(28), 22)
         self.assertEqual(compute_valgrind_seeds_per_target(100), 16)
+
+        # Inline seed corpus cap: small corpus returned as-is; oversized corpus stages smallest seeds
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            small_dir = root / "small"
+            small_dir.mkdir()
+            for idx in range(5):
+                (small_dir / f"s{idx}").write_bytes(b"x" * 10)
+            self.assertEqual(
+                _prepare_inline_seed_dir(small_dir, root / "stage_small", target="t1", max_seeds=10, max_bytes=1000),
+                small_dir,
+            )
+
+            big_dir = root / "big"
+            big_dir.mkdir()
+            for idx in range(12):
+                (big_dir / f"seed_{idx:02d}").write_bytes(b"a" * ((idx + 1) * 10))
+            staged = _prepare_inline_seed_dir(big_dir, root / "stage_big", target="cmpctblock", max_seeds=5, max_bytes=100)
+            self.assertEqual(staged, root / "stage_big")
+            staged_names = sorted(p.name for p in staged.iterdir())
+            # Smallest sizes: 10 + 20 + 30 + 40 = 100 bytes (4 files, fifth would be 150 > 100)
+            self.assertEqual(staged_names, ["seed_00", "seed_01", "seed_02", "seed_03"])
 
     def test_stage_a_max_len_diff_scoped_checkaddrman_and_iwyu_high_risk_guard(self) -> None:
         from bitcoin_audit_worker.dynamic_runner import _is_iwyu_or_comment_only_diff

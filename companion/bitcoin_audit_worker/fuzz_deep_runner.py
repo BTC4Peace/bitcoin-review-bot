@@ -30,9 +30,12 @@ MAX_VALGRIND_SEEDS_PER_TARGET = 64
 MIN_VALGRIND_SEEDS_PER_TARGET = 16
 VALGRIND_TOTAL_SEED_BUDGET = 640
 MIN_FUZZ_LIVE_SECONDS_PER_TARGET = 15
-FUZZ_DOWNSTREAM_RESERVE_MAX_S = 900.0
+FUZZ_SMOKE_TOTAL_BUDGET_S = 900.0
+FUZZ_DOWNSTREAM_RESERVE_MAX_S = 1800.0
 FUZZ_DOWNSTREAM_RESERVE_FRAC = 0.35
 FUZZ_PER_TARGET_OVERHEAD_S = 15.0
+MAX_INLINE_CORPUS_SEEDS = 1000
+MAX_INLINE_CORPUS_BYTES = 4 * 1024 * 1024
 MAX_NONDET_SEEDS_PER_TARGET = 128
 _EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
@@ -403,12 +406,14 @@ def compute_effective_fuzz_seconds(
     workers: int = 1,
     remaining_s: float = 3600.0,
     reserve_downstream: bool = True,
+    max_total_budget_s: float = FUZZ_SMOKE_TOTAL_BUDGET_S,
 ) -> int:
-    """Auto-budget Stage B live fuzz time across all valid targets without dropping coverage.
+    """Auto-budget live fuzz time across all valid targets without dropping coverage.
 
-    Normal PRs keep their full requested_seconds (e.g. 60s or 180s). Wide header PRs with
-    many targets scale Stage B evenly so every target still runs Stage A + Stage B + nondet
-    while preserving budget for downstream valgrind_fuzz / fuzz_coverage / mutation_test.
+    Normal PRs (1-5 targets) keep their full requested_seconds (e.g. 60s or 180s).
+    Wide header PRs (e.g. 25+ targets) stay bounded within max_total_budget_s (~15 min)
+    regardless of overall_timeout_s, scaling evenly so every target still runs while
+    preserving budget for downstream valgrind_fuzz / fuzz_coverage / mutation_test.
     """
     req = max(1, int(requested_seconds))
     if num_targets <= 0:
@@ -417,12 +422,79 @@ def compute_effective_fuzz_seconds(
     rem = max(0.0, float(remaining_s))
     reserve_s = min(FUZZ_DOWNSTREAM_RESERVE_MAX_S, rem * FUZZ_DOWNSTREAM_RESERVE_FRAC) if reserve_downstream else 0.0
     overhead_s = (float(num_targets) * FUZZ_PER_TARGET_OVERHEAD_S) / float(eff_workers)
-    live_budget_s = rem - reserve_s - overhead_s
+    available_wall_s = rem - reserve_s
+    if max_total_budget_s > 0.0:
+        available_wall_s = min(available_wall_s, float(max_total_budget_s))
+    live_budget_s = available_wall_s - overhead_s
     per_target_cap = int((live_budget_s * float(eff_workers)) // float(num_targets))
     if per_target_cap >= req:
         return req
     floor_s = MIN_FUZZ_LIVE_SECONDS_PER_TARGET if rem >= 60.0 else 5
     return max(min(req, floor_s), min(req, per_target_cap))
+
+
+def _prepare_inline_seed_dir(
+    seed_dir: Path | None,
+    stage_dir: Path,
+    *,
+    target: str,
+    suite_label: str = "fuzz_smoke",
+    max_seeds: int = MAX_INLINE_CORPUS_SEEDS,
+    max_bytes: int = MAX_INLINE_CORPUS_BYTES,
+) -> Path | None:
+    """Cap oversized qa-assets corpora (e.g. cmpctblock 3189 seeds / 20MB) for inline PR checks.
+
+    Returns seed_dir directly when within limits (most Bitcoin Core targets); otherwise stages
+    the smallest seeds up to max_seeds and max_bytes via symlink (with copy fallback) so
+    libFuzzer finishes replay quickly and actually reaches live mutation instead of timing out.
+    """
+    if seed_dir is None or not seed_dir.is_dir():
+        return seed_dir
+    sized: list[tuple[int, str, Path]] = []
+    total_bytes = 0
+    for entry in seed_dir.iterdir():
+        if not entry.is_file():
+            continue
+        try:
+            st_size = entry.stat().st_size
+        except OSError:
+            continue
+        sized.append((st_size, entry.name, entry))
+        total_bytes += st_size
+    if len(sized) <= max_seeds and total_bytes <= max_bytes:
+        return seed_dir
+
+    sized.sort(key=lambda item: (item[0], item[1]))
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    kept_count = 0
+    kept_bytes = 0
+    for st_size, name, src in sized:
+        if kept_count >= max_seeds:
+            break
+        if kept_count > 0 and (kept_bytes + st_size) > max_bytes:
+            break
+        dst = stage_dir / name
+        try:
+            dst.symlink_to(src)
+        except OSError:
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                continue
+        kept_count += 1
+        kept_bytes += st_size
+    if kept_count == 0:
+        return seed_dir
+    logger.info(
+        "%s: [%s] capped inline seed corpus from %d files (%.1f MB) -> %d smallest files (%.1f MB)",
+        suite_label,
+        target,
+        len(sized),
+        total_bytes / (1024 * 1024),
+        kept_count,
+        kept_bytes / (1024 * 1024),
+    )
+    return stage_dir
 
 
 def compute_valgrind_seeds_per_target(num_targets: int) -> int:
@@ -459,6 +531,10 @@ def run_deep_fuzz(
     nondeterminism_ok = True
     nondeterminism_tails: list[str] = []
     nondet_lock = threading.Lock()
+    progress_lock = threading.Lock()
+    completed_count = 0
+    total_targets = len(targets)
+    job_tag = job_id[:8]
     check_addrman_enabled = _pr_touches_addrman(changed_files)
 
     workers = max(1, int(config.fuzz_jobs))
@@ -553,6 +629,12 @@ def run_deep_fuzz(
             )
 
         seed_dir, dict_file = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+        inline_seed_dir = _prepare_inline_seed_dir(
+            seed_dir,
+            tmp_job_dir / "staged_corpus" / target,
+            target=target,
+            suite_label="fuzz_smoke",
+        )
         discovered_dir = Path(config.fuzz_discovered_dir) / target
         discovered_dir.mkdir(parents=True, exist_ok=True)
         work_corpus = tmp_job_dir / "work" / target
@@ -569,8 +651,8 @@ def run_deep_fuzz(
         )
 
         replay_dirs: list[str] = []
-        if seed_dir is not None:
-            replay_dirs.append(str(seed_dir))
+        if inline_seed_dir is not None:
+            replay_dirs.append(str(inline_seed_dir))
         if any(discovered_dir.iterdir()):
             replay_dirs.append(str(discovered_dir))
 
@@ -743,6 +825,23 @@ def run_deep_fuzz(
 
         any_to = fuzz_timed_out
         t_ok = (not fuzz_failed) and (not any_to)
+        t_elapsed = round(time.monotonic() - t_started, 3)
+        with progress_lock:
+            nonlocal completed_count
+            completed_count += 1
+            done_idx = completed_count
+        logger.info(
+            "[job %s] fuzz_smoke: [%d/%d] %s -> %s (seeds=%d, runs=%d, merged=%d, %.1fs)",
+            job_tag,
+            done_idx,
+            total_targets,
+            target,
+            "TIMEOUT" if any_to else ("OK" if t_ok else "FAIL"),
+            replay_runs,
+            live_runs,
+            new_seeds_merged,
+            t_elapsed,
+        )
         return (
             {
                 "target": target,
@@ -752,7 +851,7 @@ def run_deep_fuzz(
                 "replay_runs": replay_runs,
                 "runs": live_runs,
                 "new_seeds_merged": new_seeds_merged,
-                "elapsed_s": round(time.monotonic() - t_started, 3),
+                "elapsed_s": t_elapsed,
                 "failure_tail": "" if t_ok else _tail_utf8(failure_out, MAX_TAIL_BYTES),
                 "minimized_reproducer": minimized_reproducer,
             },
@@ -1198,10 +1297,16 @@ def run_fuzz_coverage(
                 any_timeout = True
                 break
             seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
+            inline_seed_dir = _prepare_inline_seed_dir(
+                seed_dir,
+                tmp_cov_dir / "staged_corpus" / target,
+                target=target,
+                suite_label="fuzz_coverage",
+            )
             discovered_dir = Path(config.fuzz_discovered_dir) / target
             corpus_dirs: list[str] = []
-            if seed_dir is not None:
-                corpus_dirs.append(str(seed_dir))
+            if inline_seed_dir is not None:
+                corpus_dirs.append(str(inline_seed_dir))
             if discovered_dir.is_dir() and any(discovered_dir.iterdir()):
                 corpus_dirs.append(str(discovered_dir))
             if not corpus_dirs:
