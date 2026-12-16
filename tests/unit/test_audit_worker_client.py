@@ -1119,6 +1119,49 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertFalse(res_err.ok)
         sleep_mock2.assert_not_called()
 
+    def test_formatters_render_prefilter_skipped_fuzz_smoke_and_coverage_summary(self) -> None:
+        job = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 42.0,
+            "build": {"ran": True, "ok": True, "targets": ["all"], "elapsed_s": 10.0},
+            "suites": {
+                "fuzz_smoke": {
+                    "ran": False,
+                    "ok": True,
+                    "seconds_per_target": 180,
+                    "elapsed_s": 0.0,
+                    "timed_out": False,
+                    "filtered_out_targets": ["dbwrapper", "key", "rpc"],
+                    "skip_reason": "0/3 candidate fuzz target(s) reached any changed file in coverage pre-filter",
+                    "results": [],
+                },
+                "fuzz_coverage": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 12.4,
+                    "changed_lines_total": 233,
+                    "changed_lines_covered": 0,
+                    "coverage_pct": 0.0,
+                    "uncovered_hunks": [{"file": "src/wallet/sqlite.cpp", "lines": [10, 11]}],
+                    "targets_checked": ["dbwrapper", "key", "rpc"],
+                    "targets_reaching_changed_files": [],
+                    "targets_filtered_out": ["dbwrapper", "key", "rpc"],
+                    "prefilter_complete": True,
+                    "error": "",
+                },
+            },
+        }
+        md, one_line = format_dynamic_verification(job)
+        self.assertIn("**fuzz_smoke**: `SKIPPED`", md)
+        self.assertIn("`dbwrapper`, `key`, `rpc`", md)
+        self.assertIn("fuzz 0 reachable targets (skipped)", one_line)
+
+        cov_md = format_fuzz_coverage(job)
+        self.assertIn("Reachability pre-filter: 0/3 candidate target(s) reached changed files", cov_md)
+        self.assertIn("filtered out (0 hits): `dbwrapper`, `key`, `rpc`", cov_md)
+
 
 if __name__ == "__main__":
     unittest.main()

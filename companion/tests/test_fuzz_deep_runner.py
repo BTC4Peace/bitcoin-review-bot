@@ -729,6 +729,163 @@ class TestFuzzDeepRunner(unittest.TestCase):
             sha_const = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
             self.assertFalse(_is_iwyu_or_comment_only_diff(repo, sha_base, sha_const, ["src/chain.h"]))
 
+    def test_reachability_helpers_and_per_target_prefilter(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            expand_reachability_files,
+            find_directly_relevant_fuzz_targets,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            (wt / "src" / "wallet" / "test" / "fuzz").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "fuzz").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "wallet" / "sqlite.h").write_text("struct SQLiteStatement {};\n", encoding="utf-8")
+            (wt / "src" / "wallet" / "sqlite.cpp").write_text("int f() { return 1; }\n", encoding="utf-8")
+            (wt / "src" / "wallet" / "test" / "fuzz" / "sqlite_direct.cpp").write_text(
+                '#include <wallet/sqlite.h>\nFUZZ_TARGET(sqlite_direct) {}\n',
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "fuzz" / "dbwrapper.cpp").write_text(
+                '#include <dbwrapper.h>\nFUZZ_TARGET(dbwrapper) {}\n',
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "fuzz" / "modified_fuzz.cpp").write_text(
+                'FUZZ_TARGET(modified_target) {}\n',
+                encoding="utf-8",
+            )
+
+            # Header-only edit pairs with sibling .cpp when present
+            expanded = expand_reachability_files(["src/wallet/sqlite.h"], wt)
+            self.assertEqual(expanded, {"src/wallet/sqlite.h", "src/wallet/sqlite.cpp"})
+
+            # Direct #include of changed header + directly modified fuzz .cpp are pinned
+            pinned = find_directly_relevant_fuzz_targets(
+                wt,
+                ["src/wallet/sqlite.h", "src/test/fuzz/modified_fuzz.cpp"],
+                ["sqlite_direct", "dbwrapper", "modified_target"],
+            )
+            self.assertEqual(pinned, {"sqlite_direct", "modified_target"})
+
+            # Per-target pre-filter: reachable kept, 0-hit filtered out, timed-out fails open
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=2,
+            )
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "reachable_t\nunreachable_t\nuncertain_t\n", False, 0.01
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    tgt = env.get("FUZZ", "")
+                    if tgt == "uncertain_t":
+                        return 124, "", True, 0.2
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    out_p = Path(cmd_list[cmd_list.index("-o") + 1])
+                    out_p.write_bytes(b"profdata")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    prof_arg = next(a for a in cmd_list if a.startswith("-instr-profile="))
+                    if "-summary-only" in cmd_list:
+                        prof_name = Path(prof_arg.split("=", 1)[1]).name
+                        if prof_name == "reachable_t.profdata":
+                            cov_json = {
+                                "data": [
+                                    {
+                                        "files": [
+                                            {
+                                                "filename": f"{wt}/src/wallet/sqlite.cpp",
+                                                "summary": {"lines": {"count": 10, "covered": 4}},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        else:
+                            cov_json = {
+                                "data": [
+                                    {
+                                        "files": [
+                                            {
+                                                "filename": f"{wt}/src/dbwrapper.cpp",
+                                                "summary": {"lines": {"count": 20, "covered": 12}},
+                                            },
+                                            {
+                                                "filename": f"{wt}/src/wallet/sqlite.cpp",
+                                                "summary": {"lines": {"count": 10, "covered": 0}},
+                                            },
+                                        ]
+                                    }
+                                ]
+                            }
+                        return 0, json.dumps(cov_json), False, 0.01
+                    merged_json = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{wt}/src/wallet/sqlite.cpp",
+                                        "segments": [
+                                            [1, 1, 3, True, True, False],
+                                            [2, 1, 0, True, True, False],
+                                        ],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(merged_json), False, 0.01
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                fc_res, cov_map, fc_to = run_fuzz_coverage(
+                    wt,
+                    ["reachable_t", "unreachable_t", "uncertain_t"],
+                    {"src/wallet/sqlite.cpp": {1, 2}},
+                    cfg,
+                    job_id="pf1",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                    reachability_files=sorted(expanded),
+                )
+
+            self.assertTrue(fc_to)
+            self.assertTrue(fc_res["ran"])
+            self.assertTrue(fc_res["prefilter_complete"])
+            self.assertEqual(fc_res["targets_checked"], ["reachable_t", "unreachable_t", "uncertain_t"])
+            self.assertEqual(fc_res["targets_reaching_changed_files"], ["reachable_t", "uncertain_t"])
+            self.assertEqual(fc_res["targets_filtered_out"], ["unreachable_t"])
+            self.assertEqual(fc_res["target_hits"], {"reachable_t": 4, "unreachable_t": 0})
+            self.assertEqual(cov_map, {"src/wallet/sqlite.cpp": {1}})
+
+            # skip_build=True must skip cmake configure and cmake --build
+            seen_cmds.clear()
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                fc_post, _, _ = run_fuzz_coverage(
+                    wt,
+                    ["reachable_t"],
+                    {"src/wallet/sqlite.cpp": {1, 2}},
+                    cfg,
+                    job_id="pf1_post",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                    skip_build=True,
+                )
+            self.assertTrue(fc_post["ran"])
+            self.assertFalse(any(c[:1] == ["cmake"] for c in seen_cmds))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2095,7 +2095,8 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             )
             self.assertEqual(collected, ["rpc", "torcontrol"])
 
-            # 3. If fuzz_smoke builds cleanly and finds 0 matching targets, valgrind_fuzz & fuzz_coverage are skipped
+            # 3. If coverage pre-filter fails open and fuzz_smoke finds 0 valid targets,
+            #    valgrind_fuzz and post-smoke fuzz_coverage are skipped.
             with (
                 _sandbox_safe_file_transport(upstream, pr_sha),
                 mock.patch.object(
@@ -2115,7 +2116,10 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 ),
                 mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
                 mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_valgrind_fuzz") as m_vg,
-                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage") as m_fc,
+                mock.patch(
+                    "bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage",
+                    return_value=({"ran": False, "ok": True, "prefilter_complete": False}, {}, False),
+                ) as m_fc,
             ):
                 job_res = runner.run_job(
                     job_id="fuzz_empty_test",
@@ -2129,7 +2133,8 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 )
             self.assertEqual(job_res["status"], "completed", msg=str(job_res))
             m_vg.assert_not_called()
-            m_fc.assert_not_called()
+            # Called once for pre-filter (returned ran=False), NOT called again after 0 valid targets
+            self.assertEqual(m_fc.call_count, 1)
 
             # 4. submit_dry_run_job includes bench_sanity and lint_check in enabled suites
             mgr = DynamicJobManager(cfg, git_mgr)
@@ -2470,6 +2475,172 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertIn("-E", cmds[0])
             self.assertIn(r"^secp256k1\.", cmds[0])
             self.assertNotIn("-E", cmds[1])
+
+    def test_coverage_prefilter_skips_unreachable_pins_header_includes_and_refreshes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                idle_fuzz_enabled=False,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            # Case A: 0/2 targets reach changed files -> fuzz_smoke and valgrind_fuzz skipped
+            pre_zero = {
+                "ran": True,
+                "ok": True,
+                "timed_out": False,
+                "elapsed_s": 4.2,
+                "changed_lines_total": 10,
+                "changed_lines_covered": 0,
+                "coverage_pct": 0.0,
+                "uncovered_hunks": [{"file": "src/validation.cpp", "lines": [1, 2]}],
+                "targets_checked": ["dbwrapper", "rpc"],
+                "targets_reaching_changed_files": [],
+                "targets_filtered_out": ["dbwrapper", "rpc"],
+                "target_hits": {"dbwrapper": 0, "rpc": 0},
+                "prefilter_complete": True,
+                "error": "",
+            }
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch.object(runner, "_run_fuzz_smoke") as m_smoke_a,
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_valgrind_fuzz") as m_vg_a,
+                mock.patch(
+                    "bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage",
+                    return_value=(pre_zero, {}, False),
+                ) as m_cov_a,
+            ):
+                res_a = runner.run_job(
+                    job_id="pf_zero",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"],
+                    changed_files=["src/validation.cpp"],
+                    candidate_tests={"fuzz": ["fuzz:dbwrapper", "fuzz:rpc"]},
+                )
+            self.assertEqual(res_a["status"], "completed")
+            m_smoke_a.assert_not_called()
+            m_vg_a.assert_not_called()
+            self.assertEqual(m_cov_a.call_count, 1)
+            self.assertFalse(res_a["suites"]["fuzz_smoke"]["ran"])
+            self.assertTrue(res_a["suites"]["fuzz_smoke"]["ok"])
+            self.assertEqual(res_a["suites"]["fuzz_smoke"]["filtered_out_targets"], ["dbwrapper", "rpc"])
+            self.assertIn("0/2", res_a["suites"]["fuzz_smoke"]["skip_reason"])
+
+            # Case B: mixed reachable + pinned + unreachable, with new_seeds_merged triggering skip_build refresh
+            pre_mixed = {
+                "ran": True,
+                "ok": True,
+                "timed_out": False,
+                "elapsed_s": 5.0,
+                "changed_lines_total": 10,
+                "changed_lines_covered": 4,
+                "coverage_pct": 40.0,
+                "uncovered_hunks": [],
+                "targets_checked": ["coinselection", "dbwrapper", "sqlite_direct"],
+                "targets_reaching_changed_files": ["coinselection"],
+                "targets_filtered_out": ["dbwrapper", "sqlite_direct"],
+                "target_hits": {"coinselection": 12, "dbwrapper": 0, "sqlite_direct": 0},
+                "prefilter_complete": True,
+                "error": "",
+            }
+            post_refreshed = {
+                "ran": True,
+                "ok": True,
+                "timed_out": False,
+                "elapsed_s": 2.5,
+                "changed_lines_total": 10,
+                "changed_lines_covered": 7,
+                "coverage_pct": 70.0,
+                "uncovered_hunks": [],
+                "error": "",
+            }
+            cov_calls: list[dict[str, object]] = []
+
+            def fake_cov_b(wt, targets, changed_lines_by_file, config, **kwargs):
+                cov_calls.append({"targets": list(targets), "skip_build": kwargs.get("skip_build", False)})
+                if len(cov_calls) == 1:
+                    return dict(pre_mixed), {"src/validation.cpp": {1, 2, 3, 4}}, False
+                return dict(post_refreshed), {"src/validation.cpp": {1, 2, 3, 4, 5, 6, 7}}, False
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.fuzz_deep_runner.find_directly_relevant_fuzz_targets",
+                    return_value={"sqlite_direct"},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch.object(
+                    runner,
+                    "_run_fuzz_smoke",
+                    return_value=(
+                        {"ran": True, "ok": True, "elapsed_s": 1.0, "error_tail": ""},
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "seconds_per_target": 10,
+                            "elapsed_s": 2.0,
+                            "timed_out": False,
+                            "nondeterminism_ok": True,
+                            "results": [
+                                {"target": "coinselection", "ok": True, "new_seeds_merged": 3},
+                                {"target": "sqlite_direct", "ok": True, "new_seeds_merged": 0},
+                            ],
+                        },
+                        False,
+                        ["coinselection", "sqlite_direct"],
+                    ),
+                ) as m_smoke_b,
+                mock.patch(
+                    "bitcoin_audit_worker.fuzz_deep_runner.run_valgrind_fuzz",
+                    return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 1.0, "results": []}, False),
+                ) as m_vg_b,
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=fake_cov_b),
+            ):
+                res_b = runner.run_job(
+                    job_id="pf_mixed",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"],
+                    changed_files=["src/validation.cpp"],
+                    candidate_tests={"fuzz": ["fuzz:coinselection", "fuzz:dbwrapper", "fuzz:sqlite_direct"]},
+                )
+            self.assertEqual(res_b["status"], "completed")
+            # Only reachable + pinned targets passed to fuzz_smoke and valgrind_fuzz (dbwrapper dropped)
+            self.assertEqual(m_smoke_b.call_args.args[1], ["coinselection", "sqlite_direct"])
+            self.assertEqual(m_vg_b.call_args.args[1], ["coinselection", "sqlite_direct"])
+            self.assertEqual(res_b["suites"]["fuzz_smoke"]["filtered_out_targets"], ["dbwrapper"])
+            # Post-merge coverage refresh ran with skip_build=True on surviving targets and preserved pre-filter metadata
+            self.assertEqual(len(cov_calls), 2)
+            self.assertFalse(cov_calls[0]["skip_build"])
+            self.assertTrue(cov_calls[1]["skip_build"])
+            self.assertEqual(cov_calls[1]["targets"], ["coinselection", "sqlite_direct"])
+            self.assertEqual(res_b["suites"]["fuzz_coverage"]["changed_lines_covered"], 7)
+            self.assertEqual(res_b["suites"]["fuzz_coverage"]["elapsed_s"], 7.5)
+            self.assertEqual(res_b["suites"]["fuzz_coverage"]["targets_filtered_out"], ["dbwrapper"])
+            self.assertEqual(res_b["suites"]["fuzz_coverage"]["targets_pinned"], ["sqlite_direct"])
 
 
 if __name__ == "__main__":

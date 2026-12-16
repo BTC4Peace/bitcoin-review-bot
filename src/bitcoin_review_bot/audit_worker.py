@@ -478,9 +478,24 @@ def format_dynamic_verification(
         if "nondeterminism_ok" in fuzz:
             nd_ok = bool(fuzz.get("nondeterminism_ok", True))
             nd_note = f", nondeterminism_ok={str(nd_ok).lower()}"
-        lines.append(
-            f"- **fuzz_smoke**: `{fz_tag}` ({fz_secs}s/target across {len(fz_list)} target(s){nd_note}, {fz_elapsed:.1f}s)"
+        raw_filtered = fuzz.get("filtered_out_targets")
+        filtered_list = (
+            [str(t).strip() for t in raw_filtered if str(t).strip()]
+            if isinstance(raw_filtered, Sequence) and not isinstance(raw_filtered, (str, bytes, bytearray))
+            else []
         )
+        filt_note = (
+            f", filtered_unreachable={len(filtered_list)}"
+            if filtered_list
+            else ""
+        )
+        lines.append(
+            f"- **fuzz_smoke**: `{fz_tag}` ({fz_secs}s/target across {len(fz_list)} target(s){nd_note}{filt_note}, {fz_elapsed:.1f}s)"
+        )
+        if filtered_list:
+            shown = ", ".join(f"`{t}`" for t in filtered_list[:10])
+            extra = f" (+{len(filtered_list) - 10} more)" if len(filtered_list) > 10 else ""
+            lines.append(f"  - Pre-filtered unreachable candidate(s) (0 hits in changed files): {shown}{extra}")
         for item in fz_list:
             tgt = str(item.get("target") or "unknown")
             tok = bool(item.get("ok", False))
@@ -515,6 +530,21 @@ def format_dynamic_verification(
             if not tok:
                 _append_tail(f"`{tgt}` fuzz tail", item.get("failure_tail"))
         summary_bits.append(f"fuzz {len(fz_list)} targets" + (" (TIMEOUT)" if fz_to else ""))
+    elif fuzz and str(fuzz.get("skip_reason") or "").strip():
+        skip_reason = str(fuzz.get("skip_reason") or "").strip()
+        raw_filtered = fuzz.get("filtered_out_targets")
+        filtered_list = (
+            [str(t).strip() for t in raw_filtered if str(t).strip()]
+            if isinstance(raw_filtered, Sequence) and not isinstance(raw_filtered, (str, bytes, bytearray))
+            else []
+        )
+        skipped_note = ""
+        if filtered_list:
+            shown = ", ".join(f"`{t}`" for t in filtered_list[:10])
+            extra = f" (+{len(filtered_list) - 10} more)" if len(filtered_list) > 10 else ""
+            skipped_note = f"; skipped: {shown}{extra}"
+        lines.append(f"- **fuzz_smoke**: `SKIPPED` ({skip_reason}{skipped_note})")
+        summary_bits.append("fuzz 0 reachable targets (skipped)")
 
     tsan = suites_map.get("tsan_verify") if isinstance(suites_map.get("tsan_verify"), Mapping) else None
     if tsan and bool(tsan.get("ran", False)):
@@ -776,6 +806,34 @@ def format_fuzz_coverage(
     if timed_out:
         summary_parts.append("timed_out=true")
     lines: list[str] = [f"Summary: {'; '.join(summary_parts)}"]
+    raw_checked = cov.get("targets_checked")
+    raw_filtered = cov.get("targets_filtered_out")
+    raw_reaching = cov.get("targets_reaching_changed_files")
+    if (
+        isinstance(raw_checked, Sequence)
+        and not isinstance(raw_checked, (str, bytes, bytearray))
+        and raw_checked
+        and bool(cov.get("prefilter_complete", False))
+    ):
+        checked_n = len(raw_checked)
+        reaching_list = (
+            [str(t).strip() for t in raw_reaching if str(t).strip()]
+            if isinstance(raw_reaching, Sequence) and not isinstance(raw_reaching, (str, bytes, bytearray))
+            else []
+        )
+        filtered_list = (
+            [str(t).strip() for t in raw_filtered if str(t).strip()]
+            if isinstance(raw_filtered, Sequence) and not isinstance(raw_filtered, (str, bytes, bytearray))
+            else []
+        )
+        pf_line = (
+            f"Reachability pre-filter: {len(reaching_list)}/{checked_n} candidate target(s) reached changed files"
+        )
+        if filtered_list:
+            shown = ", ".join(f"`{t}`" for t in filtered_list[:10])
+            extra = f" (+{len(filtered_list) - 10} more)" if len(filtered_list) > 10 else ""
+            pf_line += f"; filtered out (0 hits): {shown}{extra}"
+        lines.append(pf_line)
     if error:
         lines.append(f"Error: {error}")
 

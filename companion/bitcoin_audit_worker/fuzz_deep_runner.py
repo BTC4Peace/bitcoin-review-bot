@@ -1222,6 +1222,158 @@ def _extract_covered_lines_from_llvm_cov_json(
     return {k: v for k, v in covered.items() if v}
 
 
+_HEADER_EXTENSIONS = (".h", ".hpp", ".hh")
+_SOURCE_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c")
+_FUZZ_SOURCE_RE = re.compile(r"^src/(?:wallet/)?test/fuzz/.+\.cpp$")
+_INCLUDE_LINE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
+
+
+def expand_reachability_files(
+    changed_files: Sequence[str],
+    worktree_dir: Path | None = None,
+) -> set[str]:
+    """Expand changed files with sibling .cpp/.cc/.c files for any changed headers.
+
+    When a PR edits only non-executable items in a header (struct layout, enum,
+    constexpr, macro), llvm-cov has 0 executable lines in the header itself;
+    counting hits in the paired translation unit avoids falsely filtering out
+    fuzz targets that exercise that module.
+    """
+    out: set[str] = set()
+    for raw in changed_files:
+        norm = _normalize_rel_path(str(raw))
+        if not norm:
+            continue
+        out.add(norm)
+        lowered = norm.lower()
+        for ext in _HEADER_EXTENSIONS:
+            if lowered.endswith(ext):
+                stem = norm[: -len(ext)]
+                for src_ext in _SOURCE_EXTENSIONS:
+                    sibling = f"{stem}{src_ext}"
+                    if worktree_dir is None or (worktree_dir / sibling).is_file():
+                        out.add(sibling)
+                break
+    return out
+
+
+def find_directly_relevant_fuzz_targets(
+    worktree_dir: Path,
+    changed_files: Sequence[str],
+    candidate_targets: Sequence[str],
+) -> set[str]:
+    """Return candidate targets that must never be pre-filtered out.
+
+    Always pins:
+    1. Targets defined in any fuzz .cpp file directly modified in the PR.
+    2. Candidate targets defined in a fuzz .cpp file that directly #includes
+       a changed header.
+    """
+    from bitcoin_audit_worker import dynamic_runner
+
+    cand_set = {t for t in candidate_targets if t}
+    if not cand_set:
+        return set()
+
+    pinned: set[str] = set()
+    changed_headers: set[str] = set()
+    for raw in changed_files:
+        norm = _normalize_rel_path(str(raw))
+        if not norm:
+            continue
+        if _FUZZ_SOURCE_RE.fullmatch(norm):
+            cpp_path = worktree_dir / norm
+            if cpp_path.is_file():
+                for t in dynamic_runner.extract_fuzz_targets(cpp_path):
+                    if t in cand_set:
+                        pinned.add(t)
+        lowered = norm.lower()
+        if any(lowered.endswith(ext) for ext in _HEADER_EXTENSIONS):
+            inc = norm[4:] if norm.startswith("src/") else norm
+            changed_headers.add(inc)
+            changed_headers.add(norm)
+
+    if not changed_headers or len(pinned) == len(cand_set):
+        return pinned
+
+    fuzz_dirs = (
+        worktree_dir / "src" / "test" / "fuzz",
+        worktree_dir / "src" / "wallet" / "test" / "fuzz",
+    )
+    for fdir in fuzz_dirs:
+        if not fdir.is_dir():
+            continue
+        for cpp_path in sorted(fdir.rglob("*.cpp")):
+            try:
+                text = cpp_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            matched_header = False
+            for line in text.splitlines():
+                m = _INCLUDE_LINE_RE.match(line)
+                if not m:
+                    continue
+                inc_path = _normalize_rel_path(m.group(1))
+                if inc_path in changed_headers:
+                    matched_header = True
+                    break
+            if not matched_header:
+                continue
+            for t in dynamic_runner.extract_fuzz_targets(cpp_path):
+                if t in cand_set:
+                    pinned.add(t)
+    return pinned
+
+
+def _count_covered_lines_in_files(
+    cov_json: Mapping[str, Any],
+    worktree_dir: Path,
+    target_files: set[str],
+) -> tuple[int, bool]:
+    """Count covered lines across target_files from an llvm-cov export JSON.
+
+    Returns (covered_line_count, has_file_table). Handles both --summary-only
+    exports (summary.lines.covered) and full segment/line exports.
+    """
+    data = cov_json.get("data")
+    if not isinstance(data, list):
+        return 0, False
+
+    has_file_table = False
+    total_hits = 0
+    for entry in data:
+        if not isinstance(entry, Mapping):
+            continue
+        files = entry.get("files")
+        if not isinstance(files, list):
+            continue
+        for fentry in files:
+            if not isinstance(fentry, Mapping):
+                continue
+            raw_fname = str(fentry.get("filename") or "").strip()
+            if not raw_fname:
+                continue
+            has_file_table = True
+            rel = normalize_cov_path(raw_fname, worktree_dir)
+            if rel not in target_files:
+                continue
+            summary = fentry.get("summary")
+            if isinstance(summary, Mapping):
+                lines_sum = summary.get("lines")
+                if isinstance(lines_sum, Mapping) and "covered" in lines_sum:
+                    try:
+                        total_hits += max(0, int(lines_sum["covered"]))
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+            file_lines = _extract_covered_lines_from_llvm_cov_json(
+                {"data": [{"files": [fentry]}]},
+                worktree_dir,
+            )
+            total_hits += len(file_lines.get(rel, set()))
+    return total_hits, has_file_table
+
+
 def run_fuzz_coverage(
     worktree_dir: Path,
     targets: Sequence[str],
@@ -1231,9 +1383,16 @@ def run_fuzz_coverage(
     job_id: str,
     deadline: float,
     corpora_lock: threading.Lock | None = None,
+    reachability_files: Sequence[str] | None = None,
+    skip_build: bool = False,
 ) -> tuple[dict[str, Any], dict[str, set[int]], bool]:
-    """Measure LLVM source-based diff-line fuzz coverage via /data/build-cov + llvm-cov export (advisory)."""
-    default_res = {
+    """Measure LLVM source-based diff-line fuzz coverage via /data/build-cov + llvm-cov export (advisory).
+
+    When reachability_files is provided, also measures per-target line hits
+    across those files so callers can pre-filter unreachable fuzz targets
+    before spending budget on fuzz_smoke / valgrind_fuzz.
+    """
+    default_res: dict[str, Any] = {
         "ran": False,
         "ok": True,
         "timed_out": False,
@@ -1242,6 +1401,11 @@ def run_fuzz_coverage(
         "changed_lines_covered": 0,
         "coverage_pct": 0.0,
         "uncovered_hunks": [],
+        "targets_checked": [],
+        "targets_reaching_changed_files": [],
+        "targets_filtered_out": [],
+        "target_hits": {},
+        "prefilter_complete": False,
         "error": "",
     }
     if not targets or not changed_lines_by_file or not config.fuzz_coverage_enabled:
@@ -1262,53 +1426,83 @@ def run_fuzz_coverage(
         res["error"] = "overall timeout exceeded before fuzz_coverage"
         return res, {}, True
 
-    cfg_cmd = build_cov_cmake_configure_cmd(worktree_dir, cov_build_dir, config)
-    try:
-        rc, _out, timed_out, _ = _exec_subproc(
-            cfg_cmd,
-            cwd=worktree_dir,
-            env=env,
-            timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),
-            low_priority=True,
-        )
-    except OSError:
-        return default_res, {}, False
-    if timed_out or rc != 0:
-        return default_res, {}, timed_out
+    if not skip_build:
+        cfg_cmd = build_cov_cmake_configure_cmd(worktree_dir, cov_build_dir, config)
+        try:
+            rc, _out, timed_out, _ = _exec_subproc(
+                cfg_cmd,
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),
+                low_priority=True,
+            )
+        except OSError:
+            return default_res, {}, False
+        if timed_out or rc != 0:
+            return default_res, {}, timed_out
 
-    rem = deadline - time.monotonic()
-    if rem <= 0:
-        return default_res, {}, True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return default_res, {}, True
 
-    try:
-        rc, _out, timed_out, _ = _exec_subproc(
-            ["cmake", "--build", str(cov_build_dir)],
-            cwd=worktree_dir,
-            env=env,
-            timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),
-            low_priority=True,
-        )
-    except OSError:
-        return default_res, {}, False
-    if timed_out or rc != 0:
-        return default_res, {}, timed_out
+        try:
+            rc, _out, timed_out, _ = _exec_subproc(
+                ["cmake", "--build", str(cov_build_dir)],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),
+                low_priority=True,
+            )
+        except OSError:
+            return default_res, {}, False
+        if timed_out or rc != 0:
+            return default_res, {}, timed_out
 
     cov_fuzz_bin = _resolve_binary(cov_build_dir / "bin" / "fuzz")
+    valid_targets = list(targets)
+    rem = deadline - time.monotonic()
+    if rem > 0:
+        list_env = dict(env)
+        list_env["PRINT_ALL_FUZZ_TARGETS_AND_ABORT"] = "1"
+        try:
+            l_rc, l_out, l_to, _ = _exec_subproc(
+                [str(cov_fuzz_bin)],
+                cwd=worktree_dir,
+                env=list_env,
+                timeout_s=min(60.0, max(1.0, rem)),
+            )
+        except OSError:
+            l_rc, l_out, l_to = 0, "", False
+        if l_to:
+            return default_res, {}, True
+        if l_rc == 0:
+            available = {ln.strip() for ln in l_out.splitlines() if ln.strip()}
+            if available:
+                valid_targets = [t for t in targets if t in available]
+                if not valid_targets:
+                    return default_res, {}, False
+
+    reach_set: set[str] = (
+        {_normalize_rel_path(f) for f in reachability_files if _normalize_rel_path(f)}
+        if reachability_files
+        else set()
+    )
+
     tmp_cov_dir = Path(config.tmp_dir) / f"{job_id}_cov"
     tmp_cov_dir.mkdir(parents=True, exist_ok=True)
     profraw_files: list[Path] = []
     any_timeout = False
 
-    cov_workers = min(max(1, int(getattr(config, "fuzz_jobs", 1))), len(targets))
+    cov_workers = min(max(1, int(getattr(config, "fuzz_jobs", 1))), len(valid_targets))
     cov_stop = threading.Event()
 
-    def _run_cov_target(target: str) -> tuple[list[Path], bool, bool]:
+    def _run_cov_target(target: str) -> tuple[str, list[Path], bool, bool]:
         if cov_stop.is_set():
-            return [], False, False
+            return target, [], False, False
         rem = deadline - time.monotonic()
         if rem <= 0:
             cov_stop.set()
-            return [], True, False
+            return target, [], True, False
         seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
         inline_seed_dir = _prepare_inline_seed_dir(
             seed_dir,
@@ -1340,12 +1534,12 @@ def run_fuzz_coverage(
             )
         except OSError:
             cov_stop.set()
-            return [], False, True
+            return target, [], False, True
         if t_to:
             logger.warning("fuzz_coverage target %s timed out; continuing with remaining targets", target)
             if deadline - time.monotonic() <= 5.0:
                 cov_stop.set()
-            return [], True, False
+            return target, [], True, False
         if f_rc != 0:
             logger.warning(
                 "fuzz_coverage target %s exited %d: %s",
@@ -1358,17 +1552,76 @@ def run_fuzz_coverage(
             found.append(profraw)
         else:
             found.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
-        return found, False, False
+        return target, found, False, False
+
+    def _measure_target_reachability(
+        target: str,
+        t_profraws: list[Path],
+        t_timed_out: bool,
+    ) -> tuple[str, int | None]:
+        """Measure covered line count in reach_set for a single target.
+
+        Returns (target, hits) where hits=None means uncertain (fail-open).
+        """
+        if t_timed_out or not t_profraws:
+            return target, None
+        rem_t = deadline - time.monotonic()
+        if rem_t <= 0:
+            return target, None
+        t_profdata = tmp_cov_dir / f"{target}.profdata"
+        try:
+            m_rc, _m_out, m_to, _ = _exec_subproc(
+                ["llvm-profdata", "merge", "-sparse", *[str(p) for p in t_profraws], "-o", str(t_profdata)],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(30.0, max(1.0, rem_t)),
+            )
+        except OSError:
+            return target, None
+        if m_to or m_rc != 0 or not t_profdata.is_file():
+            return target, None
+
+        rem_t = deadline - time.monotonic()
+        if rem_t <= 0:
+            return target, None
+        try:
+            e_rc, e_out, e_to, _ = _exec_subproc(
+                [
+                    "llvm-cov",
+                    "export",
+                    "-summary-only",
+                    str(cov_fuzz_bin),
+                    f"-instr-profile={t_profdata}",
+                    f"-ignore-filename-regex={_COV_IGNORE_REGEX}",
+                ],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(30.0, max(1.0, rem_t)),
+            )
+        except OSError:
+            return target, None
+        if e_to or e_rc != 0 or not e_out.strip():
+            return target, None
+        try:
+            t_json = json.loads(e_out)
+        except json.JSONDecodeError:
+            return target, None
+        if not isinstance(t_json, Mapping):
+            return target, None
+        hits, has_table = _count_covered_lines_in_files(t_json, worktree_dir, reach_set)
+        if not has_table:
+            return target, None
+        return target, hits
 
     try:
         if cov_workers <= 1:
-            cov_outcomes = [_run_cov_target(t) for t in targets]
+            cov_outcomes = [_run_cov_target(t) for t in valid_targets]
         else:
             with ThreadPoolExecutor(max_workers=cov_workers) as pool:
-                cov_outcomes = list(pool.map(_run_cov_target, targets))
-        if any(item[2] for item in cov_outcomes):
+                cov_outcomes = list(pool.map(_run_cov_target, valid_targets))
+        if any(item[3] for item in cov_outcomes):
             return default_res, {}, False
-        for found_files, t_to, _ in cov_outcomes:
+        for _tgt, found_files, t_to, _ in cov_outcomes:
             profraw_files.extend(found_files)
             if t_to:
                 any_timeout = True
@@ -1376,6 +1629,36 @@ def run_fuzz_coverage(
         if not profraw_files:
             # Graceful degradation under mocked _run_subprocess
             return default_res, {}, any_timeout
+
+        targets_reaching: list[str] = []
+        targets_filtered: list[str] = []
+        target_hits: dict[str, int] = {}
+        prefilter_complete = False
+        if reach_set:
+            if cov_workers <= 1:
+                reach_outcomes = [
+                    _measure_target_reachability(tgt, found_files, t_to)
+                    for tgt, found_files, t_to, _ in cov_outcomes
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=cov_workers) as pool:
+                    reach_outcomes = list(
+                        pool.map(
+                            lambda item: _measure_target_reachability(item[0], item[1], item[2]),
+                            cov_outcomes,
+                        )
+                    )
+            prefilter_complete = True
+            for tgt, hits in reach_outcomes:
+                if hits is None:
+                    # Uncertain reachability (timeout or llvm-cov error): fail-open and keep target.
+                    targets_reaching.append(tgt)
+                elif hits > 0:
+                    target_hits[tgt] = hits
+                    targets_reaching.append(tgt)
+                else:
+                    target_hits[tgt] = 0
+                    targets_filtered.append(tgt)
 
         merged_profdata = tmp_cov_dir / "merged.profdata"
         rem = deadline - time.monotonic()
@@ -1450,6 +1733,11 @@ def run_fuzz_coverage(
                 "changed_lines_covered": covered_lines,
                 "coverage_pct": coverage_pct,
                 "uncovered_hunks": uncovered_hunks,
+                "targets_checked": list(valid_targets),
+                "targets_reaching_changed_files": list(targets_reaching),
+                "targets_filtered_out": list(targets_filtered),
+                "target_hits": dict(target_hits),
+                "prefilter_complete": prefilter_complete,
                 "error": "",
             },
             cov_covered_lines,

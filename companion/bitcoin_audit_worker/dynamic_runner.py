@@ -3886,16 +3886,144 @@ class DynamicRunner:
             if tsan_to:
                 any_timeout = True
 
-        # 6. fuzz_smoke -> valgrind_fuzz (hard-gating)
+        # 6. Coverage-guided fuzz pre-filter -> fuzz_smoke -> valgrind_fuzz -> optional post-merge cov refresh
         fuzz_targets = (
             self._collect_fuzz_targets(wt, norm_changed, effective_candidates)
             if change_class in ("fuzz_only", "full")
             else []
         )
         want_fuzz = "fuzz_smoke" in requested_set and change_class in ("fuzz_only", "full")
-        valid_fuzz_targets = list(fuzz_targets)
+        want_fuzz_cov_req = (
+            "fuzz_coverage" in requested_set
+            and self.config.fuzz_coverage_enabled
+            and bool(fuzz_targets)
+            and change_class in ("fuzz_only", "full")
+        )
+        want_mutation = (
+            "mutation_test" in requested_set
+            and self.config.mutation_enabled
+            and change_class == "full"
+        )
+        cov_covered_lines: dict[str, set[int]] = {}
+        changed_lines_by_file: dict[str, set[int]] = {}
+        if (want_fuzz_cov_req or want_mutation) and self._remaining_s(deadline) > 0:
+            changed_lines_by_file = mutation_runner.extract_diff_changed_lines(
+                wt,
+                base_sha,
+                effective_head,
+            )
 
-        if want_fuzz and self._remaining_s(deadline) > 0:
+        selected_fuzz_targets = list(fuzz_targets)
+        filtered_out_fuzz_targets: list[str] = []
+        prefilter_ran_cov = False
+        prefilter_cov_res: dict[str, Any] = {}
+
+        # On 'full' PRs, run fuzz_coverage FIRST to measure per-target reachability across
+        # changed production files (+ sibling .cpp for header-only edits). Unreachable targets
+        # (0 lines hit, not pinned by direct diff or direct header #include) are filtered out
+        # before spending budget on fuzz_smoke and valgrind_fuzz. Fail-open if coverage fails.
+        should_prefilter = (
+            want_fuzz_cov_req
+            and change_class == "full"
+            and bool(fuzz_targets)
+            and bool(changed_lines_by_file)
+            and self._remaining_s(deadline) > 0
+        )
+        if should_prefilter:
+            pinned_fuzz_targets = fuzz_deep_runner.find_directly_relevant_fuzz_targets(
+                wt,
+                norm_changed,
+                fuzz_targets,
+            )
+            reachability_files = sorted(
+                fuzz_deep_runner.expand_reachability_files(norm_changed, wt)
+            )
+            _notify("suite_start", "fuzz_coverage", f"pre-filtering {len(fuzz_targets)} candidate target(s)")
+            logger.info(
+                "[job %s] fuzz_coverage -> starting pre-filter (%d candidate target(s))...",
+                job_tag,
+                len(fuzz_targets),
+            )
+            fc_res, cov_covered_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
+                wt,
+                fuzz_targets,
+                changed_lines_by_file,
+                self.config,
+                job_id=job_id,
+                deadline=deadline,
+                corpora_lock=self._corpora_lock,
+                reachability_files=reachability_files,
+            )
+            prefilter_cov_res = fc_res
+            suite_results["fuzz_coverage"] = fc_res
+            if fc_res.get("ran"):
+                prefilter_ran_cov = True
+                if fc_res.get("prefilter_complete"):
+                    checked_list = list(fc_res.get("targets_checked") or [])
+                    checked_set = set(checked_list)
+                    reachable_set = set(fc_res.get("targets_reaching_changed_files") or [])
+                    selected_fuzz_targets = [
+                        t
+                        for t in fuzz_targets
+                        if t in reachable_set
+                        or (t in pinned_fuzz_targets and (not checked_set or t in checked_set))
+                    ]
+                    filtered_out_fuzz_targets = [
+                        t
+                        for t in fuzz_targets
+                        if t not in selected_fuzz_targets
+                        and (not checked_set or t in checked_set)
+                    ]
+                    pinned_kept = [
+                        t
+                        for t in selected_fuzz_targets
+                        if t in pinned_fuzz_targets and t not in reachable_set
+                    ]
+                    fc_res["targets_filtered_out"] = list(filtered_out_fuzz_targets)
+                    fc_res["targets_pinned"] = list(pinned_kept)
+                    _log_suite_done(
+                        "fuzz_coverage",
+                        fc_res,
+                        f"{len(selected_fuzz_targets)}/{len(checked_list or fuzz_targets)} reachable, "
+                        f"diff={fc_res.get('changed_lines_covered', 0)}/{fc_res.get('changed_lines_total', 0)}",
+                    )
+                    if filtered_out_fuzz_targets:
+                        logger.info(
+                            "[job %s] fuzz_coverage pre-filter: kept=%s filtered_out=%s pinned=%s",
+                            job_tag,
+                            selected_fuzz_targets,
+                            filtered_out_fuzz_targets,
+                            pinned_kept,
+                        )
+                else:
+                    _log_suite_done("fuzz_coverage", fc_res)
+
+        valid_fuzz_targets = list(selected_fuzz_targets)
+
+        if want_fuzz and not selected_fuzz_targets and filtered_out_fuzz_targets:
+            skip_msg = (
+                f"0/{len(fuzz_targets)} candidate fuzz target(s) reached any changed file "
+                f"in coverage pre-filter"
+            )
+            suite_results["fuzz_smoke"] = {
+                "ran": False,
+                "ok": True,
+                "seconds_per_target": fuzz_secs,
+                "elapsed_s": 0.0,
+                "timed_out": False,
+                "nondeterminism_ok": True,
+                "filtered_out_targets": list(filtered_out_fuzz_targets),
+                "skip_reason": skip_msg,
+                "results": [],
+            }
+            logger.info(
+                "[job %s] fuzz_smoke -> SKIP (%s; skipped=%s)",
+                job_tag,
+                skip_msg,
+                filtered_out_fuzz_targets,
+            )
+            valid_fuzz_targets = []
+        elif want_fuzz and selected_fuzz_targets and self._remaining_s(deadline) > 0:
             mem_ok, mem_reason = wait_for_host_memory(
                 self.config.min_host_free_ram_gb,
                 max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
@@ -3910,7 +4038,7 @@ class DynamicRunner:
                     "oom_guarded": True,
                     "elapsed_s": 0.0,
                     "seconds_per_target": fuzz_secs,
-                    "targets_requested": len(fuzz_targets),
+                    "targets_requested": len(selected_fuzz_targets),
                     "targets_run": 0,
                     "crashes_found": 0,
                     "results": [],
@@ -3919,23 +4047,23 @@ class DynamicRunner:
                 fuzz_to = False
                 valid_from_smoke = []
             else:
-                _notify("suite_start", "fuzz_smoke", f"{len(fuzz_targets)} candidate target(s)")
+                _notify("suite_start", "fuzz_smoke", f"{len(selected_fuzz_targets)} target(s)")
                 logger.info(
                     "[job %s] fuzz_smoke -> starting (%d target(s), jobs=%d, rss=%dMB, %ds/target)...",
                     job_tag,
-                    len(fuzz_targets),
+                    len(selected_fuzz_targets),
                     self.config.fuzz_jobs,
                     self.config.fuzz_rss_limit_mb,
                     fuzz_secs,
                 )
                 has_downstream = bool(
                     ("valgrind_fuzz" in requested_set and self.config.valgrind_fuzz_enabled)
-                    or ("fuzz_coverage" in requested_set and self.config.fuzz_coverage_enabled)
+                    or ("fuzz_coverage" in requested_set and self.config.fuzz_coverage_enabled and not prefilter_ran_cov)
                     or ("mutation_test" in requested_set and self.config.mutation_enabled and change_class == "full")
                 )
                 fb_res, fs_res, fuzz_to, valid_from_smoke = self._run_fuzz_smoke(
                     wt,
-                    fuzz_targets,
+                    selected_fuzz_targets,
                     seconds_per_target=fuzz_secs,
                     head_sha=effective_head,
                     job_id=job_id,
@@ -3943,6 +4071,8 @@ class DynamicRunner:
                     reserve_downstream=has_downstream,
                     changed_files=norm_changed,
                 )
+            if filtered_out_fuzz_targets:
+                fs_res["filtered_out_targets"] = list(filtered_out_fuzz_targets)
             fuzz_build.update(fb_res)
             suite_results["fuzz_smoke"] = fs_res
             if valid_from_smoke:
@@ -3951,7 +4081,7 @@ class DynamicRunner:
                 logger.info(
                     "[job %s] fuzz_smoke -> SKIP (0/%d candidate target(s) present in compiled fuzz binary)",
                     job_tag,
-                    len(fuzz_targets),
+                    len(selected_fuzz_targets),
                 )
                 valid_fuzz_targets = []
             if fs_res.get("ran"):
@@ -3981,43 +4111,82 @@ class DynamicRunner:
                 _log_suite_done("valgrind_fuzz", vg_res, f"{len(vg_res.get('results', []))} target(s)")
             if vg_to:
                 any_timeout = True
-
-        # 7. fuzz_coverage (advisory; generates llvm-cov coverage map before mutation_test)
-        cov_covered_lines: dict[str, set[int]] = {}
-        changed_lines_by_file: dict[str, set[int]] = {}
-        want_fuzz_cov = (
-            "fuzz_coverage" in requested_set
-            and self.config.fuzz_coverage_enabled
-            and bool(valid_fuzz_targets)
-            and change_class in ("fuzz_only", "full")
-        )
-        want_mutation = (
-            "mutation_test" in requested_set
-            and self.config.mutation_enabled
-            and change_class == "full"
-        )
-        if (want_fuzz_cov or want_mutation) and self._remaining_s(deadline) > 0:
-            changed_lines_by_file = mutation_runner.extract_diff_changed_lines(
-                wt,
-                base_sha,
-                effective_head,
+        elif (
+            "valgrind_fuzz" in requested_set
+            and self.config.valgrind_fuzz_enabled
+            and not valid_fuzz_targets
+            and filtered_out_fuzz_targets
+        ):
+            logger.info(
+                "[job %s] valgrind_fuzz -> SKIP (0/%d candidate target(s) reached any changed file)",
+                job_tag,
+                len(fuzz_targets),
             )
 
-        if want_fuzz_cov and changed_lines_by_file and self._remaining_s(deadline) > 0:
-            _notify("suite_start", "fuzz_coverage", f"{len(valid_fuzz_targets)} target(s)")
-            logger.info("[job %s] fuzz_coverage -> starting...", job_tag)
-            fc_res, cov_covered_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
+        # 7. fuzz_coverage:
+        #    - For fuzz_only PRs (or if pre-filter did not run): run full fuzz_coverage now.
+        #    - If pre-filter already ran AND fuzz_smoke merged new seeds into fuzz_discovered,
+        #      refresh coverage on surviving targets with skip_build=True (~10-20s).
+        merged_new_seeds = sum(
+            int(r.get("new_seeds_merged", 0) or 0)
+            for r in (suite_results["fuzz_smoke"].get("results") or [])
+            if isinstance(r, Mapping)
+        )
+        want_post_fuzz_cov = (
+            want_fuzz_cov_req
+            and bool(valid_fuzz_targets)
+            and bool(changed_lines_by_file)
+            and (
+                not prefilter_ran_cov
+                or (merged_new_seeds > 0 and self._remaining_s(deadline) > 60.0)
+            )
+        )
+        if want_post_fuzz_cov and self._remaining_s(deadline) > 0:
+            is_refresh = prefilter_ran_cov
+            _notify(
+                "suite_start",
+                "fuzz_coverage",
+                f"{'refreshing' if is_refresh else 'measuring'} {len(valid_fuzz_targets)} target(s)",
+            )
+            logger.info(
+                "[job %s] fuzz_coverage -> %s (%d target(s)%s)...",
+                job_tag,
+                "refreshing post-merge" if is_refresh else "starting",
+                len(valid_fuzz_targets),
+                f", +{merged_new_seeds} new seed(s)" if is_refresh else "",
+            )
+            fc_res, post_cov_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
                 wt,
                 valid_fuzz_targets,
                 changed_lines_by_file,
                 self.config,
-                job_id=job_id,
+                job_id=f"{job_id}_post" if is_refresh else job_id,
                 deadline=deadline,
                 corpora_lock=self._corpora_lock,
+                skip_build=is_refresh,
             )
-            suite_results["fuzz_coverage"] = fc_res
             if fc_res.get("ran"):
+                if is_refresh and prefilter_cov_res:
+                    fc_res["elapsed_s"] = round(
+                        float(prefilter_cov_res.get("elapsed_s", 0.0) or 0.0)
+                        + float(fc_res.get("elapsed_s", 0.0) or 0.0),
+                        3,
+                    )
+                    for meta_key in (
+                        "targets_checked",
+                        "targets_reaching_changed_files",
+                        "targets_filtered_out",
+                        "targets_pinned",
+                        "target_hits",
+                        "prefilter_complete",
+                    ):
+                        if meta_key in prefilter_cov_res:
+                            fc_res[meta_key] = prefilter_cov_res[meta_key]
+                cov_covered_lines = post_cov_lines
+                suite_results["fuzz_coverage"] = fc_res
                 _log_suite_done("fuzz_coverage", fc_res)
+            elif not prefilter_ran_cov:
+                suite_results["fuzz_coverage"] = fc_res
 
         # 8. mutation_test (advisory; consumes diff-filtered LCOV from step 7)
         if want_mutation and self._remaining_s(deadline) > 0:
