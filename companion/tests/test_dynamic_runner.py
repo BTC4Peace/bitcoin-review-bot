@@ -2377,11 +2377,12 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(res["dbcrash_gcc"]["ran"])
             self.assertTrue(res["dbcrash_gcc"]["ok"])
             self.assertEqual(len(seen), 2)
-            self.assertIn("--exclude=feature_dbcrash.py", seen[0][0])
-            self.assertIn("ASAN_OPTIONS", seen[0][1])
-            self.assertEqual(seen[1][0][1], str(cfg.gcc_build_dir / "test" / "functional" / "test_runner.py"))
-            self.assertIn("feature_dbcrash.py", seen[1][0])
-            self.assertNotIn("ASAN_OPTIONS", seen[1][1])
+            asan_entry = next(item for item in seen if "--exclude=feature_dbcrash.py" in item[0])
+            gcc_entry = next(item for item in seen if "feature_dbcrash.py" in item[0])
+            self.assertIn("ASAN_OPTIONS", asan_entry[1])
+            self.assertIn(f"--jobs={max(1, cfg.functional_jobs - 1)}", asan_entry[0])
+            self.assertEqual(gcc_entry[0][1], str(cfg.gcc_build_dir / "test" / "functional" / "test_runner.py"))
+            self.assertNotIn("ASAN_OPTIONS", gcc_entry[1])
 
             # 2. Non-DB PR with GCC build ready: excludes from ASan and does NOT run GCC dbcrash
             seen.clear()
@@ -2430,6 +2431,45 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(res3["failed"], 1)
             self.assertEqual(res3["failed_results"][0]["test"], "feature_dbcrash.py (gcc)")
             self.assertIn("utxo hash mismatch", res3["failure_tail"])
+
+    def test_ctest_all_excludes_unchanged_secp256k1(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import should_exclude_secp256k1_ctest
+
+        self.assertTrue(should_exclude_secp256k1_ctest(["src/coins.cpp", "src/primitives/transaction.h"]))
+        self.assertFalse(should_exclude_secp256k1_ctest(["src/secp256k1/src/ecmult.h"]))
+        self.assertFalse(should_exclude_secp256k1_ctest(["cmake/module/FindCapnp.cmake"]))
+        self.assertFalse(should_exclude_secp256k1_ctest(["CMakeLists.txt"]))
+        self.assertFalse(should_exclude_secp256k1_ctest([]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            cmds: list[list[str]] = []
+
+            def fake_ctest(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                cmds.append(list(cmd))
+                return 0, "100% tests passed, 0 tests failed out of 160\n", False, 1.0
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_ctest):
+                res_skip, _ = runner._run_ctest_all(cfg.worktree_dir, time.monotonic() + 60.0, changed_files=["src/coins.cpp"])
+                res_keep, _ = runner._run_ctest_all(cfg.worktree_dir, time.monotonic() + 60.0, changed_files=["src/secp256k1/src/secp256k1.c"])
+
+            self.assertTrue(res_skip["ok"])
+            self.assertTrue(res_keep["ok"])
+            self.assertIn("-E", cmds[0])
+            self.assertIn(r"^secp256k1\.", cmds[0])
+            self.assertNotIn("-E", cmds[1])
 
 
 if __name__ == "__main__":

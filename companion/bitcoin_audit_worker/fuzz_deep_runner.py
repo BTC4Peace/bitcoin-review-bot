@@ -1050,84 +1050,93 @@ def run_valgrind_fuzz(
     # Start the Valgrind replay budget AFTER configure/build so cold header rebuilds
     # do not starve seed replay (still bounded by the overall job deadline).
     vg_deadline = min(deadline, time.monotonic() + float(config.valgrind_timeout_s))
-    results: list[dict[str, Any]] = []
-    any_timeout = False
+    vg_workers = min(2, max(1, int(getattr(config, "fuzz_jobs", 1))), len(valid_targets))
+    stop_event = threading.Event()
 
-    try:
-        for target in valid_targets:
-            rem = min(deadline, vg_deadline) - time.monotonic()
-            if rem <= 0:
-                any_timeout = True
-                results.append(
-                    {
-                        "target": target,
-                        "ok": False,
-                        "seeds_checked": 0,
-                        "elapsed_s": 0.0,
-                        "failure_tail": "valgrind_fuzz timeout exceeded",
-                    }
-                )
-                break
-
-            seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
-            discovered_dir = Path(config.fuzz_discovered_dir) / target
-            all_seeds: list[Path] = []
-            for d in (seed_dir, discovered_dir):
-                if d is not None and d.is_dir():
-                    for f in d.iterdir():
-                        if f.is_file():
-                            all_seeds.append(f)
-            all_seeds.sort(key=lambda p: (p.stat().st_size, p.name))
-            subset = all_seeds[:seeds_per_target]
-
-            subset_dir = tmp_vg_dir / target
-            subset_dir.mkdir(parents=True, exist_ok=True)
-            for idx, src_seed in enumerate(subset):
-                shutil.copy2(src_seed, subset_dir / f"{idx:03d}_{src_seed.name}")
-
-            t_env = dict(env)
-            t_env["FUZZ"] = target
-            vg_cmd = [
-                "valgrind",
-                "--quiet",
-                "--error-exitcode=1",
-                "--leak-check=no",
-                str(vg_fuzz_bin),
-                str(subset_dir),
-            ]
-            try:
-                v_rc, v_out, v_to, v_elapsed = _exec_subproc(
-                    vg_cmd,
-                    cwd=worktree_dir,
-                    env=t_env,
-                    timeout_s=max(1.0, rem),
-                )
-            except OSError as exc:
-                results.append(
-                    {
-                        "target": target,
-                        "ok": False,
-                        "seeds_checked": 0,
-                        "elapsed_s": 0.0,
-                        "failure_tail": f"valgrind unavailable: {exc}",
-                    }
-                )
-                continue
-
-            if v_to:
-                any_timeout = True
-            v_ok = (not v_to) and (v_rc == 0)
-            results.append(
+    def _run_vg_target(target: str) -> tuple[dict[str, Any] | None, bool]:
+        if stop_event.is_set():
+            return None, False
+        rem = min(deadline, vg_deadline) - time.monotonic()
+        if rem <= 0:
+            stop_event.set()
+            return (
                 {
                     "target": target,
-                    "ok": v_ok,
-                    "seeds_checked": len(subset),
-                    "elapsed_s": v_elapsed,
-                    "failure_tail": "" if v_ok else _tail_utf8(v_out, MAX_TAIL_BYTES),
-                }
+                    "ok": False,
+                    "seeds_checked": 0,
+                    "elapsed_s": 0.0,
+                    "failure_tail": "valgrind_fuzz timeout exceeded",
+                },
+                True,
             )
-            if v_to:
-                break
+
+        seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+        discovered_dir = Path(config.fuzz_discovered_dir) / target
+        all_seeds: list[Path] = []
+        for d in (seed_dir, discovered_dir):
+            if d is not None and d.is_dir():
+                for f in d.iterdir():
+                    if f.is_file():
+                        all_seeds.append(f)
+        all_seeds.sort(key=lambda p: (p.stat().st_size, p.name))
+        subset = all_seeds[:seeds_per_target]
+
+        subset_dir = tmp_vg_dir / target
+        subset_dir.mkdir(parents=True, exist_ok=True)
+        for idx, src_seed in enumerate(subset):
+            shutil.copy2(src_seed, subset_dir / f"{idx:03d}_{src_seed.name}")
+
+        t_env = dict(env)
+        t_env["FUZZ"] = target
+        vg_cmd = [
+            "valgrind",
+            "--quiet",
+            "--error-exitcode=1",
+            "--leak-check=no",
+            str(vg_fuzz_bin),
+            str(subset_dir),
+        ]
+        try:
+            v_rc, v_out, v_to, v_elapsed = _exec_subproc(
+                vg_cmd,
+                cwd=worktree_dir,
+                env=t_env,
+                timeout_s=max(1.0, rem),
+            )
+        except OSError as exc:
+            return (
+                {
+                    "target": target,
+                    "ok": False,
+                    "seeds_checked": 0,
+                    "elapsed_s": 0.0,
+                    "failure_tail": f"valgrind unavailable: {exc}",
+                },
+                False,
+            )
+
+        if v_to:
+            stop_event.set()
+        v_ok = (not v_to) and (v_rc == 0)
+        return (
+            {
+                "target": target,
+                "ok": v_ok,
+                "seeds_checked": len(subset),
+                "elapsed_s": v_elapsed,
+                "failure_tail": "" if v_ok else _tail_utf8(v_out, MAX_TAIL_BYTES),
+            },
+            v_to,
+        )
+
+    try:
+        if vg_workers <= 1:
+            outcomes = [_run_vg_target(t) for t in valid_targets]
+        else:
+            with ThreadPoolExecutor(max_workers=vg_workers) as pool:
+                outcomes = list(pool.map(_run_vg_target, valid_targets))
+        results = [item[0] for item in outcomes if item[0] is not None]
+        any_timeout = any(item[1] for item in outcomes)
 
         ok = (not any_timeout) and bool(results) and all(r["ok"] for r in results)
         return (
@@ -1290,61 +1299,79 @@ def run_fuzz_coverage(
     profraw_files: list[Path] = []
     any_timeout = False
 
-    try:
-        for target in targets:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                any_timeout = True
-                break
-            seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
-            inline_seed_dir = _prepare_inline_seed_dir(
-                seed_dir,
-                tmp_cov_dir / "staged_corpus" / target,
-                target=target,
-                suite_label="fuzz_coverage",
-            )
-            discovered_dir = Path(config.fuzz_discovered_dir) / target
-            corpus_dirs: list[str] = []
-            if inline_seed_dir is not None:
-                corpus_dirs.append(str(inline_seed_dir))
-            if discovered_dir.is_dir() and any(discovered_dir.iterdir()):
-                corpus_dirs.append(str(discovered_dir))
-            if not corpus_dirs:
-                empty_c = tmp_cov_dir / f"empty_{target}"
-                empty_c.mkdir(parents=True, exist_ok=True)
-                corpus_dirs.append(str(empty_c))
+    cov_workers = min(max(1, int(getattr(config, "fuzz_jobs", 1))), len(targets))
+    cov_stop = threading.Event()
 
-            profraw = tmp_cov_dir / f"{target}.profraw"
-            t_env = dict(env)
-            t_env["FUZZ"] = target
-            t_env["LLVM_PROFILE_FILE"] = str(profraw)
-            try:
-                f_rc, f_out, t_to, _ = _exec_subproc(
-                    [str(cov_fuzz_bin), *corpus_dirs],
-                    cwd=worktree_dir,
-                    env=t_env,
-                    timeout_s=min(300.0, max(1.0, rem)),
-                )
-            except OSError:
-                return default_res, {}, False
+    def _run_cov_target(target: str) -> tuple[list[Path], bool, bool]:
+        if cov_stop.is_set():
+            return [], False, False
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            cov_stop.set()
+            return [], True, False
+        seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
+        inline_seed_dir = _prepare_inline_seed_dir(
+            seed_dir,
+            tmp_cov_dir / "staged_corpus" / target,
+            target=target,
+            suite_label="fuzz_coverage",
+        )
+        discovered_dir = Path(config.fuzz_discovered_dir) / target
+        corpus_dirs: list[str] = []
+        if inline_seed_dir is not None:
+            corpus_dirs.append(str(inline_seed_dir))
+        if discovered_dir.is_dir() and any(discovered_dir.iterdir()):
+            corpus_dirs.append(str(discovered_dir))
+        if not corpus_dirs:
+            empty_c = tmp_cov_dir / f"empty_{target}"
+            empty_c.mkdir(parents=True, exist_ok=True)
+            corpus_dirs.append(str(empty_c))
+
+        profraw = tmp_cov_dir / f"{target}.profraw"
+        t_env = dict(env)
+        t_env["FUZZ"] = target
+        t_env["LLVM_PROFILE_FILE"] = str(profraw)
+        try:
+            f_rc, f_out, t_to, _ = _exec_subproc(
+                [str(cov_fuzz_bin), *corpus_dirs],
+                cwd=worktree_dir,
+                env=t_env,
+                timeout_s=min(300.0, max(1.0, rem)),
+            )
+        except OSError:
+            cov_stop.set()
+            return [], False, True
+        if t_to:
+            logger.warning("fuzz_coverage target %s timed out; continuing with remaining targets", target)
+            if deadline - time.monotonic() <= 5.0:
+                cov_stop.set()
+            return [], True, False
+        if f_rc != 0:
+            logger.warning(
+                "fuzz_coverage target %s exited %d: %s",
+                target,
+                f_rc,
+                _tail_utf8(f_out, 400).strip(),
+            )
+        found: list[Path] = []
+        if profraw.is_file():
+            found.append(profraw)
+        else:
+            found.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
+        return found, False, False
+
+    try:
+        if cov_workers <= 1:
+            cov_outcomes = [_run_cov_target(t) for t in targets]
+        else:
+            with ThreadPoolExecutor(max_workers=cov_workers) as pool:
+                cov_outcomes = list(pool.map(_run_cov_target, targets))
+        if any(item[2] for item in cov_outcomes):
+            return default_res, {}, False
+        for found_files, t_to, _ in cov_outcomes:
+            profraw_files.extend(found_files)
             if t_to:
-                logger.warning("fuzz_coverage target %s timed out; continuing with remaining targets", target)
                 any_timeout = True
-                if deadline - time.monotonic() <= 5.0:
-                    break
-                continue
-            if f_rc != 0:
-                logger.warning(
-                    "fuzz_coverage target %s exited %d: %s",
-                    target,
-                    f_rc,
-                    _tail_utf8(f_out, 400).strip(),
-                )
-            # Support wildcard/pid profraw files if runtime expanded them
-            if profraw.is_file():
-                profraw_files.append(profraw)
-            else:
-                profraw_files.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
 
         if not profraw_files:
             # Graceful degradation under mocked _run_subprocess

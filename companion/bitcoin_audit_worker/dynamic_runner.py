@@ -116,6 +116,18 @@ def is_dbcrash_relevant(changed_files: Sequence[str] | None) -> bool:
     return any(p.startswith(_DBCRASH_RELEVANT_PREFIXES) for p in norm)
 
 
+def should_exclude_secp256k1_ctest(changed_files: Sequence[str] | None) -> bool:
+    """Exclude standalone secp256k1 ctest targets when a PR does not touch secp256k1 or build config."""
+    norm = [_normalize_rel_path(p).lower() for p in (changed_files or []) if _normalize_rel_path(p)]
+    if not norm:
+        return False
+    return not any(
+        p.startswith(("src/secp256k1/", "cmake/"))
+        or p in ("cmakelists.txt", "src/cmakelists.txt")
+        for p in norm
+    )
+
+
 def should_exclude_dbcrash_under_asan(
     changed_files: Sequence[str] | None,
     sanitizers: str,
@@ -1950,6 +1962,7 @@ class DynamicRunner:
         worktree_dir: Path,
         deadline: float,
         *,
+        changed_files: Sequence[str] | None = None,
         job_tag: str = "",
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
@@ -1978,6 +1991,10 @@ class DynamicRunner:
             "--no-tests=error",
             f"-j{self.config.ctest_jobs}",
         ]
+        if should_exclude_secp256k1_ctest(changed_files):
+            cmd.extend(["-E", r"^secp256k1\."])
+            prefix = f"[job {job_tag}] " if job_tag else ""
+            logger.info("%sctest_all: excluding ^secp256k1\\. (unchanged standalone crypto lib)", prefix)
         started = time.monotonic()
         last_log_t = started
         last_log_idx = 0
@@ -2429,28 +2446,53 @@ class DynamicRunner:
         runner_path = self.config.build_dir / "test" / "functional" / "test_runner.py"
         env = build_sanitizer_env(worktree_dir, self.config)
         env["PYTHONUNBUFFERED"] = "1"
-        cmd = [
-            sys.executable,
-            str(runner_path),
-            "--extended",
-            f"--jobs={self.config.functional_jobs}",
-            f"--timeout-factor={self.config.functional_timeout_factor}",
-            f"--tmpdirprefix={tmp_job_dir}",
-            "--combinedlogslen=25",
-            f"--resultsfile={csv_path}",
-        ]
         run_gcc_dbcrash = should_run_gcc_dbcrash(
             changed_files,
             self.config.sanitizers,
             gcc_build_ready=gcc_build_ready,
         )
+        gcc_runner = self.config.gcc_build_dir / "test" / "functional" / "test_runner.py"
+        gcc_bitcoind = self.config.gcc_build_dir / "bin" / "bitcoind"
+        db_rem = min(1200.0, max(0.0, self._remaining_s(deadline)))
+        launch_gcc_dbcrash = (
+            run_gcc_dbcrash
+            and gcc_runner.exists()
+            and gcc_bitcoind.exists()
+            and db_rem >= 30.0
+        )
+        asan_func_jobs = (
+            max(1, int(self.config.functional_jobs) - 1)
+            if launch_gcc_dbcrash
+            else int(self.config.functional_jobs)
+        )
+        cmd = [
+            sys.executable,
+            str(runner_path),
+            "--extended",
+            f"--jobs={asan_func_jobs}",
+            f"--timeout-factor={self.config.functional_timeout_factor}",
+            f"--tmpdirprefix={tmp_job_dir}",
+            "--combinedlogslen=25",
+            f"--resultsfile={csv_path}",
+        ]
         if should_exclude_dbcrash_under_asan(changed_files, self.config.sanitizers):
             cmd.append("--exclude=feature_dbcrash.py")
-            if run_gcc_dbcrash:
+            if launch_gcc_dbcrash:
                 logger.info(
                     "[job %s] functional_all: excluding feature_dbcrash.py from ASan run "
-                    "(DB/chainstate PR -> will run on non-ASan GCC build)",
+                    "(DB/chainstate PR -> running concurrently on non-ASan GCC build, asan_jobs=%d, dbcrash_timeout=%.0fs)",
                     job_id[:8],
+                    asan_func_jobs,
+                    db_rem,
+                )
+            elif run_gcc_dbcrash:
+                logger.info(
+                    "[job %s] functional_all: skipping non-ASan GCC feature_dbcrash.py "
+                    "(runner=%s, bitcoind=%s, rem=%.0fs)",
+                    job_id[:8],
+                    gcc_runner.exists(),
+                    gcc_bitcoind.exists(),
+                    db_rem,
                 )
             elif is_dbcrash_relevant(changed_files):
                 logger.info(
@@ -2504,13 +2546,66 @@ class DynamicRunner:
                 logger.info("[job %s] functional_all: %s", job_tag, detail)
 
         try:
-            rc, out, timed_out, elapsed = _call_subprocess(
-                cmd,
-                cwd=worktree_dir,
-                env=env,
-                timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
-                on_line=_on_func_line,
-            )
+            db_holder: dict[str, Any] = {}
+            db_thread: threading.Thread | None = None
+            db_csv = tmp_job_dir / "dbcrash_gcc" / "results.csv"
+            if launch_gcc_dbcrash:
+                db_tmp_dir = tmp_job_dir / "dbcrash_gcc"
+                db_tmp_dir.mkdir(parents=True, exist_ok=True)
+                db_env = os.environ.copy()
+                for san_var in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS"):
+                    db_env.pop(san_var, None)
+                db_env["PYTHONUNBUFFERED"] = "1"
+                db_env["QT_QPA_PLATFORM"] = "minimal"
+                db_env["TMPDIR"] = str(db_tmp_dir)
+                db_cmd = [
+                    sys.executable,
+                    str(gcc_runner),
+                    "feature_dbcrash.py",
+                    "--jobs=1",
+                    f"--timeout-factor={self.config.functional_timeout_factor}",
+                    f"--tmpdirprefix={db_tmp_dir}",
+                    "--combinedlogslen=25",
+                    f"--resultsfile={db_csv}",
+                ]
+
+                def _run_dbcrash_bg() -> None:
+                    db_rc, db_out, db_to, db_elapsed = _call_subprocess(
+                        db_cmd,
+                        cwd=worktree_dir,
+                        env=db_env,
+                        timeout_s=db_rem,
+                    )
+                    db_holder["result"] = (db_rc, db_out, db_to, db_elapsed)
+                    logger.info(
+                        "[job %s] functional_all: feature_dbcrash.py (GCC) -> %s (%.1fs)",
+                        job_tag,
+                        "TIMEOUT" if db_to else ("OK" if db_rc == 0 else "FAIL"),
+                        db_elapsed,
+                    )
+
+                logger.info(
+                    "[job %s] functional_all: starting feature_dbcrash.py on non-ASan GCC build in parallel (timeout=%.0fs)...",
+                    job_tag,
+                    db_rem,
+                )
+                db_thread = threading.Thread(target=_run_dbcrash_bg, name=f"dbcrash-gcc-{job_tag}", daemon=True)
+                db_thread.start()
+
+            try:
+                rc, out, timed_out, elapsed = _call_subprocess(
+                    cmd,
+                    cwd=worktree_dir,
+                    env=env,
+                    timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
+                    on_line=_on_func_line,
+                )
+            finally:
+                if db_thread is not None:
+                    if db_thread.is_alive() and progress_cb is not None:
+                        progress_cb("waiting on feature_dbcrash.py (non-ASan GCC)")
+                    db_thread.join()
+
             passed = 0
             skipped = 0
             failed = 0
@@ -2562,105 +2657,55 @@ class DynamicRunner:
             ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0)
             combined_out = out
             dbcrash_gcc_info: dict[str, Any] | None = None
-            if run_gcc_dbcrash and not timed_out:
-                gcc_runner = self.config.gcc_build_dir / "test" / "functional" / "test_runner.py"
-                gcc_bitcoind = self.config.gcc_build_dir / "bin" / "bitcoind"
-                db_rem = min(900.0, max(0.0, self._remaining_s(deadline)))
-                if gcc_runner.exists() and gcc_bitcoind.exists() and db_rem >= 30.0:
-                    db_tmp_dir = tmp_job_dir / "dbcrash_gcc"
-                    db_tmp_dir.mkdir(parents=True, exist_ok=True)
-                    db_csv = db_tmp_dir / "results.csv"
-                    db_env = os.environ.copy()
-                    for san_var in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS"):
-                        db_env.pop(san_var, None)
-                    db_env["PYTHONUNBUFFERED"] = "1"
-                    db_env["QT_QPA_PLATFORM"] = "minimal"
-                    db_env["TMPDIR"] = str(db_tmp_dir)
-                    db_cmd = [
-                        sys.executable,
-                        str(gcc_runner),
-                        "feature_dbcrash.py",
-                        "--jobs=1",
-                        f"--timeout-factor={self.config.functional_timeout_factor}",
-                        f"--tmpdirprefix={db_tmp_dir}",
-                        "--combinedlogslen=25",
-                        f"--resultsfile={db_csv}",
-                    ]
-                    if progress_cb is not None:
-                        progress_cb("feature_dbcrash.py (non-ASan GCC)")
-                    logger.info(
-                        "[job %s] functional_all: running feature_dbcrash.py on non-ASan GCC build (timeout=%.0fs)...",
-                        job_tag,
-                        db_rem,
-                    )
-                    db_rc, db_out, db_to, db_elapsed = _call_subprocess(
-                        db_cmd,
-                        cwd=worktree_dir,
-                        env=db_env,
-                        timeout_s=db_rem,
-                    )
-                    elapsed = round(elapsed + db_elapsed, 3)
-                    db_passed = 0
-                    db_skipped = 0
-                    db_failed = 0
-                    if db_csv.exists():
-                        with db_csv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                            for row in csv.reader(fh):
-                                if not row:
-                                    continue
-                                tname = row[0].strip()
-                                if not tname or tname.lower() == "test" or tname == "ALL":
-                                    continue
-                                st_val = row[1].strip() if len(row) > 1 else ""
-                                low = st_val.lower()
-                                if low == "passed":
-                                    db_passed += 1
-                                elif low == "skipped":
-                                    db_skipped += 1
-                                    skipped_tests.append(f"{tname} (gcc)")
-                                else:
-                                    db_failed += 1
-                                    failed_results.append({"test": f"{tname} (gcc)", "status": st_val})
-                    if (db_passed + db_skipped + db_failed) == 0:
-                        if db_to:
-                            db_failed = 1
-                            failed_results.append({"test": "feature_dbcrash.py (gcc)", "status": "Timeout"})
-                        elif db_rc == 0:
-                            db_passed = 1
-                        else:
-                            db_failed = 1
-                            failed_results.append({"test": "feature_dbcrash.py (gcc)", "status": f"Failed (rc={db_rc})"})
-                    passed += db_passed
-                    skipped += db_skipped
-                    failed += db_failed
-                    total += db_passed + db_skipped + db_failed
-                    db_ok = (not db_to) and (db_rc == 0) and (db_failed == 0)
-                    dbcrash_gcc_info = {
-                        "ran": True,
-                        "ok": db_ok,
-                        "timed_out": db_to,
-                        "elapsed_s": db_elapsed,
-                    }
-                    logger.info(
-                        "[job %s] functional_all: feature_dbcrash.py (GCC) -> %s (%.1fs)",
-                        job_tag,
-                        "TIMEOUT" if db_to else ("OK" if db_ok else "FAIL"),
-                        db_elapsed,
-                    )
+            if "result" in db_holder:
+                db_rc, db_out, db_to, db_elapsed = db_holder["result"]
+                elapsed = round(max(elapsed, time.monotonic() - started), 3)
+                db_passed = 0
+                db_skipped = 0
+                db_failed = 0
+                if db_csv.exists():
+                    with db_csv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                        for row in csv.reader(fh):
+                            if not row:
+                                continue
+                            tname = row[0].strip()
+                            if not tname or tname.lower() == "test" or tname == "ALL":
+                                continue
+                            st_val = row[1].strip() if len(row) > 1 else ""
+                            low = st_val.lower()
+                            if low == "passed":
+                                db_passed += 1
+                            elif low == "skipped":
+                                db_skipped += 1
+                                skipped_tests.append(f"{tname} (gcc)")
+                            else:
+                                db_failed += 1
+                                failed_results.append({"test": f"{tname} (gcc)", "status": st_val})
+                if (db_passed + db_skipped + db_failed) == 0:
                     if db_to:
-                        timed_out = True
-                    if not db_ok:
-                        ok = False
-                        combined_out = (combined_out + "\n[feature_dbcrash.py (GCC)]\n" + db_out).strip()
-                else:
-                    logger.info(
-                        "[job %s] functional_all: skipping non-ASan GCC feature_dbcrash.py "
-                        "(runner=%s, bitcoind=%s, rem=%.0fs)",
-                        job_tag,
-                        gcc_runner.exists(),
-                        gcc_bitcoind.exists(),
-                        db_rem,
-                    )
+                        db_failed = 1
+                        failed_results.append({"test": "feature_dbcrash.py (gcc)", "status": "Timeout"})
+                    elif db_rc == 0:
+                        db_passed = 1
+                    else:
+                        db_failed = 1
+                        failed_results.append({"test": "feature_dbcrash.py (gcc)", "status": f"Failed (rc={db_rc})"})
+                passed += db_passed
+                skipped += db_skipped
+                failed += db_failed
+                total += db_passed + db_skipped + db_failed
+                db_ok = (not db_to) and (db_rc == 0) and (db_failed == 0)
+                dbcrash_gcc_info = {
+                    "ran": True,
+                    "ok": db_ok,
+                    "timed_out": db_to,
+                    "elapsed_s": db_elapsed,
+                }
+                if db_to:
+                    timed_out = True
+                if not db_ok:
+                    ok = False
+                    combined_out = (combined_out + "\n[feature_dbcrash.py (GCC)]\n" + db_out).strip()
             res_payload: dict[str, Any] = {
                 "ran": True,
                 "ok": ok,
@@ -3606,6 +3651,7 @@ class DynamicRunner:
             ctest_res, ctest_to = self._run_ctest_all(
                 wt,
                 deadline,
+                changed_files=norm_changed,
                 job_tag=job_tag,
                 progress_cb=lambda d: _notify("suite_progress", "ctest_all", d),
             )
@@ -3614,28 +3660,54 @@ class DynamicRunner:
             if ctest_to:
                 any_timeout = True
 
-        if want_bench and self._remaining_s(deadline) > 0:
-            _notify("suite_start", "bench_sanity", "bench_bitcoin -sanity-check")
-            bench_res, bench_to = self._run_bench_sanity(wt, deadline)
+        # Overlap single-threaded bench_sanity and unit_stress when both are requested
+        if want_bench and want_unit and self._remaining_s(deadline) > 0:
+            _notify("suite_start", "bench_sanity", "bench_bitcoin + unit_stress (parallel)")
+            cand_units = _normalize_candidate_list(effective_candidates.get("unit"))
+            with ThreadPoolExecutor(max_workers=2) as bu_pool:
+                bench_fut = bu_pool.submit(self._run_bench_sanity, wt, deadline)
+                unit_fut = bu_pool.submit(
+                    self._run_unit_stress,
+                    wt,
+                    norm_changed,
+                    deadline,
+                    candidate_unit_tests=cand_units,
+                )
+                bench_res, bench_to = bench_fut.result()
+                unit_res, unit_to = unit_fut.result()
             suite_results["bench_sanity"] = bench_res
             if bench_res.get("ran"):
                 _log_suite_done("bench_sanity", bench_res)
             if bench_to:
                 any_timeout = True
-
-        if want_unit and self._remaining_s(deadline) > 0:
-            _notify("suite_start", "unit_stress", f"runs={self.config.unit_runs}")
-            unit_res, unit_to = self._run_unit_stress(
-                wt,
-                norm_changed,
-                deadline,
-                candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
-            )
             suite_results["unit_stress"] = unit_res
             if unit_res.get("ran"):
                 _log_suite_done("unit_stress", unit_res, f"{len(unit_res.get('results', []))} suite(s)")
             if unit_to:
                 any_timeout = True
+        else:
+            if want_bench and self._remaining_s(deadline) > 0:
+                _notify("suite_start", "bench_sanity", "bench_bitcoin -sanity-check")
+                bench_res, bench_to = self._run_bench_sanity(wt, deadline)
+                suite_results["bench_sanity"] = bench_res
+                if bench_res.get("ran"):
+                    _log_suite_done("bench_sanity", bench_res)
+                if bench_to:
+                    any_timeout = True
+
+            if want_unit and self._remaining_s(deadline) > 0:
+                _notify("suite_start", "unit_stress", f"runs={self.config.unit_runs}")
+                unit_res, unit_to = self._run_unit_stress(
+                    wt,
+                    norm_changed,
+                    deadline,
+                    candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
+                )
+                suite_results["unit_stress"] = unit_res
+                if unit_res.get("ran"):
+                    _log_suite_done("unit_stress", unit_res, f"{len(unit_res.get('results', []))} suite(s)")
+                if unit_to:
+                    any_timeout = True
 
         if want_flake and self._remaining_s(deadline) > 0:
             cand_func_list = _normalize_candidate_list(effective_candidates.get("functional"))

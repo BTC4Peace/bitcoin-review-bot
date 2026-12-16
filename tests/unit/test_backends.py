@@ -410,7 +410,10 @@ sys.exit(cfg.get("exit_code", 0))
                 "GIT_CONFIG_COUNT": "1",
                 **_ALL_13_SECRETS,
             }
-            with mock.patch.dict(os.environ, env_patch, clear=False):
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.AGY_MAX_INLINE_PROMPT_BYTES", 500_000),
+            ):
                 res = backend.run_stage(req_big)
 
             self.assertTrue(res.ok, msg=res.error)
@@ -546,13 +549,108 @@ sys.stdout.write(json.dumps({{"status": "success", "response": f"read {{len(prom
                 soft_timeout_s=10.0,
                 hard_timeout_s=15.0,
             )
-            res = backend.run_stage(req)
+            with mock.patch("bitcoin_review_bot.backends.agy_cli.AGY_MAX_INLINE_PROMPT_BYTES", 500_000):
+                res = backend.run_stage(req)
             self.assertTrue(res.ok, msg=res.error)
             expected_prompt = f"{req.system_prompt}\n\n{req.user_content}"
             received_msg = json.loads(received_file.read_text(encoding="utf-8").strip())
             self.assertEqual(received_msg["event"], "user")
             self.assertEqual(received_msg["message"]["content"], expected_prompt)
             self.assertEqual(json.loads(cwd_entries_file.read_text(encoding="utf-8")), [])
+
+    def test_agy_cli_stages_oversized_prompt_sections_via_add_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            bin_dir = root / "bin"
+            repo.mkdir()
+            work.mkdir()
+            bin_dir.mkdir()
+
+            captured_file = root / "captured.json"
+            helper_py = root / "stage_agy.py"
+            helper_py.write_text(
+                f"""
+import io, json, os, sys
+from pathlib import Path
+
+sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
+raw_stdin = sys.stdin.read()
+argv = sys.argv[1:]
+add_dirs = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--add-dir"]
+staged = {{}}
+for d in add_dirs:
+    p = Path(d)
+    if p.name == "context" and p.is_dir():
+        for f in sorted(p.iterdir()):
+            if f.is_file():
+                staged[f.name] = f.read_text(encoding="utf-8")
+Path({repr(str(captured_file))}).write_text(
+    json.dumps({{"stdin": raw_stdin, "add_dirs": add_dirs, "staged": staged, "cwd_files": sorted(os.listdir(os.getcwd()))}}),
+    encoding="utf-8",
+)
+sys.stdout.write(json.dumps({{"status": "success", "response": "reconciled"}}))
+""",
+                encoding="utf-8",
+            )
+            shim_path = _make_executable_agy_shim(bin_dir, helper_py)
+            cfg = BackendConfig(
+                name="agy_cli",
+                kind="agy_cli",
+                model="gemini-neon",
+                cli_path=str(shim_path),
+                sandbox=True,
+            )
+            backend = AgyCliBackend("agy_cli", cfg)
+            big_diff = "diff --git a/src/tx.h b/src/tx.h\n" + ("+line\n" * 4000)
+            big_audit_a = "Audit A findings:\n" + ("details\n" * 1500)
+            big_audit_b = "Audit B findings:\n" + ("details\n" * 1500)
+            big_test = "Test Auditor findings:\n" + ("details\n" * 500)
+            user_content = (
+                "<commit_metadata>\nCommit: abc123\nTitle: Test PR\n</commit_metadata>\n\n"
+                "<diff_stat>\n src/tx.h | 10 +++\n</diff_stat>\n\n"
+                f'<diff mode="complete">\n{big_diff}\n</diff>\n\n'
+                "<dynamic_verification>\nAll 15 suites passed.\n</dynamic_verification>\n\n"
+                f'<audit_a provider="deepseek" model="deepseek-flash">\n{big_audit_a}\n</audit_a>\n\n'
+                f'<audit_b provider="agy" model="gemini-4">\n{big_audit_b}\n</audit_b>\n\n'
+                f'<test_audit provider="agy" model="gemini-4">\n{big_test}\n</test_audit>\n'
+            )
+            req = StageRequest(
+                stage_name="Judge",
+                mode="synthesize",
+                system_prompt="JUDGE_SYS",
+                user_content=user_content,
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=10,
+                soft_timeout_s=10.0,
+                hard_timeout_s=15.0,
+            )
+            res = backend.run_stage(req)
+            self.assertTrue(res.ok, msg=res.error)
+            cap = json.loads(captured_file.read_text(encoding="utf-8"))
+            msg_content = json.loads(cap["stdin"].strip())["message"]["content"]
+            # Inline stdin stays compact (well under 24 KB) while retaining metadata + manifest
+            self.assertLessEqual(len(msg_content.encode("utf-8")), 24_000)
+            self.assertIn("<commit_metadata>", msg_content)
+            self.assertIn("<diff_stat>", msg_content)
+            self.assertIn("<staged_context_files>", msg_content)
+            self.assertEqual(cap["cwd_files"], [])
+            # Both repo_root and context dir were passed via repeatable --add-dir
+            self.assertGreaterEqual(len(cap["add_dirs"]), 2)
+            self.assertEqual(cap["add_dirs"][0], str(repo))
+            self.assertTrue(any(Path(d).name == "context" for d in cap["add_dirs"]))
+            # All large sections were staged verbatim and readable inside the context dir
+            staged_names = sorted(cap["staged"].keys())
+            self.assertIn("01_diff.txt", staged_names)
+            self.assertIn("02_dynamic_verification.md", staged_names)
+            self.assertIn("03_audit_a.md", staged_names)
+            self.assertIn("04_audit_b.md", staged_names)
+            self.assertIn("05_test_audit.md", staged_names)
+            self.assertIn("Audit A findings:", cap["staged"]["03_audit_a.md"])
+            self.assertIn("Audit B findings:", cap["staged"]["04_audit_b.md"])
+            self.assertIn("Test Auditor findings:", cap["staged"]["05_test_audit.md"])
 
     def test_agy_cli_parses_stream_json_ndjson_events_and_usage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
