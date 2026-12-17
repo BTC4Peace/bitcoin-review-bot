@@ -510,6 +510,7 @@ class TestWorkerServer(unittest.TestCase):
                     code, health = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
                     self.assertEqual(code, 200)
                     self.assertIn("analyze_patch", health.get("capabilities", []))
+                    self.assertIn("worker_log_summary", health.get("capabilities", []))
 
                     # Apply patch_text on base_sha..base_sha -> analyzes patched commit and resets clone afterward
                     code, res = _http_call(
@@ -660,6 +661,79 @@ class TestWorkerServer(unittest.TestCase):
                 holder.join(timeout=5.0)
                 stop.set()
                 t.join(timeout=5.0)
+
+    def test_build_server_and_main_wire_worker_log_ring_buffer(self) -> None:
+        import logging
+        from unittest import mock
+        from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
+        from bitcoin_audit_worker.server import main
+
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            rag = RagEngine(
+                root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="proxy",
+                dynamic_enabled=False,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+            )
+            lb = WorkerLogRingBuffer()
+            server = build_server(
+                cfg,
+                rag_engine=rag,
+                log_buffer=lb,
+                start_rag=False,
+            )
+            try:
+                self.assertIs(server.dynamic_manager.log_buffer, lb)
+                self.assertIs(server.dynamic_manager.runner.log_buffer, lb)
+            finally:
+                server.dynamic_manager.shutdown()
+                server.server_close()
+
+        # Verify main() instantiates WorkerLogRingBuffer, sets formatter, attaches to root logger, and passes to build_server
+        root_logger = logging.getLogger()
+        before_handlers = set(id(h) for h in root_logger.handlers)
+        captured: dict[str, object] = {}
+
+        def fake_build_server(cfg_arg, **kwargs):
+            captured["cfg"] = cfg_arg
+            captured["kwargs"] = kwargs
+            return mock.MagicMock()
+
+        try:
+            with (
+                mock.patch("bitcoin_audit_worker.server.build_server", side_effect=fake_build_server),
+                mock.patch("bitcoin_audit_worker.server.serve_until_stopped"),
+            ):
+                rc = main(["--host", "127.0.0.1", "--port", "0", "--no-dynamic-enabled"])
+            self.assertEqual(rc, 0)
+            passed_buf = captured["kwargs"]["log_buffer"]  # type: ignore[index]
+            self.assertIsInstance(passed_buf, WorkerLogRingBuffer)
+            self.assertIn(passed_buf, root_logger.handlers)
+            self.assertIsNotNone(passed_buf.formatter)
+            self.assertEqual(
+                passed_buf.formatter._fmt,
+                "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            )
+        finally:
+            for h in list(root_logger.handlers):
+                if id(h) not in before_handlers:
+                    root_logger.removeHandler(h)
 
 
 if __name__ == "__main__":

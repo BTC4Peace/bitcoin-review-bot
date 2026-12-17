@@ -42,6 +42,7 @@ from bitcoin_audit_worker.git_sync import (
     validate_repo_url,
     validate_sha,
 )
+from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.rag_engine import (
     DEFAULT_EMBEDDER,
     DEFAULT_TRIAGE_MIN_CONFIDENCE,
@@ -491,7 +492,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             "ready": ready,
             "version": __version__,
             "suites_available": suites_avail,
-            "capabilities": ["analyze_patch"],
+            "capabilities": ["analyze_patch", "worker_log_summary"],
             "rag": rag_status,
             "clone": {
                 "present": self.server.git_manager.has_clone(),
@@ -1278,6 +1279,7 @@ def build_server(
     rag_engine: RagEngine | None = None,
     dynamic_manager: DynamicJobManager | None = None,
     webhook_notifier: WorkerWebhookNotifier | None = None,
+    log_buffer: WorkerLogRingBuffer | None = None,
     start_rag: bool = True,
     async_rag_start: bool = True,
     start_dynamic_warmup: bool = False,
@@ -1314,6 +1316,7 @@ def build_server(
         gm,
         static_analyzer=sa,
         webhook_notifier=notifier,
+        log_buffer=log_buffer,
     )
     if start_dynamic_warmup and config.dynamic_enabled:
         try:
@@ -1711,12 +1714,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    log_buffer = WorkerLogRingBuffer()
+    log_buffer.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+    logging.getLogger().addHandler(log_buffer)
     config = parse_args(argv)
     server = build_server(
         config,
         start_rag=True,
         async_rag_start=True,
         start_dynamic_warmup=config.dynamic_enabled,
+        log_buffer=log_buffer,
     )
     logger.info(
         "Listening on %s:%d (auth_mode=%s, embedder=%s)",

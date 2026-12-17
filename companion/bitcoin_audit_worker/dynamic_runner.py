@@ -25,6 +25,7 @@ from typing import Any
 
 from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, tsan_matrix_runner
 from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, isolated_git_env, run_git
+from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 from bitcoin_audit_worker.telemetry import TelemetryRecorder, format_snapshot_inline
 
@@ -1610,11 +1611,13 @@ class DynamicRunner:
         git_manager: GitCloneManager,
         static_analyzer: StaticAnalyzer | None = None,
         telemetry: TelemetryRecorder | None = None,
+        log_buffer: WorkerLogRingBuffer | None = None,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
         self.static_analyzer = static_analyzer
         self.telemetry = telemetry or TelemetryRecorder(Path(config.tmp_dir).parent / "telemetry.jsonl")
+        self.log_buffer = log_buffer
         self._corpora_lock = threading.Lock()
         configure_ram_guard(config.max_worker_ram_gb, config.min_host_free_ram_gb)
 
@@ -3136,6 +3139,7 @@ class DynamicRunner:
         suites_requested = list(dict.fromkeys(suites))
         is_draft_compile = "draft_compile_check" in suites_requested
         job_tag = job_id[:8]
+        log_start_seq = self.log_buffer.current_seq() if self.log_buffer is not None else 0
         tel_start_seq = self.telemetry.current_seq()
         self.telemetry.start_activity("job_prep", target=head_sha[:12])
 
@@ -3278,6 +3282,11 @@ class DynamicRunner:
                 f" ({timings_str})" if timings_str else "",
                 tel_note,
             )
+            worker_log_summary = (
+                self.log_buffer.snapshot_for_job(log_start_seq, job_tag)
+                if self.log_buffer is not None
+                else ""
+            )
             return {
                 "job_id": job_id,
                 "job_type": "dry_run" if dry_run else "pr_audit",
@@ -3294,6 +3303,7 @@ class DynamicRunner:
                 "elapsed_s": elapsed_total,
                 "error": error,
                 "telemetry": job_tel,
+                "worker_log_summary": worker_log_summary,
                 "build": build,
                 "fuzz_build": fuzz_build,
                 "suites": suite_results,
@@ -4243,6 +4253,7 @@ class DynamicJobManager:
         runner: DynamicRunner | None = None,
         static_analyzer: StaticAnalyzer | None = None,
         webhook_notifier: Any | None = None,
+        log_buffer: WorkerLogRingBuffer | None = None,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
@@ -4251,7 +4262,11 @@ class DynamicJobManager:
             config,
             git_manager,
             static_analyzer=static_analyzer,
+            log_buffer=log_buffer,
         )
+        if log_buffer is not None and getattr(self.runner, "log_buffer", None) is None:
+            self.runner.log_buffer = log_buffer
+        self.log_buffer = log_buffer if log_buffer is not None else getattr(self.runner, "log_buffer", None)
         self.telemetry = self.runner.telemetry
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)

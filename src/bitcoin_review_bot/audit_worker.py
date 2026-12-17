@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 import threading
@@ -856,6 +857,91 @@ def format_fuzz_coverage(
     return _truncate_utf8("\n".join(lines).strip(), max_bytes)
 
 
+def _finite_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    num = float(val)
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def format_worker_telemetry(telemetry: Mapping[str, Any] | None) -> str:
+    """Format aggregated companion worker host telemetry into a compact summary string."""
+    if telemetry is None or not isinstance(telemetry, Mapping) or not telemetry:
+        return ""
+
+    peak_cpu = _finite_number(telemetry.get("peak_cpu_temp_c"))
+    avg_cpu = _finite_number(telemetry.get("avg_cpu_temp_c"))
+    peak_nvme = _finite_number(telemetry.get("peak_nvme_temp_c"))
+    max_load = _finite_number(telemetry.get("max_load_1m"))
+    min_mem = _finite_number(telemetry.get("min_mem_avail_mb"))
+    samples_count = _safe_int(telemetry.get("samples_count", 0))
+    above_85 = _safe_int(telemetry.get("samples_above_85c", 0))
+    above_90 = _safe_int(telemetry.get("samples_above_90c", 0))
+
+    parts: list[str] = []
+    if peak_cpu is not None:
+        parts.append(f"peak_cpu_temp_c={peak_cpu:.1f}C")
+    if avg_cpu is not None:
+        parts.append(f"avg_cpu_temp_c={avg_cpu:.1f}C")
+    if peak_nvme is not None:
+        parts.append(f"peak_nvme_temp_c={peak_nvme:.1f}C")
+    if max_load is not None:
+        parts.append(f"max_load_1m={max_load:.2f}")
+    if min_mem is not None:
+        parts.append(f"min_mem_avail_mb={min_mem:.1f}MB")
+    if samples_count > 0:
+        parts.append(f"samples_count={samples_count}")
+        parts.append(f"samples_above_85c={above_85}")
+        parts.append(f"samples_above_90c={above_90}")
+    else:
+        if above_85 > 0:
+            parts.append(f"samples_above_85c={above_85}")
+        if above_90 > 0:
+            parts.append(f"samples_above_90c={above_90}")
+
+    by_phase = telemetry.get("by_phase")
+    if isinstance(by_phase, Mapping) and by_phase:
+        hottest_name = ""
+        hottest_metrics: Mapping[str, Any] | None = None
+        hottest_score: tuple[float, float] = (-1.0, -1.0)
+        for pname, pstats in by_phase.items():
+            if not isinstance(pstats, Mapping):
+                continue
+            p_cpu = _finite_number(pstats.get("peak_cpu_temp_c"))
+            p_load = _finite_number(pstats.get("max_load_1m"))
+            score = (
+                p_cpu if p_cpu is not None else -1.0,
+                p_load if p_load is not None else -1.0,
+            )
+            if hottest_metrics is None or score > hottest_score:
+                hottest_score = score
+                hottest_name = str(pname).strip() or "unknown"
+                hottest_metrics = pstats
+        if hottest_metrics is not None and (parts or hottest_score != (-1.0, -1.0)):
+            p_bits: list[str] = []
+            p_cpu = _finite_number(hottest_metrics.get("peak_cpu_temp_c"))
+            p_load = _finite_number(hottest_metrics.get("max_load_1m"))
+            p_mem = _finite_number(hottest_metrics.get("min_mem_avail_mb"))
+            if p_cpu is not None:
+                p_bits.append(f"peak_cpu={p_cpu:.1f}C")
+            if p_load is not None:
+                p_bits.append(f"load={p_load:.2f}")
+            if p_mem is not None:
+                p_bits.append(f"min_mem={p_mem:.1f}MB")
+            if p_bits:
+                parts.append(f"hottest_phase={hottest_name}({', '.join(p_bits)})")
+            else:
+                p_samples = _safe_int(hottest_metrics.get("samples", 0))
+                if p_samples > 0:
+                    parts.append(f"hottest_phase={hottest_name}(samples={p_samples})")
+
+    if not parts:
+        return ""
+    return ", ".join(parts)
+
+
 def _intersect_suites(requested: Sequence[str], available: Sequence[str]) -> list[str]:
     avail_set = {s.strip().lower() for s in available if isinstance(s, str) and s.strip()}
     return [s for s in requested if isinstance(s, str) and s.strip().lower() in avail_set]
@@ -1571,6 +1657,15 @@ class AuditWorkerClient:
                     )
 
         elapsed_s = _safe_float(job_data.get("elapsed_s", 0.0))
+        worker_log_summary = redact_secrets(
+            _truncate_utf8(str(job_data.get("worker_log_summary") or "").strip(), 16_384),
+            [token],
+        )
+        raw_telemetry = job_data.get("telemetry")
+        telemetry_summary = redact_secrets(
+            format_worker_telemetry(raw_telemetry if isinstance(raw_telemetry, Mapping) else None),
+            [token],
+        )
 
         return DynamicVerificationResult(
             ok=True,
@@ -1588,4 +1683,6 @@ class AuditWorkerClient:
             survivors_count=survivors_count,
             uncovered_lines_count=uncovered_lines_count,
             timed_out=(status == "timed_out"),
+            worker_log_summary=worker_log_summary,
+            telemetry_summary=telemetry_summary,
         )

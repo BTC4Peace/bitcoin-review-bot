@@ -16,6 +16,7 @@ from bitcoin_review_bot.audit_worker import (
     format_historical_bugs,
     format_mutation_testing,
     format_static_analysis,
+    format_worker_telemetry,
 )
 from bitcoin_review_bot.config import AuditWorkerConfig
 
@@ -1161,6 +1162,89 @@ class AuditWorkerClientTests(unittest.TestCase):
         cov_md = format_fuzz_coverage(job)
         self.assertIn("Reachability pre-filter: 0/3 candidate target(s) reached changed files", cov_md)
         self.assertIn("filtered out (0 hits): `dbwrapper`, `key`, `rpc`", cov_md)
+
+    def test_format_worker_telemetry_and_dynamic_job_log_telemetry_extraction(self) -> None:
+        self.assertEqual(format_worker_telemetry(None), "")
+        self.assertEqual(format_worker_telemetry({}), "")
+        self.assertEqual(
+            format_worker_telemetry({"samples_count": 0, "peak_cpu_temp_c": None, "max_load_1m": None}),
+            "",
+        )
+
+        formatted = format_worker_telemetry(
+            {
+                "samples_count": 12,
+                "peak_cpu_temp_c": 88.4,
+                "avg_cpu_temp_c": 79.2,
+                "peak_nvme_temp_c": 52.0,
+                "max_load_1m": 14.25,
+                "min_mem_avail_mb": 3120.5,
+                "samples_above_85c": 3,
+                "samples_above_90c": 0,
+                "by_phase": {
+                    "build": {"samples": 4, "peak_cpu_temp_c": 76.0, "max_load_1m": 8.5},
+                    "ctest_all": {
+                        "samples": 8,
+                        "peak_cpu_temp_c": 88.4,
+                        "max_load_1m": 14.25,
+                        "min_mem_avail_mb": 3120.5,
+                    },
+                },
+            }
+        )
+        self.assertIn("peak_cpu_temp_c=88.4C", formatted)
+        self.assertIn("avg_cpu_temp_c=79.2C", formatted)
+        self.assertIn("peak_nvme_temp_c=52.0C", formatted)
+        self.assertIn("max_load_1m=14.25", formatted)
+        self.assertIn("min_mem_avail_mb=3120.5MB", formatted)
+        self.assertIn("samples_count=12", formatted)
+        self.assertIn("samples_above_85c=3", formatted)
+        self.assertIn("samples_above_90c=0", formatted)
+        self.assertIn("hottest_phase=ctest_all(peak_cpu=88.4C, load=14.25, min_mem=3120.5MB)", formatted)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "worker-dyn-log-secret-55555"
+            tok_path.write_text(secret, encoding="utf-8")
+            cfg = AuditWorkerConfig(
+                url="http://127.0.0.1:8787",
+                token_file=tok_path,
+                dynamic_enabled=True,
+            )
+            client = AuditWorkerClient(cfg)
+            long_log = ("é" * 9000) + f"\n[job jlog] DONE token={secret}\n"
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "jlog", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "jlog",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 10.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {"ctest_all": {"ran": True, "ok": True, "total": 1, "passed": 1, "failed": 0}},
+                        "worker_log_summary": long_log,
+                        "telemetry": {
+                            "samples_count": 4,
+                            "peak_cpu_temp_c": 81.0,
+                            "min_mem_avail_mb": 4096.0,
+                            "max_load_1m": 6.5,
+                            "by_phase": {f"phase_{secret}": {"samples": 4, "peak_cpu_temp_c": 81.0}},
+                        },
+                    },
+                ),
+            ):
+                res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+
+        self.assertTrue(res.ok)
+        self.assertLessEqual(len(res.worker_log_summary.encode("utf-8")), 16_384)
+        self.assertTrue(res.worker_log_summary.endswith("... [truncated]"))
+        self.assertNotIn(secret, res.worker_log_summary)
+        self.assertIn("peak_cpu_temp_c=81.0C", res.telemetry_summary)
+        self.assertIn("min_mem_avail_mb=4096.0MB", res.telemetry_summary)
+        self.assertIn("[REDACTED]", res.telemetry_summary)
+        self.assertNotIn(secret, res.telemetry_summary)
 
 
 if __name__ == "__main__":

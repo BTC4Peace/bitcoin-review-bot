@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import logging
 import sqlite3
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from bitcoin_audit_worker.dynamic_runner import (
     DynamicRunner,
 )
 from bitcoin_audit_worker.git_sync import GitCloneManager, run_git
+from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.rag_engine import RagEngine
 from bitcoin_audit_worker.server import (
     WorkerConfig,
@@ -123,6 +125,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
         root: Path,
         *,
         secret_token: str = "contract-secret-token-987654",
+        log_buffer: WorkerLogRingBuffer | None = None,
     ):
         upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
         bugs_path = root / "bugs.jsonl"
@@ -166,14 +169,18 @@ class TestDynamicContractLoopback(unittest.TestCase):
 
         gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
         dyn_cfg = cfg.to_dynamic_config()
-        runner = DynamicRunner(dyn_cfg, gm)
-        dm = DynamicJobManager(dyn_cfg, gm, runner=runner)
+        if log_buffer is None:
+            runner = DynamicRunner(dyn_cfg, gm)
+            dm: DynamicJobManager | None = DynamicJobManager(dyn_cfg, gm, runner=runner)
+        else:
+            dm = None
 
         server = build_server(
             cfg,
             git_manager=gm,
             rag_engine=rag,
             dynamic_manager=dm,
+            log_buffer=log_buffer,
             start_rag=False,
             start_dynamic_warmup=False,
         )
@@ -194,7 +201,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
             "token_file": token_file,
             "secret": secret_token,
             "cfg": cfg,
-            "dm": dm,
+            "dm": server.dynamic_manager,
             "port": port,
             "stop": stop,
             "thread": thread,
@@ -1325,6 +1332,142 @@ class TestDynamicContractLoopback(unittest.TestCase):
                 )
             finally:
                 self._stop_worker(ctx)
+
+    def test_worker_log_summary_and_telemetry_loopback_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = "loopback-log-secret-token-777888"
+            log_buf = WorkerLogRingBuffer(maxlen=500, pre_job_cap=20)
+            log_buf.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+
+            worker_logger = logging.getLogger("bitcoin_audit_worker")
+            prev_level = worker_logger.level
+            worker_logger.addHandler(log_buf)
+            if worker_logger.getEffectiveLevel() > logging.INFO:
+                worker_logger.setLevel(logging.INFO)
+
+            ctx = self._start_worker(root, secret_token=secret, log_buffer=log_buf)
+            try:
+                client = self._make_client(ctx["port"], ctx["token_file"])
+
+                # 1. GET /v1/health advertises worker_log_summary in capabilities.
+                code, raw_health = _http_get_json(ctx["port"], "/v1/health", ctx["secret"])
+                self.assertEqual(code, 200)
+                self.assertIn("analyze_patch", raw_health.get("capabilities", []))
+                self.assertIn("worker_log_summary", raw_health.get("capabilities", []))
+                self.assertIs(ctx["dm"].runner.log_buffer, log_buf)
+
+                health_res = client.check_health()
+                self.assertTrue(health_res.ok)
+
+                # Emit pre-job warmup (kept) and ordinary INFO (excluded).
+                worker_logger.info("[warmup] Stage 1/1: primary DONE (1.5s)")
+                worker_logger.info("ordinary pre-job info line that must not be included")
+
+                fake_snap = {
+                    "cpu_temp_c": 86.5,
+                    "cpu_sensor": "k10temp",
+                    "nvme_temp_c": 49.0,
+                    "sys_max_temp_c": 86.5,
+                    "sensors": {"k10temp:tctl": 86.5, "nvme:composite": 49.0},
+                    "load_1m": 7.5,
+                    "load_5m": 6.2,
+                    "mem_total_mb": 61440.0,
+                    "mem_avail_mb": 4096.0,
+                }
+
+                def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, on_line=None):
+                    cmd_list = list(cmd)
+                    exe = Path(cmd_list[0]).name
+                    if cmd_list[:2] == ["cmake", "--build"]:
+                        return 0, "[100/100] Built\n", False, 0.1
+                    if exe == "ctest":
+                        if on_line is not None:
+                            on_line("  1/100 Test #1: first_test ............   Passed    0.01 sec\n")
+                            on_line(" 51/100 Test #51: mid_test .............   Passed    0.02 sec\n")
+                            on_line("100/100 Test #100: last_test ...........   Passed    0.03 sec\n")
+                        worker_logger.info("[job other999] unrelated concurrent job progress")
+                        worker_logger.warning("worker note echoing token=%s", secret)
+                        return 0, "100% tests passed, 0 tests failed out of 100\n", False, 0.2
+                    return 0, "", False, 0.05
+
+                with (
+                    _sandbox_safe_file_transport(ctx["upstream"], ctx["pr_sha"]),
+                    mock.patch(
+                        "bitcoin_audit_worker.telemetry.read_system_snapshot",
+                        return_value=fake_snap,
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                        side_effect=fake_subproc,
+                    ),
+                ):
+                    dyn_res = client.run_dynamic_job(
+                        ctx["upstream"].as_uri(),
+                        ctx["base_sha"],
+                        ctx["head_sha"],
+                        pr_number=303,
+                        has_prod_cpp_changes=True,
+                        suites=["ctest_all"],
+                        changed_files=["src/validation.cpp"],
+                    )
+
+                self.assertTrue(dyn_res.ok)
+                self.assertTrue(dyn_res.ran)
+                self.assertTrue(dyn_res.all_passed)
+
+                last_done = ctx["dm"].status().get("last_completed_job")
+                self.assertIsInstance(last_done, dict)
+                job_id = str(last_done["job_id"])
+                job_tag = job_id[:8]
+
+                # 2. Verify raw GET /v1/dynamic/jobs/<id> payload contains worker_log_summary & telemetry.
+                code_job, raw_job = _http_get_json(ctx["port"], f"/v1/dynamic/jobs/{job_id}", ctx["secret"])
+                self.assertEqual(code_job, 200)
+                self.assertIn(f"[job {job_tag}] DONE status=completed", raw_job.get("worker_log_summary", ""))
+                self.assertEqual(raw_job["telemetry"]["peak_cpu_temp_c"], 86.5)
+                self.assertEqual(raw_job["telemetry"]["min_mem_avail_mb"], 4096.0)
+
+                # 3. Verify DynamicVerificationResult populated & redacted over loopback.
+                self.assertIn("[warmup] Stage 1/1: primary DONE", dyn_res.worker_log_summary)
+                self.assertNotIn("ordinary pre-job info line", dyn_res.worker_log_summary)
+                self.assertNotIn("[job other999]", dyn_res.worker_log_summary)
+                self.assertIn(f"[job {job_tag}] START", dyn_res.worker_log_summary)
+                self.assertIn("[... 3 progress ticks omitted ...]", dyn_res.worker_log_summary)
+                self.assertIn(f"[job {job_tag}] ctest_all -> OK", dyn_res.worker_log_summary)
+                self.assertIn(f"[job {job_tag}] DONE status=completed", dyn_res.worker_log_summary)
+                self.assertIn("[REDACTED]", dyn_res.worker_log_summary)
+                self.assertNotIn(secret, dyn_res.worker_log_summary)
+
+                self.assertIn("peak_cpu_temp_c=86.5C", dyn_res.telemetry_summary)
+                self.assertIn("avg_cpu_temp_c=86.5C", dyn_res.telemetry_summary)
+                self.assertIn("peak_nvme_temp_c=49.0C", dyn_res.telemetry_summary)
+                self.assertIn("max_load_1m=7.50", dyn_res.telemetry_summary)
+                self.assertIn("min_mem_avail_mb=4096.0MB", dyn_res.telemetry_summary)
+                self.assertIn("samples_above_85c=", dyn_res.telemetry_summary)
+                self.assertIn("hottest_phase=", dyn_res.telemetry_summary)
+                self.assertNotIn(secret, dyn_res.telemetry_summary)
+
+                # 4. Prompt isolation (R3): audit prompt formatting never receives worker_log_summary or telemetry_summary.
+                rendered = format_audit_user_content(
+                    DiffPayload(
+                        base_sha=ctx["base_sha"],
+                        merge_sha=ctx["head_sha"],
+                        title="Loopback Log Contract PR",
+                        body="",
+                        diff_stat="1 file changed",
+                        diff="diff --git a/src/validation.cpp b/src/validation.cpp\n",
+                        diff_mode="W",
+                        changed_files=("src/validation.cpp",),
+                        dynamic_verification=dyn_res.markdown,
+                    )
+                )
+                self.assertNotIn("[warmup] Stage 1/1", rendered)
+                self.assertNotIn("peak_cpu_temp_c=86.5C", rendered)
+            finally:
+                self._stop_worker(ctx)
+                worker_logger.removeHandler(log_buf)
+                worker_logger.setLevel(prev_level)
 
 
 if __name__ == "__main__":

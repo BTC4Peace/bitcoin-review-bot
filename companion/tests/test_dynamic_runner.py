@@ -2642,6 +2642,109 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(res_b["suites"]["fuzz_coverage"]["targets_filtered_out"], ["dbwrapper"])
             self.assertEqual(res_b["suites"]["fuzz_coverage"]["targets_pinned"], ["sqlite_direct"])
 
+    def test_log_buffer_integration_captures_done_and_collapses_ticks(self) -> None:
+        import logging
+        from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                enabled=False,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            log_buf = WorkerLogRingBuffer(maxlen=200, pre_job_cap=10)
+            log_buf.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+
+            # 1. DynamicJobManager forwards log_buffer and attaches onto explicit runner when None
+            mgr_default = DynamicJobManager(cfg, gm, log_buffer=log_buf)
+            self.assertIs(mgr_default.runner.log_buffer, log_buf)
+
+            explicit_runner = DynamicRunner(cfg, gm)
+            self.assertIsNone(explicit_runner.log_buffer)
+            mgr_explicit = DynamicJobManager(cfg, gm, runner=explicit_runner, log_buffer=log_buf)
+            self.assertIs(mgr_explicit.runner.log_buffer, log_buf)
+
+            other_buf = WorkerLogRingBuffer()
+            runner_with_existing = DynamicRunner(cfg, gm, log_buffer=other_buf)
+            mgr_preserve = DynamicJobManager(cfg, gm, runner=runner_with_existing, log_buffer=log_buf)
+            self.assertIs(mgr_preserve.runner.log_buffer, other_buf)
+
+            # 2. run_job captures log_start_seq, emits DONE before snapshot, and returns worker_log_summary
+            dyn_logger = logging.getLogger("bitcoin_audit_worker.dynamic")
+            dyn_logger.addHandler(log_buf)
+            prev_level = dyn_logger.level
+            if dyn_logger.getEffectiveLevel() > logging.INFO:
+                dyn_logger.setLevel(logging.INFO)
+            try:
+                dyn_logger.info("[warmup] Stage 1/1: primary DONE (1.0s)")
+                dyn_logger.info("unrelated pre-job info")
+
+                def fake_call(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                    dyn_logger.info("[job joblog01] ctest_all: 1/100 (1s)")
+                    dyn_logger.info("[job joblog01] ctest_all: 50/100 (10s)")
+                    dyn_logger.info("[job joblog01] ctest_all: 100/100 (20s)")
+                    dyn_logger.info("[job other999] ctest_all: 1/10 (1s)")
+                    return 0, "100% tests passed, 0 tests failed out of 100\n", False, 1.0
+
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch.object(
+                        explicit_runner,
+                        "_run_primary_build",
+                        return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                    ),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_call),
+                ):
+                    res = explicit_runner.run_job(
+                        job_id="joblog01deadbeef",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        has_prod_cpp_changes=True,
+                        suites=["ctest_all"],
+                        changed_files=["src/validation.cpp"],
+                    )
+
+                summary = res.get("worker_log_summary", "")
+                self.assertIn("[warmup] Stage 1/1: primary DONE", summary)
+                self.assertNotIn("unrelated pre-job info", summary)
+                self.assertIn("[job joblog01] START", summary)
+                self.assertIn("[... 3 progress ticks omitted ...]", summary)
+                self.assertNotIn("[job other999]", summary)
+                self.assertIn("[job joblog01] ctest_all -> OK", summary)
+                self.assertIn("[job joblog01] DONE status=completed", summary)
+
+                # Without log_buffer, worker_log_summary is ""
+                runner_no_buf = DynamicRunner(cfg, gm)
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch.object(
+                        runner_no_buf,
+                        "_run_primary_build",
+                        return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                    ),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_call),
+                ):
+                    res_no_buf = runner_no_buf.run_job(
+                        job_id="jobnobuf0000",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        has_prod_cpp_changes=True,
+                        suites=["ctest_all"],
+                        changed_files=["src/validation.cpp"],
+                    )
+                self.assertEqual(res_no_buf["worker_log_summary"], "")
+            finally:
+                dyn_logger.removeHandler(log_buf)
+                dyn_logger.setLevel(prev_level)
+
 
 if __name__ == "__main__":
     unittest.main()

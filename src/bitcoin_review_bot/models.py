@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -106,6 +106,8 @@ class DynamicVerificationResult:
     survivors_count: int = 0
     uncovered_lines_count: int = 0
     timed_out: bool = False
+    worker_log_summary: str = ""
+    telemetry_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,3 +189,24 @@ class PipelineResult:
     test_auditor: StageResult | None = None
     target_compile_failed: bool = False
     target_compile_error: str = ""
+    payload: DiffPayload | None = None
+    worker_result: WorkerAnalysisResult | None = None
+    dynamic_result: DynamicVerificationResult | None = None
+    bot_cycle_events: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PostReviewReport:
+    """Outcome of the post-review QA and meta-auditor stage."""
+
+    ok: bool
+    verdict: Literal["good", "attention", "flaw"]
+    summary_markdown: str
+    hygiene_findings: tuple[str, ...] = ()
+    model: str = ""
+    backend_name: str = ""
+    usage: TokenUsage = field(default_factory=TokenUsage)
+    elapsed_s: float = 0.0
+    rounds_used: int = 0
+    report_path: Path | None = None
+    error: str = ""
