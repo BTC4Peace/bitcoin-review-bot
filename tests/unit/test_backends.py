@@ -811,6 +811,40 @@ child.wait()
                 with self.assertRaises(ProcessLookupError):
                     os.kill(grandchild_pid, 0)
 
+    def test_agy_cli_stages_post_review_offload_tags(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import (
+            _OFFLOAD_SECTION_TAGS,
+            _stage_large_prompt_context,
+        )
+
+        for tag in ("posted_review", "post_review_hygiene", "worker_logs", "bot_stats"):
+            self.assertIn(tag, _OFFLOAD_SECTION_TAGS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt_dir = Path(tmp) / "prompt"
+            prompt_dir.mkdir()
+            user_content = (
+                f"<posted_review>\n{'R' * 8000}\n</posted_review>\n\n"
+                f"<post_review_hygiene>\n{'H' * 8000}\n</post_review_hygiene>\n\n"
+                f"<worker_logs>\n{'W' * 8000}\n</worker_logs>\n\n"
+                f"<bot_stats>\n{'S' * 8000}\n</bot_stats>\n"
+            )
+            compact, ctx_dir = _stage_large_prompt_context("SYS", user_content, prompt_dir)
+            self.assertIsNotNone(ctx_dir)
+            assert ctx_dir is not None
+            staged_files = sorted(p.name for p in ctx_dir.iterdir() if p.is_file())
+            self.assertEqual(
+                staged_files,
+                [
+                    "01_posted_review.md",
+                    "02_post_review_hygiene.md",
+                    "03_worker_logs.md",
+                    "04_bot_stats.md",
+                ],
+            )
+            self.assertIn("<staged_context_files>", compact)
+            self.assertLessEqual(len(compact.encode("utf-8")), 24_000)
+
 
 if __name__ == "__main__":
     unittest.main()

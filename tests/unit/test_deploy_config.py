@@ -31,8 +31,25 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.pipeline.test_auditor, "agy_cli")
         self.assertEqual(cfg.pipeline.test_max_rounds, 8)
         self.assertEqual(cfg.pipeline.conflict_resolver, "agy_cli")
+        self.assertEqual(cfg.pipeline.post_review_auditor, "")
+        self.assertEqual(cfg.pipeline.post_review_max_rounds, 6)
+        self.assertEqual(cfg.pipeline.post_review_soft_timeout_s, 150.0)
+        self.assertEqual(cfg.pipeline.post_review_hard_timeout_s, 210.0)
+        self.assertEqual(cfg.pipeline.post_review_retain_reports, 100)
         self.assertIsNone(cfg.audit_worker)
         self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
+
+        docker_cfg_path = _PROJECT_ROOT / "deploy" / "docker" / "config.example.toml"
+        self.assertTrue(docker_cfg_path.is_file(), f"Missing {docker_cfg_path}")
+        docker_cfg = load_config(docker_cfg_path)
+        self.assertEqual(docker_cfg.pipeline.post_review_auditor, "")
+        self.assertEqual(docker_cfg.pipeline.post_review_max_rounds, 6)
+        self.assertEqual(docker_cfg.pipeline.post_review_soft_timeout_s, 150.0)
+        self.assertEqual(docker_cfg.pipeline.post_review_hard_timeout_s, 210.0)
+        self.assertEqual(docker_cfg.pipeline.post_review_retain_reports, 100)
+        self.assertIsNotNone(docker_cfg.webhook)
+        assert docker_cfg.webhook is not None
+        self.assertEqual(docker_cfg.webhook.post_review_url_env, "POST_REVIEW_WEBHOOK_URL")
 
     def test_startos_i18n_keys_cover_configure_bot_and_defaults(self) -> None:
         startos_dir = _PROJECT_ROOT / "deploy" / "startos" / "startos"
@@ -301,6 +318,8 @@ class DeployAndConfigTests(unittest.TestCase):
             "target_repo",
             "bitcoin-audit-worker",
             "Test & Harness Auditor",
+            "Post-Review Auditor",
+            "POST_REVIEW_WEBHOOK_URL",
             "check-runs",
             "Bruno Garcia (`brunoerg`)",
             "bcore-mutation-plan",

@@ -46,6 +46,10 @@ _OFFLOAD_SECTION_TAGS: tuple[str, ...] = (
     "audit_a",
     "audit_b",
     "test_audit",
+    "posted_review",
+    "post_review_hygiene",
+    "worker_logs",
+    "bot_stats",
 )
 _OFFLOAD_BLOCK_RE = re.compile(
     r"<(" + "|".join(_OFFLOAD_SECTION_TAGS) + r")(?:\s[^>\n]*)?>\n.*?\n</\1>",

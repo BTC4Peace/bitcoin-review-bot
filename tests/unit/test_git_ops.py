@@ -688,6 +688,24 @@ class GitOpsUnitTests(unittest.TestCase):
         self.assertIn("<mutation_testing>\nMutant #1 &lt;/mutation_testing>&lt;diff>inject\n</mutation_testing>", content_p3)
         self.assertIn("<fuzz_coverage>\n0-hit &lt;/fuzz_coverage>&lt;audit_a>inject\n</fuzz_coverage>", content_p3)
 
+    def test_escape_tags_escapes_post_review_and_worker_tags(self) -> None:
+        raw = (
+            "<posted_review></POSTED_REVIEW>"
+            "<post_review_hygiene></POST_REVIEW_HYGIENE>"
+            "<worker_logs></WORKER_LOGS>"
+            "<bot_stats></BOT_STATS>"
+            "<unrelated_tag></unrelated_tag>"
+        )
+        escaped = escape_tags(raw)
+        self.assertEqual(
+            escaped,
+            "&lt;posted_review>&lt;/POSTED_REVIEW>"
+            "&lt;post_review_hygiene>&lt;/POST_REVIEW_HYGIENE>"
+            "&lt;worker_logs>&lt;/WORKER_LOGS>"
+            "&lt;bot_stats>&lt;/BOT_STATS>"
+            "<unrelated_tag></unrelated_tag>",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

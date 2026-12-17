@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -17,9 +19,14 @@ from bitcoin_review_bot.direct_sync import (
     load_direct_sync_state,
     save_direct_sync_state,
 )
-from bitcoin_review_bot.models import PipelineResult, PreflightResult, PullRequestInfo
+from bitcoin_review_bot.models import PipelineResult, PostReviewReport, PreflightResult, PullRequestInfo, TokenUsage
 from bitcoin_review_bot.pipeline import run_review_pipeline
-from bitcoin_review_bot.webhook import DiscordWebhookNotifier, validate_webhook_url
+from bitcoin_review_bot.webhook import (
+    POST_REVIEW_VERDICT_COLORS,
+    DiscordWebhookNotifier,
+    _embed_char_count,
+    validate_webhook_url,
+)
 
 _MINIMAL_TOML = """
 [repository]
@@ -383,6 +390,319 @@ class DirectSyncWebhookHooksTests(unittest.TestCase):
                 res_worker = run_review_pipeline(cfg, pr, sync_clone=False)
             self.assertTrue(res_worker.preflight_failed)
             self.assertFalse(res_worker.quota_blocked)
+
+
+class DiscordEmbedAndPostReviewTests(unittest.TestCase):
+    def test_verdict_colors_and_primary_embed_metadata(self) -> None:
+        self.assertEqual(
+            POST_REVIEW_VERDICT_COLORS,
+            {"good": 0x2ECC71, "attention": 0xF1C40F, "flaw": 0xE74C3C},
+        )
+
+        for verdict, expected_color in POST_REVIEW_VERDICT_COLORS.items():
+            sent: list[dict[str, Any]] = []
+
+            def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+                sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+                return 204
+
+            notifier = DiscordWebhookNotifier(
+                "https://discord.com/api/webhooks/111/abc",
+                http_post_fn=fake_post,
+                sleep_fn=lambda _: None,
+            )
+            report = PostReviewReport(
+                ok=True,
+                verdict=verdict,  # type: ignore[arg-type]
+                summary_markdown="## 1. Review & Finding Quality\nAll citations verified.",
+                model="gemini-4-neon-high",
+                backend_name="agy_cli",
+                usage=TokenUsage(prompt=1200, completion=300, total=1500),
+                elapsed_s=8.5,
+                rounds_used=2,
+            )
+            ok = notifier.notify_post_review_report(
+                report,
+                pr_url="https://github.com/org/repo/pull/42",
+                pr_number=42,
+                title="Merge bitcoin/bitcoin#31000",
+                action="opened",
+                triage="routine",
+                dynamic_summary="all passed",
+                tokens_summary="1,500 tok",
+                worker_health="peak 68C",
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(sent), 1)
+            embed = sent[0]["payload"]["embeds"][0]
+            self.assertEqual(embed["color"], expected_color)
+            self.assertEqual(embed["url"], "https://github.com/org/repo/pull/42")
+            self.assertIn(verdict.upper(), embed["title"])
+            self.assertIn("PR #42", embed["title"])
+            field_map = {f["name"]: f["value"] for f in embed["fields"]}
+            self.assertEqual(field_map["Triage"], "routine")
+            self.assertEqual(field_map["Dynamic"], "all passed")
+            self.assertEqual(field_map["Tokens"], "1,500 tok")
+            self.assertEqual(field_map["Worker Health"], "peak 68C")
+            self.assertIn("agy_cli", embed["footer"]["text"])
+
+    def test_redaction_runs_before_capping_and_chunking(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+            return 204
+
+        short_secret = "s3cr"  # 4 chars -> expands to 10-char "[REDACTED]"
+        override_url = "https://discord.com/api/webhooks/999/overrideSecretToken"
+        notifier = DiscordWebhookNotifier(
+            "https://discord.com/api/webhooks/111/primarySecretToken",
+            extra_secrets=(short_secret,),
+            http_post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+
+        # Construct strings where expanding "s3cr" -> "[REDACTED]" would push past Discord caps
+        # if capping happened before redaction.
+        long_title = ("A" * 240) + f" {short_secret} {short_secret} {short_secret}"
+        long_field = ("B" * 1015) + f" {short_secret} {override_url}"
+        long_summary = ("Word " * 778) + f"{short_secret} {short_secret} {override_url}"
+
+        report = PostReviewReport(
+            ok=True,
+            verdict="attention",
+            summary_markdown=long_summary,
+            model=f"model-{short_secret}",
+            backend_name="agy_cli",
+        )
+        ok = notifier.notify_post_review_report(
+            report,
+            pr_url="https://github.com/org/repo/pull/55",
+            pr_number=55,
+            title=long_title,
+            triage=long_field,
+            webhook_url_override=override_url,
+            extra_secrets=("extraPerCallSecret",),
+        )
+        self.assertTrue(ok)
+        self.assertGreaterEqual(len(sent), 1)
+        for req in sent:
+            self.assertEqual(req["url"], override_url)
+            embeds = req["payload"]["embeds"]
+            self.assertLessEqual(sum(_embed_char_count(e) for e in embeds), 5800)
+            for embed in embeds:
+                self.assertLessEqual(len(embed.get("title", "")), 256)
+                self.assertLessEqual(len(embed.get("description", "")), 3900)
+                self.assertLessEqual(len(embed.get("footer", {}).get("text", "")), 2048)
+                for f in embed.get("fields", []):
+                    self.assertLessEqual(len(f["name"]), 256)
+                    self.assertLessEqual(len(f["value"]), 1024)
+            raw_json = json.dumps(req["payload"])
+            self.assertNotIn(short_secret, raw_json)
+            self.assertNotIn("overrideSecretToken", raw_json)
+            self.assertNotIn("primarySecretToken", raw_json)
+
+    def test_send_embeds_per_field_caps_and_redacts_all_fields(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+            return 204
+
+        notifier = DiscordWebhookNotifier(
+            "https://discord.com/api/webhooks/111/baseSecret",
+            http_post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+        secret = "tokX"
+        ok = notifier.send_embeds(
+            [
+                {
+                    "title": f"{secret} " + ("T" * 400),
+                    "description": f"{secret} " + ("D" * 4500),
+                    "url": f"https://example.com/{secret}",
+                    "footer": {"text": f"{secret} " + ("F" * 2500)},
+                    "fields": [
+                        {
+                            "name": f"{secret} " + ("N" * 300),
+                            "value": f"{secret} " + ("V" * 1500),
+                            "inline": True,
+                        }
+                    ],
+                }
+            ],
+            content=f"Head {secret} " + ("C" * 2200),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 1)
+        payload = sent[0]["payload"]
+        self.assertLessEqual(len(payload["content"]), 1950)
+        self.assertNotIn(secret, payload["content"])
+        embed = payload["embeds"][0]
+        self.assertLessEqual(len(embed["title"]), 256)
+        self.assertLessEqual(len(embed["description"]), 3900)
+        self.assertLessEqual(len(embed["footer"]["text"]), 2048)
+        self.assertLessEqual(len(embed["fields"][0]["name"]), 256)
+        self.assertLessEqual(len(embed["fields"][0]["value"]), 1024)
+        self.assertLessEqual(_embed_char_count(embed), 5800)
+        raw = json.dumps(payload)
+        self.assertNotIn(secret, raw)
+        self.assertNotIn("baseSecret", raw)
+
+    def test_overhead_aware_primary_embed_and_clean_splitting(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+            return 204
+
+        notifier = DiscordWebhookNotifier(
+            "https://discord.com/api/webhooks/111/abc",
+            http_post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+
+        # Heavy metadata overhead (~3650 chars) leaves ~2150 chars for primary description,
+        # forcing a clean split across multiple embeds and multiple POSTs (<= 5800 each).
+        big_field = "metric=" + ("x" * 850)
+        paragraphs = [
+            f"Paragraph {idx}: This sentence checks clean boundary splitting without cutting mid-sentence."
+            for idx in range(1, 55)
+        ]
+        long_markdown = "\n\n".join(paragraphs)
+
+        report = PostReviewReport(
+            ok=True,
+            verdict="flaw",
+            summary_markdown=long_markdown,
+            model="gemini-4-neon-high",
+            backend_name="agy_cli",
+            elapsed_s=12.0,
+            rounds_used=4,
+        )
+        ok = notifier.notify_post_review_report(
+            report,
+            pr_number=77,
+            title="Large metadata overhead test",
+            triage=big_field,
+            dynamic_summary=big_field,
+            tokens_summary=big_field,
+            worker_health=big_field,
+        )
+        self.assertTrue(ok)
+        self.assertGreaterEqual(len(sent), 2)
+
+        all_embeds: list[dict[str, Any]] = []
+        for req in sent:
+            batch = req["payload"]["embeds"]
+            self.assertLessEqual(len(batch), 10)
+            self.assertLessEqual(sum(_embed_char_count(e) for e in batch), 5800)
+            all_embeds.extend(batch)
+
+        self.assertGreaterEqual(len(all_embeds), 2)
+        self.assertLessEqual(_embed_char_count(all_embeds[0]), 5800)
+        for idx, follow in enumerate(all_embeds[1:], start=2):
+            self.assertIn(f"(continued {idx}/{len(all_embeds)})", follow["title"])
+            self.assertLessEqual(len(follow["description"]), 3900)
+
+        reconstructed = "\n\n".join(e["description"] for e in all_embeds)
+        for idx in range(1, 55):
+            self.assertIn(
+                f"Paragraph {idx}: This sentence checks clean boundary splitting without cutting mid-sentence.",
+                reconstructed,
+            )
+
+    def test_send_embeds_batches_over_10_embeds_and_content_only_on_first_post(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append(json.loads(body.decode("utf-8")))
+            return 204
+
+        notifier = DiscordWebhookNotifier(
+            "https://discord.com/api/webhooks/111/abc",
+            http_post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+        embeds = [{"title": f"Item {i}", "description": f"Body {i}"} for i in range(12)]
+        ok = notifier.send_embeds(embeds, content="Batch header")
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(len(sent[0]["embeds"]), 10)
+        self.assertEqual(len(sent[1]["embeds"]), 2)
+        self.assertEqual(sent[0].get("content"), "Batch header")
+        self.assertNotIn("content", sent[1])
+
+    def test_http_429_retry_after_on_send_embeds(self) -> None:
+        sleeps: list[float] = []
+        attempts = {"n": 0}
+
+        def flaky_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.HTTPError(
+                    url,
+                    429,
+                    "Too Many Requests",
+                    {"Retry-After": "1.25"},  # type: ignore[arg-type]
+                    io.BytesIO(b""),
+                )
+            return 204
+
+        notifier = DiscordWebhookNotifier(
+            "https://discord.com/api/webhooks/111/abc",
+            max_retries=2,
+            http_post_fn=flaky_post,
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(notifier.send_embeds([{"title": "Retry test", "description": "ok"}]))
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(sleeps, [1.25])
+
+    def test_webhook_url_override_works_when_primary_disabled(self) -> None:
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+            return 204
+
+        notifier = DiscordWebhookNotifier(
+            "",
+            http_post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+        self.assertFalse(notifier.enabled)
+        # Without override -> cleanly returns False
+        self.assertFalse(notifier.send_embeds([{"title": "Skipped", "description": "none"}]))
+        self.assertEqual(len(sent), 0)
+
+        # With override -> delivers even though enabled=False
+        override = "https://discord.com/api/webhooks/777/overrideTok"
+        report = PostReviewReport(
+            ok=False,
+            verdict="attention",
+            summary_markdown=f"Fallback check mentioning {override}",
+            error="quota exhausted",
+        )
+        self.assertTrue(
+            notifier.notify_post_review_report(
+                report,
+                pr_number=99,
+                webhook_url_override=override,
+            )
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["url"], override)
+        self.assertNotIn("overrideTok", json.dumps(sent[0]["payload"]))
+
+        # Invalid override URL returns False without raising
+        self.assertFalse(
+            notifier.send_embeds(
+                [{"title": "Bad URL", "description": "test"}],
+                webhook_url_override="http://insecure.example/hook",
+            )
+        )
 
 
 if __name__ == "__main__":

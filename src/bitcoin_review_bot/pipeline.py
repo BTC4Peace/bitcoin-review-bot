@@ -157,6 +157,8 @@ def run_preflight_checks(
     for name in role_backends:
         if name not in ordered_names:
             ordered_names.append(name)
+    if cfg.pipeline.post_review_auditor and cfg.pipeline.post_review_auditor not in ordered_names:
+        ordered_names.append(cfg.pipeline.post_review_auditor)
     if include_all_configured:
         for name in sorted(cfg.backends.keys()):
             if name not in ordered_names:
@@ -219,6 +221,8 @@ def format_credit_report(
         and (cfg.direct_sync is None or cfg.direct_sync.auto_resolve_conflicts)
     ):
         role_entries.append(("Conflict Resolver", cfg.pipeline.conflict_resolver))
+    if cfg.pipeline.post_review_auditor:
+        role_entries.append(("Post-Review Auditor", cfg.pipeline.post_review_auditor))
     for role_label, bname in role_entries:
         role_map.setdefault(bname, []).append(role_label)
 
@@ -532,6 +536,7 @@ def run_review_pipeline(
     abort_on_target_compile_fail: bool = False,
 ) -> PipelineResult:
     """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
+    cycle_events: list[str] = []
     backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
     backend_b = _resolve_backend(cfg.pipeline.audit_b, cfg, backend_overrides)
     backend_judge = _resolve_backend(cfg.pipeline.judge, cfg, backend_overrides)
@@ -560,6 +565,7 @@ def run_review_pipeline(
             )
             msg = redact_secrets("Pre-audit credit/quota check failed: " + "; ".join(reasons))
             _log_pipeline(f"PR #{pr.number}: {msg}")
+            cycle_events.append("preflight: failed")
             return PipelineResult(
                 pr_number=pr.number,
                 degraded=True,
@@ -567,7 +573,9 @@ def run_review_pipeline(
                 error=msg,
                 preflight_failed=True,
                 quota_blocked=llm_quota_failed,
+                bot_cycle_events=tuple(cycle_events),
             )
+        cycle_events.append("preflight: ok")
 
     if sync_clone:
         ensure_detached_clone(
@@ -642,16 +650,21 @@ def run_review_pipeline(
             if not worker_fail_open:
                 msg = f"Audit worker analysis failed: {redacted_err}"
                 _log_pipeline(f"PR #{pr.number}: {msg}")
+                cycle_events.append(f"audit_worker: failed ({redacted_err})")
                 return PipelineResult(
                     pr_number=pr.number,
                     degraded=True,
                     ok=False,
                     error=msg,
                     preflight_failed=True,
+                    payload=payload,
+                    worker_result=worker_res,
+                    bot_cycle_events=tuple(cycle_events),
                 )
             _log_pipeline(
                 f"PR #{pr.number}: warning: audit worker failed (fail_open=true): {redacted_err}"
             )
+            cycle_events.append(f"audit_worker: fail-open ({redacted_err})")
         else:
             payload = replace(
                 payload,
@@ -659,6 +672,7 @@ def run_review_pipeline(
                 historical_bugs=worker_res.historical_bugs_markdown,
                 ci_status=ci_status,
             )
+            cycle_events.append(f"audit_worker: ok ({worker_res.elapsed_s:.1f}s)")
             _log_pipeline(
                 f"PR #{pr.number}: audit_worker OK ({worker_res.elapsed_s:.1f}s, "
                 f"prod_cpp={worker_res.has_prod_cpp_changes}, "
@@ -746,6 +760,19 @@ def run_review_pipeline(
                     error=redact_secrets(str(exc)),
                 )
 
+    if dyn_res is not None:
+        if not dyn_res.ok and not dyn_res.ran:
+            cycle_events.append(f"dynamic: unavailable ({redact_secrets(dyn_res.error or 'error')})")
+        elif dyn_res.ran and not dyn_res.all_passed:
+            dyn_state = "timed_out" if dyn_res.timed_out else "failed"
+            cycle_events.append(
+                f"dynamic: {dyn_state} ({redact_secrets(dyn_res.summary_line or dyn_res.failure_summary or '')})"
+            )
+        elif dyn_res.ran:
+            cycle_events.append(f"dynamic: ok ({redact_secrets(dyn_res.summary_line or '')})")
+        else:
+            cycle_events.append(f"dynamic: skipped ({redact_secrets(dyn_res.summary_line or '')})")
+
     if (
         abort_on_target_compile_fail
         and dyn_res is not None
@@ -761,6 +788,7 @@ def run_review_pipeline(
         _log_pipeline(
             f"PR #{pr.number}: Target-base compile failed; aborting before LLM audit (0 tokens spent)."
         )
+        cycle_events.append("target_compile: failed (0 LLM tokens)")
         return PipelineResult(
             pr_number=pr.number,
             degraded=False,
@@ -768,6 +796,10 @@ def run_review_pipeline(
             error=compile_err,
             target_compile_failed=True,
             target_compile_error=compile_err,
+            payload=payload,
+            worker_result=worker_res,
+            dynamic_result=dyn_res,
+            bot_cycle_events=tuple(cycle_events),
         )
 
     if dyn_res is not None and dyn_res.ran:
@@ -880,6 +912,11 @@ def run_review_pipeline(
             f"{_format_stage_summary('Audit B', audit_b)}"
         )
 
+    cycle_events.append(_format_stage_summary("Audit A", audit_a))
+    cycle_events.append(_format_stage_summary("Audit B", audit_b))
+    if test_res is not None:
+        cycle_events.append(_format_stage_summary("Test Auditor", test_res))
+
     judge_res: StageResult | None = None
     banners: list[str] = []
     degraded = False
@@ -896,6 +933,10 @@ def run_review_pipeline(
                 degraded=True,
                 ok=False,
                 error=test_res.error or f"Test Auditor ({cfg.pipeline.test_auditor}) failed.",
+                payload=payload,
+                worker_result=worker_res,
+                dynamic_result=dyn_res,
+                bot_cycle_events=tuple(cycle_events),
             )
         banners.append(
             f"> ⚠️ **Warning** (test auditor fallback): Test Auditor skipped "
@@ -932,6 +973,7 @@ def run_review_pipeline(
         )
         _log_pipeline(f"PR #{pr.number}: running Judge ({cfg.pipeline.judge})...")
         judge_res = _run_stage_safe(backend_judge, req_judge)
+        cycle_events.append(_format_stage_summary("Judge", judge_res))
         _log_pipeline(f"PR #{pr.number}: {_format_stage_summary('Judge', judge_res)}")
 
         if judge_res.ok:
@@ -972,6 +1014,10 @@ def run_review_pipeline(
                 degraded=True,
                 ok=False,
                 error=judge_res.error or "Judge stage failed.",
+                payload=payload,
+                worker_result=worker_res,
+                dynamic_result=dyn_res,
+                bot_cycle_events=tuple(cycle_events),
             )
     elif cfg.pipeline.fallback_on_failure and (audit_a.ok or audit_b.ok):
         if audit_a.ok:
@@ -1001,6 +1047,10 @@ def run_review_pipeline(
             degraded=True,
             ok=False,
             error="; ".join(err_parts) or "Review pipeline failed.",
+            payload=payload,
+            worker_result=worker_res,
+            dynamic_result=dyn_res,
+            bot_cycle_events=tuple(cycle_events),
         )
 
     clean_body = strip_leading_review_preamble(
@@ -1064,6 +1114,9 @@ def run_review_pipeline(
         max_chars=cfg.pipeline.max_comment_chars,
         repo_root=cfg.repository.clone_dir,
     )
+    if degraded:
+        cycle_events.append("degraded_fallback: true")
+
     return PipelineResult(
         pr_number=pr.number,
         audit_a=audit_a,
@@ -1076,4 +1129,8 @@ def run_review_pipeline(
         degraded=degraded,
         ok=True,
         test_auditor=test_res,
+        payload=payload,
+        worker_result=worker_res,
+        dynamic_result=dyn_res,
+        bot_cycle_events=tuple(cycle_events),
     )

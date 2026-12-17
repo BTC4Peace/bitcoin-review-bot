@@ -32,6 +32,12 @@ judge_hard_timeout_s = 300.0
 test_soft_timeout_s = 180.0
 test_hard_timeout_s = 240.0
 max_comment_chars = 65000
+# Optional Post-Review QA & Meta-Auditor (set post_review_auditor = "agy_cli" to enable).
+post_review_auditor = ""
+post_review_max_rounds = 6
+post_review_soft_timeout_s = 150.0
+post_review_hard_timeout_s = 210.0
+post_review_retain_reports = 100
 
 [backends.deepseek_api]
 kind = "deepseek_api"
@@ -111,4 +117,6 @@ dynamic_suites = [
 
 [webhook]
 url_env = "WEBHOOK_URL"
+# Optional dedicated webhook URL env var (or inline HTTPS post_review_url) for Post-Review Auditor Discord Embeds (falls back to WEBHOOK_URL):
+post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
 timeout_s = 10.0

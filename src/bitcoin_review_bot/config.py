@@ -60,6 +60,11 @@ _PIPELINE_KEYS = frozenset(
         "test_soft_timeout_s",
         "test_hard_timeout_s",
         "max_comment_chars",
+        "post_review_auditor",
+        "post_review_max_rounds",
+        "post_review_soft_timeout_s",
+        "post_review_hard_timeout_s",
+        "post_review_retain_reports",
     }
 )
 _BACKEND_KEYS = frozenset(
@@ -128,7 +133,7 @@ _AUDIT_WORKER_KEYS = frozenset(
         "dynamic_suites",
     }
 )
-_WEBHOOK_KEYS = frozenset({"url", "url_env", "timeout_s"})
+_WEBHOOK_KEYS = frozenset({"url", "url_env", "timeout_s", "post_review_url", "post_review_url_env"})
 _ALLOWED_WORKER_SUITES = frozenset({"static", "rag"})
 _ALLOWED_DYNAMIC_SUITES = frozenset(
     {
@@ -207,6 +212,11 @@ class PipelineConfig:
     test_soft_timeout_s: float = 180.0
     test_hard_timeout_s: float = 240.0
     conflict_resolver: str = ""
+    post_review_auditor: str = ""
+    post_review_max_rounds: int = 6
+    post_review_soft_timeout_s: float = 150.0
+    post_review_hard_timeout_s: float = 210.0
+    post_review_retain_reports: int = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +293,8 @@ class WebhookConfig:
     url: str = ""
     url_env: str = "WEBHOOK_URL"
     timeout_s: float = 10.0
+    post_review_url: str = ""
+    post_review_url_env: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,6 +542,22 @@ def resolve_webhook_url(
     return resolve_secret(env_name, environ=environ, required=False)
 
 
+def resolve_post_review_webhook_url(
+    cfg: WebhookConfig | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve an optional post-review webhook URL, falling back to the primary webhook URL."""
+    if cfg is not None and cfg.post_review_url.strip():
+        return cfg.post_review_url.strip()
+    env_name = cfg.post_review_url_env.strip() if cfg is not None else ""
+    if env_name:
+        resolved = resolve_secret(env_name, environ=environ, required=False)
+        if resolved:
+            return resolved
+    return resolve_webhook_url(cfg, environ=environ)
+
+
 def load_config(path: Path) -> BotConfig:
     """Load and validate BotConfig from a TOML file."""
     config_path = Path(path)
@@ -773,6 +801,34 @@ def load_config(path: Path) -> BotConfig:
         )
     max_comment_chars = _as_positive_int(pipe_tbl.get("max_comment_chars", 65_000), "pipeline.max_comment_chars")
 
+    post_review_auditor = _as_str(pipe_tbl.get("post_review_auditor", ""), "pipeline.post_review_auditor")
+    if post_review_auditor and post_review_auditor not in backends:
+        raise ConfigError(
+            f"pipeline.post_review_auditor references unknown backend {post_review_auditor!r} "
+            f"(available: {sorted(backends)})."
+        )
+    post_review_max_rounds = _as_positive_int(
+        pipe_tbl.get("post_review_max_rounds", 6),
+        "pipeline.post_review_max_rounds",
+    )
+    post_review_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("post_review_soft_timeout_s", 150.0),
+        "pipeline.post_review_soft_timeout_s",
+    )
+    post_review_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("post_review_hard_timeout_s", 210.0),
+        "pipeline.post_review_hard_timeout_s",
+    )
+    if post_review_hard_timeout_s < post_review_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.post_review_hard_timeout_s ({post_review_hard_timeout_s}) must be >= "
+            f"pipeline.post_review_soft_timeout_s ({post_review_soft_timeout_s})."
+        )
+    post_review_retain_reports = _as_positive_int(
+        pipe_tbl.get("post_review_retain_reports", 100),
+        "pipeline.post_review_retain_reports",
+    )
+
     pipeline = PipelineConfig(
         audit_a=audit_a,
         audit_b=audit_b,
@@ -792,6 +848,11 @@ def load_config(path: Path) -> BotConfig:
         test_soft_timeout_s=test_soft_timeout_s,
         test_hard_timeout_s=test_hard_timeout_s,
         conflict_resolver=conflict_resolver,
+        post_review_auditor=post_review_auditor,
+        post_review_max_rounds=post_review_max_rounds,
+        post_review_soft_timeout_s=post_review_soft_timeout_s,
+        post_review_hard_timeout_s=post_review_hard_timeout_s,
+        post_review_retain_reports=post_review_retain_reports,
     )
 
     direct_sync: DirectSyncConfig | None = None
@@ -1156,10 +1217,27 @@ def load_config(path: Path) -> BotConfig:
             raise ConfigError(
                 f"webhook.timeout_s must be between 1.0 and 30.0 (got {wh_timeout_s})."
             )
+        raw_pr_wh_url = _as_str(wh_tbl.get("post_review_url", ""), "webhook.post_review_url")
+        if raw_pr_wh_url:
+            pr_wh_url = _validate_url(
+                raw_pr_wh_url,
+                "webhook.post_review_url",
+                allowed_schemes=("https",),
+                allow_query_fragment=True,
+            )
+        else:
+            pr_wh_url = ""
+        pr_wh_url_env = _validate_env_name(
+            wh_tbl.get("post_review_url_env", ""),
+            "webhook.post_review_url_env",
+            allow_empty=True,
+        )
         webhook = WebhookConfig(
             url=wh_url,
             url_env=wh_url_env,
             timeout_s=wh_timeout_s,
+            post_review_url=pr_wh_url,
+            post_review_url_env=pr_wh_url_env,
         )
 
     return BotConfig(

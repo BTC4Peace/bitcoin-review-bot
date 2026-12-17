@@ -12,14 +12,17 @@ from bitcoin_review_bot.config import (
     AuditWorkerConfig,
     BotConfig,
     ConfigError,
+    WebhookConfig,
     apply_pipeline_overrides,
     load_config,
+    resolve_post_review_webhook_url,
     resolve_secret,
 )
 from bitcoin_review_bot.models import (
     DiffPayload,
     DynamicVerificationResult,
     PipelineResult,
+    PostReviewReport,
     PullRequestInfo,
     StageRequest,
     StageResult,
@@ -376,6 +379,31 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(dyn_res.coverage_markdown, "")
         self.assertEqual(dyn_res.survivors_count, 0)
         self.assertEqual(dyn_res.uncovered_lines_count, 0)
+        self.assertEqual(dyn_res.worker_log_summary, "")
+        self.assertEqual(dyn_res.telemetry_summary, "")
+
+        self.assertIsNone(pipe_res.payload)
+        self.assertIsNone(pipe_res.worker_result)
+        self.assertIsNone(pipe_res.dynamic_result)
+        self.assertEqual(pipe_res.bot_cycle_events, ())
+
+        report = PostReviewReport(
+            ok=True,
+            verdict="good",
+            summary_markdown="Looks clean.",
+        )
+        self.assertTrue(report.ok)
+        self.assertEqual(report.verdict, "good")
+        self.assertEqual(report.hygiene_findings, ())
+        self.assertEqual(report.model, "")
+        self.assertEqual(report.backend_name, "")
+        self.assertEqual(report.usage, TokenUsage())
+        self.assertEqual(report.elapsed_s, 0.0)
+        self.assertEqual(report.rounds_used, 0)
+        self.assertIsNone(report.report_path)
+        self.assertEqual(report.error, "")
+        with self.assertRaises(Exception):
+            report.verdict = "flaw"  # type: ignore[misc]
 
     def test_audit_worker_and_test_auditor_config_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,6 +654,180 @@ conflict_protected_paths = ["src/consensus/", "src/validation.cpp"]
                 with self.subTest(label=label):
                     with self.assertRaises(ConfigError):
                         load_config(_write_toml(root, bad, f"cr_bad_{label}.toml"))
+
+    def test_post_review_config_validation_and_webhook_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Backward-compatible defaults
+            cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "pr_def.toml"))
+            self.assertEqual(cfg_def.pipeline.post_review_auditor, "")
+            self.assertEqual(cfg_def.pipeline.post_review_max_rounds, 6)
+            self.assertEqual(cfg_def.pipeline.post_review_soft_timeout_s, 150.0)
+            self.assertEqual(cfg_def.pipeline.post_review_hard_timeout_s, 210.0)
+            self.assertEqual(cfg_def.pipeline.post_review_retain_reports, 100)
+            self.assertIsNone(cfg_def.webhook)
+
+            # Valid explicit [pipeline] post-review and [webhook] post-review settings
+            valid_toml = (
+                _BASE_VALID_TOML.replace(
+                    'judge = "agy_cli"',
+                    'judge = "agy_cli"\n'
+                    'post_review_auditor = "agy_cli"\n'
+                    "post_review_max_rounds = 5\n"
+                    "post_review_soft_timeout_s = 120.0\n"
+                    "post_review_hard_timeout_s = 180.0\n"
+                    "post_review_retain_reports = 50",
+                )
+                + """
+[webhook]
+url = "https://discord.com/api/webhooks/1/primary"
+url_env = "PRIMARY_WEBHOOK_URL"
+post_review_url = "https://discord.com/api/webhooks/2/post-review/"
+post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
+"""
+            )
+            cfg_ok = load_config(_write_toml(root, valid_toml, "pr_ok.toml"))
+            self.assertEqual(cfg_ok.pipeline.post_review_auditor, "agy_cli")
+            self.assertEqual(cfg_ok.pipeline.post_review_max_rounds, 5)
+            self.assertEqual(cfg_ok.pipeline.post_review_soft_timeout_s, 120.0)
+            self.assertEqual(cfg_ok.pipeline.post_review_hard_timeout_s, 180.0)
+            self.assertEqual(cfg_ok.pipeline.post_review_retain_reports, 50)
+            assert cfg_ok.webhook is not None
+            self.assertEqual(
+                cfg_ok.webhook.post_review_url,
+                "https://discord.com/api/webhooks/2/post-review",
+            )
+            self.assertEqual(cfg_ok.webhook.post_review_url_env, "POST_REVIEW_WEBHOOK_URL")
+
+            # Invalid post-review config cases
+            bad_cases = [
+                (
+                    "unknown_post_review_auditor",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_auditor = "missing_backend"',
+                    ),
+                ),
+                (
+                    "zero_max_rounds",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_max_rounds = 0',
+                    ),
+                ),
+                (
+                    "bool_max_rounds",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_max_rounds = true',
+                    ),
+                ),
+                (
+                    "hard_lt_soft_timeout",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_soft_timeout_s = 200.0\npost_review_hard_timeout_s = 150.0',
+                    ),
+                ),
+                (
+                    "zero_soft_timeout",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_soft_timeout_s = 0.0',
+                    ),
+                ),
+                (
+                    "zero_retain_reports",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_retain_reports = 0',
+                    ),
+                ),
+                (
+                    "bool_retain_reports",
+                    _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        'judge = "agy_cli"\npost_review_retain_reports = false',
+                    ),
+                ),
+                (
+                    "post_review_url_http",
+                    _BASE_VALID_TOML + '\n[webhook]\npost_review_url = "http://discord.com/api/webhooks/1/a"\n',
+                ),
+                (
+                    "post_review_url_userinfo",
+                    _BASE_VALID_TOML + '\n[webhook]\npost_review_url = "https://u:p@discord.com/api/webhooks/1/a"\n',
+                ),
+                (
+                    "post_review_url_env_inline",
+                    _BASE_VALID_TOML + '\n[webhook]\npost_review_url_env = "https://discord.com/api/webhooks/1/a"\n',
+                ),
+            ]
+            for label, content in bad_cases:
+                with self.subTest(label=label):
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, content, f"pr_bad_{label}.toml"))
+
+        # resolve_post_review_webhook_url precedence
+        env = {
+            "WEBHOOK_URL": "https://discord.com/api/webhooks/default",
+            "PRIMARY_WEBHOOK_URL": "https://discord.com/api/webhooks/primary-env",
+            "POST_REVIEW_WEBHOOK_URL": "https://discord.com/api/webhooks/post-env",
+        }
+        self.assertEqual(resolve_post_review_webhook_url(None, environ={}), "")
+        self.assertEqual(
+            resolve_post_review_webhook_url(None, environ=env),
+            "https://discord.com/api/webhooks/default",
+        )
+        self.assertEqual(
+            resolve_post_review_webhook_url(
+                WebhookConfig(
+                    url="https://discord.com/api/webhooks/primary-url",
+                    url_env="PRIMARY_WEBHOOK_URL",
+                    post_review_url="https://discord.com/api/webhooks/post-url",
+                    post_review_url_env="POST_REVIEW_WEBHOOK_URL",
+                ),
+                environ=env,
+            ),
+            "https://discord.com/api/webhooks/post-url",
+        )
+        self.assertEqual(
+            resolve_post_review_webhook_url(
+                WebhookConfig(
+                    url="https://discord.com/api/webhooks/primary-url",
+                    url_env="PRIMARY_WEBHOOK_URL",
+                    post_review_url="",
+                    post_review_url_env="POST_REVIEW_WEBHOOK_URL",
+                ),
+                environ=env,
+            ),
+            "https://discord.com/api/webhooks/post-env",
+        )
+        self.assertEqual(
+            resolve_post_review_webhook_url(
+                WebhookConfig(
+                    url="https://discord.com/api/webhooks/primary-url",
+                    url_env="PRIMARY_WEBHOOK_URL",
+                    post_review_url="",
+                    post_review_url_env="UNSET_POST_ENV",
+                ),
+                environ=env,
+            ),
+            "https://discord.com/api/webhooks/primary-url",
+        )
+        self.assertEqual(
+            resolve_post_review_webhook_url(
+                WebhookConfig(
+                    url="",
+                    url_env="PRIMARY_WEBHOOK_URL",
+                    post_review_url="",
+                    post_review_url_env="UNSET_POST_ENV",
+                ),
+                environ=env,
+            ),
+            "https://discord.com/api/webhooks/primary-env",
+        )
 
 
 if __name__ == "__main__":

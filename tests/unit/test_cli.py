@@ -17,7 +17,7 @@ from unittest import mock
 from bitcoin_review_bot.cli import _cmd_poll_loop, _collect_known_secrets, build_parser, main
 from bitcoin_review_bot.config import load_config
 from bitcoin_review_bot.lock import LockBusyError
-from bitcoin_review_bot.models import PipelineResult, PullRequestInfo
+from bitcoin_review_bot.models import PipelineResult, PostReviewReport, PullRequestInfo, TokenUsage
 
 
 def _write_test_config(root: Path) -> Path:
@@ -662,6 +662,129 @@ app_private_key_path = "{pem.as_posix()}"
             self.assertEqual(rc, 0)
             mock_post.assert_called_once()
             mock_labels.assert_not_called()
+
+    def test_post_review_backend_validation_secret_redaction_and_fail_open_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+
+            # 1. Unsupported backend kind on pipeline.post_review_auditor fails fast with exit code 2
+            bad_pr_cfg = root / "bad_post_review.toml"
+            bad_pr_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").replace(
+                    'github_token_env = "GH_TOKEN"',
+                    'github_token_env = "GH_TOKEN"\n\n[pipeline]\npost_review_auditor = "future_post_ai"',
+                )
+                + '\n[backends.future_post_ai]\nkind = "grok_cli"\nmodel = "grok-3"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "GH_TOKEN": "ghp_cli_test_12345",
+                "WEBHOOK_URL": "https://discord.com/api/webhooks/111/primary-secret-tok",
+                "POST_REVIEW_WEBHOOK_URL": "https://discord.com/api/webhooks/222/post-review-secret-tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stderr_bad = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("sys.stderr", stderr_bad),
+            ):
+                rc_bad = main(["--config", str(bad_pr_cfg), "check-credits"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("pipeline.post_review_auditor", stderr_bad.getvalue())
+            self.assertIn("unsupported kind", stderr_bad.getvalue().lower())
+
+            # 2. _collect_known_secrets includes primary and post-review webhook URLs
+            wh_cfg = root / "wh_cfg.toml"
+            wh_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + '\n[pipeline]\npost_review_auditor = "agy_cli"\n'
+                + '\n[webhook]\nurl_env = "WEBHOOK_URL"\npost_review_url_env = "POST_REVIEW_WEBHOOK_URL"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, env, clear=False):
+                loaded_wh = load_config(wh_cfg)
+                collected = _collect_known_secrets(loaded_wh, "ghp_cli_test_12345")
+            self.assertIn("https://discord.com/api/webhooks/111/primary-secret-tok", collected)
+            self.assertIn("https://discord.com/api/webhooks/222/post-review-secret-tok", collected)
+
+            # 3. _process_pr runs post-review strictly after comment + labels, even when primary WEBHOOK_URL is unset
+            pr = _make_pr(88, labels=("needs-audit",))
+            pipe_res = PipelineResult(
+                pr_number=88,
+                final_markdown="> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine",
+                help_wanted=False,
+                ok=True,
+            )
+            call_order: list[str] = []
+            sent_embeds: list[dict[str, object]] = []
+
+            def _fake_comment(*_a, **_kw):  # noqa: ANN001
+                call_order.append("comment")
+
+            def _fake_labels(*_a, **_kw):  # noqa: ANN001
+                call_order.append("labels")
+
+            def _fake_post_review(cfg_arg, **kwargs):  # noqa: ANN001
+                call_order.append("post_review")
+                self.assertIn("https://discord.com/api/webhooks/222/post-review-secret-tok", kwargs["extra_secrets"])
+                return PostReviewReport(
+                    ok=True,
+                    verdict="good",
+                    summary_markdown="Meta-Verdict: GOOD\nLooks solid.",
+                    backend_name="agy_cli",
+                    model="gemini-4-neon-high",
+                    usage=TokenUsage(total=100),
+                )
+
+            def _fake_notify(self_notifier, report, **kwargs):  # noqa: ANN001
+                call_order.append("embed")
+                sent_embeds.append({"enabled": self_notifier.enabled, "override": kwargs.get("webhook_url_override")})
+                return True
+
+            env_only_post = {
+                "GH_TOKEN": "ghp_cli_test_12345",
+                "WEBHOOK_URL": "",
+                "POST_REVIEW_WEBHOOK_URL": "https://discord.com/api/webhooks/222/post-review-secret-tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            with (
+                mock.patch.dict(os.environ, env_only_post, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=pipe_res),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment", side_effect=_fake_comment),
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels", side_effect=_fake_labels),
+                mock.patch("bitcoin_review_bot.cli.run_post_review_audit", side_effect=_fake_post_review),
+                mock.patch("bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_post_review_report", autospec=True, side_effect=_fake_notify),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc_ok = main(["--config", str(wh_cfg), "review-pr", "88"])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(call_order, ["comment", "labels", "post_review", "embed"])
+            self.assertEqual(
+                sent_embeds,
+                [{"enabled": False, "override": "https://discord.com/api/webhooks/222/post-review-secret-tok"}],
+            )
+
+            # 4. Fail-open: exception in run_post_review_audit never fails review-pr, and redacts secrets in stderr
+            stderr_failopen = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env_only_post, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=pipe_res),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment"),
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels"),
+                mock.patch(
+                    "bitcoin_review_bot.cli.run_post_review_audit",
+                    side_effect=RuntimeError("boom https://discord.com/api/webhooks/222/post-review-secret-tok"),
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", stderr_failopen),
+            ):
+                rc_failopen = main(["--config", str(wh_cfg), "review-pr", "88"])
+            self.assertEqual(rc_failopen, 0)
+            self.assertNotIn("post-review-secret-tok", stderr_failopen.getvalue())
+            self.assertIn("[REDACTED]", stderr_failopen.getvalue())
 
 
 if __name__ == "__main__":

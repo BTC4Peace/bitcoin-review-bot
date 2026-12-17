@@ -20,7 +20,9 @@ from bitcoin_review_bot.config import (
     ConfigError,
     apply_pipeline_overrides,
     load_config,
+    resolve_post_review_webhook_url,
     resolve_secret,
+    resolve_webhook_url,
 )
 from bitcoin_review_bot.direct_sync import (
     enqueue_manual_rereview,
@@ -35,12 +37,15 @@ from bitcoin_review_bot.github_client import (
     update_pr_labels,
 )
 from bitcoin_review_bot.lock import FileLock, LockBusyError
-from bitcoin_review_bot.models import PullRequestInfo
+from bitcoin_review_bot.models import PipelineResult, PullRequestInfo, TokenUsage
 from bitcoin_review_bot.pipeline import (
     format_credit_report,
     run_preflight_checks,
     run_review_pipeline,
 )
+from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
+from bitcoin_review_bot.prompt import _TRIAGE_RE
+from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _WAIT_SLICE_SECONDS: float = 0.25
@@ -104,6 +109,13 @@ def _collect_known_secrets(cfg: BotConfig, gh_token: str) -> list[str]:
                 tok = ""
             if tok and tok not in secrets:
                 secrets.append(tok)
+    for resolver in (resolve_post_review_webhook_url, resolve_webhook_url):
+        try:
+            url_val = resolver(cfg.webhook)
+        except ConfigError:
+            url_val = ""
+        if url_val and url_val not in secrets:
+            secrets.append(url_val)
     return secrets
 
 
@@ -121,6 +133,91 @@ def _validate_pr_metadata(pr: PullRequestInfo) -> str | None:
     if not head_ref or head_ref.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in head_ref):
         return f"invalid head ref {pr.head_ref!r}"
     return None
+
+
+def _run_standalone_post_review(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    *,
+    posted_review: str,
+    result: PipelineResult,
+    secrets: Sequence[str],
+) -> None:
+    if not cfg.pipeline.post_review_auditor.strip():
+        return
+    effective_secrets = list(secrets)
+    for resolver in (resolve_post_review_webhook_url, resolve_webhook_url):
+        try:
+            url_val = resolver(cfg.webhook)
+        except ConfigError:
+            url_val = ""
+        if url_val and url_val not in effective_secrets:
+            effective_secrets.append(url_val)
+    try:
+        report = run_post_review_audit(
+            cfg,
+            posted_review=posted_review,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            pr_title=pr.title,
+            head_sha=pr.head_sha,
+            action="reviewed",
+            mode="standalone",
+            pipeline_result=result,
+            extra_secrets=effective_secrets,
+            persist=True,
+        )
+        path_note = f" -> {report.report_path}" if report.report_path is not None else ""
+        _log_info(
+            f"PR #{pr.number}: post-review verdict={report.verdict.upper()} "
+            f"({'OK' if report.ok else 'fallback'}{path_note}).",
+            effective_secrets,
+        )
+        try:
+            override_url = resolve_post_review_webhook_url(cfg.webhook)
+        except ConfigError:
+            override_url = ""
+        if override_url:
+            triage_matches = _TRIAGE_RE.findall(posted_review or "")
+            triage = triage_matches[-1].lower() if triage_matches else ""
+            dyn_res = result.dynamic_result
+            dyn_summary = ""
+            if dyn_res is not None:
+                if dyn_res.summary_line:
+                    dyn_summary = dyn_res.summary_line
+                elif not dyn_res.ok and not dyn_res.ran:
+                    dyn_summary = "unavailable (fail-open)"
+            worker_health = extract_worker_health_summary(dyn_res)
+            usage_total = TokenUsage()
+            for stage in (result.audit_a, result.audit_b, result.test_auditor, result.judge):
+                if stage is not None:
+                    usage_total.add(stage.usage)
+            tokens_summary = ""
+            if usage_total.total > 0:
+                if usage_total.api_calls > 0:
+                    tokens_summary = f"{usage_total.total:,} tok ({usage_total.api_calls} calls)"
+                else:
+                    tokens_summary = f"{usage_total.total:,} tok"
+
+            notifier = DiscordWebhookNotifier(cfg.webhook, extra_secrets=effective_secrets)
+            notifier.notify_post_review_report(
+                report,
+                pr_url=pr.url,
+                pr_number=pr.number,
+                title=pr.title,
+                action="reviewed",
+                triage=triage,
+                dynamic_summary=dyn_summary,
+                tokens_summary=tokens_summary,
+                worker_health=worker_health,
+                webhook_url_override=override_url,
+                extra_secrets=effective_secrets,
+            )
+    except Exception as exc:
+        _log_stderr(
+            f"PR #{pr.number}: post-review audit failed (fail-open): {exc}",
+            effective_secrets,
+        )
 
 
 def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) -> bool:
@@ -198,6 +295,14 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
         )
     else:
         _log_info(f"PR #{pr.number}: posted review comment{status_note}.", secrets)
+
+    _run_standalone_post_review(
+        cfg,
+        pr,
+        posted_review=final_body,
+        result=result,
+        secrets=secrets,
+    )
     return True
 
 
@@ -595,6 +700,8 @@ def _validate_active_backend_kinds(cfg: BotConfig) -> None:
     ]
     if cfg.pipeline.test_auditor:
         role_entries.append(("test_auditor", cfg.pipeline.test_auditor))
+    if cfg.pipeline.post_review_auditor:
+        role_entries.append(("post_review_auditor", cfg.pipeline.post_review_auditor))
     for role, bname in role_entries:
         kind = cfg.backends[bname].kind
         if kind not in SUPPORTED_BACKEND_KINDS:

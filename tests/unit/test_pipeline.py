@@ -32,6 +32,8 @@ from bitcoin_review_bot.models import (
     WorkerAnalysisResult,
 )
 from bitcoin_review_bot.pipeline import (
+    format_credit_report,
+    run_preflight_checks,
     run_review_pipeline,
     select_dynamic_suites,
     should_run_test_auditor,
@@ -1909,6 +1911,169 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(res_fail.help_wanted)
             self.assertIn("> ❌ **Dynamic Verification Failed:** ctest_all failed rpc_tests", res_fail.banner)
             self.assertNotIn("> **Dynamic:**", res_fail.final_markdown)
+
+    def test_pipeline_attaches_artifacts_and_isolates_worker_logs_from_auditors_and_judge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/tx.cpp": "int a = 1;\n", "src/test/tx_tests.cpp": "BOOST_CHECK(true);\n"}, "init")
+            head_sha = _commit_files(clone_dir, {"src/tx.cpp": "int a = 2;\n", "src/test/tx_tests.cpp": "BOOST_CHECK(2 == 2);\n"}, "update tx")
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                test_auditor="agy_cli",
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+            pr = PullRequestInfo(
+                number=91,
+                title="tx tweak",
+                url="https://github.com/example/repo/pull/91",
+                base_ref="master",
+                head_ref="pr-91",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            log_sentinel = "WORKER_LOG_SENTINEL_DO_NOT_LEAK_XYZ"
+            telemetry_sentinel = "TELEMETRY_SENTINEL_DO_NOT_LEAK_ABC"
+
+            class _LogWorker:
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult("audit_worker", True, summary="ready")
+
+                def analyze(self, repo_url: str, b_sha: str, h_sha: str, **_kw: object) -> WorkerAnalysisResult:
+                    return WorkerAnalysisResult(
+                        ok=True,
+                        static_markdown="static ok",
+                        historical_bugs_markdown="rag ok",
+                        has_prod_cpp_changes=True,
+                        changed_prod_functions_count=1,
+                        analysis_complete=True,
+                    )
+
+                def run_dynamic_job(self, repo_url: str, b_sha: str, h_sha: str, **_kw: object) -> DynamicVerificationResult:
+                    return DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=True,
+                        build_ok=True,
+                        markdown="Dynamic PASS",
+                        summary_line="ctest 10/10 in 5.0s",
+                        worker_log_summary=f"[job 1] START\n{log_sentinel}\n[job 1] DONE",
+                        telemetry_summary=f"peak_cpu_temp_c=71.2; {telemetry_sentinel}",
+                    )
+
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A OK")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B OK"),
+                    _stage_ok("Test Auditor", "agy_cli", "T OK"),
+                    _stage_ok("Judge", "agy_cli", "> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine"),
+                ],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                sync_clone=False,
+                worker_client=_LogWorker(),  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res.ok)
+            self.assertIsNotNone(res.payload)
+            self.assertIsNotNone(res.worker_result)
+            self.assertIsNotNone(res.dynamic_result)
+            assert res.dynamic_result is not None
+            self.assertIn(log_sentinel, res.dynamic_result.worker_log_summary)
+            self.assertIn(telemetry_sentinel, res.dynamic_result.telemetry_summary)
+            self.assertTrue(len(res.bot_cycle_events) >= 4)
+
+            all_requests = [*stub_a.requests, *stub_b.requests]
+            self.assertEqual([r.stage_name for r in all_requests], ["Audit A", "Audit B", "Test Auditor", "Judge"])
+            for req in all_requests:
+                self.assertNotIn(log_sentinel, req.user_content, msg=req.stage_name)
+                self.assertNotIn(log_sentinel, req.system_prompt, msg=req.stage_name)
+                self.assertNotIn(telemetry_sentinel, req.user_content, msg=req.stage_name)
+                self.assertNotIn(telemetry_sentinel, req.system_prompt, msg=req.stage_name)
+                self.assertNotIn("<post_review_hygiene>", req.user_content, msg=req.stage_name)
+                self.assertNotIn("<worker_logs>", req.user_content, msg=req.stage_name)
+                self.assertNotIn("<bot_stats>", req.user_content, msg=req.stage_name)
+
+    def test_preflight_checks_post_review_auditor_isolated_from_overall_ok_and_listed_in_credit_report(self) -> None:
+        class _CreditStub(ReviewerBackend):
+            def __init__(self, name: str, preflight: PreflightResult) -> None:
+                super().__init__(name)
+                self._preflight = preflight
+                self.calls = 0
+
+            def check_credits(self, *, force: bool = False) -> PreflightResult:
+                self.calls += 1
+                return self._preflight
+
+            def run_stage(self, request: StageRequest) -> StageResult:
+                raise AssertionError("not used")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = BotConfig(
+                repository=RepositoryConfig(
+                    owner_repo="o/r",
+                    clone_dir=root / "clone",
+                    work_dir=root / "work",
+                ),
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    fallback_on_failure=False,
+                    post_review_auditor="post_agy",
+                ),
+                backends={
+                    "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
+                    "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gem"),
+                    "post_agy": BackendConfig(name="post_agy", kind="agy_cli", model="gem-post"),
+                },
+            )
+            overrides = {
+                "deepseek_api": _CreditStub("deepseek_api", PreflightResult("deepseek_api", True, summary="ok")),
+                "agy_cli": _CreditStub("agy_cli", PreflightResult("agy_cli", True, summary="ok")),
+                "post_agy": _CreditStub("post_agy", PreflightResult("post_agy", False, reason="quota low")),
+            }
+            overall_ok, results = run_preflight_checks(cfg, backend_overrides=overrides)
+            self.assertTrue(overall_ok)
+            self.assertEqual([r.backend_name for r in results], ["deepseek_api", "agy_cli", "post_agy"])
+            report = format_credit_report(cfg, results, overall_ok)
+            self.assertIn("Post-Review Auditor", report)
+            self.assertIn("post_agy", report)
+
+            # Deduplicated when post_review_auditor shares a backend with judge
+            cfg_shared = BotConfig(
+                repository=cfg.repository,
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    post_review_auditor="agy_cli",
+                ),
+                backends=cfg.backends,
+            )
+            shared_agy = _CreditStub("agy_cli", PreflightResult("agy_cli", True, summary="ok"))
+            shared_ok, shared_res = run_preflight_checks(
+                cfg_shared,
+                backend_overrides={
+                    "deepseek_api": _CreditStub("deepseek_api", PreflightResult("deepseek_api", True, summary="ok")),
+                    "agy_cli": shared_agy,
+                },
+            )
+            self.assertTrue(shared_ok)
+            self.assertEqual(shared_agy.calls, 1)
+            self.assertEqual([r.backend_name for r in shared_res], ["deepseek_api", "agy_cli"])
+            shared_report = format_credit_report(cfg_shared, shared_res, shared_ok)
+            self.assertIn("Post-Review Auditor", shared_report)
 
 
 if __name__ == "__main__":

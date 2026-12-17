@@ -59,6 +59,9 @@ Every AI stage (`audit_a`, `audit_b`, `judge`, `test_auditor`, `conflict_resolve
 5. **Verification Judge & Failure Gate**
    - Reconciles all audits against the repository and formats a compact brief for `Triage: routine` or a findings-first report for `Triage: help-wanted` with collapsible `Minor Nits` and `Cross-Review Reconciliation`.
    - Any hard-gating dynamic failure or timeout forces `help-wanted` and prepends a failure banner; worker outages fall back with an unavailability banner.
+6. **Post-Review Auditor (Optional QA Stage)**
+   - Runs strictly post-publish and fail-open when `[pipeline].post_review_auditor` is set (e.g. `"agy_cli"`), never modifying GitHub comments or blocking publishing.
+   - Combines deterministic hygiene checks (formatting, leaked staged context filenames, `[Bug]`/`Triage` consistency, citation line-bounds, dynamic/worker anomalies) with a bounded read-only review of the published comment, diff, draft audits, and bounded worker logs/telemetry, persisting redacted `.json`/`.md` reports under `work_dir/post_reviews/` (retained via `post_review_retain_reports`).
 
 ## Continuous Fuzzing (`bitcoin-fuzz-lab`)
 
@@ -74,7 +77,7 @@ Every AI stage (`audit_a`, `audit_b`, `judge`, `test_auditor`, `conflict_resolve
 
 All three services support optional webhook alerts (e.g. Discord or generic JSON webhooks):
 
-- **`bitcoin-review-bot`:** New PR detected, Draft/Ready PR or rolling conflict issue posted, and AI credit/quota margin exhausted.
+- **`bitcoin-review-bot`:** New PR detected, Draft/Ready PR or rolling conflict issue posted, AI credit/quota margin exhausted, and color-coded Post-Review Auditor Discord Embeds (`GOOD`/`ATTENTION`/`FLAW`, optionally routed to `[webhook].post_review_url_env = "POST_REVIEW_WEBHOOK_URL"` or `post_review_url` with automatic fallback to `WEBHOOK_URL`).
 - **`bitcoin-audit-worker`:** Infrastructure errors (warm-up failures, HTTP 500s, OOM-GUARD kills, job timeouts).
 - **`bitcoin-fuzz-lab`:** Private crash findings, Ephyra harness alerts, and quota/error alerts.
 
@@ -104,6 +107,7 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 | `GEMINI_API_KEY` *(optional)* | Non-interactive API key auth for `agy_cli` (omit to use Google account OAuth). |
 | `AUDIT_WORKER_API_KEY` *(optional)* | Bearer token for `bitcoin-audit-worker` outside StartOS proxy auth. |
 | `WEBHOOK_URL` *(optional)* | Outbound webhook endpoint for status/error notifications. |
+| `POST_REVIEW_WEBHOOK_URL` *(optional)* | Dedicated Discord webhook URL for Post-Review Auditor Embeds (falls back to `WEBHOOK_URL`). |
 
 - **Windows:** Store tokens encrypted via `cmdkey /generic:bitcoin-review-bot/GH_TOKEN /user:token /pass` (and same for `DEEPSEEK_API_KEY`). Set `BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1` in isolated test runs.
 - **Linux / Docker / StartOS:** Use a `0600` env file ([deploy/systemd/env.example](deploy/systemd/env.example)), Docker `.env` ([deploy/docker/](deploy/docker/)), or **Actions -> Configure Credentials** on StartOS.

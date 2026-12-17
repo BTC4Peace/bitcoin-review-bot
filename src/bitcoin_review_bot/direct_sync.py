@@ -19,7 +19,14 @@ from urllib.parse import quote, urlsplit
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
-from bitcoin_review_bot.config import BotConfig, ConfigError, DirectSyncConfig, resolve_secret
+from bitcoin_review_bot.config import (
+    BotConfig,
+    ConfigError,
+    DirectSyncConfig,
+    resolve_post_review_webhook_url,
+    resolve_secret,
+    resolve_webhook_url,
+)
 from bitcoin_review_bot.conflict_resolver import (
     ConflictResolution,
     _cleanup_clone,
@@ -30,14 +37,22 @@ from bitcoin_review_bot.conflict_resolver import (
 from bitcoin_review_bot.git_ops import isolated_git_env, run_git
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
-from bitcoin_review_bot.models import DynamicVerificationResult, PipelineResult, PullRequestInfo
+from bitcoin_review_bot.models import (
+    DynamicVerificationResult,
+    PipelineResult,
+    PostReviewReport,
+    PullRequestInfo,
+    TokenUsage,
+)
 from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipeline
+from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     TEST_HARNESS_SYSTEM_PROMPT,
+    _TRIAGE_RE,
     neutralize_github_refs,
 )
 
@@ -2888,6 +2903,162 @@ def _notify_pr_detected_once(
     save_direct_sync_state(state_path, state)
 
 
+def _collect_post_review_secrets(
+    cfg: BotConfig,
+    base_secrets: Sequence[str] = (),
+    *,
+    notifier: DiscordWebhookNotifier | None = None,
+) -> list[str]:
+    """Collect known secrets including audit worker tokens and primary/post-review webhook URLs."""
+    collected: list[str] = []
+    for item in base_secrets:
+        if isinstance(item, str) and item and item not in collected:
+            collected.append(item)
+    if cfg.audit_worker is not None:
+        if cfg.audit_worker.token_env:
+            try:
+                tok_env = resolve_secret(cfg.audit_worker.token_env, required=False)
+            except ConfigError:
+                tok_env = ""
+            if tok_env and tok_env not in collected:
+                collected.append(tok_env)
+        if cfg.audit_worker.token_file is not None:
+            try:
+                tok_file = AuditWorkerClient(cfg.audit_worker).resolve_token()
+            except Exception:
+                tok_file = ""
+            if tok_file and tok_file not in collected:
+                collected.append(tok_file)
+    for resolver in (resolve_post_review_webhook_url, resolve_webhook_url):
+        try:
+            url_val = resolver(cfg.webhook)
+        except ConfigError:
+            url_val = ""
+        if url_val and url_val not in collected:
+            collected.append(url_val)
+    if notifier is not None and notifier.webhook_url and notifier.webhook_url not in collected:
+        collected.append(notifier.webhook_url)
+    return collected
+
+
+def _extract_post_review_embed_meta(
+    posted_review: str,
+    pipeline_result: PipelineResult | None,
+) -> tuple[str, str, str, str]:
+    triage_matches = _TRIAGE_RE.findall(posted_review or "")
+    triage = triage_matches[-1].lower() if triage_matches else ""
+
+    dyn_summary = ""
+    worker_health = ""
+    tokens_summary = ""
+    if pipeline_result is not None:
+        dyn_res = pipeline_result.dynamic_result
+        if dyn_res is not None:
+            if dyn_res.summary_line:
+                dyn_summary = dyn_res.summary_line
+            elif not dyn_res.ok and not dyn_res.ran:
+                dyn_summary = "unavailable (fail-open)"
+            worker_health = extract_worker_health_summary(dyn_res)
+
+        usage_total = TokenUsage()
+        for stage in (
+            pipeline_result.audit_a,
+            pipeline_result.audit_b,
+            pipeline_result.test_auditor,
+            pipeline_result.judge,
+        ):
+            if stage is not None:
+                usage_total.add(stage.usage)
+        if usage_total.total > 0:
+            if usage_total.api_calls > 0:
+                tokens_summary = f"{usage_total.total:,} tok ({usage_total.api_calls} calls)"
+            else:
+                tokens_summary = f"{usage_total.total:,} tok"
+
+    return triage, dyn_summary, tokens_summary, worker_health
+
+
+def _run_post_review_after_publish(
+    cfg: BotConfig,
+    *,
+    posted_review: str,
+    pr_url: str = "",
+    pr_number: int | None = None,
+    title: str = "",
+    head_sha: str = "",
+    action: str = "",
+    mode: str = "",
+    pipeline_result: PipelineResult | None = None,
+    notifier: DiscordWebhookNotifier | None = None,
+    dry_run: bool = False,
+    secrets: Sequence[str] = (),
+) -> PostReviewReport | None:
+    """Run fail-open Post-Review Auditor and optional Discord Embed delivery strictly post-publish."""
+    if dry_run or not cfg.pipeline.post_review_auditor.strip():
+        return None
+
+    effective_secrets = _collect_post_review_secrets(cfg, secrets, notifier=notifier)
+    try:
+        report = run_post_review_audit(
+            cfg,
+            posted_review=posted_review,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            pr_title=title,
+            head_sha=head_sha,
+            action=action,
+            mode=mode,
+            pipeline_result=pipeline_result,
+            extra_secrets=effective_secrets,
+            persist=True,
+        )
+        pr_label = f"PR #{pr_number}" if pr_number is not None else "PR"
+        path_note = f" -> {report.report_path}" if report.report_path is not None else ""
+        _log_info(
+            f"[Post-Review] {pr_label}: verdict={report.verdict.upper()} "
+            f"({'OK' if report.ok else 'fallback'}{path_note})",
+            effective_secrets,
+        )
+        try:
+            override_url = resolve_post_review_webhook_url(cfg.webhook)
+        except ConfigError:
+            override_url = ""
+        notifier_url = notifier.webhook_url if notifier is not None else ""
+        if override_url or notifier_url:
+            triage, dyn_summary, tok_summary, worker_health = _extract_post_review_embed_meta(
+                posted_review,
+                pipeline_result,
+            )
+            target_notifier = notifier
+            if target_notifier is None:
+                timeout_s = cfg.webhook.timeout_s if cfg.webhook is not None else 10.0
+                target_notifier = DiscordWebhookNotifier(
+                    override_url,
+                    timeout_s=timeout_s,
+                    extra_secrets=effective_secrets,
+                )
+            target_notifier.notify_post_review_report(
+                report,
+                pr_url=pr_url,
+                pr_number=pr_number,
+                title=title,
+                action=action,
+                triage=triage,
+                dynamic_summary=dyn_summary,
+                tokens_summary=tok_summary,
+                worker_health=worker_health,
+                webhook_url_override=override_url,
+                extra_secrets=effective_secrets,
+            )
+        return report
+    except Exception as exc:
+        _log_err(
+            f"[Post-Review] Failed (fail-open) for PR #{pr_number}: {_format_exc(exc)}",
+            effective_secrets,
+        )
+        return None
+
+
 def _reconcile_auto_resolved_prs(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -3255,17 +3426,33 @@ def _reconcile_auto_resolved_prs(
             f"Auto-drop: PR #{pr_num} replaced with clean upstream commits ({clean_push_sha[:12]}) and re-audited.",
             secrets,
         )
+        auto_pr_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+        auto_action = "promoted Draft -> Ready" if promoted else "updated"
         if notifier is not None:
             notifier.notify_pr_posted(
-                pr_url=str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"),
+                pr_url=auto_pr_url,
                 title=pr_title_str,
                 pr_number=pr_num,
                 is_draft=bool(pr_obj.get("draft") is True and not promoted),
-                action="promoted Draft -> Ready" if promoted else "updated",
+                action=auto_action,
                 mode=clean_mode,
                 help_wanted=bool(audit_res.help_wanted),
                 degraded=bool(audit_res.degraded),
             )
+        _run_post_review_after_publish(
+            cfg,
+            posted_review=drop_banner + audit_res.final_markdown,
+            pr_url=auto_pr_url,
+            pr_number=pr_num,
+            title=pr_title_str,
+            head_sha=clean_push_sha,
+            action=auto_action,
+            mode=clean_mode,
+            pipeline_result=audit_res,
+            notifier=notifier,
+            dry_run=dry_run,
+            secrets=secrets,
+        )
 
     if not dry_run and dirty_state:
         save_direct_sync_state(state_path, state)
@@ -3939,17 +4126,32 @@ def _reconcile_pending_conflicts(
             f"[Pending conflict] Published unblocked PR for {short_sha} ({mode}){draft_note}: {pr_url}",
             secrets,
         )
+        created_num = created_pr_num_box[0] if created_pr_num_box else None
         if notifier is not None:
             notifier.notify_pr_posted(
                 pr_url=pr_url,
                 title=pr_title,
-                pr_number=created_pr_num_box[0] if created_pr_num_box else None,
+                pr_number=created_num,
                 is_draft=draft_pr,
                 action="opened (unblocked conflict)",
                 mode=mode,
                 help_wanted=bool(audit_res.help_wanted),
                 degraded=bool(audit_res.degraded),
             )
+        _run_post_review_after_publish(
+            cfg,
+            posted_review=audit_res.final_markdown,
+            pr_url=pr_url,
+            pr_number=created_num,
+            title=pr_title,
+            head_sha=effective_audit_head,
+            action="opened (unblocked conflict)",
+            mode=mode,
+            pipeline_result=audit_res,
+            notifier=notifier,
+            dry_run=dry_run,
+            secrets=secrets,
+        )
 
     if not dry_run and conflicts_changed:
         save_direct_sync_state(state_path, state)
@@ -3975,9 +4177,11 @@ def run_direct_sync_cycle(
     ds = cfg.direct_sync
 
     fork_token = resolve_secret(cfg.repository.github_token_env, required=True)
-    all_secrets = list(secrets)
-    if fork_token and fork_token not in all_secrets:
-        all_secrets.append(fork_token)
+    all_secrets = _collect_post_review_secrets(
+        cfg,
+        [*secrets, fork_token] if fork_token else secrets,
+        notifier=webhook_notifier,
+    )
     effective_notifier = (
         webhook_notifier
         if webhook_notifier is not None
@@ -4385,6 +4589,20 @@ def run_direct_sync_cycle(
                     help_wanted=bool(result.help_wanted),
                     degraded=bool(result.degraded),
                 )
+                _run_post_review_after_publish(
+                    cfg,
+                    posted_review=result.final_markdown,
+                    pr_url=pr_html_url,
+                    pr_number=pr_num,
+                    title=pr_title_str,
+                    head_sha=resolved_head,
+                    action="reviewed",
+                    mode="manual-rereview",
+                    pipeline_result=result,
+                    notifier=effective_notifier,
+                    dry_run=dry_run,
+                    secrets=all_secrets,
+                )
 
             if not dry_run and completed_or_dropped_p0:
                 latest_disk_queue = load_manual_rereview_queue(cfg.repository.work_dir)
@@ -4573,6 +4791,30 @@ def run_direct_sync_cycle(
                     f"Published audited PR for {short_sha} (cached retry){status_note}: {pr_url} "
                     f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                     all_secrets,
+                )
+                effective_notifier.notify_pr_posted(
+                    pr_url=pr_url,
+                    title=pr_title,
+                    pr_number=created_pr_num,
+                    is_draft=bool(cached.get("draft", False)),
+                    action="opened",
+                    mode="resume",
+                    help_wanted=bool(cached["help_wanted"]),
+                    degraded=bool(cached["degraded"]),
+                )
+                _run_post_review_after_publish(
+                    cfg,
+                    posted_review=str(cached["final_markdown"]),
+                    pr_url=pr_url,
+                    pr_number=created_pr_num,
+                    title=pr_title,
+                    head_sha=str(cached.get("resolved_head_sha") or sha),
+                    action="opened",
+                    mode="resume",
+                    pipeline_result=None,
+                    notifier=effective_notifier,
+                    dry_run=dry_run,
+                    secrets=all_secrets,
                 )
                 continue
 
@@ -5096,15 +5338,30 @@ def run_direct_sync_cycle(
                 f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                 all_secrets,
             )
+            created_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
             effective_notifier.notify_pr_posted(
                 pr_url=pr_url,
                 title=pr_title,
-                pr_number=created_pr_num_holder[0] if created_pr_num_holder else None,
+                pr_number=created_pr_num,
                 is_draft=draft_pr,
                 action="opened",
                 mode=mode,
                 help_wanted=help_wanted,
                 degraded=degraded,
+            )
+            _run_post_review_after_publish(
+                cfg,
+                posted_review=audit_markdown,
+                pr_url=pr_url,
+                pr_number=created_pr_num,
+                title=pr_title,
+                head_sha=effective_audit_head,
+                action="opened",
+                mode=mode,
+                pipeline_result=None if from_cache else result,
+                notifier=effective_notifier,
+                dry_run=dry_run,
+                secrets=all_secrets,
             )
 
         # --- Priority 2 (trusted_authors) & Priority 3 (needs-audit) open PRs on target_repo ---
@@ -5423,6 +5680,20 @@ def run_direct_sync_cycle(
                     action="reviewed",
                     help_wanted=help_wanted,
                     degraded=degraded,
+                )
+                _run_post_review_after_publish(
+                    cfg,
+                    posted_review=audit_markdown,
+                    pr_url=pr_html_url,
+                    pr_number=pr_num,
+                    title=pr_title_str,
+                    head_sha=resolved_head,
+                    action="reviewed",
+                    mode=f"P{tier} {reason}",
+                    pipeline_result=None if from_cache else result,
+                    notifier=effective_notifier,
+                    dry_run=dry_run,
+                    secrets=all_secrets,
                 )
 
         if not dry_run and (
