@@ -2453,7 +2453,7 @@ class DynamicRunner:
         )
         gcc_runner = self.config.gcc_build_dir / "test" / "functional" / "test_runner.py"
         gcc_bitcoind = self.config.gcc_build_dir / "bin" / "bitcoind"
-        db_rem = min(1200.0, max(0.0, self._remaining_s(deadline)))
+        db_rem = min(2400.0, max(0.0, self._remaining_s(deadline)))
         launch_gcc_dbcrash = (
             run_gcc_dbcrash
             and gcc_runner.exists()
