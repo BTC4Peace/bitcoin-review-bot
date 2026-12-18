@@ -7,6 +7,7 @@ data
 secrets
 tests
 companion/tests
+fuzzer/tests
 **/__pycache__
 **/*.py[cod]
 **/*.egg-info
@@ -15,11 +16,11 @@ companion/tests
 **/*.key
 **/*.log
 **/*.lock
-.env
-.env.*
-config.toml
-deploy/docker/.env
-deploy/docker/config.toml
+**/.env
+**/.env.*
+!**/.env.example
+**/config.toml
+!**/config.example.toml
 deploy/startos/node_modules
 deploy/startos/javascript
 deploy/startos/app
@@ -28,3 +29,7 @@ deploy/startos-worker/node_modules
 deploy/startos-worker/javascript
 deploy/startos-worker/app
 deploy/startos-worker/.startos
+deploy/startos-fuzzer/node_modules
+deploy/startos-fuzzer/javascript
+deploy/startos-fuzzer/app
+deploy/startos-fuzzer/.startos

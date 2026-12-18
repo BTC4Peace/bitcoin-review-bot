@@ -10,8 +10,10 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import os
 import re
+import tempfile
 import threading
 import time
 from collections import deque
@@ -33,6 +35,17 @@ MAX_SENSORS_PER_RECORD = 16
 DEFAULT_SAMPLE_INTERVAL_S = 60.0
 DEFAULT_MAX_LINES = 5000
 DEFAULT_TRIM_TO_LINES = 4000
+MAX_TELEMETRY_LOAD_BYTES = 10 * 1024 * 1024
+MAX_TELEMETRY_LINE_CHARS = 16 * 1024
+
+
+def _as_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    return fval
 
 
 def _utc_iso() -> str:
@@ -51,7 +64,10 @@ def _read_loadavg() -> tuple[float | None, float | None]:
     try:
         parts = proc_path.read_text(encoding="ascii", errors="replace").split()
         if len(parts) >= 2:
-            return round(float(parts[0]), 2), round(float(parts[1]), 2)
+            l1 = _as_finite_float(float(parts[0]))
+            l5 = _as_finite_float(float(parts[1]))
+            if l1 is not None and l5 is not None:
+                return round(l1, 2), round(l5, 2)
     except (OSError, ValueError):
         pass
     return None, None
@@ -225,23 +241,21 @@ def format_snapshot_inline(snapshot: Mapping[str, Any] | None) -> str:
     if not snapshot:
         return ""
     parts: list[str] = []
-    cpu = snapshot.get("cpu_temp_c")
+    cpu = _as_finite_float(snapshot.get("cpu_temp_c"))
     sensor = str(snapshot.get("cpu_sensor") or "")
-    if isinstance(cpu, (int, float)):
+    if cpu is not None:
         parts.append(f"cpu={cpu:.1f}C({sensor})" if sensor else f"cpu={cpu:.1f}C")
-    nvme = snapshot.get("nvme_temp_c")
-    if isinstance(nvme, (int, float)):
+    nvme = _as_finite_float(snapshot.get("nvme_temp_c"))
+    if nvme is not None:
         parts.append(f"nvme={nvme:.1f}C")
-    sys_max = snapshot.get("sys_max_temp_c")
-    if isinstance(sys_max, (int, float)) and (
-        not isinstance(cpu, (int, float)) or (sys_max - float(cpu)) >= 0.5
-    ):
+    sys_max = _as_finite_float(snapshot.get("sys_max_temp_c"))
+    if sys_max is not None and (cpu is None or (sys_max - cpu) >= 0.5):
         parts.append(f"sys_max={sys_max:.1f}C")
-    load_1m = snapshot.get("load_1m")
-    if isinstance(load_1m, (int, float)):
+    load_1m = _as_finite_float(snapshot.get("load_1m"))
+    if load_1m is not None:
         parts.append(f"load={load_1m:.2f}")
-    mem_avail_mb = snapshot.get("mem_avail_mb")
-    if isinstance(mem_avail_mb, (int, float)):
+    mem_avail_mb = _as_finite_float(snapshot.get("mem_avail_mb"))
+    if mem_avail_mb is not None:
         parts.append(f"avail={mem_avail_mb / 1024.0:.1f}GB")
     return " ".join(parts)
 
@@ -287,32 +301,31 @@ def _aggregate_records(
     for rec in records:
         if rec.get("event") == "sample":
             periodic_samples += 1
-        cpu = rec.get("cpu_temp_c")
-        if isinstance(cpu, (int, float)):
-            cpu_f = float(cpu)
+        cpu_f = _as_finite_float(rec.get("cpu_temp_c"))
+        if cpu_f is not None:
             cpu_vals.append(cpu_f)
             if cpu_f >= 85.0:
                 above_85 += 1
             if cpu_f >= 90.0:
                 above_90 += 1
-        nvme = rec.get("nvme_temp_c")
-        if isinstance(nvme, (int, float)):
-            nvme_vals.append(float(nvme))
-        sys_max = rec.get("sys_max_temp_c")
-        if isinstance(sys_max, (int, float)):
-            sys_vals.append(float(sys_max))
-        load1 = rec.get("load_1m")
-        if isinstance(load1, (int, float)):
-            load_vals.append(float(load1))
-        avail = rec.get("mem_avail_mb")
-        if isinstance(avail, (int, float)):
-            avail_vals.append(float(avail))
+        nvme_f = _as_finite_float(rec.get("nvme_temp_c"))
+        if nvme_f is not None:
+            nvme_vals.append(nvme_f)
+        sys_f = _as_finite_float(rec.get("sys_max_temp_c"))
+        if sys_f is not None:
+            sys_vals.append(sys_f)
+        load1_f = _as_finite_float(rec.get("load_1m"))
+        if load1_f is not None:
+            load_vals.append(load1_f)
+        avail_f = _as_finite_float(rec.get("mem_avail_mb"))
+        if avail_f is not None:
+            avail_vals.append(avail_f)
         raw_sensors = rec.get("sensors")
         if isinstance(raw_sensors, Mapping):
             for sk, sv in raw_sensors.items():
-                if isinstance(sv, (int, float)):
+                sv_f = _as_finite_float(sv)
+                if sv_f is not None:
                     sk_s = str(sk)
-                    sv_f = float(sv)
                     if sk_s in sensors_peak:
                         if sv_f > sensors_peak[sk_s]:
                             sensors_peak[sk_s] = sv_f
@@ -333,16 +346,16 @@ def _aggregate_records(
                 }
                 phase_buckets[phase] = bucket
             bucket["samples"] += 1
-            if isinstance(cpu, (int, float)):
-                bucket["cpu_vals"].append(float(cpu))
-                if float(cpu) >= 85.0:
+            if cpu_f is not None:
+                bucket["cpu_vals"].append(cpu_f)
+                if cpu_f >= 85.0:
                     bucket["above_85"] += 1
-            if isinstance(nvme, (int, float)):
-                bucket["nvme_vals"].append(float(nvme))
-            if isinstance(load1, (int, float)):
-                bucket["load_vals"].append(float(load1))
-            if isinstance(avail, (int, float)):
-                bucket["avail_vals"].append(float(avail))
+            if nvme_f is not None:
+                bucket["nvme_vals"].append(nvme_f)
+            if load1_f is not None:
+                bucket["load_vals"].append(load1_f)
+            if avail_f is not None:
+                bucket["avail_vals"].append(avail_f)
 
     summary: dict[str, Any] = {
         "samples_count": len(records),
@@ -414,21 +427,39 @@ class TelemetryRecorder:
         self._active = False
         self._active_phase = ""
         self._active_target = ""
-        self._stop_event = threading.Event()
+        self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
 
         self._load_existing()
 
     def _load_existing(self) -> None:
-        if not self.jsonl_path.is_file():
+        try:
+            if self.jsonl_path.is_symlink() or not self.jsonl_path.is_file():
+                return
+        except OSError:
             return
         loaded: deque[dict[str, Any]] = deque(maxlen=self.max_lines)
         line_count = 0
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            with self.jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    text = line.strip()
-                    if not text:
+            fd = os.open(str(self.jsonl_path), flags)
+        except OSError:
+            return
+        try:
+            with os.fdopen(fd, "rb") as raw_fh:
+                raw_fh.seek(0, os.SEEK_END)
+                size = raw_fh.tell()
+                if size > MAX_TELEMETRY_LOAD_BYTES:
+                    raw_fh.seek(size - MAX_TELEMETRY_LOAD_BYTES)
+                    # Discard partial first line after seeking into middle of file
+                    raw_fh.readline()
+                else:
+                    raw_fh.seek(0)
+                for raw_line in raw_fh:
+                    if len(raw_line) > MAX_TELEMETRY_LINE_CHARS * 4:
+                        continue
+                    text = raw_line.decode("utf-8", errors="replace").strip()
+                    if not text or len(text) > MAX_TELEMETRY_LINE_CHARS:
                         continue
                     line_count += 1
                     try:
@@ -452,19 +483,45 @@ class TelemetryRecorder:
     def _append_to_disk_locked(self, record: dict[str, Any]) -> None:
         try:
             self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-            line = json.dumps(record, separators=(",", ":")) + "\n"
-            with self.jsonl_path.open("a", encoding="utf-8") as fh:
+            if self.jsonl_path.is_symlink():
+                logger.warning("Refusing telemetry write to symlink path: %s", self.jsonl_path)
+                return
+            line = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self.jsonl_path), flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(line)
             self._disk_line_count += 1
             if self._disk_line_count > self.max_lines:
                 keep = list(self._records)[-self.trim_to_lines :]
-                tmp_path = self.jsonl_path.with_suffix(".jsonl.tmp")
-                with tmp_path.open("w", encoding="utf-8") as fh:
-                    for _, rec in keep:
-                        fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-                os.replace(tmp_path, self.jsonl_path)
-                self._disk_line_count = len(keep)
-        except OSError as exc:
+                tmp_name = ""
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=str(self.jsonl_path.parent),
+                        prefix=f".{self.jsonl_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as fh:
+                        tmp_name = fh.name
+                        for _, rec in keep:
+                            fh.write(json.dumps(rec, separators=(",", ":"), allow_nan=False) + "\n")
+                        fh.flush()
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp_name, self.jsonl_path)
+                    self._disk_line_count = len(keep)
+                except OSError:
+                    if tmp_name:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                    raise
+        except (OSError, ValueError) as exc:
             logger.debug("Telemetry write skipped (%s): %s", self.jsonl_path, exc)
 
     def record_sample(
@@ -495,10 +552,10 @@ class TelemetryRecorder:
             self._append_to_disk_locked(record)
         return snap
 
-    def _sampler_loop(self) -> None:
-        while not self._stop_event.wait(timeout=self.sample_interval_s):
+    def _sampler_loop(self, stop_evt: threading.Event) -> None:
+        while not stop_evt.wait(timeout=self.sample_interval_s):
             with self._lock:
-                if not self._active:
+                if not self._active or stop_evt.is_set():
                     return
                 phase = self._active_phase
                 target = self._active_target
@@ -514,9 +571,11 @@ class TelemetryRecorder:
             self._active_phase = str(phase or "active")
             self._active_target = str(target or "")
             if self._thread is None or not self._thread.is_alive():
-                self._stop_event.clear()
+                stop_evt = threading.Event()
+                self._stop_event = stop_evt
                 self._thread = threading.Thread(
                     target=self._sampler_loop,
+                    args=(stop_evt,),
                     name="telemetry-sampler",
                     daemon=True,
                 )
@@ -551,7 +610,10 @@ class TelemetryRecorder:
             self._active = False
             self._active_phase = ""
             self._active_target = ""
-            self._stop_event.set()
+            stop_evt = self._stop_event
+            self._stop_event = None
+            if stop_evt is not None:
+                stop_evt.set()
             thread = self._thread
             self._thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():

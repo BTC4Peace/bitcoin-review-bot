@@ -253,6 +253,13 @@ const inputSpec = InputSpec.of({
     ),
     default: true,
   }),
+  reproVerifyEnabled: Value.toggle({
+    name: i18n('Enable Phase 3b PoC Repro Verification'),
+    description: i18n(
+      'Allow the companion worker to compile and execute bounded base-vs-head PoC reproductions via /v1/dynamic/repro.',
+    ),
+    default: true,
+  }),
   maxWorkerRamGb: Value.number({
     name: i18n('Max Worker Subprocess RAM (GB)'),
     description: i18n(
@@ -348,6 +355,7 @@ export const configureWorker = sdk.Action.withInput(
       valgrindNewSeedsOnly: s.valgrindNewSeedsOnly,
       fuzzCoverageEnabled: s.fuzzCoverageEnabled,
       idleFuzzEnabled: s.idleFuzzEnabled,
+      reproVerifyEnabled: s.reproVerifyEnabled,
       maxWorkerRamGb: s.maxWorkerRamGb,
       minHostFreeRamGb: s.minHostFreeRamGb,
       clearWebhook: false,
@@ -449,6 +457,7 @@ export const configureWorker = sdk.Action.withInput(
       valgrindNewSeedsOnly: input.valgrindNewSeedsOnly,
       fuzzCoverageEnabled: input.fuzzCoverageEnabled,
       idleFuzzEnabled: input.idleFuzzEnabled,
+      reproVerifyEnabled: input.reproVerifyEnabled,
       maxWorkerRamGb,
       minHostFreeRamGb,
       webhookUrl,

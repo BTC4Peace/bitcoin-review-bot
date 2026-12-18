@@ -7,7 +7,9 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
+import re
 import shutil
 import threading
 import uuid
@@ -24,8 +26,11 @@ DEFAULT_EMBEDDER = "BAAI/bge-base-en-v1.5"
 DEFAULT_TRIAGE_MIN_CONFIDENCE = 0.8
 MAX_QUERIED_FUNCTIONS = 16
 MAX_DIFF_EXCERPT_CHARS = 1200
+MAX_MANIFEST_BYTES = 65_536
+MAX_CONCURRENT_SEARCHES = 4
 DEFAULT_BUGS_JSONL = Path("/opt/audit-worker/data/bugs.jsonl")
 WORKER_MANIFEST_FILE = "worker_manifest.json"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RagNotReadyError(RuntimeError):
@@ -49,6 +54,82 @@ def compute_sha256(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _compute_dir_files_sha256(directory: Path) -> dict[str, str]:
+    """Hash every regular file in directory (excluding worker_manifest.json), rejecting symlinks."""
+    digests: dict[str, str] = {}
+    root = directory.resolve()
+    for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_path = Path(cur_dir)
+        dirnames.sort()
+        filenames.sort()
+        for dname in dirnames:
+            if (cur_path / dname).is_symlink():
+                raise ValueError(f"Symlink directory not permitted inside RAG index dir: {cur_path / dname}")
+        for fname in filenames:
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                raise ValueError(f"Symlink file not permitted inside RAG index dir: {fpath}")
+            rel = fpath.relative_to(root).as_posix()
+            if rel == WORKER_MANIFEST_FILE:
+                continue
+            digests[rel] = compute_sha256(fpath)
+    return digests
+
+
+def _verify_cached_index_integrity(index_dir: Path, manifest: Mapping[str, Any]) -> None:
+    """Verify every file on disk matches worker_manifest.json files_sha256 with no symlinks or extras."""
+    raw_digests = manifest.get("files_sha256")
+    if not isinstance(raw_digests, Mapping) or not raw_digests:
+        raise ValueError("Cached RAG manifest is missing files_sha256 digests.")
+    expected: dict[str, str] = {}
+    for rel, sha in raw_digests.items():
+        if not isinstance(rel, str) or not rel or rel == WORKER_MANIFEST_FILE:
+            raise ValueError(f"Invalid manifest file path entry: {rel!r}")
+        if rel.startswith("/") or ".." in rel.split("/"):
+            raise ValueError(f"Unsafe manifest file path entry: {rel!r}")
+        if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha.lower()):
+            raise ValueError(f"Invalid manifest SHA-256 digest for {rel!r}")
+        expected[rel] = sha.lower()
+
+    actual = _compute_dir_files_sha256(index_dir)
+    if set(actual.keys()) != set(expected.keys()):
+        raise ValueError(
+            f"Cached RAG index file set mismatch (expected={sorted(expected)}, actual={sorted(actual)})."
+        )
+    for rel, expected_sha in expected.items():
+        if actual[rel] != expected_sha:
+            raise ValueError(f"Cached RAG index digest mismatch for {rel!r}.")
+
+
+def _call_retriever_search(
+    retriever: Any,
+    query_obj: Any,
+    *,
+    top_k: int,
+    flt: Any,
+) -> Any:
+    """Invoke retriever.search according to its inspected signature without swallowing TypeErrors."""
+    search_fn = retriever.search
+    try:
+        sig = inspect.signature(search_fn)
+    except (TypeError, ValueError):
+        sig = None
+
+    if sig is None:
+        return search_fn(query_obj, top_k=top_k, flt=flt)
+
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if has_var_kw or "top_k" in params:
+        kwargs["top_k"] = top_k
+    if has_var_kw or "flt" in params:
+        kwargs["flt"] = flt
+    elif "filter" in params:
+        kwargs["filter"] = flt
+    return search_fn(query_obj, **kwargs)
 
 
 def infer_subsystem(file_path: str) -> str:
@@ -275,21 +356,36 @@ def _populate_and_save_index(
     return idx
 
 
+def _rename_dir_safe(src: Path, dst: Path) -> None:
+    """Rename directory, retrying brief Windows PermissionError from transient handle/AV locks."""
+    if os.name != "nt":
+        os.rename(src, dst)
+        return
+    for attempt in range(5):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if attempt >= 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _atomic_swap_dir(staging_dir: Path, target_dir: Path) -> None:
     """Replace target_dir with staging_dir atomically on the same filesystem."""
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     if not target_dir.exists():
-        os.rename(staging_dir, target_dir)
+        _rename_dir_safe(staging_dir, target_dir)
         return
 
     backup_dir = target_dir.parent / f".{target_dir.name}.old.{uuid.uuid4().hex}"
-    os.rename(target_dir, backup_dir)
+    _rename_dir_safe(target_dir, backup_dir)
     try:
-        os.rename(staging_dir, target_dir)
+        _rename_dir_safe(staging_dir, target_dir)
     except Exception:
         try:
             if not target_dir.exists() and backup_dir.exists():
-                os.rename(backup_dir, target_dir)
+                _rename_dir_safe(backup_dir, target_dir)
         except OSError:
             pass
         raise
@@ -332,15 +428,18 @@ class RagEngine:
 
         self._state_lock = threading.Lock()
         self._rebuild_lock = threading.Lock()
+        self._search_sem = threading.BoundedSemaphore(MAX_CONCURRENT_SEARCHES)
         self._build_thread: threading.Thread | None = None
 
         self._state: str = "idle"
+        self._rebuilding: bool = False
         self._records: int = 0
         self._dataset_sha256: str = ""
         self._built_at: str = ""
         self._error: str = ""
         self._index: Any = None
         self._embedder: Any = None
+        self._embedder_name_loaded: str = ""
 
     @property
     def state(self) -> str:
@@ -351,6 +450,7 @@ class RagEngine:
         with self._state_lock:
             return {
                 "state": self._state,
+                "rebuilding": self._rebuilding,
                 "records": self._records,
                 "embedder": self.embedder_name,
                 "dataset_sha256": self._dataset_sha256,
@@ -358,8 +458,20 @@ class RagEngine:
                 "error": self._error,
             }
 
+    def _get_or_build_embedder(self, api: Mapping[str, Any]) -> Any:
+        with self._state_lock:
+            cached = self._embedder
+            cached_name = self._embedder_name_loaded
+        if cached is not None and cached_name == self.embedder_name:
+            return cached
+        return _build_embedder(
+            api,
+            self.embedder_name,
+            use_hashing_embedder=self.use_hashing_embedder,
+        )
+
     def start(self, *, async_: bool = True) -> dict[str, Any]:
-        """Load cached index if manifest matches bugs.jsonl, otherwise trigger build."""
+        """Load cached index if manifest & SHA-256 digests match bugs.jsonl, otherwise trigger build."""
         try:
             dataset_path = resolve_bugs_jsonl_path(
                 self.bugs_jsonl_path,
@@ -369,6 +481,7 @@ class RagEngine:
         except Exception as exc:
             with self._state_lock:
                 self._state = "error"
+                self._rebuilding = False
                 self._error = str(exc)
             if self._on_error_cb is not None:
                 try:
@@ -377,43 +490,49 @@ class RagEngine:
                     pass
             return self.status()
 
-        manifest_path = self.index_dir / WORKER_MANIFEST_FILE
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if (
-                    isinstance(manifest, dict)
-                    and manifest.get("dataset_sha256") == dataset_sha
-                    and manifest.get("embedder") == self.embedder_name
-                    and abs(
-                        float(manifest.get("triage_min_confidence", -1.0))
-                        - self.triage_min_confidence
-                    )
-                    < 1e-9
-                ):
-                    api = _resolve_mutant_rag_api(self._mutant_rag_mod)
-                    embedder = _build_embedder(
-                        api,
-                        self.embedder_name,
-                        use_hashing_embedder=self.use_hashing_embedder,
-                    )
-                    idx = _load_saved_bug_index(api["BugIndex"], self.index_dir, embedder)
-                    with self._state_lock:
-                        self._index = idx
-                        self._embedder = embedder
-                        self._records = int(manifest.get("records", 0))
-                        self._dataset_sha256 = dataset_sha
-                        self._built_at = str(manifest.get("built_at", ""))
-                        self._error = ""
-                        self._state = "ready"
-                    logger.info(
-                        "Loaded cached RAG index (%d records, embedder=%s)",
-                        self._records,
-                        self.embedder_name,
-                    )
-                    return self.status()
-            except Exception:
-                logger.warning("Cached RAG index could not be loaded; rebuilding.", exc_info=True)
+        with self._rebuild_lock:
+            manifest_path = self.index_dir / WORKER_MANIFEST_FILE
+            if manifest_path.exists() and not manifest_path.is_symlink() and manifest_path.is_file():
+                try:
+                    with manifest_path.open("rb") as fh:
+                        raw_manifest = fh.read(MAX_MANIFEST_BYTES + 1)
+                    if len(raw_manifest) > MAX_MANIFEST_BYTES:
+                        raise ValueError(
+                            f"worker_manifest.json exceeds {MAX_MANIFEST_BYTES} bytes."
+                        )
+                    manifest = json.loads(raw_manifest.decode("utf-8"))
+                    if (
+                        isinstance(manifest, dict)
+                        and manifest.get("dataset_sha256") == dataset_sha
+                        and manifest.get("embedder") == self.embedder_name
+                        and abs(
+                            float(manifest.get("triage_min_confidence", -1.0))
+                            - self.triage_min_confidence
+                        )
+                        < 1e-9
+                    ):
+                        _verify_cached_index_integrity(self.index_dir, manifest)
+                        api = _resolve_mutant_rag_api(self._mutant_rag_mod)
+                        embedder = self._get_or_build_embedder(api)
+                        idx = _load_saved_bug_index(api["BugIndex"], self.index_dir, embedder)
+                        with self._state_lock:
+                            self._index = idx
+                            self._embedder = embedder
+                            self._embedder_name_loaded = self.embedder_name
+                            self._records = int(manifest.get("records", 0))
+                            self._dataset_sha256 = dataset_sha
+                            self._built_at = str(manifest.get("built_at", ""))
+                            self._error = ""
+                            self._state = "ready"
+                            self._rebuilding = False
+                        logger.info(
+                            "Loaded cached RAG index (%d records, embedder=%s)",
+                            self._records,
+                            self.embedder_name,
+                        )
+                        return self.status()
+                except Exception:
+                    logger.warning("Cached RAG index failed verification or load; rebuilding.", exc_info=True)
 
         return self.rebuild(async_=async_)
 
@@ -446,17 +565,14 @@ class RagEngine:
                 )
             ]
 
-            embedder = _build_embedder(
-                api,
-                self.embedder_name,
-                use_hashing_embedder=self.use_hashing_embedder,
-            )
+            embedder = self._get_or_build_embedder(api)
 
             self.index_dir.parent.mkdir(parents=True, exist_ok=True)
             staging_dir = self.index_dir.parent / f".{self.index_dir.name}.staging.{uuid.uuid4().hex}"
             staging_dir.mkdir(parents=True, exist_ok=True)
 
             idx = _populate_and_save_index(bug_index_cls, staging_dir, filtered, embedder)
+            files_sha256 = _compute_dir_files_sha256(staging_dir)
             built_at = _utc_now_iso()
             manifest = {
                 "embedder": self.embedder_name,
@@ -464,6 +580,7 @@ class RagEngine:
                 "records": len(filtered),
                 "triage_min_confidence": self.triage_min_confidence,
                 "built_at": built_at,
+                "files_sha256": files_sha256,
             }
             (staging_dir / WORKER_MANIFEST_FILE).write_text(
                 json.dumps(manifest, indent=2) + "\n",
@@ -479,11 +596,13 @@ class RagEngine:
             with self._state_lock:
                 self._index = idx
                 self._embedder = embedder
+                self._embedder_name_loaded = self.embedder_name
                 self._records = len(filtered)
                 self._dataset_sha256 = dataset_sha
                 self._built_at = built_at
                 self._error = ""
                 self._state = "ready"
+                self._rebuilding = False
             logger.info(
                 "RAG index ready (%d/%d records indexed, embedder=%s)",
                 len(filtered),
@@ -494,7 +613,11 @@ class RagEngine:
             logger.exception("RAG index build failed: %s", exc)
             with self._state_lock:
                 self._error = str(exc)
-                self._state = "error"
+                self._rebuilding = False
+                if self._index is None:
+                    self._state = "error"
+                else:
+                    self._state = "ready"
             if self._on_error_cb is not None:
                 try:
                     self._on_error_cb("RAG index build failed", str(exc))
@@ -509,19 +632,22 @@ class RagEngine:
             self._build_and_swap()
 
     def rebuild(self, *, async_: bool = True) -> dict[str, Any]:
-        """Trigger an atomic index rebuild (asynchronously or synchronously)."""
+        """Trigger an atomic index rebuild (keeping existing index ready during background rebuilds)."""
         if async_:
             with self._state_lock:
                 if self._build_thread is not None and self._build_thread.is_alive():
                     return {
                         "state": self._state,
+                        "rebuilding": self._rebuilding,
                         "records": self._records,
                         "embedder": self.embedder_name,
                         "dataset_sha256": self._dataset_sha256,
                         "built_at": self._built_at,
                         "error": self._error,
                     }
-                self._state = "indexing"
+                self._rebuilding = True
+                if self._index is None:
+                    self._state = "indexing"
                 self._error = ""
                 thread = threading.Thread(
                     target=self._run_serialized_build,
@@ -534,7 +660,9 @@ class RagEngine:
 
         with self._rebuild_lock:
             with self._state_lock:
-                self._state = "indexing"
+                self._rebuilding = True
+                if self._index is None:
+                    self._state = "indexing"
                 self._error = ""
             self._build_and_swap()
         return self.status()
@@ -615,91 +743,96 @@ class RagEngine:
             except TypeError:
                 flt = filter_cls(exclude_commits)
 
-        best_by_id: dict[str, dict[str, Any]] = {}
-        for fn in selected:
-            file_path = str(fn.get("file", "") or "")
-            fn_name = str(fn.get("name") or fn.get("short_name") or "")
-            snippet = str(fn.get("snippet", "") or "")
-            subsystem = infer_subsystem(file_path)
+        with self._search_sem:
+            best_by_id: dict[str, dict[str, Any]] = {}
+            for fn in selected:
+                file_path = str(fn.get("file", "") or "")
+                fn_name = str(fn.get("name") or fn.get("short_name") or "")
+                snippet = str(fn.get("snippet", "") or "")
+                subsystem = infer_subsystem(file_path)
 
-            if query_cls is not None:
-                try:
-                    query_obj = query_cls(
-                        code=snippet,
-                        function_name=fn_name,
-                        subsystem=subsystem,
-                    )
-                except TypeError:
+                if query_cls is not None:
+                    try:
+                        query_obj = query_cls(
+                            code=snippet,
+                            function_name=fn_name,
+                            subsystem=subsystem,
+                        )
+                    except TypeError:
+                        query_obj = {
+                            "code": snippet,
+                            "function_name": fn_name,
+                            "subsystem": subsystem,
+                        }
+                else:
                     query_obj = {
                         "code": snippet,
                         "function_name": fn_name,
                         "subsystem": subsystem,
                     }
-            else:
-                query_obj = {
-                    "code": snippet,
-                    "function_name": fn_name,
-                    "subsystem": subsystem,
-                }
 
-            try:
-                hits = retriever.search(query_obj, top_k=clamped_top_k, flt=flt)
-            except TypeError:
-                try:
-                    hits = retriever.search(query_obj, top_k=clamped_top_k)
-                except TypeError:
-                    hits = retriever.search(query_obj)
-
-            for hit in hits or []:
-                rec = get_field(hit, "record", default=None) or hit
-                record_id = str(
-                    get_field(rec, "record_id", "id", default="")
-                    or get_field(hit, "record_id", "id", default="")
-                    or ""
+                hits = _call_retriever_search(
+                    retriever,
+                    query_obj,
+                    top_k=clamped_top_k,
+                    flt=flt,
                 )
-                if not record_id:
-                    continue
 
-                raw_score = get_field(hit, "score", "similarity", default=0.0)
-                try:
-                    score = float(raw_score)
-                except (TypeError, ValueError):
-                    score = 0.0
-
-                diff_excerpt = str(
-                    get_field(
-                        rec,
-                        "diff_excerpt",
-                        "diff",
-                        "patch",
-                        "excerpt",
-                        default="",
+                for hit in hits or []:
+                    rec = get_field(hit, "record", default=None) or hit
+                    record_id = str(
+                        get_field(rec, "record_id", "id", default="")
+                        or get_field(hit, "record_id", "id", default="")
+                        or ""
                     )
-                    or get_field(hit, "diff_excerpt", "diff", default="")
-                    or ""
-                )
-                if len(diff_excerpt) > MAX_DIFF_EXCERPT_CHARS:
-                    diff_excerpt = diff_excerpt[:MAX_DIFF_EXCERPT_CHARS]
+                    if not record_id:
+                        continue
 
-                match_item = {
-                    "record_id": record_id,
-                    "commit_sha": str(get_field(rec, "commit_sha", "commit", default="") or ""),
-                    "file_path": str(get_field(rec, "file_path", "file", default="") or ""),
-                    "function_name": str(get_field(rec, "function_name", "function", default="") or ""),
-                    "subsystem": str(get_field(rec, "subsystem", default="") or ""),
-                    "subject": str(get_field(rec, "subject", "title", default="") or ""),
-                    "score": round(score, 4),
-                    "triage_bug_pattern": str(
-                        get_field(rec, "triage_bug_pattern", "bug_pattern", default="") or ""
-                    ),
-                    "triage_reason": str(
-                        get_field(rec, "triage_reason", "reason", default="") or ""
-                    ),
-                    "diff_excerpt": diff_excerpt,
-                }
-                existing = best_by_id.get(record_id)
-                if existing is None or match_item["score"] > existing["score"]:
-                    best_by_id[record_id] = match_item
+                    raw_score = get_field(hit, "score", "similarity", default=0.0)
+                    if isinstance(raw_score, bool):
+                        score = 0.0
+                    else:
+                        try:
+                            score = float(raw_score)
+                        except (TypeError, ValueError):
+                            score = 0.0
+                        if not math.isfinite(score):
+                            score = 0.0
+
+                    diff_excerpt = str(
+                        get_field(
+                            rec,
+                            "diff_excerpt",
+                            "diff",
+                            "patch",
+                            "excerpt",
+                            default="",
+                        )
+                        or get_field(hit, "diff_excerpt", "diff", default="")
+                        or ""
+                    )
+                    if len(diff_excerpt) > MAX_DIFF_EXCERPT_CHARS:
+                        diff_excerpt = diff_excerpt[:MAX_DIFF_EXCERPT_CHARS]
+
+                    match_item = {
+                        "record_id": record_id,
+                        "commit_sha": str(get_field(rec, "commit_sha", "commit", default="") or ""),
+                        "file_path": str(get_field(rec, "file_path", "file", default="") or ""),
+                        "function_name": str(get_field(rec, "function_name", "function", default="") or ""),
+                        "subsystem": str(get_field(rec, "subsystem", default="") or ""),
+                        "subject": str(get_field(rec, "subject", "title", default="") or ""),
+                        "score": round(score, 4),
+                        "triage_bug_pattern": str(
+                            get_field(rec, "triage_bug_pattern", "bug_pattern", default="") or ""
+                        ),
+                        "triage_reason": str(
+                            get_field(rec, "triage_reason", "reason", default="") or ""
+                        ),
+                        "diff_excerpt": diff_excerpt,
+                    }
+                    existing = best_by_id.get(record_id)
+                    if existing is None or match_item["score"] > existing["score"]:
+                        best_by_id[record_id] = match_item
 
         sorted_matches = sorted(
             best_by_id.values(),

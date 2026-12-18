@@ -52,6 +52,16 @@ export function renderBotConfigToml(
   const trustedAssociationsToml = `[${trustedAssociations.map(tomlString).join(', ')}]`
   const conflictProtectedPaths = parseCsvList(store.conflictProtectedPaths)
   const conflictProtectedPathsToml = `[${conflictProtectedPaths.map(tomlString).join(', ')}]`
+  const postReviewSoftS = Math.max(30, Number(store.postReviewSoftTimeoutS) || 150)
+  const postReviewHardS = Math.max(
+    postReviewSoftS,
+    Number(store.postReviewHardTimeoutS) || 210,
+  )
+  const reproSoftS = Math.max(30, Number(store.reproSoftTimeoutS) || 150)
+  const reproHardS = Math.max(reproSoftS, Number(store.reproHardTimeoutS) || 210)
+  const hasWebhook = Boolean(
+    store.webhookUrl.trim() || store.postReviewWebhookUrl.trim(),
+  )
 
   return [
     '[repository]',
@@ -85,6 +95,20 @@ export function renderBotConfigToml(
     'test_soft_timeout_s = 180.0',
     'test_hard_timeout_s = 240.0',
     'max_comment_chars = 65000',
+    `post_review_auditor = ${tomlString(store.postReviewAuditor === 'disabled' ? '' : store.postReviewAuditor)}`,
+    `post_review_max_rounds = ${Math.max(1, Math.trunc(store.postReviewMaxRounds || 6))}`,
+    `post_review_soft_timeout_s = ${postReviewSoftS.toFixed(1)}`,
+    `post_review_hard_timeout_s = ${postReviewHardS.toFixed(1)}`,
+    `post_review_retain_reports = ${Math.max(1, Math.trunc(store.postReviewRetainReports || 100))}`,
+    `repro_verifier = ${tomlString(store.reproVerifier === 'disabled' ? '' : store.reproVerifier)}`,
+    `repro_max_findings = ${Math.max(1, Math.trunc(store.reproMaxFindings || 2))}`,
+    `repro_max_retries = ${Math.max(0, Math.trunc(store.reproMaxRetries ?? 2))}`,
+    `repro_max_rounds = ${Math.max(1, Math.trunc(store.reproMaxRounds || 6))}`,
+    `repro_soft_timeout_s = ${reproSoftS.toFixed(1)}`,
+    `repro_hard_timeout_s = ${reproHardS.toFixed(1)}`,
+    `repro_total_budget_s = ${Math.max(60, Number(store.reproTotalBudgetS) || 600).toFixed(1)}`,
+    `repro_single_run_timeout_s = ${Math.max(30, Number(store.reproSingleRunTimeoutS) || 180).toFixed(1)}`,
+    `repro_reconcile_max_rounds = ${Math.max(1, Math.trunc(store.reproReconcileMaxRounds || 4))}`,
     '',
     '[backends.deepseek_api]',
     'kind = "deepseek_api"',
@@ -114,7 +138,7 @@ export function renderBotConfigToml(
     `branch_prefix = ${tomlString(store.branchPrefix.trim() || 'mirror/pr-')}`,
     `max_prs_per_run = ${Math.max(1, Math.trunc(store.maxPrsPerRun))}`,
     `app_client_id = ${tomlString(store.appClientId.trim())}`,
-    'app_private_key_path = "/data/secrets/github-app.pem"',
+    'app_private_key_path = "/run/secrets/github-app.pem"',
     'openssl_path = "openssl"',
     `review_target_prs = ${store.reviewTargetPrs ? 'true' : 'false'}`,
     `trusted_authors = ${trustedAuthorsToml}`,
@@ -149,11 +173,12 @@ export function renderBotConfigToml(
           'dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check", "mutation_test", "clang_tidy", "valgrind_fuzz", "fuzz_coverage", "lint_check"]',
         ]
       : []),
-    ...(store.webhookUrl.trim()
+    ...(hasWebhook
       ? [
           '',
           '[webhook]',
           'url_env = "WEBHOOK_URL"',
+          'post_review_url_env = "POST_REVIEW_WEBHOOK_URL"',
           `timeout_s = ${Math.max(1, Math.min(30, Number(store.webhookTimeoutS) || 10)).toFixed(1)}`,
         ]
       : []),
@@ -178,6 +203,9 @@ export function buildDaemonEnv(
   }
   if (store.webhookUrl.trim()) {
     env.WEBHOOK_URL = store.webhookUrl.trim()
+  }
+  if (store.postReviewWebhookUrl.trim()) {
+    env.POST_REVIEW_WEBHOOK_URL = store.postReviewWebhookUrl.trim()
   }
   return env
 }

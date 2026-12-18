@@ -135,7 +135,7 @@ class CliTests(unittest.TestCase):
             ]
             call_order: list[tuple[str, object]] = []
 
-            def _fake_pipeline(cfg, pr):  # noqa: ANN001
+            def _fake_pipeline(cfg, pr, **_kwargs):  # noqa: ANN001
                 call_order.append(("pipeline", pr.number))
                 return PipelineResult(pr_number=pr.number, final_markdown="Clean review", help_wanted=True, ok=True)
 
@@ -381,7 +381,7 @@ class CliTests(unittest.TestCase):
             pr = _make_pr(55, labels=("needs-audit",))
             seen_pipelines: list[tuple[str, str, str]] = []
 
-            def _capture_pipeline(cfg, pr_obj):  # noqa: ANN001
+            def _capture_pipeline(cfg, pr_obj, **_kwargs):  # noqa: ANN001
                 seen_pipelines.append((cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge))
                 return PipelineResult(pr_number=pr_obj.number, final_markdown="OK", ok=True)
 
@@ -898,9 +898,11 @@ app_private_key_path = "{pem.as_posix()}"
                 rc_hold = main(["--config", str(wh_cfg), "review-pr", "91"])
 
             self.assertEqual(rc_hold, 0)
-            # Test seam invariant: strictly 2 positional args, 0 kwargs
-            m_pipe_hold.assert_called_once_with(mock.ANY, pr_held)
-            self.assertEqual(m_pipe_hold.call_args.kwargs, {})
+            m_pipe_hold.assert_called_once()
+            self.assertEqual(m_pipe_hold.call_args.args[1], pr_held)
+            self.assertFalse(m_pipe_hold.call_args.kwargs.get("allow_dynamic"))
+            self.assertFalse(m_pipe_hold.call_args.kwargs.get("persist_private_repro"))
+            self.assertIn("ghp_cli_sec_secret_1234", m_pipe_hold.call_args.kwargs.get("extra_secrets", ()))
             m_comment.assert_not_called()
             m_labels.assert_not_called()
             m_post_rev.assert_not_called()
@@ -928,7 +930,7 @@ app_private_key_path = "{pem.as_posix()}"
             self.assertEqual(rc_poll_skip, 0)
             m_poll_pipe.assert_not_called()
 
-            # 3b. poll-once DOES audit PR #91 when a new commit head_sha is pushed
+            # 3b. Sticky security hold: poll-once STILL skips PR #91 even when a new commit head_sha is pushed
             pr_new_head = _make_pr(91, labels=("needs-audit",), base_sha="1" * 40, head_sha="3" * 40)
             with (
                 mock.patch.dict(os.environ, env, clear=False),
@@ -939,28 +941,26 @@ app_private_key_path = "{pem.as_posix()}"
                 ) as m_poll_new,
                 mock.patch("bitcoin_review_bot.cli.post_pr_comment") as m_poll_comment,
                 mock.patch("bitcoin_review_bot.cli.update_pr_labels") as m_poll_labels,
-                mock.patch(
-                    "bitcoin_review_bot.cli.run_post_review_audit",
-                    return_value=PostReviewReport(ok=True, verdict="good", summary_markdown="OK"),
-                ),
-                mock.patch("bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_post_review_report", return_value=True),
                 mock.patch("sys.stdout", io.StringIO()),
             ):
                 rc_poll_new = main(["--config", str(wh_cfg), "poll-once"])
             self.assertEqual(rc_poll_new, 0)
-            m_poll_new.assert_called_once()
-            m_poll_comment.assert_called_once()
-            m_poll_labels.assert_called_once()
+            m_poll_new.assert_not_called()
+            m_poll_comment.assert_not_called()
+            m_poll_labels.assert_not_called()
 
-            # Re-record hold so step 4 tests --allow-security-publish clearing cli_held_reviews.json
+            # 3c. review-pr 91 without --allow-security-publish refuses to re-run/publish an actively held PR
+            stderr_held_block = io.StringIO()
             with (
                 mock.patch.dict(os.environ, env, clear=False),
-                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_held),
-                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=held_res),
-                mock.patch("bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_security_hold", return_value=True),
-                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_new_head),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline") as m_rev_blocked,
+                mock.patch("sys.stderr", stderr_held_block),
             ):
-                main(["--config", str(wh_cfg), "review-pr", "91"])
+                rc_blocked = main(["--config", str(wh_cfg), "review-pr", "91"])
+            self.assertEqual(rc_blocked, 1)
+            m_rev_blocked.assert_not_called()
+            self.assertIn("active security hold", stderr_held_block.getvalue().lower())
             self.assertTrue(cli_held_file.is_file())
 
             # 4. review-pr --allow-security-publish publishes and clears cli_held_reviews.json

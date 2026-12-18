@@ -104,7 +104,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
         const check = await botSub.exec([
           '/bin/bash',
           '-c',
-          'test -f /data/config.toml && test -f /data/secrets/github-app.pem',
+          'test -f /data/config.toml && test -f /run/secrets/github-app.pem && pgrep -u bot -f "bitcoin_review_bot.*sync-upstream" >/dev/null',
         ])
         if (check.exitCode === 0) {
           return {

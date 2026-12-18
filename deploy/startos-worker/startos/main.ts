@@ -10,8 +10,6 @@ export const main = sdk.setupMain(async ({ effects }) => {
     return sdk.Daemons.of(effects)
   }
 
-  const gatewayIp = await sdk.getOsIp(effects)
-
   const workerSub = sdk.SubContainer.of(
     effects,
     { imageId: 'bitcoin-audit-worker' },
@@ -82,8 +80,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
       env: {
         WORKER_HOST: '0.0.0.0',
         WORKER_PORT: '8787',
-        WORKER_AUTH_MODE: 'proxy',
-        STARTOS_GATEWAY_IP: gatewayIp,
+        WORKER_AUTH_MODE: 'bearer',
         WORKER_TOKEN_FILE: '/run/worker-public/credentials.json',
         WORKER_CLONE_DIR: '/data/clone',
         WORKER_RAG_INDEX_DIR: '/data/rag_index',
@@ -142,6 +139,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           ? 'true'
           : 'false',
         WORKER_IDLE_FUZZ_ENABLED: store.idleFuzzEnabled ? 'true' : 'false',
+        WORKER_REPRO_VERIFY_ENABLED: store.reproVerifyEnabled
+          ? 'true'
+          : 'false',
         WORKER_MAX_RAM_GB: String(maxWorkerRamGb),
         WORKER_MIN_HOST_FREE_RAM_GB: String(minHostFreeRamGb),
         WORKER_STARTUP_WARMUP_DELAY_S: '30',
@@ -159,11 +159,21 @@ export const main = sdk.setupMain(async ({ effects }) => {
           '-c',
           [
             'import json, sys, urllib.error, urllib.request',
-            'req = urllib.request.Request("http://127.0.0.1:8787/v1/health")',
+            'headers = {}',
+            'try:',
+            '    with open("/run/worker-public/credentials.json", "r", encoding="utf-8") as fh:',
+            '        tok = str(json.load(fh).get("apiKey") or "").strip()',
+            '    if tok:',
+            '        headers["Authorization"] = f"Bearer {tok}"',
+            'except Exception:',
+            '    pass',
+            'req = urllib.request.Request("http://127.0.0.1:8787/v1/health", headers=headers)',
             'try:',
             '    with urllib.request.urlopen(req, timeout=5) as resp:',
             '        body = resp.read().decode("utf-8", "replace")',
             'except urllib.error.HTTPError as exc:',
+            '    if exc.code == 401:',
+            '        sys.exit(2)',
             '    body = exc.read().decode("utf-8", "replace")',
             'except Exception:',
             '    sys.exit(2)',

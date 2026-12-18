@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from bitcoin_audit_worker.git_sync import _remove_tree, run_git
+from bitcoin_audit_worker.proc_utils import scrub_subprocess_env
 
 logger = logging.getLogger("bitcoin_audit_worker.tsan_matrix")
 
@@ -35,8 +36,9 @@ _FUNC_PROGRESS_RE = re.compile(
 )
 _DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
 _TIDY_DIAG_RE = re.compile(
-    r"^(.*?):(\d+):(\d+):\s*(?:warning|error|note):\s*(.*?)\s*(?:\[([^\]]+)\])?\s*$"
+    r"^(.*?):(\d+):(\d+):\s*(?:warning|error):\s*(.*?)\s*(?:\[([^\]]+)\])?\s*$"
 )
+_SAFE_FUNC_SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.py$")
 _CONCURRENCY_FUNC_PREFIXES = (
     "p2p_",
     "mempool_",
@@ -114,7 +116,7 @@ def _find_llvm_symbolizer() -> str:
 
 
 def _base_ccache_env(config: Any) -> dict[str, str]:
-    env = os.environ.copy()
+    env = scrub_subprocess_env()
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
     env["CCACHE_COMPILERCHECK"] = "content"
@@ -207,7 +209,7 @@ def _collect_concurrency_functional_scripts(
         short = _normalize_rel_path(name)
         if short.startswith("test/functional/"):
             short = short[len("test/functional/"):]
-        if not short.endswith(".py") or "/" in short:
+        if not _SAFE_FUNC_SCRIPT_RE.fullmatch(short) or ".." in short:
             return
         low_short = short.lower()
         if any(bad in low_short for bad in _TSAN_EXCLUDED_FUNC_SUBSTRINGS):
@@ -585,7 +587,7 @@ def _extract_diff_line_ranges(
     if not base_sha or not head_sha or base_sha == head_sha:
         return {}
     proc = run_git(
-        ["diff", "-U0", f"{base_sha}..{head_sha}", "--", "src/"],
+        ["-c", "core.quotePath=false", "diff", "-U0", f"{base_sha}..{head_sha}", "--", "src/"],
         cwd=worktree_dir,
         timeout_s=60.0,
         check=False,
@@ -660,17 +662,30 @@ def run_clang_tidy(
     if not isinstance(raw_db, list) or not raw_db:
         return _default_clang_tidy_result(), False
 
+    wt_resolved = worktree_dir.resolve()
     tu_by_rel: dict[str, str] = {}
     tu_by_dir: dict[str, list[str]] = {}
     for entry in raw_db:
         if not isinstance(entry, Mapping):
             continue
         raw_file = str(entry.get("file") or "").strip()
-        if not raw_file:
+        if not raw_file or raw_file.startswith("-") or "\x00" in raw_file:
             continue
         raw_dir = str(entry.get("directory") or "").strip()
+        # Verify the compile_commands.json path resolves inside worktree_dir and has no '..'
+        try:
+            candidate_tu = Path(raw_file)
+            if not candidate_tu.is_absolute():
+                candidate_tu = (Path(raw_dir) / candidate_tu) if raw_dir else (worktree_dir / candidate_tu)
+            if ".." in candidate_tu.parts:
+                continue
+            resolved_tu = candidate_tu.resolve()
+            if not resolved_tu.is_relative_to(wt_resolved):
+                continue
+        except OSError:
+            continue
         rel = _normalize_compile_db_path(raw_file, raw_dir, worktree_dir)
-        if not rel:
+        if not rel or rel.startswith("-") or ".." in rel.split("/"):
             continue
         tu_by_rel[rel] = raw_file
         parent = str(Path(rel).parent).replace("\\", "/")

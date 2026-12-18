@@ -174,6 +174,130 @@ const inputSpec = InputSpec.of({
     masked: false,
     placeholder: 'src/consensus/,src/script/,src/validation.cpp',
   }),
+  postReviewAuditor: Value.select({
+    name: i18n('Post-Review Auditor Backend'),
+    description: i18n(
+      'Optional QA meta-auditor backend that evaluates posted reviews and sends Discord summary embeds.',
+    ),
+    default: 'disabled',
+    values: TEST_AUDITOR_CHOICES,
+  }),
+  postReviewMaxRounds: Value.number({
+    name: i18n('Post-Review Auditor Max Rounds'),
+    description: i18n(
+      'Maximum agentic rounds for the Post-Review Auditor (1 to 32).',
+    ),
+    required: true,
+    default: 6,
+    integer: true,
+    min: 1,
+    max: 32,
+  }),
+  postReviewSoftTimeoutS: Value.number({
+    name: i18n('Post-Review Soft Timeout (seconds)'),
+    required: true,
+    default: 150,
+    integer: true,
+    min: 30,
+    max: 3600,
+  }),
+  postReviewHardTimeoutS: Value.number({
+    name: i18n('Post-Review Hard Timeout (seconds)'),
+    required: true,
+    default: 210,
+    integer: true,
+    min: 30,
+    max: 3600,
+  }),
+  postReviewRetainReports: Value.number({
+    name: i18n('Post-Review Retained Reports'),
+    description: i18n(
+      'Number of recent post-review audit reports retained on disk (1 to 10000).',
+    ),
+    required: true,
+    default: 100,
+    integer: true,
+    min: 1,
+    max: 10000,
+  }),
+  reproVerifier: Value.select({
+    name: i18n('Phase 3b PoC Repro Verifier Backend'),
+    description: i18n(
+      'Optional AI backend that generates bounded base-vs-head PoC reproductions on the audit worker for high-severity findings.',
+    ),
+    default: 'disabled',
+    values: TEST_AUDITOR_CHOICES,
+  }),
+  reproMaxFindings: Value.number({
+    name: i18n('Repro Verifier Max Findings'),
+    description: i18n(
+      'Maximum high-severity findings to attempt PoC verification on per PR (1 to 10).',
+    ),
+    required: true,
+    default: 2,
+    integer: true,
+    min: 1,
+    max: 10,
+  }),
+  reproMaxRetries: Value.number({
+    name: i18n('Repro Verifier Max Compile Retries'),
+    description: i18n(
+      'Maximum compile/test fix retries per finding (0 to 10).',
+    ),
+    required: true,
+    default: 2,
+    integer: true,
+    min: 0,
+    max: 10,
+  }),
+  reproMaxRounds: Value.number({
+    name: i18n('Repro Verifier Max Rounds'),
+    required: true,
+    default: 6,
+    integer: true,
+    min: 1,
+    max: 32,
+  }),
+  reproSoftTimeoutS: Value.number({
+    name: i18n('Repro Verifier Soft Timeout (seconds)'),
+    required: true,
+    default: 150,
+    integer: true,
+    min: 30,
+    max: 3600,
+  }),
+  reproHardTimeoutS: Value.number({
+    name: i18n('Repro Verifier Hard Timeout (seconds)'),
+    required: true,
+    default: 210,
+    integer: true,
+    min: 30,
+    max: 3600,
+  }),
+  reproTotalBudgetS: Value.number({
+    name: i18n('Repro Verifier Total Budget (seconds)'),
+    required: true,
+    default: 600,
+    integer: true,
+    min: 60,
+    max: 7200,
+  }),
+  reproSingleRunTimeoutS: Value.number({
+    name: i18n('Repro Single Run Timeout (seconds)'),
+    required: true,
+    default: 180,
+    integer: true,
+    min: 30,
+    max: 1800,
+  }),
+  reproReconcileMaxRounds: Value.number({
+    name: i18n('Repro Reconcile Max Rounds'),
+    required: true,
+    default: 4,
+    integer: true,
+    min: 1,
+    max: 16,
+  }),
   fallbackOnFailure: Value.toggle({
     name: i18n('Fallback on Single-Model Failure'),
     description: i18n(
@@ -359,6 +483,20 @@ const inputSpec = InputSpec.of({
     name: i18n('Clear Saved Webhook URL'),
     default: false,
   }),
+  postReviewWebhookUrl: Value.text({
+    name: i18n('Post-Review Webhook URL (optional)'),
+    description: i18n(
+      'Optional dedicated HTTPS Discord-compatible webhook URL for Post-Review Auditor embeds (falls back to Notification Webhook URL if blank). Leave blank to keep saved URL.',
+    ),
+    required: false,
+    default: null,
+    masked: true,
+    placeholder: 'https://discord.com/api/webhooks/...',
+  }),
+  clearPostReviewWebhook: Value.toggle({
+    name: i18n('Clear Saved Post-Review Webhook URL'),
+    default: false,
+  }),
   webhookTimeoutS: Value.number({
     name: i18n('Webhook HTTP Timeout (seconds)'),
     description: i18n(
@@ -413,6 +551,20 @@ export const configureBot = sdk.Action.withInput(
       conflictMaxFiles: s.conflictMaxFiles,
       conflictMaxHunks: s.conflictMaxHunks,
       conflictProtectedPaths: s.conflictProtectedPaths,
+      postReviewAuditor: s.postReviewAuditor,
+      postReviewMaxRounds: s.postReviewMaxRounds,
+      postReviewSoftTimeoutS: s.postReviewSoftTimeoutS,
+      postReviewHardTimeoutS: s.postReviewHardTimeoutS,
+      postReviewRetainReports: s.postReviewRetainReports,
+      reproVerifier: s.reproVerifier,
+      reproMaxFindings: s.reproMaxFindings,
+      reproMaxRetries: s.reproMaxRetries,
+      reproMaxRounds: s.reproMaxRounds,
+      reproSoftTimeoutS: s.reproSoftTimeoutS,
+      reproHardTimeoutS: s.reproHardTimeoutS,
+      reproTotalBudgetS: s.reproTotalBudgetS,
+      reproSingleRunTimeoutS: s.reproSingleRunTimeoutS,
+      reproReconcileMaxRounds: s.reproReconcileMaxRounds,
       fallbackOnFailure: s.fallbackOnFailure,
       deepseekModel: s.deepseekModel,
       agyModel: s.agyModel,
@@ -435,6 +587,7 @@ export const configureBot = sdk.Action.withInput(
       workerDynamicEnabled: s.workerDynamicEnabled,
       workerDynamicTimeoutS: s.workerDynamicTimeoutS,
       clearWebhook: false,
+      clearPostReviewWebhook: false,
       webhookTimeoutS: s.webhookTimeoutS,
     }
   },
@@ -459,6 +612,18 @@ export const configureBot = sdk.Action.withInput(
         )
       }
       webhookUrl = newWebhook
+    }
+    const newPostReviewWebhook = (input.postReviewWebhookUrl ?? '').trim()
+    let postReviewWebhookUrl = input.clearPostReviewWebhook
+      ? ''
+      : existing?.postReviewWebhookUrl || ''
+    if (newPostReviewWebhook) {
+      if (!HTTPS_URL_PATTERN.test(newPostReviewWebhook)) {
+        throw new Error(
+          i18n('Post-Review Webhook URL must be a valid https:// URL.'),
+        )
+      }
+      postReviewWebhookUrl = newPostReviewWebhook
     }
 
     await storeJson.merge(effects, {
@@ -485,6 +650,26 @@ export const configureBot = sdk.Action.withInput(
       conflictMaxFiles: input.conflictMaxFiles,
       conflictMaxHunks: input.conflictMaxHunks,
       conflictProtectedPaths: (input.conflictProtectedPaths ?? '').trim(),
+      postReviewAuditor: input.postReviewAuditor,
+      postReviewMaxRounds: input.postReviewMaxRounds,
+      postReviewSoftTimeoutS: input.postReviewSoftTimeoutS,
+      postReviewHardTimeoutS: Math.max(
+        input.postReviewSoftTimeoutS,
+        input.postReviewHardTimeoutS,
+      ),
+      postReviewRetainReports: input.postReviewRetainReports,
+      reproVerifier: input.reproVerifier,
+      reproMaxFindings: input.reproMaxFindings,
+      reproMaxRetries: input.reproMaxRetries,
+      reproMaxRounds: input.reproMaxRounds,
+      reproSoftTimeoutS: input.reproSoftTimeoutS,
+      reproHardTimeoutS: Math.max(
+        input.reproSoftTimeoutS,
+        input.reproHardTimeoutS,
+      ),
+      reproTotalBudgetS: input.reproTotalBudgetS,
+      reproSingleRunTimeoutS: input.reproSingleRunTimeoutS,
+      reproReconcileMaxRounds: input.reproReconcileMaxRounds,
       fallbackOnFailure: input.fallbackOnFailure,
       deepseekModel: input.deepseekModel.trim(),
       agyModel: input.agyModel.trim(),
@@ -507,6 +692,7 @@ export const configureBot = sdk.Action.withInput(
       workerDynamicEnabled: input.workerDynamicEnabled,
       workerDynamicTimeoutS: input.workerDynamicTimeoutS,
       webhookUrl,
+      postReviewWebhookUrl,
       webhookTimeoutS: Math.max(1, Math.min(30, Math.trunc(input.webhookTimeoutS))),
     })
 

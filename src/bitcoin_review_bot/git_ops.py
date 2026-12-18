@@ -10,16 +10,15 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from bitcoin_review_bot.backends.base import STRIPPED_SECRET_ENV_KEYS
 from bitcoin_review_bot.models import DiffPayload
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats)\b)",
+    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats)\b)",
     re.IGNORECASE,
 )
 MAX_PR_BODY_BYTES = 16_000
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_UNCLOSED_HTML_COMMENT_RE = re.compile(r"<!--.*$", re.DOTALL)
 _EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
 _PR_BODY_TRUNCATED_SUFFIX = "\n... [PR description truncated]"
 _STRIPPED_GIT_ENV_KEYS = (
@@ -55,7 +54,7 @@ _REMOTE_HELPER_PREFIX_RE = re.compile(r"^[^/\\]*::")
 
 
 def isolated_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a clean git environment isolated from global/system/env git config.
+    """Return a clean git environment isolated from global/system/env git config and ambient secrets.
 
     Preserves SSL_CERT_FILE, SSL_CERT_DIR, GIT_SSL_CAINFO, and GIT_CONFIG_COUNT
     (while run_git's CLI flags still override GIT_CONFIG_COUNT with highest precedence).
@@ -63,6 +62,12 @@ def isolated_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str
     env = dict(os.environ if base_env is None else base_env)
     for key in _STRIPPED_GIT_ENV_KEYS:
         env.pop(key, None)
+    for key in STRIPPED_SECRET_ENV_KEYS:
+        env.pop(key, None)
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper.startswith("GIT_TRACE") or upper == "GIT_CURL_VERBOSE":
+            env.pop(key, None)
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_ATTR_NOSYSTEM"] = "1"
@@ -119,6 +124,10 @@ def run_git(
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "protocol.ext.allow=never",
         *_inject_diff_safety_flags(args),
     ]
     return subprocess.run(
@@ -245,6 +254,25 @@ def ensure_detached_clone(
     return target_dir
 
 
+def _strip_html_comments_linear(text: str) -> str:
+    """Strip HTML comments (including unclosed <!-- to EOF) in strictly O(n) time."""
+    if "<!--" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("<!--", pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            break
+        pos = end + 3
+    return "".join(out)
+
+
 def sanitize_pr_body(pr_body: str, *, max_bytes: int = MAX_PR_BODY_BYTES) -> str:
     """Strip hidden HTML comments and safely cap a GitHub PR description to max_bytes UTF-8 bytes."""
     if max_bytes < 0:
@@ -252,8 +280,7 @@ def sanitize_pr_body(pr_body: str, *, max_bytes: int = MAX_PR_BODY_BYTES) -> str
     if not pr_body or max_bytes == 0:
         return ""
     text = pr_body.replace("\r\n", "\n").replace("\r", "\n")
-    text = _HTML_COMMENT_RE.sub("", text)
-    text = _UNCLOSED_HTML_COMMENT_RE.sub("", text)
+    text = _strip_html_comments_linear(text)
     text = _EXCESS_NEWLINES_RE.sub("\n\n", text).strip()
     if not text:
         return ""

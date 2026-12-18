@@ -17,7 +17,7 @@ from typing import Any
 from bitcoin_audit_worker.git_sync import (
     GitCloneManager,
     _remove_tree,
-    isolated_git_env,
+    apply_patch_index,
     run_git,
     validate_repo_url,
     validate_sha,
@@ -62,13 +62,51 @@ _INCLUDE_LINE_RE = re.compile(r"^[ \t]*#\s*include\b[^\n]*", re.MULTILINE)
 _CPP_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("system() call", re.compile(r"\bsystem\s*\(")),
     ("popen() call", re.compile(r"\bpopen\s*\(")),
-    ("exec*() call", re.compile(r"\bexec[lv][pe]?\s*\(")),
-    ("fork() call", re.compile(r"\bfork\s*\(")),
+    ("exec*() call", re.compile(r"\b(?:exec[lv][a-z]*|fexecve)\s*\(")),
+    ("fork()/vfork() call", re.compile(r"\bv?fork\s*\(")),
+    ("posix_spawn*() call", re.compile(r"\bposix_spawn[a-z_]*\s*\(")),
+    ("syscall() call", re.compile(r"\bsyscall\s*\(")),
+    ("dlopen()/dlsym() call", re.compile(r"\bdl(?:open|sym|mopen)\s*\(")),
+    ("inline assembly", re.compile(r"\b(?:__asm__|__asm|asm)\b")),
+    ("fstream/filesystem access", re.compile(r"\b(?:std\s*::\s*)?(?:(?:i|o)?fstream|filesystem)\b")),
+    ("fopen()/freopen() call", re.compile(r"\bf(?:re)?open\s*\(")),
     ("<sys/socket.h> include", re.compile(r'<\s*sys/socket\.h\s*>|"\s*sys/socket\.h\s*"', re.IGNORECASE)),
     ("<netdb.h> include", re.compile(r'<\s*netdb\.h\s*>|"\s*netdb\.h\s*"', re.IGNORECASE)),
     ("curl/curl.h include", re.compile(r"curl/curl\.h", re.IGNORECASE)),
     ("absolute #include path", re.compile(r'#\s*include\s*["<]/')),
     ("parent-traversal #include path", re.compile(r'#\s*include\s*["<][^">]*\.\.')),
+)
+
+_CPP_RAW_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("trigraph sequence", re.compile(r"\?\?[=/'()!<>-]")),
+    ("line continuation", re.compile(r"\\\r?\n")),
+)
+
+_CPP_STRIPPED_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("preprocessor directive in test_code", re.compile(r"#")),
+    ("C++ digraph token", re.compile(r"%:|<%|%>")),
+)
+
+_BLOCKED_INCLUDE_EXACT = frozenset(
+    {
+        "sys/socket.h",
+        "netdb.h",
+        "curl/curl.h",
+        "spawn.h",
+        "dlfcn.h",
+        "sys/syscall.h",
+        "syscall.h",
+        "fstream",
+        "filesystem",
+        "util/sock.h",
+        "util/subprocess.h",
+        "netbase.h",
+    }
+)
+_BLOCKED_INCLUDE_PREFIXES = (
+    "netinet/",
+    "arpa/",
+    "curl/",
 )
 
 _PY_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -80,6 +118,8 @@ _PY_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("os.system usage", re.compile(r"\bos\.system\b")),
     ("os.popen usage", re.compile(r"\bos\.popen\b")),
     ("os.exec* usage", re.compile(r"\bos\.exec")),
+    ("os.spawn*/posix_spawn* usage", re.compile(r"\bos\.(?:posix_)?spawn")),
+    ("os.fork* usage", re.compile(r"\bos\.fork")),
     ("pty usage", re.compile(r"\bpty\b")),
     ("shutil.rmtree on absolute path", re.compile(r"""shutil\.rmtree\s*\(\s*["']/""")),
     ("socket.create_connection usage", re.compile(r"\bsocket\.create_connection\b")),
@@ -89,9 +129,9 @@ _PY_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?:^|[;\n])\s*(?:import\s+[^\n]*\bsocket\b|from\s+socket\b)", re.MULTILINE),
     ),
     (
-        "from os import system/popen/exec*",
+        "from os import system/popen/exec*/spawn*/fork*",
         re.compile(
-            r"(?:^|[;\n])\s*from\s+os\s+import\s+[^\n]*\b(?:system|popen|exec[lv][pe]?)\b",
+            r"(?:^|[;\n])\s*from\s+os\s+import\s+[^\n]*\b(?:system|popen|exec[a-z]*|(?:posix_)?spawn[a-z]*|fork[a-z]*)\b",
             re.MULTILINE,
         ),
     ),
@@ -105,20 +145,57 @@ _PY_BLOCKED_MODULES = (
     "subprocess",
     "pty",
     "socket",
+    "importlib",
+    "ctypes",
+    "runpy",
+    "code",
+    "codeop",
+    "asyncio",
+    "multiprocessing",
+    "ftplib",
+    "smtplib",
+    "ssl",
+    "xmlrpc",
+    "webbrowser",
+    "builtins",
+    "posix",
+    "nt",
+    "_posixsubprocess",
 )
+
+_PY_BLOCKED_BUILTINS = frozenset({"eval", "exec", "compile", "__import__", "breakpoint"})
 
 _CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AddressSanitizer"),
     re.compile(r"UndefinedBehaviorSanitizer"),
+    re.compile(r"ThreadSanitizer"),
+    re.compile(r"MemorySanitizer"),
     re.compile(r"LeakSanitizer"),
     re.compile(r"runtime error:"),
     re.compile(r"\bSIGSEGV\b"),
     re.compile(r"\bSIGABRT\b"),
+    re.compile(r"\bSIGBUS\b"),
+    re.compile(r"\bSIGFPE\b"),
+    re.compile(r"\bSIGILL\b"),
+    re.compile(r"\bSIGTRAP\b"),
+    re.compile(r"\bSIGSYS\b"),
+    re.compile(r"DEADLYSIGNAL"),
+    re.compile(r"SEGV on unknown address"),
     re.compile(r"Assertion .* failed"),
     re.compile(r"Check failed"),
+    re.compile(r"Fatal internal error", re.IGNORECASE),
+    re.compile(r"Internal bug detected", re.IGNORECASE),
+    re.compile(r"std::terminate"),
+    re.compile(r"std::bad_alloc"),
     re.compile(r"stack-overflow"),
     re.compile(r"heap-use-after-free"),
     re.compile(r"heap-buffer-overflow"),
+    re.compile(r"stack-buffer-overflow"),
+    re.compile(r"global-buffer-overflow"),
+    re.compile(r"use-after-poison"),
+    re.compile(r"use-after-return"),
+    re.compile(r"stack-use-after-scope"),
+    re.compile(r"Process terminated by signal"),
 )
 
 _NEW_API_PY_RE = re.compile(
@@ -250,63 +327,132 @@ def _match_raw_string_end(code: str, start: int) -> int | None:
     return close_idx + len(closing)
 
 
-def _strip_cpp_comments_and_literals(code: str) -> str:
-    """Strip C/C++ comments and mask string/char literal contents for macro scanning."""
+def _mask_cpp_comments_and_literals(code: str) -> str:
+    """Replace C/C++ comment & string/char literal interiors with spaces while preserving length & newlines.
+
+    Handles C++14 numeric digit separators (e.g. `1'000'000`, `0x1'000`) so `'` inside numbers
+    never desynchronizes character-literal lexing.
+    """
     out: list[str] = []
     i = 0
     n = len(code)
     while i < n:
         raw_end = _match_raw_string_end(code, i)
         if raw_end is not None:
+            # Preserve exact character count & newlines while masking content
             out.append('"')
-            for ch_inner in code[i:raw_end]:
-                if ch_inner == "\n":
-                    out.append("\n")
-            out.append('"')
+            for ch_inner in code[i + 1 : raw_end - 1]:
+                out.append("\n" if ch_inner == "\n" else " ")
+            if raw_end - i >= 2:
+                out.append('"')
             i = raw_end
             continue
+
         ch = code[i]
+        # C++ preprocessing number (handles C++14 digit separator `'` inside literals like 1'000)
+        if (
+            (ch.isdigit() or (ch == "." and i + 1 < n and code[i + 1].isdigit()))
+            and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_"))
+        ):
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                if c.isalnum() or c in ("_", "."):
+                    out.append(c)
+                    i += 1
+                    if c in ("e", "E", "p", "P") and i < n and code[i] in ("+", "-"):
+                        out.append(code[i])
+                        i += 1
+                elif c == "'" and i + 1 < n and (code[i + 1].isalnum() or code[i + 1] == "_"):
+                    out.append(c)
+                    i += 1
+                else:
+                    break
+            continue
+
         if ch in ('"', "'"):
             quote = ch
             out.append(quote)
             i += 1
             while i < n:
                 c = code[i]
-                i += 1
-                if c == "\\" and i < n:
+                if c == "\n" and quote == "'":
+                    # Unterminated char literal cannot cross a newline in C++
+                    out.append("\n")
                     i += 1
-                elif c == quote:
                     break
-            out.append(quote)
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    nxt_c = code[i + 1]
+                    out.append("\n" if nxt_c == "\n" else " ")
+                    i += 2
+                    continue
+                if c == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
             continue
+
         if ch == "/" and i + 1 < n:
             nxt = code[i + 1]
             if nxt == "/":
                 out.append(" ")
+                out.append(" ")
                 i += 2
                 while i < n and code[i] != "\n":
+                    out.append(" ")
                     i += 1
                 continue
             if nxt == "*":
                 out.append(" ")
+                out.append(" ")
                 i += 2
                 while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"):
-                    if code[i] == "\n":
-                        out.append("\n")
+                    out.append("\n" if code[i] == "\n" else " ")
                     i += 1
-                i = min(n, i + 2)
+                if i + 1 < n:
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                else:
+                    while i < n:
+                        out.append("\n" if code[i] == "\n" else " ")
+                        i += 1
                 continue
+
         out.append(ch)
         i += 1
     return "".join(out)
 
 
+def _strip_cpp_comments_and_literals(code: str) -> str:
+    """Strip C/C++ comments and mask string/char literal contents for macro scanning."""
+    return _mask_cpp_comments_and_literals(code)
+
+
+def _check_balanced_braces(stripped: str) -> None:
+    """Verify curly braces in comment/literal-stripped C++ code are balanced and never dip below 0."""
+    depth = 0
+    for c in stripped:
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("test_code has unbalanced closing '}' that escapes test case scope")
+    if depth != 0:
+        raise ValueError("test_code has unbalanced curly braces")
+
+
 def _validate_boost_test_code_structure(test_code: str, test_case_name: str) -> bool:
-    """Validate Boost test_code against suite/macro spoofing.
+    """Validate Boost test_code against suite/macro spoofing and brace escape.
 
     Returns True if test_code already defines a complete single BOOST_*_TEST_CASE
     matching test_case_name; False if test_code is a bare body to wrap.
-    Raises ValueError on any suite macro or test-case spoofing.
+    Raises ValueError on any suite macro, brace escape, or test-case spoofing.
     """
     stripped = _strip_cpp_comments_and_literals(test_code)
     if _BOOST_SUITE_MACRO_RE.search(stripped):
@@ -314,6 +460,7 @@ def _validate_boost_test_code_structure(test_code: str, test_case_name: str) -> 
 
     case_matches = list(_BOOST_CASE_DEF_RE.finditer(stripped))
     if not case_matches:
+        _check_balanced_braces(stripped)
         return False
     if len(case_matches) > 1:
         raise ValueError("test_code must not define multiple BOOST_*_TEST_CASE blocks")
@@ -334,21 +481,8 @@ def _validate_boost_test_code_structure(test_code: str, test_case_name: str) -> 
     if idx >= n:
         raise ValueError("Embedded BOOST_*_TEST_CASE is missing opening '{'")
     depth = 0
-    in_quote: str | None = None
     while idx < n:
         c = stripped[idx]
-        if in_quote is not None:
-            if c == "\\" and idx + 1 < n:
-                idx += 2
-                continue
-            if c == in_quote:
-                in_quote = None
-            idx += 1
-            continue
-        if c in ('"', "'"):
-            in_quote = c
-            idx += 1
-            continue
         if c == "{":
             depth += 1
         elif c == "}":
@@ -366,18 +500,43 @@ def _is_blocked_py_module(name: str) -> bool:
     return any(clean == mod or clean.startswith(f"{mod}.") for mod in _PY_BLOCKED_MODULES)
 
 
+def _is_blocked_os_attr(attr: str) -> bool:
+    return (
+        attr in ("system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp", "*")
+        or attr.startswith(("exec", "spawn", "posix_spawn", "fork"))
+    )
+
+
 def _validate_python_ast(test_code: str) -> None:
-    """AST-based validation blocking dangerous imports and calls regardless of formatting."""
+    """AST-based validation blocking dangerous imports, aliases, and dynamic escapes (fail-closed)."""
     try:
         tree = ast.parse(test_code)
-    except SyntaxError:
-        return
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid Python syntax in test_code: {exc.msg}") from exc
 
+    os_aliases: set[str] = {"os"}
+    sys_aliases: set[str] = {"sys"}
+    shutil_aliases: set[str] = {"shutil"}
+    socket_aliases: set[str] = {"socket"}
+    builtins_aliases: set[str] = {"builtins", "__builtins__"}
+    rmtree_aliases: set[str] = set()
+    blocked_name_aliases: set[str] = set(_PY_BLOCKED_BUILTINS)
+
+    # First pass: collect import aliases & block dangerous imports directly
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _is_blocked_py_module(alias.name):
                     raise ValueError(f"Blocked Python import: {alias.name!r}")
+                local = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name == "os":
+                    os_aliases.add(local)
+                elif alias.name == "sys":
+                    sys_aliases.add(local)
+                elif alias.name == "shutil":
+                    shutil_aliases.add(local)
+                elif alias.name == "socket":
+                    socket_aliases.add(local)
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if _is_blocked_py_module(mod):
@@ -388,29 +547,75 @@ def _validate_python_ast(test_code: str) -> None:
                         raise ValueError("Blocked Python import from 'http'")
             if mod == "os":
                 for alias in node.names:
-                    if alias.name in ("system", "popen", "*") or alias.name.startswith("exec"):
+                    if _is_blocked_os_attr(alias.name):
                         raise ValueError(f"Blocked Python import from 'os': {alias.name!r}")
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id == "os" and (
-                node.attr in ("system", "popen") or node.attr.startswith("exec")
-            ):
-                raise ValueError(f"Blocked Python construct in test_code (os.{node.attr})")
-            if node.value.id == "socket" and node.attr in ("socket", "create_connection"):
-                raise ValueError(f"Blocked Python construct in test_code (socket.{node.attr})")
+            if mod == "sys":
+                for alias in node.names:
+                    if alias.name in ("modules", "*"):
+                        raise ValueError("Blocked Python import of 'sys.modules'")
+            if mod == "shutil":
+                for alias in node.names:
+                    if alias.name == "rmtree":
+                        rmtree_aliases.add(alias.asname or alias.name)
+            if mod == "operator":
+                for alias in node.names:
+                    if alias.name in ("attrgetter", "*"):
+                        raise ValueError("Blocked Python import from 'operator'")
+
+    # Second pass: inspect names, attribute accesses, subscripts, and calls
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id == "__builtins__":
+                raise ValueError("Blocked Python construct in test_code (__builtins__ access)")
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name):
+                base = node.value.id
+                if base in os_aliases and _is_blocked_os_attr(node.attr):
+                    raise ValueError(f"Blocked Python construct in test_code ({base}.{node.attr})")
+                if base in socket_aliases and node.attr in ("socket", "create_connection"):
+                    raise ValueError(f"Blocked Python construct in test_code ({base}.{node.attr})")
+                if base in sys_aliases and node.attr == "modules":
+                    raise ValueError(f"Blocked Python construct in test_code ({base}.modules)")
+                if base in builtins_aliases:
+                    raise ValueError(f"Blocked Python construct in test_code ({base}.{node.attr})")
+            if node.attr in ("__builtins__", "__subclasses__", "__globals__", "__import__"):
+                raise ValueError(f"Blocked Python reflection construct ({node.attr})")
         elif isinstance(node, ast.Call):
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id == "__import__"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and _is_blocked_py_module(node.args[0].value)
-            ):
-                raise ValueError(f"Blocked dynamic Python import: {node.args[0].value!r}")
-            if (
+            if isinstance(node.func, ast.Name):
+                if node.func.id in blocked_name_aliases:
+                    raise ValueError(f"Blocked Python builtin call: {node.func.id}()")
+                if node.func.id == "getattr" and node.args:
+                    target_arg = node.args[0]
+                    if isinstance(target_arg, ast.Name) and target_arg.id in (
+                        builtins_aliases | os_aliases | sys_aliases | socket_aliases
+                    ):
+                        raise ValueError(
+                            f"Blocked dynamic getattr() on restricted object {target_arg.id!r}"
+                        )
+                    if (
+                        len(node.args) >= 2
+                        and isinstance(node.args[1], ast.Constant)
+                        and isinstance(node.args[1].value, str)
+                        and (
+                            node.args[1].value in blocked_name_aliases
+                            or _is_blocked_os_attr(node.args[1].value)
+                            or node.args[1].value == "modules"
+                        )
+                    ):
+                        raise ValueError(
+                            f"Blocked dynamic getattr() for attribute {node.args[1].value!r}"
+                        )
+                if node.func.id in rmtree_aliases and node.args:
+                    if (
+                        isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and node.args[0].value.startswith("/")
+                    ):
+                        raise ValueError("Blocked Python construct in test_code (shutil.rmtree on absolute path)")
+            elif (
                 isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "shutil"
+                and node.func.value.id in shutil_aliases
                 and node.func.attr == "rmtree"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
@@ -418,6 +623,21 @@ def _validate_python_ast(test_code: str) -> None:
                 and node.args[0].value.startswith("/")
             ):
                 raise ValueError("Blocked Python construct in test_code (shutil.rmtree on absolute path)")
+
+
+def validate_python_test_code(test_code: str) -> None:
+    """Validate untrusted Python test code using both pattern checks and fail-closed AST analysis."""
+    if not isinstance(test_code, str) or not test_code.strip():
+        raise ValueError("test_code must be a non-empty string")
+    if "\x00" in test_code:
+        raise ValueError("test_code must not contain NUL bytes")
+    if len(test_code.encode("utf-8")) > MAX_REPRO_CODE_BYTES:
+        raise ValueError(f"test_code exceeds {MAX_REPRO_CODE_BYTES} byte limit")
+    normalized_py = re.sub(r"\\\r?\n", " ", test_code)
+    for label, pat in _PY_BLOCKED_PATTERNS:
+        if pat.search(test_code) or pat.search(normalized_py):
+            raise ValueError(f"Blocked Python construct in test_code ({label})")
+    _validate_python_ast(test_code)
 
 
 def validate_repro_spec(
@@ -467,6 +687,9 @@ def validate_repro_spec(
             inner = _extract_include_inner(line)
             if not inner or ".." in inner or inner.startswith("/"):
                 raise ValueError(f"Unsafe #include path: {item!r}")
+            inner_norm = inner.replace("\\", "/").lstrip("./").lower()
+            if inner_norm in _BLOCKED_INCLUDE_EXACT or inner_norm.startswith(_BLOCKED_INCLUDE_PREFIXES):
+                raise ValueError(f"Blocked header in include: {item!r}")
             for label, pat in _CPP_BLOCKED_PATTERNS:
                 if pat.search(line):
                     raise ValueError(f"Blocked C++ construct in include ({label}): {item!r}")
@@ -492,8 +715,15 @@ def validate_repro_spec(
                 "test_case_name must match ^audit_repro_[a-z0-9_]{1,48}$ for boost_unit"
             )
 
-        for label, pat in _CPP_BLOCKED_PATTERNS:
+        for label, pat in _CPP_RAW_BLOCKED_PATTERNS:
             if pat.search(test_code):
+                raise ValueError(f"Blocked C++ construct in test_code ({label})")
+        stripped_cpp = _strip_cpp_comments_and_literals(test_code)
+        for label, pat in _CPP_STRIPPED_BLOCKED_PATTERNS:
+            if pat.search(stripped_cpp):
+                raise ValueError(f"Blocked C++ construct in test_code ({label})")
+        for label, pat in _CPP_BLOCKED_PATTERNS:
+            if pat.search(test_code) or pat.search(stripped_cpp):
                 raise ValueError(f"Blocked C++ construct in test_code ({label})")
         _validate_boost_test_code_structure(test_code, test_case_name)
 
@@ -508,10 +738,7 @@ def validate_repro_spec(
             if not resolved.is_file():
                 raise ValueError(f"target_file does not exist in worktree: {target_str!r}")
             content = resolved.read_text(encoding="utf-8", errors="replace")
-            if not _BOOST_SUITE_END_RE.search(content):
-                raise ValueError(
-                    f"target_file does not contain BOOST_AUTO_TEST_SUITE_END(): {target_str!r}"
-                )
+            _find_boost_suite_injection_point(content, label=target_str)
 
         return {
             "mode": "boost_unit",
@@ -523,11 +750,7 @@ def validate_repro_spec(
         }
 
     # mode == "functional_py"
-    normalized_py = re.sub(r"\\\r?\n", " ", test_code)
-    for label, pat in _PY_BLOCKED_PATTERNS:
-        if pat.search(test_code) or pat.search(normalized_py):
-            raise ValueError(f"Blocked Python construct in test_code ({label})")
-    _validate_python_ast(test_code)
+    validate_python_test_code(test_code)
 
     raw_case = spec.get("test_case_name")
     case_name = raw_case.strip() if isinstance(raw_case, str) else ""
@@ -541,6 +764,55 @@ def validate_repro_spec(
     }
 
 
+_PP_COND_RE = re.compile(r"^[ \t]*#\s*(if|ifdef|ifndef|endif)\b", re.MULTILINE)
+_SUITE_SCAN_TOKEN_RE = re.compile(
+    r"(?m)^[ \t]*#\s*(?P<pp>if|ifdef|ifndef|endif)\b"
+    r"|\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*(?P<suite>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|\b(?P<end>BOOST_AUTO_TEST_SUITE_END)\s*\(\s*\)"
+)
+
+
+def _find_boost_suite_injection_point(text: str, *, label: str = "target_file") -> tuple[int, str]:
+    """Locate the final active BOOST_AUTO_TEST_SUITE_END() and its matching suite name.
+
+    Strips comments/string literals and tracks `#if`/`#endif` depth + nested suite stack.
+    """
+    masked = _mask_cpp_comments_and_literals(text)
+    pp_depth = 0
+    suite_stack: list[tuple[str, int]] = []
+    candidates: list[tuple[int, str, int]] = []
+
+    for m in _SUITE_SCAN_TOKEN_RE.finditer(masked):
+        pp = m.group("pp")
+        if pp is not None:
+            if pp == "endif":
+                pp_depth = max(0, pp_depth - 1)
+            else:
+                pp_depth += 1
+            continue
+        suite_name = m.group("suite")
+        if suite_name is not None:
+            suite_stack.append((suite_name, pp_depth))
+            continue
+        if m.group("end") is not None:
+            if suite_stack:
+                top_suite, open_pp = suite_stack[-1]
+                # A SUITE_END inside a conditional preprocessor block (#if 0 / #ifdef)
+                # must not pop an outer suite opened at a shallower preprocessor depth.
+                if pp_depth > open_pp:
+                    continue
+                suite_stack.pop()
+                candidates.append((m.start(), top_suite, max(pp_depth, open_pp)))
+
+    if not candidates:
+        raise ValueError(
+            f"No active BOOST_*_TEST_SUITE / BOOST_AUTO_TEST_SUITE_END() pair found in {label}"
+        )
+    top_level = [c for c in candidates if c[2] == 0]
+    chosen = top_level[-1] if top_level else candidates[-1]
+    return chosen[0], chosen[1]
+
+
 def _inject_boost_test_case(
     file_path: Path,
     *,
@@ -548,31 +820,23 @@ def _inject_boost_test_case(
     test_code: str,
     includes: Sequence[str] = (),
 ) -> str:
-    """Inject a single BOOST_AUTO_TEST_CASE before the final BOOST_AUTO_TEST_SUITE_END()."""
+    """Inject a single BOOST_AUTO_TEST_CASE before the final active BOOST_AUTO_TEST_SUITE_END()."""
     text = file_path.read_text(encoding="utf-8", errors="replace")
-    if not _BOOST_SUITE_END_RE.search(text):
-        raise ValueError(f"No BOOST_AUTO_TEST_SUITE_END() found in {file_path}")
+    _find_boost_suite_injection_point(text, label=str(file_path))
 
     existing_lines = {ln.strip() for ln in text.splitlines()}
     missing_includes = [inc.strip() for inc in includes if inc.strip() and inc.strip() not in existing_lines]
     if missing_includes:
         include_block = "\n".join(missing_includes)
-        inc_matches = list(_INCLUDE_LINE_RE.finditer(text))
+        masked_inc = _mask_cpp_comments_and_literals(text)
+        inc_matches = list(_INCLUDE_LINE_RE.finditer(masked_inc))
         if inc_matches:
             pos = inc_matches[-1].end()
             text = text[:pos] + "\n" + include_block + text[pos:]
         else:
             text = include_block + "\n" + text
 
-    end_matches = list(_BOOST_SUITE_END_RE.finditer(text))
-    if not end_matches:
-        raise ValueError(f"No BOOST_AUTO_TEST_SUITE_END() found in {file_path}")
-    final_end = end_matches[-1]
-
-    suite_matches = list(_BOOST_SUITE_RE.finditer(text, 0, final_end.start()))
-    if not suite_matches:
-        raise ValueError(f"No BOOST_*_TEST_SUITE found before BOOST_AUTO_TEST_SUITE_END() in {file_path}")
-    suite_name = suite_matches[-1].group(1)
+    end_offset, suite_name = _find_boost_suite_injection_point(text, label=str(file_path))
 
     is_full_case = _validate_boost_test_code_structure(test_code, test_case_name)
     if is_full_case:
@@ -580,7 +844,7 @@ def _inject_boost_test_case(
     else:
         case_block = f"\nBOOST_AUTO_TEST_CASE({test_case_name})\n{{\n{test_code.rstrip()}\n}}\n\n"
 
-    updated = text[: final_end.start()] + case_block + text[final_end.start() :]
+    updated = text[:end_offset] + case_block + text[end_offset:]
     file_path.write_text(updated, encoding="utf-8")
     return suite_name
 
@@ -608,6 +872,39 @@ def _is_prod_src_path(path: str) -> bool:
     return False
 
 
+_HIGH_RISK_TEST_STEM_MAP: tuple[tuple[str, str], ...] = (
+    ("mempool", "src/txmempool"),
+    ("miniscript", "src/script/"),
+    ("coins", "src/coins"),
+    ("addrman", "src/addrman"),
+    ("peerman", "src/net"),
+    ("netbase", "src/net"),
+    ("net_", "src/net"),
+    ("txvalidation", "src/validation"),
+    ("validation", "src/validation"),
+    ("denialofservice", "src/net"),
+    ("sighash", "src/script/"),
+    ("script", "src/script/"),
+    ("multisig", "src/script/"),
+    ("key", "src/crypto/"),
+    ("bip32", "src/crypto/"),
+    ("crypto", "src/crypto/"),
+    ("psbt", "src/psbt"),
+    ("pow", "src/pow"),
+    ("merkle", "src/consensus/"),
+    ("transaction", "src/primitives/"),
+    ("blockencodings", "src/node/"),
+    ("serialize", "src/serialize.h"),
+    ("streams", "src/streams.h"),
+    ("policy", "src/policy/"),
+    ("rbf", "src/policy/"),
+    ("feefrac", "src/policy/"),
+    ("truc", "src/policy/"),
+    ("cluster_linearize", "src/cluster_linearize"),
+    ("txgraph", "src/txgraph"),
+)
+
+
 def _target_maps_to_high_risk(target_file: str) -> str:
     norm = _normalize_rel_path(target_file)
     if not norm.startswith("src/"):
@@ -625,7 +922,71 @@ def _target_maps_to_high_risk(target_file: str) -> str:
         cand_slash = f"{cand}/"
         if any(cand_slash.startswith(p) or cand.startswith(p) for p in _HIGH_RISK_PREFIXES):
             return cand
+        stem_low = stem.lower()
+        for prefix, mapped_subsys in _HIGH_RISK_TEST_STEM_MAP:
+            if stem_low == prefix or stem_low.startswith(prefix):
+                return mapped_subsys
     return ""
+
+
+def _collect_node_stderrs(tmp_dir: Path, *, max_files: int = 16, max_bytes_per_file: int = 65_536) -> str:
+    """Collect bounded node*/stderr logs from functional test tmpdir for sanitizer/crash scanning."""
+    if not tmp_dir.is_dir():
+        return ""
+    chunks: list[str] = []
+    seen = 0
+    try:
+        candidates = sorted(tmp_dir.rglob("stderr"))
+    except OSError:
+        return ""
+    for err_path in candidates:
+        if seen >= max_files:
+            break
+        try:
+            if err_path.is_symlink() or not err_path.is_file():
+                continue
+            parent_name = err_path.parent.name.lower()
+            if not (parent_name.startswith("node") or "bitcoind" in parent_name):
+                continue
+            with err_path.open("rb") as fh:
+                raw = fh.read(max_bytes_per_file)
+            if not raw:
+                continue
+            text = raw.decode("utf-8", errors="replace").strip()
+            if text:
+                chunks.append(f"[{err_path.parent.name}/stderr]\n{text}")
+                seen += 1
+        except OSError:
+            continue
+    return "\n".join(chunks)
+
+
+_POSIX_SIGNAL_NAMES: dict[int, str] = {
+    4: "SIGILL",
+    5: "SIGTRAP",
+    6: "SIGABRT",
+    7: "SIGBUS",
+    8: "SIGFPE",
+    11: "SIGSEGV",
+    31: "SIGSYS",
+}
+
+
+def _signal_crash_note(rc: int) -> str:
+    """Return a crash signature line if returncode indicates termination by fatal signal."""
+    if rc == _OOM_GUARD_RETURN_CODE:
+        return ""
+    sig: int | None = None
+    if rc < 0:
+        sig = -rc
+    elif rc > 128:
+        sig = rc - 128
+    if sig is None:
+        return ""
+    sig_name = _POSIX_SIGNAL_NAMES.get(sig)
+    if sig_name:
+        return f"Process terminated by signal {sig_name} ({sig}, exit {rc})"
+    return f"Process terminated by signal {sig} (exit {rc})"
 
 
 def classify_repro_security_floor(
@@ -706,6 +1067,29 @@ def _is_oom_guard(rc: int, out: str) -> bool:
     return rc == _OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (out or "")
 
 
+def _write_functional_script_safe(wt: Path, code: str) -> Path:
+    """Safely write test/functional/audit_repro_tmp.py inside wt without following symlinks."""
+    wt_root = wt.resolve()
+    script_path = wt / FUNCTIONAL_TMP_REL
+    if _has_symlink_component(script_path.parent, wt) or script_path.is_symlink():
+        raise ValueError(f"Functional repro path or parent is a symlink: {FUNCTIONAL_TMP_REL!r}")
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    if _has_symlink_component(script_path, wt):
+        raise ValueError(f"Functional repro path or parent is a symlink: {FUNCTIONAL_TMP_REL!r}")
+    resolved = script_path.resolve()
+    if resolved == wt_root or not resolved.is_relative_to(wt_root):
+        raise ValueError(f"Functional repro path escapes worktree root: {FUNCTIONAL_TMP_REL!r}")
+    resolved.write_text(code, encoding="utf-8")
+    return resolved
+
+
+def _invalidate_built_tree_marker(build_dir: Path) -> None:
+    try:
+        (build_dir / ".built_cpp_tree_sha").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _ensure_configured_and_built(
     *,
     wt: Path,
@@ -720,6 +1104,8 @@ def _ensure_configured_and_built(
     Returns (ok, timed_out, oom_guarded, error_tail, elapsed_s).
     """
     started = time.monotonic()
+    # Unconditionally invalidate main dynamic runner's build marker before repro modifies /data/build
+    _invalidate_built_tree_marker(build_dir)
     needs_configure = not ((build_dir / "build.ninja").exists() or (build_dir / "CMakeCache.txt").exists())
     if needs_configure:
         rem = deadline - time.monotonic()
@@ -934,26 +1320,8 @@ def run_repro_verification(
         effective_head = validated_head
         if patch_text:
             try:
-                apply_proc = subprocess.run(
-                    [
-                        "git",
-                        "-c", "core.fsmonitor=false",
-                        "-c", "core.hooksPath=/dev/null",
-                        "apply",
-                        "--index",
-                        "--whitespace=nowarn",
-                        "-",
-                    ],
-                    cwd=str(wt),
-                    input=patch_text,
-                    env=isolated_git_env(),
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60.0,
-                    check=False,
-                )
-            except subprocess.SubprocessError as exc:
+                apply_proc = apply_patch_index(wt, patch_text, timeout_s=60.0)
+            except (ValueError, subprocess.SubprocessError) as exc:
                 return _build_repro_job_record(
                     job_id=job_id,
                     status="failed",
@@ -1002,14 +1370,11 @@ def run_repro_verification(
             head_result["error_tail"] = _tail_utf8(str(exc))
             return _finish_normal("COMPILE_ERROR")
 
-        effective_changed = [
-            _normalize_rel_path(p)
-            for p in (changed_files or ())
-            if _normalize_rel_path(p)
-        ]
-        if (not effective_changed or patch_applied) and validated_base != effective_head:
+        # Always derive effective_changed from git diff when base != head so callers cannot spoof it
+        effective_changed: list[str] = []
+        if validated_base != effective_head:
             diff_proc = run_git(
-                ["diff", "--name-only", f"{validated_base}..{effective_head}"],
+                ["-c", "core.quotePath=false", "diff", "--name-only", f"{validated_base}..{effective_head}"],
                 cwd=wt,
                 timeout_s=60.0,
                 check=False,
@@ -1020,13 +1385,21 @@ def run_repro_verification(
                     for ln in diff_proc.stdout.splitlines()
                     if _normalize_rel_path(ln)
                 ]
+        if not effective_changed:
+            effective_changed = [
+                _normalize_rel_path(p)
+                for p in (changed_files or ())
+                if _normalize_rel_path(p)
+            ]
 
         env = _build_sanitizer_env(wt, config)
+        _invalidate_built_tree_marker(build_dir)
 
         # ------------------------------------------------------------------
         # Step 1: Head Run
         # ------------------------------------------------------------------
         head_started = time.monotonic()
+        head_tmp: Path | None = None
         if validated["mode"] == "boost_unit":
             try:
                 suite_name = _inject_boost_test_case(
@@ -1133,9 +1506,13 @@ def run_repro_verification(
                     effective_changed=effective_changed,
                 )
 
-            script_path = wt / FUNCTIONAL_TMP_REL
-            script_path.parent.mkdir(parents=True, exist_ok=True)
-            script_path.write_text(validated["test_code"], encoding="utf-8")
+            try:
+                script_path = _write_functional_script_safe(wt, validated["test_code"])
+            except ValueError as exc:
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = _tail_utf8(str(exc))
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal("COMPILE_ERROR", effective_changed=effective_changed)
             head_tmp = job_tmp_dir / "head"
             head_tmp.mkdir(parents=True, exist_ok=True)
             head_cmd = [
@@ -1167,19 +1544,27 @@ def run_repro_verification(
             timeout_s=min(single_timeout_s, max(1.0, rem)),
             low_priority=True,
         )
-        head_crash = _extract_crash_signature(head_out)
+        head_out_scan = head_out
+        if head_tmp is not None:
+            node_stderr = _collect_node_stderrs(head_tmp)
+            if node_stderr:
+                head_out_scan = f"{head_out_scan}\n{node_stderr}" if head_out_scan else node_stderr
+        sig_note = _signal_crash_note(int(rc))
+        if sig_note and not _extract_crash_signature(head_out_scan):
+            head_out_scan = f"{head_out_scan}\n{sig_note}" if head_out_scan else sig_note
+        head_crash = _extract_crash_signature(head_out_scan) or sig_note
         head_result["ran"] = True
         head_result["compile_ok"] = True
         head_result["timed_out"] = bool(timed_out)
         head_result["returncode"] = int(rc)
-        head_result["output_tail"] = _tail_utf8(head_out)
+        head_result["output_tail"] = _tail_utf8(head_out_scan)
         head_result["passed"] = (not timed_out) and (rc == 0) and (not head_crash)
         head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
 
         if _is_oom_guard(rc, head_out):
             return _finish_normal(
                 "INCONCLUSIVE",
-                head_out_full=head_out,
+                head_out_full=head_out_scan,
                 effective_changed=effective_changed,
                 top_status="failed",
                 top_error=_tail_utf8(head_out),
@@ -1187,13 +1572,13 @@ def run_repro_verification(
         if timed_out:
             return _finish_normal(
                 "TIMEOUT",
-                head_out_full=head_out,
+                head_out_full=head_out_scan,
                 effective_changed=effective_changed,
             )
         if head_result["passed"]:
             return _finish_normal(
                 "NOT_REPRODUCED",
-                head_out_full=head_out,
+                head_out_full=head_out_scan,
                 effective_changed=effective_changed,
             )
 
@@ -1205,24 +1590,49 @@ def run_repro_verification(
         if rem <= 0:
             return _finish_normal(
                 "INCONCLUSIVE",
-                head_out_full=head_out,
+                head_out_full=head_out_scan,
                 effective_changed=effective_changed,
                 top_status="timed_out",
                 top_error="overall repro job deadline exceeded before base calibration",
             )
 
         func_tmp_path = wt / FUNCTIONAL_TMP_REL
-        if func_tmp_path.exists():
+        if func_tmp_path.exists() and not func_tmp_path.is_symlink():
             func_tmp_path.unlink(missing_ok=True)
         run_git(["reset", "--hard", "--quiet"], cwd=wt, timeout_s=60.0)
-        run_git(["clean", "-fd"], cwd=wt, timeout_s=60.0)
+        run_git(["clean", "-ffdx"], cwd=wt, timeout_s=60.0)
         run_git(["checkout", "--force", "--detach", validated_base], cwd=wt, timeout_s=120.0)
         base_checked_out = True
 
         base_env = _build_sanitizer_env(wt, config)
+        base_tmp: Path | None = None
         if validated["mode"] == "boost_unit":
+            wt_root = wt.resolve()
             base_target_path = wt / validated["target_file"]
-            if not base_target_path.is_file():
+            if _has_symlink_component(base_target_path, wt):
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = (
+                    f"Target file {validated['target_file']} or parent is a symlink at base_sha"
+                )
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+            base_resolved = base_target_path.resolve()
+            if base_resolved == wt_root or not base_resolved.is_relative_to(wt_root):
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = (
+                    f"Target file {validated['target_file']} escapes worktree at base_sha"
+                )
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+            if not base_resolved.is_file():
                 base_result["compile_ok"] = False
                 base_result["error_tail"] = (
                     f"Target file {validated['target_file']} does not exist at base_sha {validated_base[:12]}"
@@ -1230,12 +1640,12 @@ def run_repro_verification(
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
                     "REPRODUCED_NEW_API",
-                    head_out_full=head_out,
+                    head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
             try:
                 base_suite = _inject_boost_test_case(
-                    base_target_path,
+                    base_resolved,
                     test_case_name=validated["test_case_name"],
                     test_code=validated["test_code"],
                     includes=validated["includes"],
@@ -1246,7 +1656,7 @@ def run_repro_verification(
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
                     "REPRODUCED_NEW_API",
-                    head_out_full=head_out,
+                    head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
 
@@ -1265,7 +1675,7 @@ def run_repro_verification(
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
                     "INCONCLUSIVE",
-                    head_out_full=head_out,
+                    head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                     top_status="failed",
                     top_error=b_err,
@@ -1277,7 +1687,7 @@ def run_repro_verification(
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
                     "INCONCLUSIVE",
-                    head_out_full=head_out,
+                    head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
             if not b_ok:
@@ -1286,7 +1696,7 @@ def run_repro_verification(
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
                     "REPRODUCED_NEW_API",
-                    head_out_full=head_out,
+                    head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
 
@@ -1298,8 +1708,17 @@ def run_repro_verification(
             ]
             base_run_env = base_env
         else:
-            func_tmp_path.parent.mkdir(parents=True, exist_ok=True)
-            func_tmp_path.write_text(validated["test_code"], encoding="utf-8")
+            try:
+                base_script_path = _write_functional_script_safe(wt, validated["test_code"])
+            except ValueError as exc:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = _tail_utf8(str(exc))
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
             should_rebuild_daemon = (not effective_changed) or _touches_cpp_or_cmake(effective_changed)
             if should_rebuild_daemon:
                 rebuilt_at_base = True
@@ -1317,7 +1736,7 @@ def run_repro_verification(
                     base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                     return _finish_normal(
                         "INCONCLUSIVE",
-                        head_out_full=head_out,
+                        head_out_full=head_out_scan,
                         effective_changed=effective_changed,
                         top_status="failed",
                         top_error=b_err,
@@ -1329,7 +1748,7 @@ def run_repro_verification(
                     base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                     return _finish_normal(
                         "INCONCLUSIVE",
-                        head_out_full=head_out,
+                        head_out_full=head_out_scan,
                         effective_changed=effective_changed,
                     )
                 if not b_ok:
@@ -1338,7 +1757,7 @@ def run_repro_verification(
                     base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                     return _finish_normal(
                         "REPRODUCED_NEW_API",
-                        head_out_full=head_out,
+                        head_out_full=head_out_scan,
                         effective_changed=effective_changed,
                     )
 
@@ -1346,7 +1765,7 @@ def run_repro_verification(
             base_tmp.mkdir(parents=True, exist_ok=True)
             base_cmd = [
                 sys.executable,
-                str(func_tmp_path),
+                str(base_script_path),
                 f"--cachedir={repro_cache_dir}",
                 f"--tmpdir={base_tmp}",
             ]
@@ -1361,7 +1780,7 @@ def run_repro_verification(
             base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
             return _finish_normal(
                 "INCONCLUSIVE",
-                head_out_full=head_out,
+                head_out_full=head_out_scan,
                 effective_changed=effective_changed,
                 top_status="timed_out",
                 top_error="overall repro job deadline exceeded before base test run",
@@ -1374,20 +1793,28 @@ def run_repro_verification(
             timeout_s=min(single_timeout_s, max(1.0, rem)),
             low_priority=True,
         )
-        base_crash = _extract_crash_signature(base_out)
+        base_out_scan = base_out
+        if base_tmp is not None:
+            base_node_stderr = _collect_node_stderrs(base_tmp)
+            if base_node_stderr:
+                base_out_scan = f"{base_out_scan}\n{base_node_stderr}" if base_out_scan else base_node_stderr
+        base_sig_note = _signal_crash_note(int(b_rc))
+        if base_sig_note and not _extract_crash_signature(base_out_scan):
+            base_out_scan = f"{base_out_scan}\n{base_sig_note}" if base_out_scan else base_sig_note
+        base_crash = _extract_crash_signature(base_out_scan) or base_sig_note
         base_result["ran"] = True
         base_result["compile_ok"] = True
         base_result["timed_out"] = bool(b_timed_out)
         base_result["returncode"] = int(b_rc)
-        base_result["output_tail"] = _tail_utf8(base_out)
+        base_result["output_tail"] = _tail_utf8(base_out_scan)
         base_result["passed"] = (not b_timed_out) and (b_rc == 0) and (not base_crash)
         base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
 
         if _is_oom_guard(b_rc, base_out):
             return _finish_normal(
                 "INCONCLUSIVE",
-                head_out_full=head_out,
-                base_out_full=base_out,
+                head_out_full=head_out_scan,
+                base_out_full=base_out_scan,
                 effective_changed=effective_changed,
                 top_status="failed",
                 top_error=_tail_utf8(base_out),
@@ -1395,43 +1822,41 @@ def run_repro_verification(
         if b_timed_out:
             return _finish_normal(
                 "INCONCLUSIVE",
-                head_out_full=head_out,
-                base_out_full=base_out,
+                head_out_full=head_out_scan,
+                base_out_full=base_out_scan,
                 effective_changed=effective_changed,
             )
         if base_result["passed"]:
             return _finish_normal(
                 "REPRODUCED_REGRESSION",
-                head_out_full=head_out,
-                base_out_full=base_out,
+                head_out_full=head_out_scan,
+                base_out_full=base_out_scan,
                 effective_changed=effective_changed,
             )
-        if validated["mode"] == "functional_py" and _NEW_API_PY_RE.search(base_out):
+        if validated["mode"] == "functional_py" and _NEW_API_PY_RE.search(base_out_scan):
             return _finish_normal(
                 "REPRODUCED_NEW_API",
-                head_out_full=head_out,
-                base_out_full=base_out,
+                head_out_full=head_out_scan,
+                base_out_full=base_out_scan,
                 effective_changed=effective_changed,
             )
         return _finish_normal(
             "PRE_EXISTING",
-            head_out_full=head_out,
-            base_out_full=base_out,
+            head_out_full=head_out_scan,
+            base_out_full=base_out_scan,
             effective_changed=effective_changed,
         )
     finally:
-        if rebuilt_at_base:
-            try:
-                (build_dir / ".built_cpp_tree_sha").unlink(missing_ok=True)
-            except OSError:
-                pass
+        _invalidate_built_tree_marker(build_dir)
         if wt.exists() and (wt / ".git").exists():
             try:
-                (wt / FUNCTIONAL_TMP_REL).unlink(missing_ok=True)
+                func_p = wt / FUNCTIONAL_TMP_REL
+                if func_p.exists() and not func_p.is_symlink():
+                    func_p.unlink(missing_ok=True)
             except OSError:
                 pass
             run_git(["reset", "--hard", "--quiet"], cwd=wt, timeout_s=60.0, check=False)
-            run_git(["clean", "-fd"], cwd=wt, timeout_s=60.0, check=False)
+            run_git(["clean", "-ffdx"], cwd=wt, timeout_s=60.0, check=False)
             if base_checked_out:
                 run_git(
                     ["checkout", "--force", "--detach", validated_head],

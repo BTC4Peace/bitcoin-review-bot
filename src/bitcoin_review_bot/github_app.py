@@ -6,22 +6,42 @@ import base64
 import http.client
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
+import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from bitcoin_review_bot.backends.base import redact_secrets
+from bitcoin_review_bot.backends.base import build_clean_subprocess_env, redact_secrets
 from bitcoin_review_bot.http_client import _NoRedirectHandler
 
 _USER_AGENT = "bitcoin-review-bot/0.1"
 _MAX_APP_RESPONSE_BYTES = 1024 * 1024
 _DEFAULT_API_BASE = "https://api.github.com"
+_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_OPENSSL_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
+)
 
 _WINDOWS_OPENSSL_CANDIDATES: tuple[Path, ...] = (
     Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
@@ -90,10 +110,16 @@ def sign_rs256_jwt(
     signing_input = f"{header}.{payload}".encode("ascii")
 
     openssl_exe = find_openssl(openssl_path)
+    openssl_env = build_clean_subprocess_env(
+        allowlist_keys=_OPENSSL_ENV_ALLOWLIST,
+        strip_git_config=True,
+        strip_python_env=True,
+    )
     try:
         proc = subprocess.run(
             [openssl_exe, "dgst", "-sha256", "-sign", str(key_path)],
             input=signing_input,
+            env=openssl_env,
             capture_output=True,
             timeout=15,
             check=False,
@@ -109,6 +135,55 @@ def sign_rs256_jwt(
     return f"{header}.{payload}.{sig_b64}"
 
 
+def _validate_api_base_url(raw_url: str) -> str:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise GitHubAppAuthError("GitHub API base URL must be a non-empty HTTPS URL.")
+    cleaned = raw_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise GitHubAppAuthError("GitHub API base URL must not contain whitespace or control characters.")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise GitHubAppAuthError("GitHub API base URL is not a valid URL.") from exc
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.netloc
+        or not hostname
+        or parsed.netloc.startswith("-")
+        or hostname.startswith("-")
+    ):
+        raise GitHubAppAuthError("Refusing non-HTTPS or hostless GitHub API base URL.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise GitHubAppAuthError("GitHub API base URL must not embed userinfo credentials.")
+    if port is not None and not (1 <= port <= 65535):
+        raise GitHubAppAuthError("GitHub API base URL port out of range (1..65535).")
+    if "?" in cleaned or "#" in cleaned or parsed.query or parsed.fragment:
+        raise GitHubAppAuthError("GitHub API base URL must not contain query parameters or fragments.")
+    return cleaned.rstrip("/")
+
+
+def _validate_target_repo(target_repo: str) -> tuple[str, str]:
+    cleaned = str(target_repo or "").strip()
+    if not _OWNER_REPO_RE.fullmatch(cleaned):
+        raise GitHubAppAuthError(f"Invalid target_repo {target_repo!r}; expected 'owner/repo'.")
+    owner, repo_name = cleaned.split("/", 1)
+    if owner in (".", "..") or repo_name in (".", ".."):
+        raise GitHubAppAuthError(f"Invalid target_repo {target_repo!r}; '.'/'..' disallowed.")
+    return cleaned, repo_name
+
+
+def _build_https_only_opener(ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """Build an OpenerDirector permitting ONLY HTTPS requests with redirects refused."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=ctx))
+    opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
 def _github_app_request(
     method: str,
     url: str,
@@ -118,6 +193,17 @@ def _github_app_request(
     timeout_s: float = 30.0,
     accept_statuses: frozenset[int] = frozenset(),
 ) -> tuple[int, str]:
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.netloc
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise GitHubAppAuthError("Refusing non-HTTPS or credentialed GitHub App API URL.")
+
     headers = {
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {bearer_token}",
@@ -132,10 +218,7 @@ def _github_app_request(
     cafile = os.environ.get("SSL_CERT_FILE", "").strip() or None
     capath = os.environ.get("SSL_CERT_DIR", "").strip() or None
     ctx = ssl.create_default_context(cafile=cafile, capath=capath)
-    opener = urllib.request.build_opener(
-        _NoRedirectHandler(),
-        urllib.request.HTTPSHandler(context=ctx),
-    )
+    opener = _build_https_only_opener(ctx)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with opener.open(req, timeout=timeout_s) as resp:
@@ -175,12 +258,8 @@ def mint_installation_token(
     timeout_s: float = 30.0,
 ) -> tuple[str, str]:
     """Mint a short-lived GitHub App installation token scoped to `target_repo`."""
-    cleaned_repo = target_repo.strip()
-    if "/" not in cleaned_repo:
-        raise GitHubAppAuthError(f"Invalid target_repo {target_repo!r}; expected 'owner/repo'.")
-    _, repo_name = cleaned_repo.split("/", 1)
-
-    base = (os.environ.get("GITHUB_API_URL", "").strip() or api_base_url).rstrip("/")
+    cleaned_repo, repo_name = _validate_target_repo(target_repo)
+    base = _validate_api_base_url(os.environ.get("GITHUB_API_URL", "").strip() or api_base_url)
     jwt_token = sign_rs256_jwt(client_id, private_key_path, openssl_path=openssl_path)
 
     _, inst_body = _github_app_request(
@@ -228,8 +307,8 @@ def revoke_installation_token(
     cleaned = token.strip()
     if not cleaned:
         return
-    base = (os.environ.get("GITHUB_API_URL", "").strip() or api_base_url).rstrip("/")
     try:
+        base = _validate_api_base_url(os.environ.get("GITHUB_API_URL", "").strip() or api_base_url)
         _github_app_request(
             "DELETE",
             f"{base}/installation/token",
@@ -237,8 +316,12 @@ def revoke_installation_token(
             timeout_s=timeout_s,
             accept_statuses=frozenset({204, 401, 404}),
         )
-    except GitHubAppAuthError:
-        pass
+    except GitHubAppAuthError as exc:
+        print(
+            f"[github_app] Warning: failed to revoke installation token: {redact_secrets(str(exc), [cleaned])}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 __all__ = [

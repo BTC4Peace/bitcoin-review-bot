@@ -15,7 +15,12 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from bitcoin_audit_worker.git_sync import GitCloneManager, isolated_git_env, run_git
+from bitcoin_audit_worker.git_sync import (
+    GitCloneManager,
+    apply_patch_index,
+    run_git,
+)
+from bitcoin_audit_worker.proc_utils import scrub_subprocess_env
 
 logger = logging.getLogger("bitcoin_audit_worker.mutation")
 
@@ -34,6 +39,9 @@ _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS = (
 
 _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
 _PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
+_SAFE_FUNC_SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.py$")
+_SAFE_UNIT_SUITE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/-]{0,127}$")
+_BOOST_LIST_LINE_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_-]*)\*?:?\s*$")
 _BOOST_SUITE_RE = re.compile(
     r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
 )
@@ -53,7 +61,25 @@ _HIGH_RISK_PREFIXES = (
     "src/kernel/",
     "src/ipc/",
     "src/crypto/",
+    "src/coins",
+    "src/node/",
+    "src/primitives/",
+    "src/addrman",
+    "src/secp256k1/",
+    "src/psbt",
+    "src/pow",
+    "src/serialize.h",
+    "src/streams.h",
 )
+
+
+def _is_safe_unit_suite(name: str) -> bool:
+    s = (name or "").strip()
+    if not s or not _SAFE_UNIT_SUITE_RE.fullmatch(s):
+        return False
+    if ".." in s or "//" in s or s.endswith("/"):
+        return False
+    return True
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -100,7 +126,7 @@ def extract_diff_changed_lines(
     if not base_sha or not head_sha or base_sha == head_sha:
         return {}
     proc = run_git(
-        ["diff", "-U0", f"{base_sha}..{head_sha}", "--", "src/"],
+        ["-c", "core.quotePath=false", "diff", "-U0", f"{base_sha}..{head_sha}", "--", "src/"],
         cwd=worktree_dir,
         timeout_s=60.0,
         check=False,
@@ -255,7 +281,11 @@ def _select_mutation_functional_scripts(
             short = norm[len("test/functional/"):]
         else:
             short = norm
-        if not short.endswith(".py") or "/" in short or short == "test_runner.py":
+        if (
+            not _SAFE_FUNC_SCRIPT_RE.fullmatch(short)
+            or ".." in short
+            or short == "test_runner.py"
+        ):
             return
         low = short.lower()
         if any(bad in low for bad in _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS):
@@ -295,7 +325,7 @@ def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]
 
 
 def _mutation_env(config: Any) -> dict[str, str]:
-    env = os.environ.copy()
+    env = scrub_subprocess_env()
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
     env["CCACHE_COMPILERCHECK"] = "content"
@@ -309,8 +339,12 @@ def _parse_boost_list_content(output: str) -> set[str]:
     for raw_line in (output or "").splitlines():
         if not raw_line.strip():
             continue
-        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
-        token = raw_line.strip().split()[0].rstrip("*:")
+        m = _BOOST_LIST_LINE_RE.match(raw_line)
+        if not m:
+            # Skip non-tree startup log / diagnostic lines
+            continue
+        indent = len(m.group(1))
+        token = m.group(2)
         if not token:
             continue
         while stack and stack[-1][0] >= indent:
@@ -333,7 +367,7 @@ def _filter_and_format_boost_run_tests(
     seen: set[str] = set()
     for raw in mapped_suites:
         item = str(raw or "").strip()
-        if not item or item in seen:
+        if not _is_safe_unit_suite(item) or item in seen:
             continue
         if valid_names is not None and item not in valid_names:
             continue
@@ -355,6 +389,8 @@ def _fallback_unit_suites(mutation_wt: Path, changed_files: Sequence[str]) -> li
     seen: set[str] = set()
     for rel in changed_files:
         stem = Path(rel).stem
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,120}", stem) or ".." in stem:
+            continue
         candidates = (
             mutation_wt / "src" / "test" / f"{stem}_tests.cpp",
             mutation_wt / "src" / "wallet" / "test" / f"{stem}_tests.cpp",
@@ -368,12 +404,12 @@ def _fallback_unit_suites(mutation_wt: Path, changed_files: Sequence[str]) -> li
             found = _BOOST_SUITE_RE.findall(text)
             if found:
                 for name in found:
-                    if name not in seen:
+                    if _is_safe_unit_suite(name) and name not in seen:
                         seen.add(name)
                         suites.append(name)
             else:
                 fallback = f"{stem}_tests"
-                if fallback not in seen:
+                if _is_safe_unit_suite(fallback) and fallback not in seen:
                     seen.add(fallback)
                     suites.append(fallback)
     return suites
@@ -470,27 +506,7 @@ def run_mutation_test(
         mutation_head = head_sha
         if patch_text:
             try:
-                apply_proc = subprocess.run(
-                    [
-                        "git",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "apply",
-                        "--index",
-                        "--whitespace=nowarn",
-                        "-",
-                    ],
-                    cwd=str(mutation_wt),
-                    input=patch_text,
-                    env=isolated_git_env(),
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60.0,
-                    check=False,
-                )
+                apply_proc = apply_patch_index(mutation_wt, patch_text, timeout_s=60.0)
                 if apply_proc.returncode != 0:
                     res = _default_mutation_result(coverage_guided=coverage_guided)
                     res["error"] = "mutation patch apply failed"
@@ -540,7 +556,11 @@ def run_mutation_test(
         )
 
         # Resolve unit tests (or targeted functional test fallback) BEFORE configure so we know whether to build bitcoind
-        mapped_suites = [s.strip() for s in candidate_unit_tests if isinstance(s, str) and s.strip()]
+        mapped_suites = [
+            s.strip()
+            for s in candidate_unit_tests
+            if isinstance(s, str) and _is_safe_unit_suite(s.strip())
+        ]
         if not mapped_suites:
             mapped_suites = _fallback_unit_suites(mutation_wt, ordered_files)
         func_scripts: list[str] = []
@@ -913,4 +933,10 @@ def run_mutation_test(
             any_timeout,
         )
     finally:
+        if mutation_wt.exists() and (mutation_wt / ".git").exists():
+            try:
+                run_git(["reset", "--hard", "HEAD"], cwd=mutation_wt, timeout_s=60.0, check=False)
+                run_git(["clean", "-ffdx"], cwd=mutation_wt, timeout_s=60.0, check=False)
+            except Exception:
+                pass
         _remove_tree_safe(tmp_job_dir)

@@ -25,7 +25,8 @@ RUN apt-get update \
     && cargo vendor --manifest-path /opt/ephyra/Cargo.toml $SYNC_ARGS /opt/ephyra/vendor \
     && mkdir -p /opt/ephyra/.cargo \
     && printf '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "/opt/ephyra/vendor"\n' > /opt/ephyra/.cargo/config.toml \
-    && rm -rf /opt/ephyra/target
+    && rm -rf /opt/ephyra/target /opt/ephyra/.cargo/registry /opt/ephyra/.cargo/git /opt/ephyra/.git \
+    && chmod -R a+rX /opt/ephyra /usr/local/rustup /usr/local/cargo
 
 # Stage 2: Build Clang-20 AFL++ (source-only + LTO + CMPLOG) and Honggfuzz
 FROM debian:trixie-slim AS fuzz-engines-builder
@@ -67,7 +68,8 @@ RUN apt-get update \
     && rm -rf /tmp/aflpp \
     && git clone --depth=1 --branch 2.6 https://github.com/google/honggfuzz.git /opt/honggfuzz \
     && make -C /opt/honggfuzz -j"$(nproc)" CC=clang-20 CXX=clang++-20 \
-    && rm -rf /opt/honggfuzz/.git
+    && rm -rf /opt/honggfuzz/.git \
+    && chmod -R a+rX /opt/aflpp-rootfs /opt/honggfuzz
 
 # Stage 3: Final standalone runtime image for bitcoin-fuzz-lab
 FROM python:3.12-slim-trixie
@@ -116,11 +118,13 @@ RUN apt-get update \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Antigravity CLI (agy) while keeping sibling files intact and readable
-RUN HOME=/root curl -fsSL https://antigravity.google/cli/install.sh | HOME=/root bash \
-    && AGY_BIN="$(find /root -maxdepth 5 -type f -name agy -perm -111 2>/dev/null | head -n 1)" \
+# Install Antigravity CLI (agy) under root-owned /opt/agy so non-root `fuzzer` can execute it
+RUN mkdir -p /opt/agy \
+    && HOME=/opt/agy curl -fsSL https://antigravity.google/cli/install.sh | HOME=/opt/agy bash \
+    && AGY_BIN="$(find /opt/agy -maxdepth 6 -type f -name agy -perm -111 2>/dev/null | head -n 1)" \
     && test -n "$AGY_BIN" \
-    && chmod -R a+rX /root \
+    && chown -R root:root /opt/agy \
+    && chmod -R a+rX /opt/agy \
     && ln -sf "$AGY_BIN" /usr/local/bin/agy \
     && /usr/local/bin/agy --version
 
@@ -131,8 +135,7 @@ COPY --from=ephyra-builder /opt/ephyra /opt/ephyra
 COPY --from=fuzz-engines-builder /opt/aflpp-rootfs/usr/local /usr/local
 COPY --from=fuzz-engines-builder /opt/honggfuzz /opt/honggfuzz
 
-RUN chmod -R a+rX /opt/ephyra /usr/local/rustup /usr/local/cargo /opt/honggfuzz \
-    && ln -sfn /data/work/ephyra_bitcoin /opt/bitcoin \
+RUN ln -sfn /data/work/ephyra_bitcoin /opt/bitcoin \
     && if [ -d /opt/ephyra/case-studies/bitcoin/cluster-mempool ]; then \
         rm -rf /opt/ephyra/case-studies/bitcoin/cluster-mempool/target \
         && ln -sfn /data/work/ephyra_suite_target /opt/ephyra/case-studies/bitcoin/cluster-mempool/target; \

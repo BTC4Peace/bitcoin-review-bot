@@ -29,6 +29,7 @@ export const storeSchema = z.looseObject({
   valgrindNewSeedsOnly: z.boolean().catch(true),
   fuzzCoverageEnabled: z.boolean().catch(true),
   idleFuzzEnabled: z.boolean().catch(true),
+  reproVerifyEnabled: z.boolean().catch(true),
   maxWorkerRamGb: z.number().catch(28),
   minHostFreeRamGb: z.number().catch(12),
   webhookUrl: z.string().catch(''),

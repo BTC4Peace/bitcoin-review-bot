@@ -187,7 +187,7 @@ class StageRequest:
     """Execution request passed to a ReviewerBackend stage."""
 
     stage_name: str
-    mode: Literal["audit", "synthesize", "resolve"]
+    mode: Literal["audit", "synthesize", "resolve", "repro_json"]
     system_prompt: str
     user_content: str
     repo_root: Path

@@ -13,3 +13,7 @@ instructions.md
 README.md
 LICENSE
 CHANGELOG.md
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*

@@ -1,4 +1,4 @@
-# Stage 1: Build pinned brunoerg/bcore-mutation CLI binary
+# Stage 1: Build pinned brunoerg/bcore-mutation CLI binary (pinned commit has no Cargo.lock)
 FROM rust:slim-trixie AS mutation-builder
 
 RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
@@ -20,10 +20,10 @@ FROM debian:trixie-slim AS tsan-libcxx-builder
 RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
     && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
-        clang \
+        clang-19 \
         cmake \
         git \
-        libclang-rt-dev \
+        libclang-rt-19-dev \
         ninja-build \
         python3 \
     && rm -rf /var/lib/apt/lists/* \
@@ -35,8 +35,8 @@ RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
         -DCMAKE_BUILD_TYPE=Release \
         -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
         -DLLVM_USE_SANITIZER=Thread \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_C_COMPILER=clang-19 \
+        -DCMAKE_CXX_COMPILER=clang++-19 \
         -DLLVM_TARGETS_TO_BUILD=Native \
         -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=OFF \
         -DLLVM_INCLUDE_TESTS=OFF \
@@ -50,22 +50,22 @@ RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
     && cmake --install /tmp/tsan-build \
     && rm -rf /tmp/llvm-project /tmp/tsan-build
 
-# Stage 3: Final secret-less worker image
+# Stage 3: Final isolated worker image
 FROM python:3.12-slim-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HF_HOME=/opt/audit-worker/hf_cache \
     WORKER_BUGS_JSONL=/opt/audit-worker/data/bugs.jsonl \
-    PATH="/usr/local/bin:${PATH}"
+    PATH="/usr/lib/llvm-19/bin:/usr/local/bin:${PATH}"
 
 RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
     && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
         capnproto \
         ccache \
-        clang \
-        clang-tidy \
+        clang-19 \
+        clang-tidy-19 \
         cmake \
         curl \
         fonts-dejavu-core \
@@ -74,13 +74,13 @@ RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
         gosu \
         libboost-dev \
         libcapnp-dev \
-        libclang-rt-dev \
+        libclang-rt-19-dev \
         libevent-dev \
         libqrencode-dev \
         libsqlite3-dev \
         libzmq3-dev \
-        lld \
-        llvm \
+        lld-19 \
+        llvm-19 \
         ninja-build \
         pkg-config \
         procps \
@@ -89,13 +89,22 @@ RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
         qt6-tools-dev \
         util-linux \
         valgrind \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/clang-19 /usr/local/bin/clang \
+    && ln -sf /usr/bin/clang++-19 /usr/local/bin/clang++ \
+    && ln -sf /usr/bin/clang-tidy-19 /usr/local/bin/clang-tidy \
+    && ln -sf /usr/bin/lld-19 /usr/local/bin/lld \
+    && ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld \
+    && ln -sf /usr/bin/llvm-cov-19 /usr/local/bin/llvm-cov \
+    && ln -sf /usr/bin/llvm-profdata-19 /usr/local/bin/llvm-profdata \
+    && ln -sf /usr/bin/llvm-symbolizer-19 /usr/local/bin/llvm-symbolizer \
+    && ln -sf /usr/bin/llvm-symbolizer-19 /usr/bin/llvm-symbolizer
 
 COPY --from=mutation-builder /usr/local/bin/bcore-mutation /usr/local/bin/bcore-mutation
 COPY --from=tsan-libcxx-builder /opt/tsan-libcxx /opt/tsan-libcxx
 
-# Install pyzmq, pycapnp, and ruff (fast Python lint) using clang so functional ZMQ & IPC tests run without gcc/g++
-RUN CC=clang CXX=clang++ pip install --no-cache-dir pyzmq pycapnp ruff
+# Install pyzmq, pycapnp, and ruff (fast Python lint) using clang-19 so functional ZMQ & IPC tests run cleanly
+RUN CC=clang-19 CXX=clang++-19 pip install --no-cache-dir pyzmq pycapnp ruff
 
 # Install CPU-only PyTorch first to avoid pulling CUDA bloat
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \

@@ -131,6 +131,8 @@ class Tier5AdversarialUnitTests(unittest.TestCase):
                 [
                     "command line:\tcore.fsmonitor=false",
                     "command line:\tcore.hookspath=/dev/null",
+                    "command line:\tcore.symlinks=false",
+                    "command line:\tprotocol.ext.allow=never",
                 ],
             )
 

@@ -418,7 +418,8 @@ def _validate_env_name(val: Any, field_name: str, *, allow_empty: bool = False) 
         raise ConfigError(f"{field_name} must be a non-empty environment variable name.")
     if not _ENV_VAR_RE.fullmatch(name):
         raise ConfigError(
-            f"{field_name} must be a valid environment variable name (not an inline secret): {name!r}"
+            f"{field_name} must be a valid environment variable name "
+            "(matching ^[A-Za-z_][A-Za-z0-9_]*$; do not put inline secrets in config)."
         )
     return name
 
@@ -432,22 +433,22 @@ def _validate_url(
 ) -> str:
     raw = _as_nonempty_str(val, field_name)
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-        raise ConfigError(f"{field_name} must not contain whitespace or control characters: {raw!r}")
+        raise ConfigError(f"{field_name} must not contain whitespace or control characters.")
     try:
         parsed = urlsplit(raw)
         hostname = parsed.hostname
         port = parsed.port
     except ValueError as exc:
-        raise ConfigError(f"{field_name} is not a valid URL: {raw!r}") from exc
+        raise ConfigError(f"{field_name} is not a valid URL.") from exc
     if parsed.scheme.lower() not in allowed_schemes or not parsed.netloc or not hostname:
         schemes = "/".join(allowed_schemes)
-        raise ConfigError(f"{field_name} must be a valid {schemes} URL with host: {raw!r}")
+        raise ConfigError(f"{field_name} must be a valid {schemes} URL with host.")
     if port is not None and not (1 <= port <= 65535):
-        raise ConfigError(f"{field_name} port out of range (1..65535): {raw!r}")
-    if parsed.username is not None or parsed.password is not None:
-        raise ConfigError(f"{field_name} must not embed userinfo credentials: {raw!r}")
+        raise ConfigError(f"{field_name} port out of range (1..65535).")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ConfigError(f"{field_name} must not embed userinfo credentials.")
     if not allow_query_fragment and ("?" in raw or "#" in raw or parsed.query or parsed.fragment):
-        raise ConfigError(f"{field_name} must not contain query parameters or fragments: {raw!r}")
+        raise ConfigError(f"{field_name} must not contain query parameters or fragments.")
     return raw.rstrip("/")
 
 
@@ -456,29 +457,38 @@ def _validate_clone_url(val: Any, field_name: str) -> str:
     if not raw:
         return ""
     if raw.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-        raise ConfigError(f"{field_name} must be a non-flag-like repository URL/path: {raw!r}")
+        raise ConfigError(f"{field_name} must be a non-flag-like repository URL/path.")
     lowered = raw.lower()
     if _REMOTE_HELPER_PREFIX_RE.match(raw) or lowered.startswith(("ext:", "fd:")):
-        raise ConfigError(f"{field_name} must not use git remote-helper transport: {raw!r}")
+        raise ConfigError(f"{field_name} must not use git remote-helper transport.")
     if "://" in raw:
         if any(ch.isspace() for ch in raw):
-            raise ConfigError(f"{field_name} URL must not contain whitespace: {raw!r}")
+            raise ConfigError(f"{field_name} URL must not contain whitespace.")
         try:
             parsed = urlsplit(raw)
             hostname = parsed.hostname
         except ValueError as exc:
-            raise ConfigError(f"{field_name} is not a valid URL: {raw!r}") from exc
+            raise ConfigError(f"{field_name} is not a valid URL.") from exc
         scheme = parsed.scheme.lower()
         if scheme not in ("http", "https", "file", "ssh", "git"):
-            raise ConfigError(f"{field_name} has unsupported scheme {parsed.scheme!r}: {raw!r}")
+            raise ConfigError(f"{field_name} has unsupported scheme {parsed.scheme!r}.")
+        if scheme != "ssh" and (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+            raise ConfigError(f"{field_name} must not embed userinfo credentials.")
+        if scheme == "ssh" and parsed.password is not None:
+            raise ConfigError(f"{field_name} must not embed password credentials.")
         if scheme != "file":
             if (
                 not parsed.netloc
                 or not hostname
                 or parsed.netloc.startswith("-")
                 or hostname.startswith("-")
+                or (parsed.username is not None and parsed.username.startswith("-"))
             ):
-                raise ConfigError(f"{field_name} must include a valid host: {raw!r}")
+                raise ConfigError(f"{field_name} must include a valid host.")
     elif not _DOS_DRIVE_RE.match(raw):
         first_sep = min(
             (idx for idx in (raw.find("/"), raw.find("\\")) if idx != -1),
@@ -487,17 +497,17 @@ def _validate_clone_url(val: Any, field_name: str) -> str:
         colon_idx = raw.find(":")
         if colon_idx != -1 and colon_idx < first_sep:
             if any(ch.isspace() for ch in raw):
-                raise ConfigError(f"{field_name} URL must not contain whitespace: {raw!r}")
+                raise ConfigError(f"{field_name} URL must not contain whitespace.")
             target = raw[:colon_idx]
             path_part = raw[colon_idx + 1 :]
             if not target or not path_part:
-                raise ConfigError(f"{field_name} is not a valid SCP-style repository URL: {raw!r}")
+                raise ConfigError(f"{field_name} is not a valid SCP-style repository URL.")
             if "@" in target:
                 user, host = target.rsplit("@", 1)
                 if not user or user.startswith("-") or not host or host.startswith("-"):
-                    raise ConfigError(f"{field_name} is not a valid SCP-style repository URL: {raw!r}")
+                    raise ConfigError(f"{field_name} is not a valid SCP-style repository URL.")
             elif target.startswith("-"):
-                raise ConfigError(f"{field_name} is not a valid SCP-style repository URL: {raw!r}")
+                raise ConfigError(f"{field_name} is not a valid SCP-style repository URL.")
     return raw
 
 
@@ -524,7 +534,10 @@ def resolve_secret(
             raise ConfigError("Secret environment variable name must not be empty.")
         return ""
     if not _ENV_VAR_RE.fullmatch(cleaned):
-        raise ConfigError(f"Invalid secret environment variable name: {cleaned!r}")
+        raise ConfigError(
+            "Invalid secret environment variable name "
+            "(must match ^[A-Za-z_][A-Za-z0-9_]*$; do not pass inline secrets)."
+        )
     env_map = os.environ if environ is None else environ
     secret = env_map.get(cleaned, "").strip()
     used_cred_mgr = False
@@ -632,6 +645,11 @@ def load_config(path: Path) -> BotConfig:
 
     queue_label = _as_nonempty_str(repo_tbl.get("queue_label", "needs-audit"), "repository.queue_label")
     reviewed_label = _as_str(repo_tbl.get("reviewed_label", "audited"), "repository.reviewed_label")
+    if reviewed_label and queue_label.lower() == reviewed_label.lower():
+        raise ConfigError(
+            f"repository.queue_label ({queue_label!r}) and repository.reviewed_label "
+            f"({reviewed_label!r}) must be distinct."
+        )
     help_wanted_label = _as_str(
         repo_tbl.get("help_wanted_label", "help wanted"),
         "repository.help_wanted_label",

@@ -15,6 +15,12 @@ from typing import Any
 
 from bitcoin_review_bot.backends.base import ReviewerBackend, StageRequest, StageResult, redact_secrets
 from bitcoin_review_bot.config import BotConfig
+from bitcoin_review_bot.fs_utils import (
+    atomic_write_text,
+    strip_code_fences,
+    strip_details_blocks,
+    truncate_utf8,
+)
 from bitcoin_review_bot.git_ops import escape_tags, format_audit_user_content
 from bitcoin_review_bot.models import (
     DiffPayload,
@@ -78,44 +84,8 @@ _VERIFIED_OUTCOMES = frozenset({"REPRODUCED_REGRESSION", "REPRODUCED_NEW_API"})
 _RAND_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
-def _strip_details_blocks(text: str) -> str:
-    """Remove <details>...</details> blocks using a depth-aware case-insensitive scanner."""
-    if not text:
-        return ""
-    parts: list[str] = []
-    pos = 0
-    depth = 0
-    for match in _DETAILS_TAG_RE.finditer(text):
-        start, end = match.start(), match.end()
-        if start > 0 and end < len(text) and text[start - 1] == "`" and text[end] == "`":
-            continue
-        is_close = bool(match.group(1))
-        if not is_close:
-            if depth == 0:
-                parts.append(text[pos:start])
-            depth += 1
-        elif depth > 0:
-            depth -= 1
-            if depth == 0:
-                pos = end
-    if depth == 0:
-        parts.append(text[pos:])
-    return "".join(parts)
-
-
-def _truncate_utf8(text: str, max_bytes: int, suffix: str = "\n... [truncated]") -> str:
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return text
-    suffix_bytes = len(suffix.encode("utf-8"))
-    if max_bytes <= suffix_bytes:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    head = encoded[: max_bytes - suffix_bytes].decode("utf-8", errors="ignore").rstrip()
-    if not head:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return head + suffix
+_strip_details_blocks = strip_details_blocks
+_truncate_utf8 = truncate_utf8
 
 
 def _fence_for_text(text: str) -> str:
@@ -265,12 +235,13 @@ def extract_candidate_repro_findings(
     dyn_res: DynamicVerificationResult | None,
     *,
     max_findings: int = 2,
+    require_help_wanted: bool = True,
 ) -> list[dict[str, str]]:
     """Extract up to `max_findings` executable [Bug]/[Risk] candidates from Judge Pass 1."""
-    if not judge_body or max_findings <= 0 or not detect_help_wanted(judge_body):
+    if not judge_body or max_findings <= 0 or (require_help_wanted and not detect_help_wanted(judge_body)):
         return []
 
-    outside = _strip_details_blocks(judge_body)
+    outside = strip_code_fences(strip_details_blocks(judge_body))
     lines = outside.splitlines()
     raw_bullets: list[tuple[str, str, list[str]]] = []
 
@@ -334,6 +305,18 @@ def extract_candidate_repro_findings(
 
     ordered = bugs + risks
     return ordered[:max_findings]
+
+
+def has_top_level_repro_candidate(judge_body: str) -> bool:
+    """Return True if any top-level [Bug] or [Risk] bullet exists outside <details> and code fences."""
+    return bool(
+        extract_candidate_repro_findings(
+            judge_body,
+            None,
+            max_findings=1,
+            require_help_wanted=False,
+        )
+    )
 
 
 def _extract_json_candidates(raw_body: str) -> list[dict[str, Any]]:
@@ -644,12 +627,14 @@ def run_repro_verification_loop(
     pr_number: int | None = None,
     changed_files: Sequence[str] | None = None,
     extra_secrets: Sequence[str] = (),
+    require_help_wanted: bool = True,
 ) -> ReproVerificationSummary:
     """Run bounded Phase 3b PoC repro generation, compile-fix retries, and head-vs-base verification."""
     candidates = extract_candidate_repro_findings(
         judge_body,
         dyn_res,
         max_findings=cfg.pipeline.repro_max_findings,
+        require_help_wanted=require_help_wanted,
     )
     if not candidates:
         return ReproVerificationSummary(ran=False)
@@ -716,16 +701,18 @@ def run_repro_verification_loop(
             break
 
         finding_start = time.monotonic()
+        eff_writer_hard = min(float(cfg.pipeline.repro_hard_timeout_s), rem)
+        eff_writer_soft = min(float(cfg.pipeline.repro_soft_timeout_s), eff_writer_hard)
         writer_req = StageRequest(
             stage_name="Repro Verifier",
-            mode="audit",
+            mode="repro_json",
             system_prompt=REPRO_WRITER_SYSTEM_PROMPT,
             user_content=_build_repro_writer_user_content(payload, judge_body, cand),
             repo_root=cfg.repository.clone_dir,
             work_dir=cfg.repository.work_dir,
             max_rounds=cfg.pipeline.repro_max_rounds,
-            soft_timeout_s=cfg.pipeline.repro_soft_timeout_s,
-            hard_timeout_s=cfg.pipeline.repro_hard_timeout_s,
+            soft_timeout_s=eff_writer_soft,
+            hard_timeout_s=eff_writer_hard,
         )
         writer_res = _run_repro_stage_safe(repro_backend, writer_req, extra_secrets)
         writer_usage.add(writer_res.usage)
@@ -762,13 +749,34 @@ def run_repro_verification_loop(
             )
             continue
 
+        # Monotonic security flags across initial spec and all compile-fix retries.
+        any_spec_sec = bool(cur_spec.get("security_sensitive", False))
+        spec_sec_reasons: list[str] = []
+        init_spec_reason = str(cur_spec.get("security_reason") or "").strip()
+        if init_spec_reason:
+            spec_sec_reasons.append(init_spec_reason)
+        any_det_sec = False
+        det_sec_reasons: list[str] = []
+
         if cur_spec["action"] == "skip":
+            skip_sec_reason = ""
+            if any_spec_sec:
+                skip_sec_reason = _combine_security_reason(
+                    "",
+                    "; ".join(spec_sec_reasons),
+                    title,
+                    "SKIPPED",
+                    extra_secrets,
+                )
+                security_hold_reasons.append(skip_sec_reason)
             results.append(
                 ReproFindingResult(
                     finding_title=title,
                     severity=severity,
                     outcome="SKIPPED",
                     head_summary=redact_secrets(cur_spec["skip_reason"], extra_secrets),
+                    security_sensitive=any_spec_sec,
+                    security_reason=skip_sec_reason,
                     elapsed_s=max(0.0, time.monotonic() - finding_start),
                 )
             )
@@ -822,6 +830,11 @@ def run_repro_verification_loop(
                 )
 
             final_worker_res = worker_res
+            if worker_res.deterministic_security_sensitive:
+                any_det_sec = True
+                det_r = str(worker_res.deterministic_security_reason or "").strip()
+                if det_r and det_r not in det_sec_reasons:
+                    det_sec_reasons.append(det_r)
             total_worker_elapsed_s += max(0.0, float(worker_res.elapsed_s or 0.0))
             if worker_res.ran:
                 any_worker_ran = True
@@ -844,9 +857,11 @@ def run_repro_verification_loop(
                         override_head_summary = "Total repro budget exhausted before compile-fix retry."
                         break
                     err_tail = worker_res.head_error_tail or worker_res.error or "Compilation/validation error."
+                    eff_fix_hard = min(float(cfg.pipeline.repro_hard_timeout_s), rem_fix)
+                    eff_fix_soft = min(float(cfg.pipeline.repro_soft_timeout_s), eff_fix_hard)
                     fix_req = StageRequest(
                         stage_name="Repro Verifier",
-                        mode="audit",
+                        mode="repro_json",
                         system_prompt=REPRO_FIX_PROMPT,
                         user_content=_build_repro_fix_user_content(
                             payload,
@@ -858,8 +873,8 @@ def run_repro_verification_loop(
                         repo_root=cfg.repository.clone_dir,
                         work_dir=cfg.repository.work_dir,
                         max_rounds=cfg.pipeline.repro_max_rounds,
-                        soft_timeout_s=cfg.pipeline.repro_soft_timeout_s,
-                        hard_timeout_s=cfg.pipeline.repro_hard_timeout_s,
+                        soft_timeout_s=eff_fix_soft,
+                        hard_timeout_s=eff_fix_hard,
                     )
                     fix_res = _run_repro_stage_safe(repro_backend, fix_req, extra_secrets)
                     writer_usage.add(fix_res.usage)
@@ -879,6 +894,10 @@ def run_repro_verification_loop(
                             f"Malformed compile-fix repro writer JSON: {exc}", extra_secrets
                         )
                         break
+                    any_spec_sec |= bool(fixed_spec.get("security_sensitive", False))
+                    fix_spec_reason = str(fixed_spec.get("security_reason") or "").strip()
+                    if fix_spec_reason and fix_spec_reason not in spec_sec_reasons:
+                        spec_sec_reasons.append(fix_spec_reason)
                     if fixed_spec["action"] == "skip":
                         final_outcome = "SKIPPED"
                         override_head_summary = redact_secrets(
@@ -909,6 +928,17 @@ def run_repro_verification_loop(
             break
 
         if skipped_by_fix:
+            fix_skip_sec = bool(any_det_sec or any_spec_sec)
+            fix_skip_sec_reason = ""
+            if fix_skip_sec:
+                fix_skip_sec_reason = _combine_security_reason(
+                    "; ".join(det_sec_reasons),
+                    "; ".join(spec_sec_reasons),
+                    title,
+                    "SKIPPED",
+                    extra_secrets,
+                )
+                security_hold_reasons.append(fix_skip_sec_reason)
             results.append(
                 ReproFindingResult(
                     finding_title=title,
@@ -919,20 +949,24 @@ def run_repro_verification_loop(
                     outcome="SKIPPED",
                     attempts=attempts,
                     head_summary=override_head_summary,
+                    security_sensitive=fix_skip_sec,
+                    security_reason=fix_skip_sec_reason,
                     elapsed_s=max(0.0, time.monotonic() - finding_start),
                 )
             )
             continue
 
         reproduced = final_outcome in _REPRODUCED_OUTCOMES
-        det_sec = bool(final_worker_res.deterministic_security_sensitive) if final_worker_res is not None else False
-        spec_sec = bool(cur_spec.get("security_sensitive", False))
-        security_sensitive = bool(reproduced and (det_sec or spec_sec))
+        any_det_sec |= bool(final_worker_res.deterministic_security_sensitive) if final_worker_res is not None else False
+        any_spec_sec |= bool(cur_spec.get("security_sensitive", False))
+        # Fail-closed on reproduced findings OR DoS/deadlock TIMEOUT when flagged security-sensitive.
+        security_sensitive = bool((reproduced or final_outcome == "TIMEOUT") and (any_det_sec or any_spec_sec))
         security_reason = ""
         if security_sensitive:
             security_reason = _combine_security_reason(
-                final_worker_res.deterministic_security_reason if final_worker_res is not None else "",
-                str(cur_spec.get("security_reason") or ""),
+                "; ".join(det_sec_reasons)
+                or (final_worker_res.deterministic_security_reason if final_worker_res is not None else ""),
+                "; ".join(spec_sec_reasons) or str(cur_spec.get("security_reason") or ""),
                 title,
                 final_outcome,
                 extra_secrets,
@@ -1063,6 +1097,7 @@ def format_verified_repro_details_markdown(
     *,
     repo_root: Path | str | None = None,
     include_security_sensitive: bool = False,
+    extra_secrets: Sequence[str] = (),
 ) -> str:
     """Render collapsed <details> PoC snippets for verified non-security repros."""
     allowed_outcomes = _REPRODUCED_OUTCOMES if include_security_sensitive else _VERIFIED_OUTCOMES
@@ -1077,24 +1112,24 @@ def format_verified_repro_details_markdown(
     blocks: list[str] = []
     for idx, res in enumerate(qualifying, start=1):
         lang = "python" if res.mode == "functional_py" else "cpp"
-        safe_sev = _truncate_utf8(_neutralize_prose_html(res.severity), 64, suffix="...")
-        safe_title = _truncate_utf8(_neutralize_prose_html(res.finding_title), 512, suffix="...")
-        safe_outcome = _wrap_inline_code_safe(_truncate_utf8(res.outcome, 128, suffix="..."))
+        safe_sev = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.severity, extra_secrets)), 64, suffix="...")
+        safe_title = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.finding_title, extra_secrets)), 512, suffix="...")
+        safe_outcome = _wrap_inline_code_safe(_truncate_utf8(redact_secrets(res.outcome, extra_secrets), 128, suffix="..."))
         parts: list[str] = [
             f"### {idx}. [{safe_sev}] {safe_title}",
             f"- **Outcome:** {safe_outcome}",
         ]
         if res.repro_command:
-            bounded_cmd = _truncate_utf8(res.repro_command, 1024, suffix="...")
+            bounded_cmd = _truncate_utf8(redact_secrets(res.repro_command, extra_secrets), 1024, suffix="...")
             parts.append(f"- **Command:** {_wrap_inline_code_safe(bounded_cmd)}")
         if res.crash_signature:
-            bounded_sig = _truncate_utf8(res.crash_signature, 1024, suffix="...")
+            bounded_sig = _truncate_utf8(redact_secrets(res.crash_signature, extra_secrets), 1024, suffix="...")
             parts.append(f"- **Signature:** {_wrap_inline_code_safe(bounded_sig)}")
 
-        header_md = sanitize_markdown("\n".join(parts), repo_root=repo_root)
+        header_md = redact_secrets(sanitize_markdown("\n".join(parts), repo_root=repo_root), extra_secrets)
         header_md = _neutralize_details_tags(header_md)
 
-        raw_code = (res.test_code or "").strip()
+        raw_code = redact_secrets((res.test_code or "").strip(), extra_secrets)
         if raw_code:
             safe_raw_code = _neutralize_details_tags(raw_code)
             tmp_fence = _fence_for_text(safe_raw_code)
@@ -1181,27 +1216,7 @@ def _redact_value(val: Any, extra_secrets: Sequence[str]) -> Any:
 
 
 def _atomic_write_private_file(path: Path, content: str) -> None:
-    parent = path.parent
-    if path.is_symlink():
-        raise ValueError(f"Refusing to write through symlink: {path}")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(parent))
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name == "posix":
-            os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-        if os.name == "posix":
-            os.chmod(path, 0o600)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(path, content, mode=0o600)
 
 
 def persist_private_repro_bundle(
@@ -1221,6 +1236,7 @@ def persist_private_repro_bundle(
     security_hold_reasons: Sequence[str],
     repro_summary: ReproVerificationSummary | None,
     publish_metadata: Mapping[str, Any],
+    repo_root: Path | str | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> Path:
     """Atomically write secret-redacted 0o600 .json and .md private hold bundles."""
@@ -1233,7 +1249,7 @@ def persist_private_repro_bundle(
     out_dir = base_work / "private_repros"
     if out_dir.is_symlink():
         raise ValueError(f"Refusing symlink private_repros dir: {out_dir}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         os.chmod(out_dir, 0o700)
 
@@ -1252,7 +1268,9 @@ def persist_private_repro_bundle(
         verified_repro_md = redact_secrets(
             format_verified_repro_details_markdown(
                 repro_summary,
+                repo_root=repo_root,
                 include_security_sensitive=True,
+                extra_secrets=extra_secrets,
             ),
             extra_secrets,
         )
@@ -1308,12 +1326,12 @@ def persist_private_repro_bundle(
         "",
         "Publish this held review without re-running LLMs (omits PoC `<details>`):",
         "```bash",
-        f"docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {hold_id}",
+        f"docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {hold_id}",
         "```",
         "",
         "Publish this held review AND attach the verified PoC `<details>` snippet:",
         "```bash",
-        f"docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {hold_id} --include-repro",
+        f"docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {hold_id} --include-repro",
         "```",
     ]
     if has_pr:
@@ -1322,7 +1340,7 @@ def persist_private_repro_bundle(
                 "",
                 "Or force a fresh re-review overriding security hold:",
                 "```bash",
-                f"docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-rereview {pr_number} --allow-security-publish",
+                f"docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-rereview {pr_number} --allow-security-publish",
                 "```",
             ]
         )

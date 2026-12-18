@@ -292,11 +292,41 @@ class GitHubClient:
             return self.work_dir
         return Path(tempfile.gettempdir())
 
+    def _validate_api_url(self, raw: str) -> str:
+        cleaned = raw.strip()
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise GitHubClientError("GITHUB_API_URL must not contain whitespace or control characters.")
+        try:
+            parsed = urllib.parse.urlsplit(cleaned)
+            host = parsed.hostname
+            port = parsed.port
+        except ValueError as exc:
+            raise GitHubClientError("Invalid GITHUB_API_URL.") from exc
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.netloc
+            or not host
+            or parsed.netloc.startswith("-")
+            or host.startswith("-")
+        ):
+            raise GitHubClientError("Refusing non-HTTPS or hostless GITHUB_API_URL.")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise GitHubClientError("GITHUB_API_URL must not embed userinfo credentials.")
+        if port is not None and not (1 <= port <= 65535):
+            raise GitHubClientError("GITHUB_API_URL port out of range (1..65535).")
+        if "?" in cleaned or "#" in cleaned or parsed.query or parsed.fragment:
+            raise GitHubClientError("GITHUB_API_URL must not contain query parameters or fragments.")
+        return cleaned.rstrip("/")
+
     def _build_gh_env(self, token: str) -> dict[str, str]:
-        return build_clean_subprocess_env(
+        env = build_clean_subprocess_env(
             allowlist_keys=_GH_SUBPROCESS_ALLOWLIST,
             extra_env={"GH_TOKEN": token},
         )
+        raw_api = env.get("GITHUB_API_URL", "").strip()
+        if raw_api:
+            env["GITHUB_API_URL"] = self._validate_api_url(raw_api)
+        return env
 
     def _run_gh(
         self,
@@ -346,14 +376,7 @@ class GitHubClient:
 
     def _rest_base_url(self) -> str:
         raw = os.environ.get("GITHUB_API_URL", "").strip() or "https://api.github.com"
-        try:
-            parsed = urllib.parse.urlsplit(raw)
-            host = parsed.hostname
-        except ValueError as exc:
-            raise GitHubClientError(f"Invalid GITHUB_API_URL {raw!r}: {exc}") from exc
-        if parsed.scheme.lower() != "https" or not parsed.netloc or not host:
-            raise GitHubClientError(f"Refusing non-HTTPS GITHUB_API_URL: {raw!r}")
-        return raw.rstrip("/")
+        return self._validate_api_url(raw)
 
     def _rest_request(
         self,
@@ -413,8 +436,7 @@ class GitHubClient:
                 if exc.code in _RETRYABLE_STATUSES and attempt < attempts:
                     time.sleep(self.retry_backoff_s * attempt)
                     continue
-                if exc.code in _NON_RETRYABLE_STATUSES or attempt >= attempts:
-                    raise GitHubClientError(last_err) from exc
+                raise GitHubClientError(last_err) from exc
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
                 last_err = redact_secrets(f"GitHub network error ({type(exc).__name__}: {exc})", [token])
                 if attempt < attempts:

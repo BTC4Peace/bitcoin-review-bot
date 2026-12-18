@@ -14,7 +14,7 @@ import os
 import re
 import signal
 import socket
-import subprocess
+import stat
 import sys
 import threading
 import time
@@ -37,7 +37,8 @@ from bitcoin_audit_worker.git_sync import (
     GitCloneBusyError,
     GitCloneManager,
     GitSyncError,
-    isolated_git_env,
+    apply_patch_index,
+    reject_unsafe_patch_text,
     run_git,
     validate_repo_url,
     validate_sha,
@@ -50,7 +51,7 @@ from bitcoin_audit_worker.rag_engine import (
     RagNotReadyError,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
-from bitcoin_audit_worker.webhook import WorkerWebhookNotifier
+from bitcoin_audit_worker.webhook import WorkerWebhookNotifier, _redact_text
 
 MAX_REQUEST_BYTES = 65_536
 MAX_DYNAMIC_REQUEST_BYTES = 2_097_152
@@ -58,7 +59,14 @@ MAX_EVAL_REQUEST_BYTES = 524_288
 ANALYZE_CLONE_LOCK_TIMEOUT_S = 10.0
 MAX_EVAL_PAYLOAD_BYTES = 262_144
 MAX_EVAL_SEEDS = 256
-_EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+MAX_CONCURRENT_CONNECTIONS = 32
+REQUEST_SOCKET_TIMEOUT_S = 10.0
+MAX_TOKEN_FILE_BYTES = 16_384
+MAX_PR_TITLE_CHARS = 1024
+MAX_CHANGED_FILES_ITEMS = 2000
+MAX_CANDIDATE_TESTS_ITEMS = 2000
+MAX_ANALYZE_DIFF_FILES = 500
+_EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 SUPPORTED_SUITES = ("static", "rag")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
@@ -68,6 +76,9 @@ DEFAULT_REPO_URL = "https://github.com/bitcoin/bitcoin.git"
 DEFAULT_RAG_TOP_K = 5
 
 logger = logging.getLogger("bitcoin_audit_worker")
+
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE: dict[str, tuple[int, int, str]] = {}
 
 
 def normalize_ip(raw_ip: str) -> str:
@@ -84,17 +95,10 @@ def normalize_ip(raw_ip: str) -> str:
     return str(addr)
 
 
-def load_auth_token(*, api_key: str = "", token_file: Path | str | None = None) -> str:
-    """Load Bearer token from explicit api_key or token_file (JSON or plain text)."""
-    direct = (api_key or "").strip()
-    if direct:
-        return direct
-    if not token_file:
-        return ""
-    path = Path(token_file)
+def _parse_token_file_bytes(raw_bytes: bytes) -> str:
     try:
-        raw = path.read_text(encoding="utf-8").strip()
-    except OSError:
+        raw = raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError:
         return ""
     if not raw:
         return ""
@@ -111,11 +115,81 @@ def load_auth_token(*, api_key: str = "", token_file: Path | str | None = None) 
     return raw.splitlines()[0].strip()
 
 
+def load_auth_token(*, api_key: str = "", token_file: Path | str | None = None) -> str:
+    """Load Bearer token from explicit api_key or token_file (JSON or plain text).
+
+    Caches token_file reads keyed by (path, mtime_ns, size), refuses symlinks,
+    and enforces a 16 KiB maximum file size cap.
+    """
+    direct = (api_key or "").strip()
+    if direct:
+        return direct
+    if not token_file:
+        return ""
+    path = Path(token_file)
+    cache_key = str(path)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        with _TOKEN_CACHE_LOCK:
+            _TOKEN_CACHE.pop(cache_key, None)
+        return ""
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return ""
+    if st.st_size > MAX_TOKEN_FILE_BYTES:
+        return ""
+
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    with _TOKEN_CACHE_LOCK:
+        cached = _TOKEN_CACHE.get(cache_key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), open_flags)
+    except OSError:
+        return ""
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_TOKEN_FILE_BYTES:
+            return ""
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_TOKEN_FILE_BYTES:
+            chunk = os.read(fd, MAX_TOKEN_FILE_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_TOKEN_FILE_BYTES:
+            return ""
+        raw_bytes = b"".join(chunks)
+        mtime_ns = int(fst.st_mtime_ns)
+        size = int(fst.st_size)
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    token = _parse_token_file_bytes(raw_bytes)
+    with _TOKEN_CACHE_LOCK:
+        if len(_TOKEN_CACHE) >= 32:
+            _TOKEN_CACHE.clear()
+        _TOKEN_CACHE[cache_key] = (mtime_ns, size, token)
+    return token
+
+
 def redact_secret(text: str, token: str) -> str:
-    """Redact any occurrence of the configured auth token from text."""
-    if not text or not token:
+    """Redact any occurrence of the configured auth token and credential patterns from text."""
+    if not text:
         return text
-    return text.replace(token, "[REDACTED]")
+    extra = (token,) if token else ()
+    return _redact_text(text, extra_secrets=extra)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +255,7 @@ class WorkerConfig:
     startup_warmup_delay_s: float = 30.0
     webhook_url: str = ""
     webhook_timeout_s: float = 10.0
+    allowed_repo_hosts: tuple[str, ...] = ()
 
     def to_dynamic_config(self) -> DynamicConfig:
         return DynamicConfig(
@@ -252,15 +327,18 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         rag_engine: RagEngine,
         dynamic_manager: DynamicJobManager | None = None,
         webhook_notifier: WorkerWebhookNotifier | None = None,
+        max_concurrent_connections: int = MAX_CONCURRENT_CONNECTIONS,
     ) -> None:
         self.config = config
         self.git_manager = git_manager
         self.static_analyzer = static_analyzer
         self.rag_engine = rag_engine
+        self._conn_semaphore = threading.BoundedSemaphore(max(1, int(max_concurrent_connections)))
         self.webhook_notifier = webhook_notifier or WorkerWebhookNotifier(
             config.webhook_url,
             timeout_s=config.webhook_timeout_s,
             extra_secrets=(config.api_key,) if config.api_key else (),
+            secrets_provider=self.collect_secrets,
         )
         self.dynamic_manager = dynamic_manager or DynamicJobManager(
             config.to_dynamic_config(),
@@ -271,17 +349,72 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         self.trusted_proxy_ips = self._build_trusted_ips(config.gateway_ip)
         super().__init__(server_address, RequestHandlerClass)
 
+    def _reject_overloaded_request(self, request: Any) -> None:
+        body = b'{"error": "Worker overloaded; retry shortly."}\n'
+        resp = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json; charset=utf-8\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Cache-Control: no-store\r\n"
+            b"Connection: close\r\n"
+            b"\r\n"
+            + body
+        )
+        try:
+            request.settimeout(1.0)
+            request.sendall(resp)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def _bounded_process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._conn_semaphore.release()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_semaphore.acquire(blocking=False):
+            self._reject_overloaded_request(request)
+            return
+        try:
+            t = threading.Thread(
+                target=self._bounded_process_request_thread,
+                args=(request, client_address),
+                daemon=self.daemon_threads,
+            )
+            t.start()
+        except BaseException:
+            self._conn_semaphore.release()
+            self.shutdown_request(request)
+            raise
+
+    def collect_secrets(self) -> tuple[str, ...]:
+        secrets: list[str] = []
+        tok = self.current_auth_token()
+        if tok:
+            secrets.append(tok)
+        if self.config.api_key and self.config.api_key not in secrets:
+            secrets.append(self.config.api_key)
+        if self.config.webhook_url and self.config.webhook_url not in secrets:
+            secrets.append(self.config.webhook_url)
+        return tuple(secrets)
+
+    def redact_text(self, text: str) -> str:
+        return _redact_text(text, extra_secrets=self.collect_secrets())
+
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc_type, exc_val, _ = sys.exc_info()
         super().handle_error(request, client_address)
         if exc_val is not None:
-            token = self.current_auth_token()
+            secrets = self.collect_secrets()
             self.webhook_notifier.notify_error(
                 category="http_unhandled",
                 summary=f"Unhandled HTTP server exception ({exc_type.__name__ if exc_type else 'Error'})",
-                details=redact_secret(str(exc_val), token),
+                details=_redact_text(str(exc_val), extra_secrets=secrets),
                 dedup_key=f"http_unhandled:{exc_type.__name__ if exc_type else 'Error'}",
-                extra_secrets=(token,) if token else (),
+                extra_secrets=secrets,
             )
 
     @staticmethod
@@ -304,6 +437,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     server: WorkerHTTPServer
     protocol_version = "HTTP/1.1"
+    timeout = REQUEST_SOCKET_TIMEOUT_S
 
     _QUIET_POLL_RE = re.compile(
         r'^"GET\s+(?:/v1/health|/v1/dynamic/jobs/[0-9a-fA-F-]+|/v1/dynamic/fuzz/crashes)(?:\?[^"]*)?\s+HTTP/[0-9.]+"\s+200\b'
@@ -311,8 +445,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         msg = format % args if args else format
-        token = self.server.current_auth_token()
-        redacted = redact_secret(msg, token)
+        redact_fn = getattr(self.server, "redact_text", None)
+        if callable(redact_fn):
+            redacted = redact_fn(msg)
+        else:
+            token = self.server.current_auth_token() if hasattr(self.server, "current_auth_token") else ""
+            redacted = redact_secret(msg, token)
         if self._QUIET_POLL_RE.match(msg.strip()):
             logger.debug("%s - %s", self.address_string(), redacted)
             return
@@ -355,11 +493,17 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
         if status_code >= 400 and isinstance(payload, dict) and isinstance(payload.get("error"), str):
-            token = self.server.current_auth_token()
-            if token:
+            redact_fn = getattr(self.server, "redact_text", None)
+            if callable(redact_fn):
                 payload = dict(payload)
-                payload["error"] = redact_secret(payload["error"], token)
-        body = (json.dumps(payload) + "\n").encode("utf-8")
+                payload["error"] = redact_fn(payload["error"])
+            else:
+                tok_fn = getattr(self.server, "current_auth_token", None)
+                token = tok_fn() if callable(tok_fn) else ""
+                if token:
+                    payload = dict(payload)
+                    payload["error"] = redact_secret(payload["error"], token)
+        body = (json.dumps(payload, allow_nan=False) + "\n").encode("utf-8")
         self.close_connection = True
         try:
             self.send_response(status_code)
@@ -372,90 +516,134 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
 
+        # Never drain unauthenticated (401/403), timed-out (408), or chunked (501) bodies.
         if status_code == 413 or (
-            status_code >= 400 and not getattr(self, "_body_consumed", False)
+            status_code >= 400
+            and status_code not in (401, 403, 408, 501)
+            and not getattr(self, "_body_consumed", False)
         ):
-            raw_len = self.headers.get("Content-Length")
+            raw_len = self.headers.get("Content-Length") if getattr(self, "headers", None) is not None else None
             hint = 0
             if raw_len is not None:
-                try:
-                    parsed = int(raw_len.strip())
+                stripped = raw_len.strip()
+                if stripped.isascii() and stripped.isdigit():
+                    parsed = int(stripped)
                     if parsed > 0:
                         hint = parsed
-                except ValueError:
-                    pass
             if status_code == 413 or hint > 0:
                 self._drain_and_half_close(unread_hint=hint)
 
-    def _check_auth(self) -> bool:
+    def _check_origin(self) -> bool:
+        """Reject cross-origin browser requests (any non-empty Origin header)."""
+        raw_origin = self.headers.get("Origin")
+        if raw_origin is not None and raw_origin.strip():
+            self._send_json(403, {"error": "Cross-origin requests are not allowed"})
+            return False
+        return True
+
+    def _check_auth(self, *, allow_proxy_health: bool = False) -> tuple[bool, bool]:
+        """Validate request auth and return (authorized, is_minimal_proxy_health).
+
+        In `proxy` mode, IP-only access (from loopback / trusted gateway IP without
+        an Authorization header) is strictly limited to minimal `GET /v1/health`.
+        All state-changing POST endpoints and all `/v1/dynamic/*` / `/v1/analyze` /
+        `/v1/reindex` endpoints ALWAYS require a valid Bearer token.
+        """
         expected = self.server.current_auth_token()
         mode = self.server.config.auth_mode.lower()
         client_ip = normalize_ip(self.client_address[0] if self.client_address else "")
 
-        if mode == "proxy":
-            if client_ip in self.server.trusted_proxy_ips:
-                return True
-        elif mode != "bearer":
-            # Unknown auth mode fails closed.
+        if mode not in ("bearer", "proxy"):
             self._send_json(401, {"error": "unauthorized"})
-            return False
-
-        if not expected:
-            self._send_json(401, {"error": "unauthorized"})
-            return False
+            return False, False
 
         auth_header = (self.headers.get("Authorization") or "").strip()
-        parts = auth_header.split(None, 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            self._send_json(401, {"error": "unauthorized"})
-            return False
+        if auth_header:
+            if not expected:
+                self._send_json(401, {"error": "unauthorized"})
+                return False, False
+            parts = auth_header.split(None, 1)
+            if len(parts) != 2 or parts[0].lower() != "bearer":
+                self._send_json(401, {"error": "unauthorized"})
+                return False, False
+            provided = parts[1].strip()
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"),
+                expected.encode("utf-8"),
+            ):
+                self._send_json(401, {"error": "unauthorized"})
+                return False, False
+            return True, False
 
-        provided = parts[1].strip()
-        if not provided or not hmac.compare_digest(
-            provided.encode("utf-8"),
-            expected.encode("utf-8"),
-        ):
-            self._send_json(401, {"error": "unauthorized"})
-            return False
-        return True
+        if mode == "proxy" and allow_proxy_health and client_ip in self.server.trusted_proxy_ips:
+            return True, True
+
+        self._send_json(401, {"error": "unauthorized"})
+        return False, False
 
     def _read_bounded_body(
         self,
         *,
         allow_empty: bool = False,
         max_bytes: int = MAX_REQUEST_BYTES,
+        require_json_ct: bool = True,
     ) -> tuple[bytes | None, int | None, dict[str, Any] | None]:
         self._body_consumed = False
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        if self.headers.get_all("Transfer-Encoding"):
+            return None, 501, {"error": "Transfer-Encoding is not supported"}
+
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if not cl_headers:
             if allow_empty:
                 self._body_consumed = True
                 return b"", None, None
             return None, 400, {"error": "Missing Content-Length header"}
-        try:
-            content_length = int(raw_len.strip())
-        except ValueError:
-            return None, 400, {"error": "Invalid Content-Length header"}
-        if content_length < 0:
-            return None, 400, {"error": "Invalid Content-Length header"}
+
+        normalized_cls: set[str] = set()
+        for raw_cl in cl_headers:
+            stripped = str(raw_cl).strip()
+            if not stripped or not stripped.isascii() or not stripped.isdigit():
+                return None, 400, {"error": "Invalid Content-Length header"}
+            normalized_cls.add(stripped)
+        if len(normalized_cls) > 1:
+            return None, 400, {"error": "Conflicting Content-Length headers"}
+
+        content_length = int(next(iter(normalized_cls)))
         if content_length > max_bytes:
             return None, 413, {"error": f"Request body exceeds {max_bytes} byte limit"}
         if content_length == 0:
             self._body_consumed = True
             return b"", None, None
 
-        raw = self.rfile.read(min(content_length, max_bytes + 1))
+        if require_json_ct:
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            media_type = raw_ct.split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                return None, 415, {"error": "Content-Type must be application/json"}
+
+        try:
+            raw = self.rfile.read(content_length)
+        except (socket.timeout, TimeoutError):
+            return None, 408, {"error": "Request body read timed out"}
+        except OSError:
+            return None, 400, {"error": "Failed to read request body"}
+
+        if len(raw) < content_length:
+            return None, 400, {"error": "Incomplete request body"}
         if len(raw) > max_bytes:
             return None, 413, {"error": f"Request body exceeds {max_bytes} byte limit"}
         self._body_consumed = True
         return raw, None, None
 
     def do_GET(self) -> None:  # noqa: N802
-        if not self._check_auth():
+        if not self._check_origin():
             return
         path = self.path.split("?", 1)[0]
+        authorized, minimal_health = self._check_auth(allow_proxy_health=(path == "/v1/health"))
+        if not authorized:
+            return
         if path == "/v1/health":
-            self._handle_health()
+            self._handle_health(minimal=minimal_health)
             return
         if path == "/v1/dynamic/fuzz/crashes":
             self._handle_get_fuzz_crashes()
@@ -474,7 +662,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         payload = fuzz_deep_runner.list_private_crashes(self.server.dynamic_manager.config.fuzz_crashes_dir)
         self._send_json(200, payload)
 
-    def _handle_health(self) -> None:
+    def _handle_health(self, *, minimal: bool = False) -> None:
         rag_status = self.server.rag_engine.status()
         rag_state = rag_status.get("state", "idle")
         ready = rag_state == "ready"
@@ -487,6 +675,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         else:
             overall_status = "indexing"
             code = 503
+
+        if minimal:
+            self._send_json(code, {"status": overall_status, "ready": ready})
+            return
 
         dyn_status = dict(self.server.dynamic_manager.status())
         dyn_status.setdefault(
@@ -526,7 +718,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, job)
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self._check_auth():
+        if not self._check_origin():
+            return
+        authorized, _ = self._check_auth(allow_proxy_health=False)
+        if not authorized:
             return
         path = self.path.split("?", 1)[0]
         if path == "/v1/analyze":
@@ -615,14 +810,19 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
 
         allow_local = self.server.config.allow_local_repos
+        allowed_hosts = self.server.git_manager.allowed_repo_hosts
         raw_repo_url = body.get("repo_url")
         if raw_repo_url is None:
             raw_repo_url = self.server.config.default_repo_url
         try:
-            repo_url = validate_repo_url(raw_repo_url, allow_local_repos=allow_local)
+            repo_url = validate_repo_url(
+                raw_repo_url,
+                allow_local_repos=allow_local,
+                allowed_repo_hosts=allowed_hosts,
+            )
             head_sha = validate_sha(body.get("head_sha", ""), "head_sha")
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), self.server.current_auth_token())})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
 
         mode = body.get("mode")
@@ -634,8 +834,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if (
             not isinstance(target, str)
             or not _EVAL_TARGET_RE.fullmatch(target)
-            or target in (".", "..")
-            or target.startswith("-")
+            or not fuzz_deep_runner.is_safe_fuzz_target(target)
         ):
             self._send_json(400, {"error": "Invalid target identifier"})
             return
@@ -661,6 +860,17 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if len(decoded) > MAX_EVAL_PAYLOAD_BYTES:
             self._send_json(413, {"error": f"Decoded payload exceeds {MAX_EVAL_PAYLOAD_BYTES} byte limit"})
             return
+
+        if mode == "functional_script":
+            try:
+                script_text = decoded.decode("utf-8")
+                repro_runner.validate_python_test_code(script_text)
+            except UnicodeDecodeError:
+                self._send_json(400, {"error": "functional_script payload must be valid UTF-8"})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"error": self.server.redact_text(str(exc))})
+                return
 
         seed_blobs: list[bytes] | None = None
         if mode == "fuzz_inputs":
@@ -735,16 +945,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
 
         allow_local = self.server.config.allow_local_repos
+        allowed_hosts = self.server.git_manager.allowed_repo_hosts
         raw_repo_url = body.get("repo_url")
         if raw_repo_url is None:
             raw_repo_url = self.server.config.default_repo_url
-        token = self.server.current_auth_token()
         try:
-            repo_url = validate_repo_url(raw_repo_url, allow_local_repos=allow_local)
+            repo_url = validate_repo_url(
+                raw_repo_url,
+                allow_local_repos=allow_local,
+                allowed_repo_hosts=allowed_hosts,
+            )
             base_sha = validate_sha(body.get("base_sha", ""), "base_sha")
             head_sha = validate_sha(body.get("head_sha", ""), "head_sha")
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
 
         pr_number = body.get("pr_number")
@@ -765,6 +979,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if patch_text and base_sha != head_sha:
             self._send_json(400, {"error": "base_sha and head_sha must match when patch_text is non-empty"})
             return
+        if patch_text:
+            try:
+                reject_unsafe_patch_text(patch_text)
+            except ValueError as exc:
+                self._send_json(400, {"error": self.server.redact_text(str(exc))})
+                return
 
         changed_files: list[str]
         if "changed_files" not in body or body["changed_files"] is None:
@@ -774,12 +994,18 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_cf, list) or not all(isinstance(p, str) for p in raw_cf):
                 self._send_json(400, {"error": "changed_files must be a list of strings"})
                 return
+            if len(raw_cf) > MAX_CHANGED_FILES_ITEMS:
+                self._send_json(
+                    400,
+                    {"error": f"changed_files exceeds limit of {MAX_CHANGED_FILES_ITEMS} entries"},
+                )
+                return
             changed_files = list(raw_cf)
 
         try:
             validated_spec = repro_runner.validate_repro_spec(body)
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
 
         try:
@@ -795,7 +1021,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 }
             )
         except DynamicDisabledError as exc:
-            self._send_json(503, {"error": redact_secret(str(exc), token)})
+            self._send_json(503, {"error": self.server.redact_text(str(exc))})
             return
 
         self._send_json(202, queued)
@@ -853,12 +1079,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     return
                 repo_url = raw_repo.strip()
                 try:
-                    repo_url = validate_repo_url(repo_url, allow_local_repos=self.server.config.allow_local_repos)
+                    repo_url = validate_repo_url(
+                        repo_url,
+                        allow_local_repos=self.server.config.allow_local_repos,
+                        allowed_repo_hosts=self.server.git_manager.allowed_repo_hosts,
+                    )
                 except ValueError as exc:
-                    self._send_json(400, {"error": str(exc)})
+                    self._send_json(400, {"error": self.server.redact_text(str(exc))})
                     return
 
-        token = self.server.current_auth_token()
         try:
             res = self.server.dynamic_manager.submit_dry_run_job(
                 repo_url=repo_url,
@@ -866,23 +1095,24 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 mode=mode,
             )
         except DynamicDisabledError as exc:
-            self._send_json(503, {"error": redact_secret(str(exc), token)})
+            self._send_json(503, {"error": self.server.redact_text(str(exc))})
             return
         except DynamicConflictError as exc:
-            self._send_json(409, {"error": redact_secret(str(exc), token)})
+            self._send_json(409, {"error": self.server.redact_text(str(exc))})
             return
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
         except Exception as exc:
             logger.exception("Dynamic dry-run submission failed: %s", exc)
-            redacted_err = redact_secret(str(exc), token)
+            secrets = self.server.collect_secrets()
+            redacted_err = self.server.redact_text(str(exc))
             self.server.webhook_notifier.notify_error(
                 category="http_500",
                 summary="POST /v1/dynamic/dry-run returned HTTP 500",
                 details=redacted_err,
                 dedup_key="http_500:/v1/dynamic/dry-run",
-                extra_secrets=(token,) if token else (),
+                extra_secrets=secrets,
             )
             self._send_json(500, {"error": redacted_err})
             return
@@ -958,16 +1188,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
 
         allow_local = self.server.config.allow_local_repos
+        allowed_hosts = self.server.git_manager.allowed_repo_hosts
         raw_repo_url = body.get("repo_url")
         if raw_repo_url is None:
             raw_repo_url = self.server.config.default_repo_url
-        token = self.server.current_auth_token()
         try:
-            repo_url = validate_repo_url(raw_repo_url, allow_local_repos=allow_local)
+            repo_url = validate_repo_url(
+                raw_repo_url,
+                allow_local_repos=allow_local,
+                allowed_repo_hosts=allowed_hosts,
+            )
             base_sha = validate_sha(body.get("base_sha", ""), "base_sha")
             head_sha = validate_sha(body.get("head_sha", ""), "head_sha")
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
 
         pr_number = body.get("pr_number")
@@ -1020,6 +1254,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_cf, list) or not all(isinstance(p, str) for p in raw_cf):
                 self._send_json(400, {"error": "changed_files must be a list of strings"})
                 return
+            if len(raw_cf) > MAX_CHANGED_FILES_ITEMS:
+                self._send_json(
+                    400,
+                    {"error": f"changed_files exceeds limit of {MAX_CHANGED_FILES_ITEMS} entries"},
+                )
+                return
             changed_files = list(raw_cf)
 
         candidate_tests: dict[str, list[str]] = {}
@@ -1028,11 +1268,21 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_ct, dict):
                 self._send_json(400, {"error": "candidate_tests must be an object"})
                 return
+            total_ct_items = 0
             for cat in ("functional", "unit", "fuzz"):
                 if cat in raw_ct and raw_ct[cat] is not None:
                     raw_items = raw_ct[cat]
                     if not isinstance(raw_items, list):
                         self._send_json(400, {"error": f"candidate_tests.{cat} must be a list"})
+                        return
+                    total_ct_items += len(raw_items)
+                    if total_ct_items > MAX_CANDIDATE_TESTS_ITEMS:
+                        self._send_json(
+                            400,
+                            {
+                                "error": f"candidate_tests exceeds limit of {MAX_CANDIDATE_TESTS_ITEMS} entries"
+                            },
+                        )
                         return
                     norm_items: list[str] = []
                     for item in raw_items:
@@ -1063,6 +1313,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if patch_text and base_sha != head_sha:
             self._send_json(400, {"error": "base_sha and head_sha must match when patch_text is non-empty"})
             return
+        if patch_text:
+            try:
+                reject_unsafe_patch_text(patch_text)
+            except ValueError as exc:
+                self._send_json(400, {"error": self.server.redact_text(str(exc))})
+                return
 
         try:
             queued = self.server.dynamic_manager.submit_job(
@@ -1080,7 +1336,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 }
             )
         except DynamicDisabledError as exc:
-            self._send_json(503, {"error": redact_secret(str(exc), token)})
+            self._send_json(503, {"error": self.server.redact_text(str(exc))})
             return
 
         self._send_json(202, queued)
@@ -1109,7 +1365,11 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
 
         rag_status = self.server.rag_engine.rebuild(async_=async_rebuild)
         state = rag_status.get("state", "indexing")
-        if state == "ready":
+        rebuilding = bool(rag_status.get("rebuilding", False))
+        if rebuilding or state == "indexing":
+            status = "indexing"
+            code = 202
+        elif state == "ready":
             status = "ok"
             code = 200
         elif state == "error":
@@ -1143,16 +1403,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
 
         allow_local = self.server.config.allow_local_repos
+        allowed_hosts = self.server.git_manager.allowed_repo_hosts
         raw_repo_url = body.get("repo_url")
         if raw_repo_url is None:
             raw_repo_url = self.server.config.default_repo_url
-        token = self.server.current_auth_token()
         try:
-            repo_url = validate_repo_url(raw_repo_url, allow_local_repos=allow_local)
+            repo_url = validate_repo_url(
+                raw_repo_url,
+                allow_local_repos=allow_local,
+                allowed_repo_hosts=allowed_hosts,
+            )
             base_sha = validate_sha(body.get("base_sha", ""), "base_sha")
             head_sha = validate_sha(body.get("head_sha", ""), "head_sha")
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
 
         pr_number = body.get("pr_number")
@@ -1167,6 +1431,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(pr_title, str):
             self._send_json(400, {"error": "pr_title must be a string"})
             return
+        if len(pr_title) > MAX_PR_TITLE_CHARS:
+            self._send_json(400, {"error": f"pr_title exceeds {MAX_PR_TITLE_CHARS} character limit"})
+            return
 
         patch_text = body.get("patch_text", "")
         if patch_text is None:
@@ -1177,6 +1444,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if patch_text and len(patch_text.encode("utf-8", errors="replace")) > MAX_PATCH_BYTES:
             self._send_json(413, {"error": f"patch_text exceeds {MAX_PATCH_BYTES} byte limit"})
             return
+        if patch_text:
+            try:
+                reject_unsafe_patch_text(patch_text)
+            except ValueError as exc:
+                self._send_json(400, {"error": self.server.redact_text(str(exc))})
+                return
 
         if "suites" not in body:
             suites = list(SUPPORTED_SUITES)
@@ -1248,27 +1521,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 )
                 try:
                     if patch_text:
-                        apply_proc = subprocess.run(
-                            [
-                                "git",
-                                "-c",
-                                "core.fsmonitor=false",
-                                "-c",
-                                "core.hooksPath=/dev/null",
-                                "apply",
-                                "--index",
-                                "--whitespace=nowarn",
-                                "-",
-                            ],
-                            cwd=str(repo_path),
-                            input=patch_text,
-                            env=isolated_git_env(),
-                            capture_output=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=60.0,
-                            check=False,
-                        )
+                        apply_proc = apply_patch_index(repo_path, patch_text, timeout_s=60.0)
                         if apply_proc.returncode != 0:
                             detail = (apply_proc.stderr or apply_proc.stdout or "").strip()[:500]
                             raise ValueError(f"patch_text failed to apply cleanly: {detail}")
@@ -1294,6 +1547,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                             .lower()
                         )
                         patch_applied = True
+                    diff_names_proc = run_git(
+                        ["diff", "--name-only", f"{base_sha}..{effective_head}"],
+                        cwd=repo_path,
+                        timeout_s=30.0,
+                        check=False,
+                    )
+                    if diff_names_proc.returncode == 0:
+                        changed_count = sum(
+                            1 for ln in (diff_names_proc.stdout or "").splitlines() if ln.strip()
+                        )
+                        if changed_count > MAX_ANALYZE_DIFF_FILES:
+                            raise ValueError(
+                                f"Diff modifies {changed_count} files, exceeding limit of {MAX_ANALYZE_DIFF_FILES}"
+                            )
                     static_result = self.server.static_analyzer.analyze(
                         repo_path,
                         base_sha,
@@ -1302,6 +1569,17 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     )
                 finally:
                     if patch_text:
+                        try:
+                            index_lock = repo_path / ".git" / "index.lock"
+                            if index_lock.exists():
+                                index_lock.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        if hasattr(self.server.git_manager, "_clean_stale_locks"):
+                            try:
+                                self.server.git_manager._clean_stale_locks()
+                            except OSError:
+                                pass
                         run_git(
                             ["reset", "--hard", head_sha],
                             cwd=repo_path,
@@ -1309,13 +1587,13 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                             check=False,
                         )
                         run_git(
-                            ["clean", "-fdx"],
+                            ["clean", "-ffdx"],
                             cwd=repo_path,
                             timeout_s=60.0,
                             check=False,
                         )
         except ValueError as exc:
-            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            self._send_json(400, {"error": self.server.redact_text(str(exc))})
             return
         except GitCloneBusyError:
             self._send_json(
@@ -1328,16 +1606,17 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             )
             return
         except GitSyncError as exc:
-            self._send_json(502, {"error": redact_secret(str(exc), token)})
+            self._send_json(502, {"error": self.server.redact_text(str(exc))})
             return
         except Exception as exc:
-            redacted_err = redact_secret(f"Static analysis failed: {exc}", token)
+            secrets = self.server.collect_secrets()
+            redacted_err = self.server.redact_text(f"Static analysis failed: {exc}")
             self.server.webhook_notifier.notify_error(
                 category="http_500",
                 summary="POST /v1/analyze static analysis returned HTTP 500",
                 details=redacted_err,
                 dedup_key="http_500:/v1/analyze:static",
-                extra_secrets=(token,) if token else (),
+                extra_secrets=secrets,
             )
             self._send_json(500, {"error": redacted_err})
             return
@@ -1355,13 +1634,14 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(503, {"error": "RAG index is not ready", "state": exc.state})
                 return
             except Exception as exc:
-                redacted_err = redact_secret(f"RAG search failed: {exc}", token)
+                secrets = self.server.collect_secrets()
+                redacted_err = self.server.redact_text(f"RAG search failed: {exc}")
                 self.server.webhook_notifier.notify_error(
                     category="http_500",
                     summary="POST /v1/analyze RAG search returned HTTP 500",
                     details=redacted_err,
                     dedup_key="http_500:/v1/analyze:rag",
-                    extra_secrets=(token,) if token else (),
+                    extra_secrets=secrets,
                 )
                 self._send_json(500, {"error": redacted_err})
                 return
@@ -1395,15 +1675,31 @@ def build_server(
     start_dynamic_warmup: bool = False,
 ) -> WorkerHTTPServer:
     """Construct WorkerHTTPServer and optionally initialize background RAG/dynamic warmup."""
+    def _secrets_provider() -> tuple[str, ...]:
+        secrets: list[str] = []
+        tok = load_auth_token(api_key=config.api_key, token_file=config.token_file)
+        if tok:
+            secrets.append(tok)
+        if config.api_key and config.api_key not in secrets:
+            secrets.append(config.api_key)
+        if config.webhook_url and config.webhook_url not in secrets:
+            secrets.append(config.webhook_url)
+        return tuple(secrets)
+
+    if log_buffer is not None:
+        log_buffer.set_redactor(lambda text: _redact_text(text, extra_secrets=_secrets_provider()))
+
     notifier = webhook_notifier or WorkerWebhookNotifier(
         config.webhook_url,
         timeout_s=config.webhook_timeout_s,
         extra_secrets=(config.api_key,) if config.api_key else (),
+        secrets_provider=_secrets_provider,
     )
     gm = git_manager or GitCloneManager(
         config.clone_dir,
         default_repo_url=config.default_repo_url,
         allow_local_repos=config.allow_local_repos,
+        allowed_repo_hosts=config.allowed_repo_hosts or None,
     )
     sa = static_analyzer or StaticAnalyzer()
     re_engine = rag_engine or RagEngine(
@@ -1481,11 +1777,16 @@ def serve_until_stopped(
                 break
             time.sleep(0.1)
     finally:
+        # Stop accepting new HTTP requests BEFORE tearing down dynamic workers and webhooks.
+        try:
+            server.shutdown()
+        finally:
+            server.server_close()
+            serve_thread.join(timeout=5.0)
         if hasattr(server, "dynamic_manager") and server.dynamic_manager is not None:
             server.dynamic_manager.shutdown()
-        server.shutdown()
-        server.server_close()
-        serve_thread.join(timeout=5.0)
+        if hasattr(server, "webhook_notifier") and server.webhook_notifier is not None:
+            server.webhook_notifier.shutdown()
         for sig, prev in installed_handlers:
             signal.signal(sig, prev)
 
@@ -1497,6 +1798,49 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid integer env %s=%r; falling back to %d", name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning("Invalid float env %s=%r; falling back to %s", name, raw, default)
+        return default
+    if not math.isfinite(val):
+        logger.warning("Non-finite float env %s=%r; falling back to %s", name, raw, default)
+        return default
+    return val
+
+
+def _finite_float_or(value: float, default: float) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _parse_allowed_hosts(raw: str) -> tuple[str, ...]:
+    hosts: list[str] = []
+    for part in (raw or "").split(","):
+        cleaned = part.strip().rstrip(".").lower()
+        if cleaned and cleaned not in hosts:
+            hosts.append(cleaned)
+    return tuple(hosts)
+
+
 def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser = argparse.ArgumentParser(
         prog="bitcoin-audit-worker",
@@ -1506,7 +1850,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("WORKER_PORT", str(DEFAULT_PORT))),
+        default=_env_int("WORKER_PORT", DEFAULT_PORT),
     )
     parser.add_argument(
         "--auth-mode",
@@ -1534,19 +1878,18 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         default=os.environ.get("WORKER_DEFAULT_REPO_URL", DEFAULT_REPO_URL),
     )
     parser.add_argument(
+        "--allowed-repo-hosts",
+        default=os.environ.get("WORKER_ALLOWED_REPO_HOSTS", ""),
+    )
+    parser.add_argument(
         "--rag-top-k",
         type=int,
-        default=int(os.environ.get("WORKER_RAG_TOP_K", str(DEFAULT_RAG_TOP_K))),
+        default=_env_int("WORKER_RAG_TOP_K", DEFAULT_RAG_TOP_K),
     )
     parser.add_argument(
         "--triage-min-confidence",
         type=float,
-        default=float(
-            os.environ.get(
-                "WORKER_TRIAGE_MIN_CONFIDENCE",
-                str(DEFAULT_TRIAGE_MIN_CONFIDENCE),
-            )
-        ),
+        default=_env_float("WORKER_TRIAGE_MIN_CONFIDENCE", DEFAULT_TRIAGE_MIN_CONFIDENCE),
     )
     parser.add_argument(
         "--allow-local-repos",
@@ -1625,37 +1968,37 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--build-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_BUILD_JOBS", "8")),
+        default=_env_int("WORKER_BUILD_JOBS", 8),
     )
     parser.add_argument(
         "--link-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_LINK_JOBS", "2")),
+        default=_env_int("WORKER_LINK_JOBS", 2),
     )
     parser.add_argument(
         "--ccache-max-gb",
         type=int,
-        default=int(os.environ.get("WORKER_CCACHE_MAX_GB", "80")),
+        default=_env_int("WORKER_CCACHE_MAX_GB", 80),
     )
     parser.add_argument(
         "--ctest-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_CTEST_JOBS", "8")),
+        default=_env_int("WORKER_CTEST_JOBS", 8),
     )
     parser.add_argument(
         "--unit-runs",
         type=int,
-        default=int(os.environ.get("WORKER_UNIT_RUNS", "5")),
+        default=_env_int("WORKER_UNIT_RUNS", 5),
     )
     parser.add_argument(
         "--functional-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_FUNCTIONAL_JOBS", "6")),
+        default=_env_int("WORKER_FUNCTIONAL_JOBS", 6),
     )
     parser.add_argument(
         "--flake-runs",
         type=int,
-        default=int(os.environ.get("WORKER_FLAKE_RUNS", "10")),
+        default=_env_int("WORKER_FLAKE_RUNS", 10),
     )
     parser.add_argument(
         "--fuzz-enabled",
@@ -1665,22 +2008,22 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--fuzz-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_JOBS", "2")),
+        default=_env_int("WORKER_FUZZ_JOBS", 2),
     )
     parser.add_argument(
         "--fuzz-rss-limit-mb",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_RSS_LIMIT_MB", "4096")),
+        default=_env_int("WORKER_FUZZ_RSS_LIMIT_MB", 4096),
     )
     parser.add_argument(
         "--fuzz-seconds",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_SECONDS", "180")),
+        default=_env_int("WORKER_FUZZ_SECONDS", 180),
     )
     parser.add_argument(
         "--fuzz-deep-seconds",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_DEEP_SECONDS", "300")),
+        default=_env_int("WORKER_FUZZ_DEEP_SECONDS", 300),
     )
     parser.add_argument(
         "--functional-scope",
@@ -1695,7 +2038,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--dynamic-timeout-s",
         type=float,
-        default=float(os.environ.get("WORKER_DYNAMIC_TIMEOUT_S", "3600.0")),
+        default=_env_float("WORKER_DYNAMIC_TIMEOUT_S", 3600.0),
     )
     parser.add_argument(
         "--mutation-enabled",
@@ -1710,12 +2053,12 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--tsan-ctest-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_TSAN_CTEST_JOBS", "2")),
+        default=_env_int("WORKER_TSAN_CTEST_JOBS", 2),
     )
     parser.add_argument(
         "--tsan-functional-jobs",
         type=int,
-        default=int(os.environ.get("WORKER_TSAN_FUNCTIONAL_JOBS", "1")),
+        default=_env_int("WORKER_TSAN_FUNCTIONAL_JOBS", 1),
     )
     parser.add_argument(
         "--clang-tidy-enabled",
@@ -1750,17 +2093,17 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--max-worker-ram-gb",
         type=int,
-        default=int(os.environ.get("WORKER_MAX_RAM_GB", "28")),
+        default=_env_int("WORKER_MAX_RAM_GB", 28),
     )
     parser.add_argument(
         "--min-host-free-ram-gb",
         type=int,
-        default=int(os.environ.get("WORKER_MIN_HOST_FREE_RAM_GB", "12")),
+        default=_env_int("WORKER_MIN_HOST_FREE_RAM_GB", 12),
     )
     parser.add_argument(
         "--startup-warmup-delay-s",
         type=float,
-        default=float(os.environ.get("WORKER_STARTUP_WARMUP_DELAY_S", "30.0")),
+        default=_env_float("WORKER_STARTUP_WARMUP_DELAY_S", 30.0),
     )
     parser.add_argument(
         "--webhook-url",
@@ -1769,7 +2112,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--webhook-timeout-s",
         type=float,
-        default=float(os.environ.get("WORKER_WEBHOOK_TIMEOUT_S", "10.0")),
+        default=_env_float("WORKER_WEBHOOK_TIMEOUT_S", 10.0),
     )
     ns = parser.parse_args(list(argv) if argv is not None else None)
     return WorkerConfig(
@@ -1785,7 +2128,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         embedder_name=ns.embedder,
         default_repo_url=ns.default_repo_url,
         rag_top_k=max(1, min(ns.rag_top_k, 20)),
-        triage_min_confidence=ns.triage_min_confidence,
+        triage_min_confidence=_finite_float_or(ns.triage_min_confidence, DEFAULT_TRIAGE_MIN_CONFIDENCE),
         allow_local_repos=bool(ns.allow_local_repos),
         dynamic_enabled=bool(ns.dynamic_enabled),
         worktree_dir=Path(ns.worktree_dir),
@@ -1818,7 +2161,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         fuzz_deep_seconds=max(5, ns.fuzz_deep_seconds),
         functional_scope=ns.functional_scope,
         valgrind_new_seeds_only=bool(ns.valgrind_new_seeds_only),
-        dynamic_timeout_s=max(60.0, ns.dynamic_timeout_s),
+        dynamic_timeout_s=max(60.0, _finite_float_or(ns.dynamic_timeout_s, 3600.0)),
         mutation_enabled=bool(ns.mutation_enabled),
         tsan_enabled=bool(ns.tsan_enabled),
         tsan_ctest_jobs=max(1, min(16, ns.tsan_ctest_jobs)),
@@ -1831,9 +2174,10 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         repro_verify_enabled=bool(ns.repro_verify_enabled),
         max_worker_ram_gb=max(0, min(512, ns.max_worker_ram_gb)),
         min_host_free_ram_gb=max(0, min(256, ns.min_host_free_ram_gb)),
-        startup_warmup_delay_s=max(0.0, min(600.0, ns.startup_warmup_delay_s)),
+        startup_warmup_delay_s=max(0.0, min(600.0, _finite_float_or(ns.startup_warmup_delay_s, 30.0))),
         webhook_url=str(ns.webhook_url or "").strip(),
-        webhook_timeout_s=max(1.0, min(30.0, ns.webhook_timeout_s)),
+        webhook_timeout_s=max(1.0, min(30.0, _finite_float_or(ns.webhook_timeout_s, 10.0))),
+        allowed_repo_hosts=_parse_allowed_hosts(ns.allowed_repo_hosts),
     )
 
 
@@ -1848,6 +2192,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     logging.getLogger().addHandler(log_buffer)
     config = parse_args(argv)
+    # Strip secrets from process environment immediately after loading into WorkerConfig
+    # so they cannot leak into child processes or os.environ inspections.
+    os.environ.pop("WORKER_API_KEY", None)
+    os.environ.pop("WORKER_WEBHOOK_URL", None)
     server = build_server(
         config,
         start_rag=True,

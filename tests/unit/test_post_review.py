@@ -314,7 +314,8 @@ class PostReviewTests(unittest.TestCase):
                 [],
             )
 
-            # Unclosed trailing <details> (e.g. truncated stats block) preserves leading Triage
+            # Unmatched trailing <details> MUST NOT drop trailing content to EOF
+            # (prevents hiding findings/citations behind a stray unclosed tag)
             unclosed_trailing = (
                 "> **Risk:** Low | **Triage:** `routine`\n\n"
                 "## Summary\nClean.\n\n"
@@ -323,10 +324,9 @@ class PostReviewTests(unittest.TestCase):
                 "<summary>Stats</summary>\n"
                 "- **`[Bug]`** truncated inside details `src/val.cpp:9999`"
             )
-            self.assertEqual(
-                run_deterministic_review_checks(unclosed_trailing, repo_root=repo, head_sha=sha1),
-                [],
-            )
+            unclosed_issues = run_deterministic_review_checks(unclosed_trailing, repo_root=repo, head_sha=sha1)
+            self.assertTrue(any("Severity mismatch" in msg for msg in unclosed_issues))
+            self.assertTrue(any("Cited line out of bounds" in msg for msg in unclosed_issues))
 
     def test_deterministic_checks_citations_against_disk_and_git_show(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,7 +547,9 @@ class PostReviewTests(unittest.TestCase):
         self.assertEqual(parse_meta_verdict("Meta-Verdict: GOOD\n1. ..."), "good")
         self.assertEqual(parse_meta_verdict("**Meta-Verdict:** ATTENTION\n"), "attention")
         self.assertEqual(parse_meta_verdict("## Meta-Verdict: `FLAW`\n"), "flaw")
-        self.assertEqual(parse_meta_verdict("> Meta Verdict: good\n"), "good")
+        # Quoted blockquotes are ignored to prevent verdict spoofing from quoted prompts/diff text
+        self.assertEqual(parse_meta_verdict("> Meta Verdict: good\n"), "attention")
+        self.assertEqual(parse_meta_verdict("Meta Verdict: good\n"), "good")
         self.assertEqual(parse_meta_verdict("No verdict line here", default="attention"), "attention")
         self.assertEqual(parse_meta_verdict("", default="flaw"), "flaw")
 
@@ -887,8 +889,9 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("&lt;/bot_stats>", content)
         self.assertIn("Security hold: True", content)
         self.assertIn("Security hold reason: ASan crash in src/txgraph.cpp", content)
-        self.assertIn("Private repro bundle:", content)
-        self.assertIn("queue-publish-held 20261218T120000Z_pr88_abcdef12", content)
+        # Sensitive private repro bundle path & release command MUST be excluded from <bot_stats>
+        self.assertNotIn("Private repro bundle:", content)
+        self.assertNotIn("queue-publish-held 20261218T120000Z_pr88_abcdef12", content)
 
         matched_tags = [m.group(1) for m in _OFFLOAD_BLOCK_RE.finditer(content)]
         self.assertEqual(

@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--system-file", required=True)
     parser.add_argument("--user-file", required=True)
     parser.add_argument("--output-json", required=True)
+    parser.add_argument(
+        "--mode",
+        choices=("audit", "synthesize", "resolve", "repro_json"),
+        default="audit",
+    )
     parser.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_TOOL_ROUNDS)
     parser.add_argument("--soft-time-budget", type=float, default=330.0)
     parser.add_argument("--hard-time-budget", type=float, default=420.0)
@@ -74,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=repo_root,
             system_prompt=system_prompt,
             user_content=user_content,
+            mode=args.mode,
             max_rounds=args.max_rounds,
             soft_timeout_s=args.soft_time_budget,
             hard_timeout_s=args.hard_time_budget,

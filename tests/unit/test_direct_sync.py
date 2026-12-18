@@ -3736,7 +3736,8 @@ class DirectSyncTests(unittest.TestCase):
             self.assertTrue(queued[0]["allow_dynamic"])
             self.assertTrue(queued[0]["collapse_prior"])
 
-            # 2. Bot-opened PR labeled needs-audit routes as Tier 2 (allow_dynamic=True)
+            # 2. Bot-opened PR from our own fork labeled needs-audit routes as Tier 2 (allow_dynamic=True);
+            #    an external [bot] PR from an untrusted fork stays Tier 3 (allow_dynamic=False)
             bot_pr_cands = _select_target_pr_queue(
                 cfg,
                 cfg.direct_sync,
@@ -3747,16 +3748,39 @@ class DirectSyncTests(unittest.TestCase):
                         "draft": False,
                         "user": {"login": "review-bot[bot]", "type": "Bot"},
                         "labels": [{"name": "needs-audit"}],
-                        "head": {"sha": "a" * 40, "ref": "mirror/pr-1"},
+                        "head": {
+                            "sha": "a" * 40,
+                            "ref": "mirror/pr-1",
+                            "repo": {"full_name": cfg.direct_sync.fork_repo},
+                        },
                         "base": {"sha": "b" * 40, "ref": "master"},
                         "author_association": "NONE",
-                    }
+                    },
+                    {
+                        "number": 68,
+                        "state": "open",
+                        "draft": False,
+                        "user": {"login": "evil-external[bot]", "type": "Bot"},
+                        "labels": [{"name": "needs-audit"}],
+                        "head": {
+                            "sha": "c" * 40,
+                            "ref": "evil-branch",
+                            "repo": {"full_name": "attacker/bitcoin-fork"},
+                            "user": {"login": "attacker"},
+                        },
+                        "base": {"sha": "b" * 40, "ref": "master"},
+                        "author_association": "NONE",
+                    },
                 ],
                 {},
             )
-            self.assertEqual(len(bot_pr_cands), 1)
+            self.assertEqual(len(bot_pr_cands), 2)
             self.assertEqual(bot_pr_cands[0][0], 2)
             self.assertEqual(bot_pr_cands[0][1], "bot-re-audit")
+            self.assertEqual(bot_pr_cands[0][2]["number"], 67)
+            self.assertEqual(bot_pr_cands[1][0], 3)
+            self.assertEqual(bot_pr_cands[1][1], "needs-audit")
+            self.assertEqual(bot_pr_cands[1][2]["number"], 68)
 
             # 3. Full Priority-0 run_direct_sync_cycle execution:
             #    - PR #67 open -> re-reviewed with allow_dynamic=True, collapses prior bot comment, ZERO label requests
@@ -4944,11 +4968,11 @@ class DirectSyncTests(unittest.TestCase):
                 self.assertTrue(ok2)
                 self.assertEqual(pipeline_calls, [])
 
-                # New head_sha on held PR #21 IS selected by _select_target_pr_queue
+                # Sticky security hold: new head_sha on held PR #21 is STILL blocked by _select_target_pr_queue
                 pr21_new = dict(pr21)
                 pr21_new["head"] = {"ref": "b21", "sha": "9" * 40, "user": {"login": "trusted_dev"}}
                 selected_new = _select_target_pr_queue(cfg, cfg.direct_sync, [pr21_new], st_held["pr_reviews"])
-                self.assertEqual([p[2]["number"] for p in selected_new], [21])
+                self.assertEqual(selected_new, [])
 
                 # --- queue-publish-held: dry-run, daily-cap bypass, default vs --include-repro, all 5 kinds, idempotency ---
                 # 1. Dry-run does not mutate bundle, queue, or GitHub
@@ -5009,6 +5033,22 @@ class DirectSyncTests(unittest.TestCase):
                     post_review_calls.append(kw)
                     return PostReviewReport(ok=True, verdict="good", summary_markdown="GOOD", backend_name="agy_cli")
 
+                def _rel_rest(method: str, path: str, token: str, **kwargs: Any) -> tuple[int, str]:
+                    if method == "GET" and path.endswith("/pulls/77"):
+                        return (
+                            200,
+                            json.dumps(
+                                {
+                                    "number": 77,
+                                    "state": "open",
+                                    "draft": True,
+                                    "node_id": "NODE_77",
+                                    "head": {"sha": "9" * 40},
+                                }
+                            ),
+                        )
+                    return (200, "[]")
+
                 embed_posts.clear()
                 git_pushes.clear()
                 with (
@@ -5017,7 +5057,7 @@ class DirectSyncTests(unittest.TestCase):
                     mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
                     mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
                     mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
-                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", side_effect=_rel_rest),
                     mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", side_effect=_cap_publish_pr),
                     mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", side_effect=_cap_post_pr),
                     mock.patch("bitcoin_review_bot.direct_sync._post_upstream_pr_comment_and_labels", side_effect=_cap_auto_comment),

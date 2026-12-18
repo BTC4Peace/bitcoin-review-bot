@@ -74,7 +74,15 @@ export const importSyncState = sdk.Action.withInput(
           [
             '/bin/bash',
             '-c',
-            'mkdir -p /data/work && printf "%s" "$STATE_PAYLOAD" > /data/work/direct_sync_state.json',
+            [
+              'set -euo pipefail',
+              'if [ "$(id -u)" = "0" ]; then',
+              '  if [ -d /data ] && [ ! -L /data ] && [ "$(stat -c %u /data)" = "0" ]; then chown bot:bot /data; fi',
+              '  if [ -e /data/work ] && [ ! -L /data/work ] && [ "$(stat -c %u /data/work)" = "0" ]; then chown -R bot:bot /data/work; fi',
+              '  exec gosu bot /bin/bash -c \'set -euo pipefail; umask 077; mkdir -p /data/work; tmp="$(mktemp /data/work/.direct_sync_state.json.XXXXXX)"; printf "%s" "$STATE_PAYLOAD" > "$tmp"; mv -f "$tmp" /data/work/direct_sync_state.json\'',
+              'fi',
+              'umask 077; mkdir -p /data/work; tmp="$(mktemp /data/work/.direct_sync_state.json.XXXXXX)"; printf "%s" "$STATE_PAYLOAD" > "$tmp"; mv -f "$tmp" /data/work/direct_sync_state.json',
+            ].join('\n'),
           ],
           { env: { STATE_PAYLOAD: normalized } },
         )

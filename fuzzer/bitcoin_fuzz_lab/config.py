@@ -886,7 +886,7 @@ def load_config(
     )
     for field_name, env_names in str_env_overrides:
         for env_name in env_names:
-            if env_name in env_map:
+            if env_name in env_map and env_map[env_name].strip() != "":
                 raw_env = env_map[env_name].strip()
                 if field_name in ("auth_mode", "llm_backend"):
                     raw_env = raw_env.lower()
@@ -952,7 +952,7 @@ def load_config(
         ("api_token_file", "FUZZ_LAB_API_TOKEN_FILE"),
     )
     for field_name, env_name in opt_path_env_overrides:
-        if env_name in env_map:
+        if env_name in env_map and env_map[env_name].strip() != "":
             values[field_name] = _resolve_optional_path(env_map[env_name], env_name, base_dir)
 
     path_env_overrides: tuple[tuple[str, tuple[str, ...]], ...] = (

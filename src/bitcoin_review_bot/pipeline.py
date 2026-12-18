@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
@@ -51,6 +52,9 @@ from bitcoin_review_bot.prompt import (
 from bitcoin_review_bot.repro_verify import (
     format_repro_xml_for_judge,
     format_verified_repro_details_markdown,
+    generate_hold_id,
+    has_top_level_repro_candidate,
+    persist_private_repro_bundle,
     run_repro_verification_loop,
 )
 
@@ -69,9 +73,54 @@ def _get_backend_lock(backend_name: str) -> threading.Lock:
         return lock
 
 
-def _log_pipeline(message: str) -> None:
+def _log_pipeline(message: str, extra_secrets: Sequence[str] = ()) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {redact_secrets(message)}", file=sys.stdout, flush=True)
+    print(f"[{ts}] {redact_secrets(message, extra_secrets)}", file=sys.stdout, flush=True)
+
+
+_PHASE3A_MINIMIZED_REPRO_RE = re.compile(
+    r"(?:minimized reproducer:\s*reproduced=true|base64 payload:)",
+    re.IGNORECASE,
+)
+_PHASE3A_FUZZ_FAIL_RE = re.compile(
+    r"^\s*-\s*\*\*(fuzz_smoke|valgrind_fuzz)\*\*:\s*`FAIL`",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PHASE3A_SANITIZER_CRASH_RE = re.compile(
+    r"(?:AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer|MemorySanitizer|HWAddressSanitizer|"
+    r"ERROR:\s*libFuzzer:\s*deadly signal|SEGV on unknown address|DEADLYSIGNAL|"
+    r"heap-buffer-overflow|stack-buffer-overflow|global-buffer-overflow|"
+    r"heap-use-after-free|stack-use-after-scope|stack-use-after-return|use-after-poison|"
+    r"double-free|alloc-dealloc-mismatch|runtime error:|"
+    r"Invalid (?:read|write) of size|Use of uninitialised value)",
+    re.IGNORECASE,
+)
+
+
+def _detect_phase3a_security_hold(
+    dyn_res: DynamicVerificationResult | None,
+) -> tuple[bool, str]:
+    """Fail-closed deterministic check for Phase 3a fuzz crashes, minimized reproducers, or sanitizer hits."""
+    if dyn_res is None or not dyn_res.ran or dyn_res.all_passed:
+        return False, ""
+    md = dyn_res.markdown or ""
+    fail_sum = dyn_res.failure_summary or ""
+    combined = f"{md}\n{fail_sum}"
+    reasons: list[str] = []
+    if _PHASE3A_MINIMIZED_REPRO_RE.search(combined):
+        reasons.append("Phase 3a fuzzing produced a minimized crash reproducer")
+    fuzz_m = _PHASE3A_FUZZ_FAIL_RE.search(md)
+    if fuzz_m:
+        reasons.append(f"Phase 3a {fuzz_m.group(1)} detected a crash")
+    elif not dyn_res.timed_out and re.search(r"\b(?:fuzz_smoke|valgrind_fuzz)\b", fail_sum, re.IGNORECASE):
+        if "timeout" not in fail_sum.lower() and "timed out" not in fail_sum.lower():
+            reasons.append("Phase 3a fuzz/valgrind suite reported a failure")
+    san_m = _PHASE3A_SANITIZER_CRASH_RE.search(combined)
+    if san_m:
+        reasons.append(f"Phase 3a sanitizer/memory crash detected ({san_m.group(0)})")
+    if reasons:
+        return True, "; ".join(dict.fromkeys(reasons))
+    return False, ""
 
 
 def _format_stage_summary(label: str, res: StageResult) -> str:
@@ -92,12 +141,17 @@ def _resolve_backend(
     return create_backend(name, cfg.backends[name])
 
 
-def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageResult:
+def _run_stage_safe(
+    backend: ReviewerBackend,
+    request: StageRequest,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> StageResult:
     with _get_backend_lock(backend.name):
         try:
             res = backend.run_stage(request)
         except Exception as exc:
-            err = redact_secrets(str(exc))
+            err = redact_secrets(str(exc), extra_secrets)
             print(f"[{request.stage_name} ({backend.name})] failed: {err}", file=sys.stderr)
             return StageResult(
                 stage_name=request.stage_name,
@@ -112,7 +166,7 @@ def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageRes
                 error=err,
             )
         if not res.ok:
-            err = redact_secrets(res.error or f"{res.stage_name} failed")
+            err = redact_secrets(res.error or f"{res.stage_name} failed", extra_secrets)
             print(f"[{res.stage_name} ({res.backend_name})] failed: {err}", file=sys.stderr)
             return res
         if not res.body.strip():
@@ -126,7 +180,7 @@ def _run_stage_safe(backend: ReviewerBackend, request: StageRequest) -> StageRes
                 rounds_used=res.rounds_used,
                 help_wanted=False,
                 ok=False,
-                error=res.error or f"{res.stage_name} produced an empty response.",
+                error=redact_secrets(res.error or f"{res.stage_name} produced an empty response.", extra_secrets),
             )
         return res
 
@@ -547,6 +601,8 @@ def run_review_pipeline(
     dynamic_head_sha: str = "",
     dynamic_patch_text: str = "",
     abort_on_target_compile_fail: bool = False,
+    extra_secrets: Sequence[str] = (),
+    persist_private_repro: bool = True,
 ) -> PipelineResult:
     """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
     cycle_events: list[str] = []
@@ -576,8 +632,8 @@ def run_review_pipeline(
                 (not r.ok) and r.backend_name != "audit_worker"
                 for r in preflight_results
             )
-            msg = redact_secrets("Pre-audit credit/quota check failed: " + "; ".join(reasons))
-            _log_pipeline(f"PR #{pr.number}: {msg}")
+            msg = redact_secrets("Pre-audit credit/quota check failed: " + "; ".join(reasons), extra_secrets)
+            _log_pipeline(f"PR #{pr.number}: {msg}", extra_secrets)
             cycle_events.append("preflight: failed")
             return PipelineResult(
                 pr_number=pr.number,
@@ -632,7 +688,7 @@ def run_review_pipeline(
                 **analyze_extra_kw,
             )
         except Exception as exc:
-            worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc)))
+            worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc), extra_secrets))
 
         if (
             not worker_res.ok
@@ -643,8 +699,9 @@ def run_review_pipeline(
             fallback_url = worker_fallback_repo_url or repo_url or cfg.repository.clone_url
             _log_pipeline(
                 f"PR #{pr.number}: target-base /v1/analyze with patch_text unavailable "
-                f"({redact_secrets(worker_res.error or 'unsupported')}); "
-                f"falling back to upstream SHA analysis."
+                f"({redact_secrets(worker_res.error or 'unsupported', extra_secrets)}); "
+                f"falling back to upstream SHA analysis.",
+                extra_secrets,
             )
             try:
                 worker_res = effective_worker.analyze(
@@ -655,14 +712,14 @@ def run_review_pipeline(
                     pr_title=pr.title,
                 )
             except Exception as exc:
-                worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc)))
+                worker_res = WorkerAnalysisResult(ok=False, error=redact_secrets(str(exc), extra_secrets))
 
         if not worker_res.ok:
-            redacted_err = redact_secrets(worker_res.error or "audit_worker analysis failed")
+            redacted_err = redact_secrets(worker_res.error or "audit_worker analysis failed", extra_secrets)
             worker_fail_open = bool(cfg.audit_worker and cfg.audit_worker.fail_open)
             if not worker_fail_open:
                 msg = f"Audit worker analysis failed: {redacted_err}"
-                _log_pipeline(f"PR #{pr.number}: {msg}")
+                _log_pipeline(f"PR #{pr.number}: {msg}", extra_secrets)
                 cycle_events.append(f"audit_worker: failed ({redacted_err})")
                 return PipelineResult(
                     pr_number=pr.number,
@@ -675,7 +732,8 @@ def run_review_pipeline(
                     bot_cycle_events=tuple(cycle_events),
                 )
             _log_pipeline(
-                f"PR #{pr.number}: warning: audit worker failed (fail_open=true): {redacted_err}"
+                f"PR #{pr.number}: warning: audit worker failed (fail_open=true): {redacted_err}",
+                extra_secrets,
             )
             cycle_events.append(f"audit_worker: fail-open ({redacted_err})")
         else:
@@ -770,21 +828,21 @@ def run_review_pipeline(
                     ran=False,
                     all_passed=False,
                     build_ok=True,
-                    error=redact_secrets(str(exc)),
+                    error=redact_secrets(str(exc), extra_secrets),
                 )
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
-            cycle_events.append(f"dynamic: unavailable ({redact_secrets(dyn_res.error or 'error')})")
+            cycle_events.append(f"dynamic: unavailable ({redact_secrets(dyn_res.error or 'error', extra_secrets)})")
         elif dyn_res.ran and not dyn_res.all_passed:
             dyn_state = "timed_out" if dyn_res.timed_out else "failed"
             cycle_events.append(
-                f"dynamic: {dyn_state} ({redact_secrets(dyn_res.summary_line or dyn_res.failure_summary or '')})"
+                f"dynamic: {dyn_state} ({redact_secrets(dyn_res.summary_line or dyn_res.failure_summary or '', extra_secrets)})"
             )
         elif dyn_res.ran:
-            cycle_events.append(f"dynamic: ok ({redact_secrets(dyn_res.summary_line or '')})")
+            cycle_events.append(f"dynamic: ok ({redact_secrets(dyn_res.summary_line or '', extra_secrets)})")
         else:
-            cycle_events.append(f"dynamic: skipped ({redact_secrets(dyn_res.summary_line or '')})")
+            cycle_events.append(f"dynamic: skipped ({redact_secrets(dyn_res.summary_line or '', extra_secrets)})")
 
     if (
         abort_on_target_compile_fail
@@ -796,7 +854,8 @@ def run_review_pipeline(
         and "[OOM-GUARD]" not in (dyn_res.failure_summary or "")
     ):
         compile_err = redact_secrets(
-            dyn_res.compile_error or dyn_res.failure_summary or "Target-base compilation failed."
+            dyn_res.compile_error or dyn_res.failure_summary or "Target-base compilation failed.",
+            extra_secrets,
         )
         _log_pipeline(
             f"PR #{pr.number}: Target-base compile failed; aborting before LLM audit (0 tokens spent)."
@@ -896,33 +955,36 @@ def run_review_pipeline(
             f"Audit B ({cfg.pipeline.audit_b}) + Test Auditor ({cfg.pipeline.test_auditor})..."
         )
         with ThreadPoolExecutor(max_workers=3) as pool:
-            fut_a = pool.submit(_run_stage_safe, backend_a, req_a)
-            fut_b = pool.submit(_run_stage_safe, backend_b, req_b)
-            fut_t = pool.submit(_run_stage_safe, backend_test, req_test)
+            fut_a = pool.submit(_run_stage_safe, backend_a, req_a, extra_secrets=extra_secrets)
+            fut_b = pool.submit(_run_stage_safe, backend_b, req_b, extra_secrets=extra_secrets)
+            fut_t = pool.submit(_run_stage_safe, backend_test, req_test, extra_secrets=extra_secrets)
             audit_a = fut_a.result()
             audit_b = fut_b.result()
             test_res = fut_t.result()
         _log_pipeline(
             f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
             f"{_format_stage_summary('Audit B', audit_b)} | "
-            f"{_format_stage_summary('Test Auditor', test_res)}"
+            f"{_format_stage_summary('Test Auditor', test_res)}",
+            extra_secrets,
         )
     else:
         _log_pipeline(
-            f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + Audit B ({cfg.pipeline.audit_b})..."
+            f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + Audit B ({cfg.pipeline.audit_b})...",
+            extra_secrets,
         )
         if cfg.pipeline.audit_a != cfg.pipeline.audit_b:
             with ThreadPoolExecutor(max_workers=3) as pool:
-                fut_a = pool.submit(_run_stage_safe, backend_a, req_a)
-                fut_b = pool.submit(_run_stage_safe, backend_b, req_b)
+                fut_a = pool.submit(_run_stage_safe, backend_a, req_a, extra_secrets=extra_secrets)
+                fut_b = pool.submit(_run_stage_safe, backend_b, req_b, extra_secrets=extra_secrets)
                 audit_a = fut_a.result()
                 audit_b = fut_b.result()
         else:
-            audit_a = _run_stage_safe(backend_a, req_a)
-            audit_b = _run_stage_safe(backend_b, req_b)
+            audit_a = _run_stage_safe(backend_a, req_a, extra_secrets=extra_secrets)
+            audit_b = _run_stage_safe(backend_b, req_b, extra_secrets=extra_secrets)
         _log_pipeline(
             f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
-            f"{_format_stage_summary('Audit B', audit_b)}"
+            f"{_format_stage_summary('Audit B', audit_b)}",
+            extra_secrets,
         )
 
     if audit_a.ok and audit_a.body:
@@ -991,10 +1053,10 @@ def run_review_pipeline(
             soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
             hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
         )
-        _log_pipeline(f"PR #{pr.number}: running Judge ({cfg.pipeline.judge})...")
-        judge_res = _run_stage_safe(backend_judge, req_judge)
+        _log_pipeline(f"PR #{pr.number}: running Judge ({cfg.pipeline.judge})...", extra_secrets)
+        judge_res = _run_stage_safe(backend_judge, req_judge, extra_secrets=extra_secrets)
         cycle_events.append(_format_stage_summary("Judge", judge_res))
-        _log_pipeline(f"PR #{pr.number}: {_format_stage_summary('Judge', judge_res)}")
+        _log_pipeline(f"PR #{pr.number}: {_format_stage_summary('Judge', judge_res)}", extra_secrets)
 
         if judge_res.ok:
             chosen = judge_res
@@ -1079,13 +1141,19 @@ def run_review_pipeline(
     help_wanted = detect_help_wanted(clean_body)
 
     repro_summary: ReproVerificationSummary | None = None
-    security_hold = False
-    security_hold_reason = ""
+    hold_reasons_acc: list[str] = []
+    p3a_hold, p3a_hold_reason = _detect_phase3a_security_hold(dyn_res)
+    if p3a_hold and p3a_hold_reason:
+        hold_reasons_acc.append(redact_secrets(p3a_hold_reason, extra_secrets))
+    security_hold = bool(hold_reasons_acc)
+    security_hold_reason = "; ".join(hold_reasons_acc)
+
     worker_supports_repro = (
         getattr(effective_worker, "repro_verify_supported", lambda: None)() is not False
         if effective_worker is not None
         else False
     )
+    should_trigger_repro = detect_help_wanted(clean_body) or has_top_level_repro_candidate(clean_body)
     if (
         judge_res is not None
         and judge_res.ok
@@ -1095,136 +1163,174 @@ def run_review_pipeline(
         and worker_supports_repro
         and (cfg.audit_worker is None or cfg.audit_worker.dynamic_enabled)
         and allow_dynamic
-        and detect_help_wanted(clean_body)
+        and should_trigger_repro
     ):
-        repro_repo_url = dynamic_repo_url or worker_repo_url or repo_url or cfg.repository.clone_url
-        repro_base = dynamic_base_sha or worker_base_sha or pr.base_sha
-        repro_head = dynamic_head_sha or worker_head_sha or pr.head_sha
-        repro_patch = dynamic_patch_text or worker_patch_text
-        repro_pr_number = (
-            pr.number
-            if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
-            else None
-        )
-        backend_repro = _resolve_backend(cfg.pipeline.repro_verifier, cfg, backend_overrides)
-        _log_pipeline(
-            f"PR #{pr.number}: running Phase 3b Repro Verifier ({cfg.pipeline.repro_verifier})..."
-        )
-        repro_summary = run_repro_verification_loop(
-            cfg,
-            pr,
-            payload,
-            clean_body,
-            repro_backend=backend_repro,
-            worker_client=effective_worker,
-            dyn_res=dyn_res,
-            repo_url=repro_repo_url,
-            base_sha=repro_base,
-            head_sha=repro_head,
-            patch_text=repro_patch,
-            pr_number=repro_pr_number,
-            changed_files=payload.changed_files,
-        )
-        if (
-            repro_summary.writer_rounds > 0
-            or repro_summary.writer_usage.total > 0
-            or repro_summary.ran
-        ):
-            repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
-            repro_model = (
-                repro_bcfg.model
-                if (repro_bcfg is not None and repro_bcfg.model)
-                else backend_repro.name
+        try:
+            repro_repo_url = dynamic_repo_url or worker_repo_url or repo_url or cfg.repository.clone_url
+            repro_base = dynamic_base_sha or worker_base_sha or pr.base_sha
+            repro_head = dynamic_head_sha or worker_head_sha or pr.head_sha
+            repro_patch = dynamic_patch_text or worker_patch_text
+            repro_pr_number = (
+                pr.number
+                if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
+                else None
             )
-            stages.append(
-                (
-                    "Repro Verifier",
-                    repro_model,
-                    repro_summary.writer_usage,
-                    repro_summary.writer_elapsed_s,
-                    repro_summary.writer_rounds,
+            backend_repro = _resolve_backend(cfg.pipeline.repro_verifier, cfg, backend_overrides)
+            _log_pipeline(
+                f"PR #{pr.number}: running Phase 3b Repro Verifier ({cfg.pipeline.repro_verifier})...",
+                extra_secrets,
+            )
+            repro_summary = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                clean_body,
+                repro_backend=backend_repro,
+                worker_client=effective_worker,
+                dyn_res=dyn_res,
+                repo_url=repro_repo_url,
+                base_sha=repro_base,
+                head_sha=repro_head,
+                patch_text=repro_patch,
+                pr_number=repro_pr_number,
+                changed_files=payload.changed_files,
+                extra_secrets=extra_secrets,
+                require_help_wanted=False,
+            )
+            if (
+                repro_summary.writer_rounds > 0
+                or repro_summary.writer_usage.total > 0
+                or repro_summary.ran
+            ):
+                repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
+                repro_model = (
+                    repro_bcfg.model
+                    if (repro_bcfg is not None and repro_bcfg.model)
+                    else backend_repro.name
                 )
-            )
-        if repro_summary.ran:
-            is_pre_merge = synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT
-            reconcile_prompt = format_judge_reconcile_prompt(pre_merge=is_pre_merge)
-            reconcile_user = (
-                f"{format_audit_user_content(payload)}\n"
-                f"<judge_pass1>\n{escape_tags(clean_body)}\n</judge_pass1>\n\n"
-                f"{format_repro_xml_for_judge(repro_summary)}\n"
-            )
-            req_reconcile = StageRequest(
-                stage_name="Judge (Reconcile)",
-                mode="synthesize",
-                system_prompt=reconcile_prompt,
-                user_content=reconcile_user,
-                repo_root=cfg.repository.clone_dir,
-                work_dir=cfg.repository.work_dir,
-                max_rounds=cfg.pipeline.repro_reconcile_max_rounds,
-                soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
-                hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
-            )
-            _log_pipeline(f"PR #{pr.number}: running Judge (Reconcile) ({cfg.pipeline.judge})...")
-            reconcile_res = _run_stage_safe(backend_judge, req_reconcile)
-            repro_summary = replace(
-                repro_summary,
-                reconcile_usage=reconcile_res.usage,
-                reconcile_elapsed_s=reconcile_res.elapsed_s,
-                reconcile_rounds=reconcile_res.rounds_used,
-            )
-            stages.append(
-                (
-                    "Judge (Reconcile)",
-                    reconcile_res.model or cfg.pipeline.judge,
-                    reconcile_res.usage,
-                    reconcile_res.elapsed_s,
-                    reconcile_res.rounds_used,
+                stages.append(
+                    (
+                        "Repro Verifier",
+                        repro_model,
+                        repro_summary.writer_usage,
+                        repro_summary.writer_elapsed_s,
+                        repro_summary.writer_rounds,
+                    )
                 )
-            )
-            reconcile_clean = ""
-            if reconcile_res.ok:
-                reconcile_clean = strip_leading_review_preamble(
-                    sanitize_markdown(reconcile_res.body, repo_root=cfg.repository.clone_dir)
-                ).strip()
-            if reconcile_res.ok and reconcile_clean:
-                clean_body = reconcile_clean
-                help_wanted = detect_help_wanted(clean_body)
-                cycle_events.append(_format_stage_summary("Judge (Reconcile)", reconcile_res))
-                _log_pipeline(
-                    f"PR #{pr.number}: {_format_stage_summary('Judge (Reconcile)', reconcile_res)}"
+            if repro_summary.ran:
+                is_pre_merge = synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT
+                reconcile_prompt = format_judge_reconcile_prompt(pre_merge=is_pre_merge)
+                reconcile_user = (
+                    f"{format_audit_user_content(payload)}\n"
+                    f"<judge_pass1>\n{escape_tags(clean_body)}\n</judge_pass1>\n\n"
+                    f"{format_repro_xml_for_judge(repro_summary)}\n"
                 )
-            else:
-                fail_msg = redact_secrets(reconcile_res.error or "empty response")
-                _log_pipeline(
-                    f"PR #{pr.number}: Judge (Reconcile) failed (fail-open to Pass 1): {fail_msg}"
+                req_reconcile = StageRequest(
+                    stage_name="Judge (Reconcile)",
+                    mode="synthesize",
+                    system_prompt=reconcile_prompt,
+                    user_content=reconcile_user,
+                    repo_root=cfg.repository.clone_dir,
+                    work_dir=cfg.repository.work_dir,
+                    max_rounds=cfg.pipeline.repro_reconcile_max_rounds,
+                    soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
+                    hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
                 )
-                cycle_events.append("reconcile: failed (fail-open to Pass 1)")
+                _log_pipeline(f"PR #{pr.number}: running Judge (Reconcile) ({cfg.pipeline.judge})...", extra_secrets)
+                reconcile_res = _run_stage_safe(backend_judge, req_reconcile, extra_secrets=extra_secrets)
+                repro_summary = replace(
+                    repro_summary,
+                    reconcile_usage=reconcile_res.usage,
+                    reconcile_elapsed_s=reconcile_res.elapsed_s,
+                    reconcile_rounds=reconcile_res.rounds_used,
+                )
+                stages.append(
+                    (
+                        "Judge (Reconcile)",
+                        reconcile_res.model or cfg.pipeline.judge,
+                        reconcile_res.usage,
+                        reconcile_res.elapsed_s,
+                        reconcile_res.rounds_used,
+                    )
+                )
+                reconcile_clean = ""
+                if reconcile_res.ok:
+                    reconcile_clean = strip_leading_review_preamble(
+                        sanitize_markdown(reconcile_res.body, repo_root=cfg.repository.clone_dir)
+                    ).strip()
+                if reconcile_res.ok and reconcile_clean:
+                    clean_body = reconcile_clean
+                    help_wanted = detect_help_wanted(clean_body)
+                    cycle_events.append(_format_stage_summary("Judge (Reconcile)", reconcile_res))
+                    _log_pipeline(
+                        f"PR #{pr.number}: {_format_stage_summary('Judge (Reconcile)', reconcile_res)}",
+                        extra_secrets,
+                    )
+                else:
+                    fail_msg = redact_secrets(reconcile_res.error or "empty response", extra_secrets)
+                    _log_pipeline(
+                        f"PR #{pr.number}: Judge (Reconcile) failed (fail-open to Pass 1): {fail_msg}",
+                        extra_secrets,
+                    )
+                    cycle_events.append("reconcile: failed (fail-open to Pass 1)")
+                    if repro_summary.disproved_count > 0:
+                        banners.append(
+                            f"> ⚠️ **Warning** (reconciliation fallback): Phase 3b disproved "
+                            f"{repro_summary.disproved_count} finding(s), but Judge Pass 2 reconciliation failed; "
+                            "showing un-reconciled Pass 1 draft."
+                        )
 
-        security_hold = bool(repro_summary.security_hold)
-        security_hold_reason = "; ".join(repro_summary.security_hold_reasons)
-        cycle_events.append(
-            f"repro: ran={str(repro_summary.ran).lower()}, "
-            f"verified={repro_summary.verified_count}, "
-            f"disproved={repro_summary.disproved_count}, "
-            f"pre_existing={repro_summary.pre_existing_count}, "
-            f"inconclusive={repro_summary.inconclusive_count}"
-        )
-        if security_hold:
-            cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason)})")
+            if repro_summary.verified_count > 0:
+                help_wanted = True
+
+            if repro_summary.security_hold:
+                for item in repro_summary.security_hold_reasons:
+                    clean_r = redact_secrets(str(item or "").strip(), extra_secrets)
+                    if clean_r and clean_r not in hold_reasons_acc:
+                        hold_reasons_acc.append(clean_r)
+                if not hold_reasons_acc:
+                    hold_reasons_acc.append("Security-sensitive repro detected in Phase 3b")
+            cycle_events.append(
+                f"repro: ran={str(repro_summary.ran).lower()}, "
+                f"verified={repro_summary.verified_count}, "
+                f"disproved={repro_summary.disproved_count}, "
+                f"pre_existing={repro_summary.pre_existing_count}, "
+                f"inconclusive={repro_summary.inconclusive_count}"
+            )
+        except Exception as exc:
+            err_3b = redact_secrets(str(exc), extra_secrets)
+            _log_pipeline(
+                f"PR #{pr.number}: Phase 3b Repro Verifier failed (fail-open to Pass 1): {err_3b}",
+                extra_secrets,
+            )
+            cycle_events.append(f"repro: error (fail-open to Pass 1: {err_3b})")
+            if repro_summary is not None and repro_summary.security_hold:
+                for item in repro_summary.security_hold_reasons:
+                    clean_r = redact_secrets(str(item or "").strip(), extra_secrets)
+                    if clean_r and clean_r not in hold_reasons_acc:
+                        hold_reasons_acc.append(clean_r)
+                if not hold_reasons_acc:
+                    hold_reasons_acc.append("Security-sensitive repro detected in Phase 3b")
+
+    security_hold = bool(hold_reasons_acc)
+    security_hold_reason = "; ".join(hold_reasons_acc)
+    if security_hold:
+        cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason, extra_secrets)})")
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
-            unavailable_err = redact_secrets(dyn_res.error or "dynamic verification worker unreachable")
+            unavailable_err = redact_secrets(dyn_res.error or "dynamic verification worker unreachable", extra_secrets)
             banners.insert(0, f"> ⚠️ **Dynamic Verification Unavailable:** {unavailable_err}")
         elif dyn_res.ran and not dyn_res.all_passed:
             help_wanted = True
             fail_summary = redact_secrets(
-                dyn_res.failure_summary or dyn_res.error or "dynamic verification failed"
+                dyn_res.failure_summary or dyn_res.error or "dynamic verification failed",
+                extra_secrets,
             )
             banners.insert(0, f"> ❌ **Dynamic Verification Failed:** {fail_summary}")
         else:
             dyn_chip = format_dynamic_callout_chip(
-                redact_secrets(dyn_res.summary_line or ""),
+                redact_secrets(dyn_res.summary_line or "", extra_secrets),
                 ok=dyn_res.ok,
                 ran=dyn_res.ran,
                 all_passed=dyn_res.all_passed,
@@ -1239,6 +1345,7 @@ def run_review_pipeline(
         verified_repro_md = format_verified_repro_details_markdown(
             repro_summary,
             repo_root=cfg.repository.clone_dir,
+            extra_secrets=extra_secrets,
         )
         if verified_repro_md:
             clean_body = f"{clean_body}\n\n{verified_repro_md}"
@@ -1276,9 +1383,43 @@ def run_review_pipeline(
         banner=banner,
         max_chars=cfg.pipeline.max_comment_chars,
         repo_root=cfg.repository.clone_dir,
+        extra_secrets=extra_secrets,
     )
     if degraded:
         cycle_events.append("degraded_fallback: true")
+
+    private_repro_path: Path | None = None
+    if security_hold and persist_private_repro:
+        eff_pr_num = (
+            pr.number
+            if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
+            else None
+        )
+        hold_id = generate_hold_id(pr_number=eff_pr_num, head_sha=pr.head_sha)
+        private_repro_path = persist_private_repro_bundle(
+            cfg.repository.work_dir,
+            hold_id=hold_id,
+            target_repo=cfg.repository.owner_repo,
+            source_kind="pipeline_hold",
+            pr_number=eff_pr_num,
+            head_sha=pr.head_sha,
+            base_sha=pr.base_sha,
+            title=pr.title,
+            url=pr.url,
+            audit_markdown=final_markdown,
+            help_wanted=help_wanted,
+            degraded=degraded,
+            security_hold_reasons=hold_reasons_acc,
+            repro_summary=repro_summary,
+            publish_metadata={
+                "pr_number": eff_pr_num,
+                "head_sha": pr.head_sha,
+                "base_sha": pr.base_sha,
+                "owner_repo": cfg.repository.owner_repo,
+            },
+            repo_root=cfg.repository.clone_dir,
+            extra_secrets=extra_secrets,
+        )
 
     return PipelineResult(
         pr_number=pr.number,
@@ -1299,5 +1440,5 @@ def run_review_pipeline(
         repro_result=repro_summary,
         security_hold=security_hold,
         security_hold_reason=security_hold_reason,
-        private_repro_path=None,
+        private_repro_path=private_repro_path,
     )

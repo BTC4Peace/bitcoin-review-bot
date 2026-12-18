@@ -121,6 +121,39 @@ data_dir = "./local_data"
             self.assertEqual(cfg.llm_max_usd, 2.5)
             self.assertEqual(cfg.webhook_url, "https://discord.example.test/api/webhooks/1/abc")
 
+    def test_empty_env_vars_do_not_clobber_toml_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "fuzzer.toml"
+            cfg_file.write_text(
+                """
+[target]
+target_repo_url = "https://github.com/example-org/bitcoin-fork.git"
+target_branch = "develop"
+
+[audit_worker]
+audit_worker_url = "http://bitcoin-audit-worker:8787"
+audit_worker_token_file = "worker.json"
+
+[webhook]
+webhook_url = "https://discord.example.test/api/webhooks/1/kept"
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            env = {
+                "FUZZ_LAB_TARGET_BRANCH": "",
+                "FUZZ_LAB_AUDIT_WORKER_URL": "   ",
+                "FUZZ_LAB_AUDIT_WORKER_TOKEN_FILE": "",
+                "FUZZ_LAB_WEBHOOK_URL": "",
+                "FUZZ_LAB_AUTH_MODE": "",
+            }
+            cfg = load_config(cfg_file, environ=env)
+            self.assertEqual(cfg.target_branch, "develop")
+            self.assertEqual(cfg.audit_worker_url, "http://bitcoin-audit-worker:8787")
+            self.assertEqual(cfg.audit_worker_token_file, cfg_file.resolve().parent / "worker.json")
+            self.assertEqual(cfg.webhook_url, "https://discord.example.test/api/webhooks/1/kept")
+            self.assertEqual(cfg.auth_mode, "bearer")
+
     def test_toml_rejects_unknown_section_unknown_key_and_bool_as_int(self) -> None:
         cases = [
             ("[unknown_sec]\nfoo = 1\n", "Unknown top-level section"),

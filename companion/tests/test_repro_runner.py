@@ -641,18 +641,48 @@ class TestReproCalibrationMatrix(unittest.TestCase):
                 self.assertEqual(mock_exec.call_count, 2)
 
     def test_functional_py_skips_base_rebuild_for_python_only_pr(self) -> None:
-        res, mock_build, mock_exec, _ = self._run_matrix_case(
-            mode="functional_py",
-            target_file="",
-            test_case_name="",
-            test_code="print('py only')\n",
-            changed_files=("test/functional/mempool_limit.py",),
-            build_side_effect=[(True, False, False, "", 0.1)],
-            exec_side_effect=[
-                (1, "AssertionError: head failed", False, 0.1),
-                (0, "ok", False, 0.1),
-            ],
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, _head_sha, pr_sha = _create_repro_repo(root)
+            # Create a genuine Python-only commit on main derived from base_sha
+            _git(upstream, "checkout", "-B", "main", base_sha)
+            (upstream / "test" / "functional" / "mempool_limit.py").write_text(
+                "# python-only change\nprint('ok')\n",
+                encoding="utf-8",
+            )
+            _git(upstream, "add", "test/functional/mempool_limit.py")
+            _git(upstream, "commit", "-m", "python-only functional test change")
+            py_head_sha = _git(upstream, "rev-parse", "HEAD")
+
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                        side_effect=[(True, False, False, "", 0.1)],
+                    ) as mock_build,
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        side_effect=[
+                            (1, "AssertionError: head failed", False, 0.1),
+                            (0, "ok", False, 0.1),
+                        ],
+                    ) as mock_exec,
+                ):
+                    res = run_repro_verification(
+                        job_id="jobpyonly1",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=py_head_sha,
+                        mode="functional_py",
+                        target_file="",
+                        test_case_name="",
+                        test_code="print('py only')\n",
+                        changed_files=("test/functional/mempool_limit.py",),
+                        config=cfg,
+                        git_manager=gm,
+                    )
         self.assertEqual(res["repro_result"]["outcome"], "REPRODUCED_REGRESSION")
         # Step 1 still builds bitcoind/bitcoin-cli at head; Step 2 skips rebuild for Python-only PR
         self.assertEqual(mock_build.call_count, 1)

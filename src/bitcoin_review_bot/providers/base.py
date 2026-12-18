@@ -73,6 +73,7 @@ _LEAKED_TOOL_BLOCKS_RE = re.compile(
 )
 _REVIEW_HEADING_RE = re.compile(r"(?m)^#{1,3}\s+\S")
 _TRIAGE_LINE_RE = re.compile(r"(?im)^\s*[*_`]{0,3}Triage[*_`]{0,3}\s*:")
+_META_VERDICT_LINE_RE = re.compile(r"(?im)^\s*(?:#{1,6}\s+)?[*_`]{0,3}Meta[- ]Verdict[*_`]{0,3}\s*:")
 
 
 def _looks_like_leaked_stub(cleaned_text: str) -> bool:
@@ -87,7 +88,11 @@ def _looks_like_leaked_stub(cleaned_text: str) -> bool:
         return False
     if cleaned_text.lower() in ("none.", "none"):
         return False
-    if _REVIEW_HEADING_RE.search(cleaned_text) or _TRIAGE_LINE_RE.search(cleaned_text):
+    if (
+        _REVIEW_HEADING_RE.search(cleaned_text)
+        or _TRIAGE_LINE_RE.search(cleaned_text)
+        or _META_VERDICT_LINE_RE.search(cleaned_text)
+    ):
         return False
     return len(cleaned_text) < 300
 
@@ -180,6 +185,7 @@ def run_provider_stage(
     repo_root: Path,
     system_prompt: str,
     user_content: str,
+    mode: str = "audit",
     max_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
     max_tool_calls_per_round: int = MAX_TOOL_CALLS_PER_ROUND,
     soft_timeout_s: float = 330.0,
@@ -265,10 +271,34 @@ def run_provider_stage(
             continue
 
         raw_text = turn.text
+        is_raw_json_mode = mode in ("resolve", "repro_json")
+        if is_raw_json_mode:
+            # Never run sanitize_markdown() or aggressive _LEAKED_TOOL_BLOCKS_RE on raw JSON/code modes:
+            # C++ templates/code inside JSON payloads can match XML/JSON tool patterns and get corrupted.
+            final_content = raw_text.strip()
+            if not final_content:
+                remaining_retry = hard_deadline - clock()
+                if remaining_retry > 0:
+                    provider.append_final_nudge(
+                        "Tools are disabled for this final response. "
+                        "Emit ONLY the single required raw JSON object directly now."
+                    )
+                    retry_turn = provider.call_turn(
+                        allow_tools=False,
+                        timeout_s=min(HTTP_TIMEOUT_SECONDS, remaining_retry),
+                        deadline_monotonic=hard_deadline,
+                    )
+                    rounds_used += 1
+                    totals.add(retry_turn.usage)
+                    if retry_turn.model:
+                        resolved_model = retry_turn.model
+                    final_content = retry_turn.text.strip()
+            break
+
         leaked = has_leaked_tool_markup(raw_text)
         cleaned_text = strip_leaked_tool_markup(raw_text) if leaked else raw_text
         final_content = sanitize_markdown(cleaned_text).strip()
-        expects_audit_markdown = "Triage:" in system_prompt
+        expects_audit_markdown = ("Triage:" in system_prompt) and ("Meta-Verdict:" not in system_prompt)
 
         if (leaked or expects_audit_markdown) and _looks_like_leaked_stub(final_content):
             remaining_retry = hard_deadline - clock()

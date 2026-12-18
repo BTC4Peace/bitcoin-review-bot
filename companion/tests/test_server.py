@@ -611,6 +611,7 @@ class TestWorkerServer(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
                 auth_mode="proxy",
+                api_key="busy-lock-token",
                 gateway_ip="10.0.3.1",
                 clone_dir=root / "clone",
                 rag_index_dir=root / "rag_index",
@@ -645,6 +646,7 @@ class TestWorkerServer(unittest.TestCase):
                         port,
                         "POST",
                         "/v1/analyze",
+                        headers={"Authorization": "Bearer busy-lock-token"},
                         body=json.dumps(
                             {
                                 "repo_url": "https://github.com/bitcoin/bitcoin.git",

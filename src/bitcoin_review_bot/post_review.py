@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -15,6 +17,13 @@ from typing import Any, Literal
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import BotConfig
+from bitcoin_review_bot.fs_utils import (
+    atomic_write_text,
+    is_symlink_or_reparse,
+    strip_code_fences,
+    strip_details_blocks,
+    truncate_utf8,
+)
 from bitcoin_review_bot.git_ops import escape_tags, run_git
 from bitcoin_review_bot.models import (
     DiffPayload,
@@ -82,6 +91,7 @@ _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"agy_prompt_", re.IGNORECASE),
     re.compile(r"agy_cwd_", re.IGNORECASE),
     re.compile(r"/data/work/", re.IGNORECASE),
+    re.compile(r"private_repros", re.IGNORECASE),
 )
 
 _FINDING_BULLET_START_RE = re.compile(
@@ -100,53 +110,23 @@ _ZERO_REACHABLE_FUZZ_RE = re.compile(
 _WORKER_LOG_ANOMALY_RE = re.compile(r"\[(OOM-GUARD|WARNING|ERROR)\]")
 
 _META_VERDICT_RE = re.compile(
-    r"(?im)^[ \t]*(?:(?:#{1,6}|>+|[-*]|\d+[.)])[ \t]+)*[*_`]{0,3}Meta[- ]Verdict[*_`]{0,3}[ \t]*:[ \t]*[*_`]{0,3}(good|attention|flaw)[*_`]{0,3}(?![A-Za-z0-9_-])"
+    r"(?im)^[ \t]*(?:(?:#{1,6}|[-*]|\d+[.)])[ \t]+)*[*_`]{0,3}Meta[- ]Verdict[*_`]{0,3}[ \t]*:[ \t]*[*_`]{0,3}(good|attention|flaw)[*_`]{0,3}(?![A-Za-z0-9_-])"
 )
 
 _REPORT_STEM_RE = re.compile(r"^\d{8}T\d{6}Z_pr\d+_[0-9a-z]+(?:_\d+)?$")
 
 _TOKEN_SPIKE_ROUNDS = 14
 _TOKEN_SPIKE_PROMPT = 1_500_000
+_MAX_CITED_FILE_BYTES = 5 * 1024 * 1024
 
 
 def _strip_details_blocks(text: str) -> str:
-    """Remove <details>...</details> blocks using a depth-aware case-insensitive scanner."""
-    if not text:
-        return ""
-    parts: list[str] = []
-    pos = 0
-    depth = 0
-    for match in _DETAILS_TAG_RE.finditer(text):
-        start, end = match.start(), match.end()
-        if start > 0 and end < len(text) and text[start - 1] == "`" and text[end] == "`":
-            continue
-        is_close = bool(match.group(1))
-        if not is_close:
-            if depth == 0:
-                parts.append(text[pos:start])
-            depth += 1
-        elif depth > 0:
-            depth -= 1
-            if depth == 0:
-                pos = end
-    if depth == 0:
-        parts.append(text[pos:])
-    return "".join(parts)
+    """Remove <details>...</details> blocks using a fence- and inline-code-aware scanner."""
+    return strip_details_blocks(text)
 
 
 def _truncate_utf8(text: str, max_bytes: int, suffix: str = "\n... [truncated]") -> str:
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return text
-    suffix_bytes = len(suffix.encode("utf-8"))
-    if max_bytes <= suffix_bytes:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    head = encoded[: max_bytes - suffix_bytes].decode("utf-8", errors="ignore").rstrip()
-    if not head:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return head + suffix
+    return truncate_utf8(text, max_bytes, suffix=suffix)
 
 
 def _truncate_utf8_tail(text: str, max_bytes: int, prefix: str = "[... earlier lines truncated ...]\n") -> str:
@@ -259,11 +239,16 @@ def _get_file_line_count(
     if read_mode == "disk":
         try:
             resolved_root = repo_root.resolve()
-            candidate = (resolved_root / rel_path).resolve()
+            raw_candidate = resolved_root / rel_path
+            if is_symlink_or_reparse(raw_candidate):
+                return None, True
+            candidate = raw_candidate.resolve()
             if not candidate.is_relative_to(resolved_root):
                 return None, True
             if not candidate.is_file():
                 return None, False
+            if candidate.stat().st_size > _MAX_CITED_FILE_BYTES:
+                return -1, False
             text = candidate.read_text(encoding="utf-8", errors="replace")
             return len(text.splitlines()), False
         except OSError:
@@ -288,6 +273,7 @@ def run_deterministic_review_checks(
     posted_review: str,
     *,
     repo_root: Path | None = None,
+    work_dir: Path | None = None,
     head_sha: str = "",
     payload: DiffPayload | None = None,
     worker_result: WorkerAnalysisResult | None = None,
@@ -376,7 +362,13 @@ def run_deterministic_review_checks(
         # 2. Leaked staged context filenames / internal paths (scan full posted review)
         leaked_tokens: list[str] = []
         seen_leaks: set[str] = set()
-        for pat in _LEAK_PATTERNS:
+        leak_patterns: list[re.Pattern[str]] = list(_LEAK_PATTERNS)
+        if work_dir is not None:
+            for variant in dict.fromkeys((str(work_dir), work_dir.as_posix())):
+                cleaned_var = variant.rstrip("/\\")
+                if len(cleaned_var) >= 4:
+                    leak_patterns.append(re.compile(re.escape(cleaned_var), re.IGNORECASE))
+        for pat in leak_patterns:
             for match in pat.finditer(raw_review):
                 tok = match.group(0)
                 low = tok.lower()
@@ -438,7 +430,7 @@ def run_deterministic_review_checks(
                     findings.append(
                         f"Cited file missing at reviewed commit: `{rel_path}:{line_no}`."
                     )
-                elif line_no > total_lines:
+                elif total_lines >= 0 and line_no > total_lines:
                     findings.append(
                         f"Cited line out of bounds: `{rel_path}:{line_no}` (file has {total_lines} lines)."
                     )
@@ -787,10 +779,11 @@ def build_post_review_user_content(
                     f"mode={item.mode or 'none'}",
                     f"security_sensitive={item.security_sensitive}",
                 ]
-                if item.repro_command:
-                    detail_bits.append(f"command={item.repro_command}")
-                if item.crash_signature:
-                    detail_bits.append(f"crash={item.crash_signature}")
+                if not item.security_sensitive:
+                    if item.repro_command:
+                        detail_bits.append(f"command={item.repro_command}")
+                    if item.crash_signature:
+                        detail_bits.append(f"crash={item.crash_signature}")
                 stats_lines.append(
                     f"- [{item.severity}] {item.finding_title}: {', '.join(detail_bits)}"
                 )
@@ -803,12 +796,6 @@ def build_post_review_user_content(
         )
         if hold_reason:
             stats_lines.append(f"Security hold reason: {hold_reason}")
-        if pipeline_result.private_repro_path is not None:
-            stats_lines.append(f"Private repro bundle: {pipeline_result.private_repro_path}")
-            stats_lines.append(
-                "Release command: docker exec bitcoin-review-bot bitcoin-review-bot "
-                f"--config /data/config.toml queue-publish-held {pipeline_result.private_repro_path.stem}"
-            )
         if pipeline_result.stats_table:
             stats_lines.append(f"Stats table:\n{pipeline_result.stats_table}")
         if pipeline_result.bot_cycle_events:
@@ -830,13 +817,16 @@ def parse_meta_verdict(
     *,
     default: Literal["good", "attention", "flaw"] = "attention",
 ) -> Literal["good", "attention", "flaw"]:
-    """Parse Meta-Verdict: GOOD | ATTENTION | FLAW from auditor output."""
+    """Parse Meta-Verdict: GOOD | ATTENTION | FLAW using the first non-quoted match outside code fences."""
     if not text:
         return default
-    matches = _META_VERDICT_RE.findall(text)
+    unquoted_lines = [
+        ln for ln in strip_code_fences(text).splitlines() if not ln.lstrip(" \t").startswith(">")
+    ]
+    matches = _META_VERDICT_RE.findall("\n".join(unquoted_lines))
     if not matches:
         return default
-    val = matches[-1].strip().lower()
+    val = matches[0].strip().lower()
     if val == "good":
         return "good"
     if val == "flaw":
@@ -874,8 +864,18 @@ def save_post_review_report(
 ) -> Path | None:
     """Persist redacted .json and .md post-review reports under work_dir/post_reviews and prune old pairs."""
     try:
-        out_dir = Path(work_dir) / "post_reviews"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        work_path = Path(work_dir)
+        if is_symlink_or_reparse(work_path):
+            raise OSError(f"Refusing symlink work_dir: {work_path}")
+        out_dir = work_path / "post_reviews"
+        if is_symlink_or_reparse(out_dir):
+            raise OSError(f"Refusing symlink post_reviews directory: {out_dir}")
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(out_dir, 0o700)
+            except OSError:
+                pass
 
         now_utc = datetime.now(timezone.utc)
         ts = now_utc.strftime("%Y%m%dT%H%M%SZ")
@@ -962,8 +962,8 @@ def save_post_review_report(
             md_lines.extend(["", "## Fallback / Error", "", redacted_error])
         md_text = redact_secrets("\n".join(md_lines).rstrip() + "\n", extra_secrets)
 
-        json_path.write_text(json_text, encoding="utf-8")
-        md_path.write_text(md_text, encoding="utf-8")
+        atomic_write_text(json_path, json_text, mode=0o600)
+        atomic_write_text(md_path, md_text, mode=0o600)
 
         # Prune oldest report pairs beyond retain_reports
         keep = max(0, int(retain_reports))
@@ -982,7 +982,12 @@ def save_post_review_report(
                         pass
 
         return md_path
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[post-review] Failed to persist post-review report: {redact_secrets(str(exc), extra_secrets)}",
+            file=sys.stderr,
+            flush=True,
+        )
         return None
 
 
@@ -1077,6 +1082,7 @@ def run_post_review_audit(
         raw_findings = run_deterministic_review_checks(
             posted_review,
             repo_root=cfg.repository.clone_dir,
+            work_dir=cfg.repository.work_dir,
             head_sha=head_sha,
             payload=payload,
             worker_result=worker_result,

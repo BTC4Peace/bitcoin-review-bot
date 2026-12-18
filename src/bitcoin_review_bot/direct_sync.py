@@ -34,9 +34,16 @@ from bitcoin_review_bot.conflict_resolver import (
     is_subtree_merge_range,
     select_replay_commits,
 )
+from bitcoin_review_bot.fs_utils import (
+    atomic_write_json,
+    balance_markdown_closures,
+    is_symlink_or_reparse,
+    truncate_utf8,
+)
 from bitcoin_review_bot.git_ops import isolated_git_env, run_git
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
+from bitcoin_review_bot.lock import FileLock
 from bitcoin_review_bot.models import (
     DynamicVerificationResult,
     PipelineResult,
@@ -97,19 +104,7 @@ _CI_FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", 
 
 
 def _truncate_utf8_text(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return text
-    notice = "\n... [truncated]"
-    notice_bytes = len(notice.encode("utf-8"))
-    if max_bytes <= notice_bytes:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    head = encoded[: max_bytes - notice_bytes].decode("utf-8", errors="ignore").rstrip()
-    if not head:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return head + notice
+    return truncate_utf8(text, max_bytes)
 
 
 def _fetch_pr_ci_status(
@@ -296,10 +291,13 @@ def publish_held_queue_path(work_dir: Path) -> Path:
     return Path(work_dir) / "publish_held_queue.json"
 
 
-def load_manual_rereview_queue(work_dir: Path) -> list[dict[str, Any]]:
-    """Load manually queued PR re-review requests (resilient to missing/corrupt files)."""
+def _queues_lock(work_dir: Path) -> FileLock:
+    return FileLock(Path(work_dir) / "queues.lock", blocking=True, timeout_s=10.0)
+
+
+def _load_manual_rereview_queue_unlocked(work_dir: Path) -> list[dict[str, Any]]:
     qpath = manual_rereview_queue_path(work_dir)
-    if not qpath.is_file():
+    if is_symlink_or_reparse(qpath) or not qpath.is_file():
         return []
     try:
         raw = json.loads(qpath.read_text(encoding="utf-8"))
@@ -319,20 +317,22 @@ def load_manual_rereview_queue(work_dir: Path) -> list[dict[str, Any]]:
         if pr_num in seen:
             continue
         seen.add(pr_num)
-        result.append(
-            {
-                "pr_number": pr_num,
-                "allow_dynamic": bool(item.get("allow_dynamic", True)),
-                "collapse_prior": bool(item.get("collapse_prior", True)),
-                "allow_security_publish": bool(item.get("allow_security_publish", False)),
-                "requested_at": str(item.get("requested_at") or ""),
-            }
-        )
+        raw_sha = str(item.get("head_sha") or "").strip()
+        pinned_sha = raw_sha if _SHA40_RE.fullmatch(raw_sha) else ""
+        entry: dict[str, Any] = {
+            "pr_number": pr_num,
+            "allow_dynamic": bool(item.get("allow_dynamic", True)),
+            "collapse_prior": bool(item.get("collapse_prior", True)),
+            "allow_security_publish": bool(item.get("allow_security_publish", False)),
+            "requested_at": str(item.get("requested_at") or ""),
+        }
+        if pinned_sha:
+            entry["head_sha"] = pinned_sha
+        result.append(entry)
     return result
 
 
-def save_manual_rereview_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
-    """Atomically persist the manual re-review queue (removing file when empty)."""
+def _save_manual_rereview_queue_unlocked(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
     qpath = manual_rereview_queue_path(work_dir)
     normalized: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -341,35 +341,39 @@ def save_manual_rereview_queue(work_dir: Path, requests: Sequence[Mapping[str, A
         if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0 or pr_num in seen:
             continue
         seen.add(pr_num)
-        normalized.append(
-            {
-                "pr_number": pr_num,
-                "allow_dynamic": bool(item.get("allow_dynamic", True)),
-                "collapse_prior": bool(item.get("collapse_prior", True)),
-                "allow_security_publish": bool(item.get("allow_security_publish", False)),
-                "requested_at": str(item.get("requested_at") or ""),
-            }
-        )
+        raw_sha = str(item.get("head_sha") or "").strip()
+        pinned_sha = raw_sha if _SHA40_RE.fullmatch(raw_sha) else ""
+        entry: dict[str, Any] = {
+            "pr_number": pr_num,
+            "allow_dynamic": bool(item.get("allow_dynamic", True)),
+            "collapse_prior": bool(item.get("collapse_prior", True)),
+            "allow_security_publish": bool(item.get("allow_security_publish", False)),
+            "requested_at": str(item.get("requested_at") or ""),
+        }
+        if pinned_sha:
+            entry["head_sha"] = pinned_sha
+        normalized.append(entry)
     if not normalized:
+        if is_symlink_or_reparse(qpath):
+            raise OSError(f"Refusing to unlink symlink queue file: {qpath}")
         try:
             qpath.unlink(missing_ok=True)
         except OSError:
             pass
         return
-    qpath.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"requests": normalized}, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(qpath.parent), prefix=".manual_rereview_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_path, qpath)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(qpath, {"requests": normalized}, mode=0o600)
+
+
+def load_manual_rereview_queue(work_dir: Path) -> list[dict[str, Any]]:
+    """Load manually queued PR re-review requests (resilient to missing/corrupt files)."""
+    with _queues_lock(work_dir):
+        return _load_manual_rereview_queue_unlocked(work_dir)
+
+
+def save_manual_rereview_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
+    """Atomically persist the manual re-review queue (removing file when empty)."""
+    with _queues_lock(work_dir):
+        _save_manual_rereview_queue_unlocked(work_dir, requests)
 
 
 def enqueue_manual_rereview(
@@ -379,27 +383,33 @@ def enqueue_manual_rereview(
     allow_dynamic: bool = True,
     collapse_prior: bool = True,
     allow_security_publish: bool = False,
+    head_sha: str = "",
 ) -> dict[str, Any]:
     """Queue a specific target-repo PR number for Priority-0 re-review without label changes."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
         raise ValueError(f"pr_number must be a positive integer (got {pr_number!r}).")
-    existing = [req for req in load_manual_rereview_queue(work_dir) if req["pr_number"] != pr_number]
-    entry: dict[str, Any] = {
-        "pr_number": pr_number,
-        "allow_dynamic": bool(allow_dynamic),
-        "collapse_prior": bool(collapse_prior),
-        "allow_security_publish": bool(allow_security_publish),
-        "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    existing.append(entry)
-    save_manual_rereview_queue(work_dir, existing)
-    return entry
+    cleaned_sha = str(head_sha or "").strip()
+    if cleaned_sha and not _SHA40_RE.fullmatch(cleaned_sha):
+        raise ValueError(f"head_sha must be a 40-char hex commit SHA (got {head_sha!r}).")
+    with _queues_lock(work_dir):
+        existing = [req for req in _load_manual_rereview_queue_unlocked(work_dir) if req["pr_number"] != pr_number]
+        entry: dict[str, Any] = {
+            "pr_number": pr_number,
+            "allow_dynamic": bool(allow_dynamic),
+            "collapse_prior": bool(collapse_prior),
+            "allow_security_publish": bool(allow_security_publish),
+            "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if cleaned_sha:
+            entry["head_sha"] = cleaned_sha
+        existing.append(entry)
+        _save_manual_rereview_queue_unlocked(work_dir, existing)
+        return entry
 
 
-def load_publish_held_queue(work_dir: Path) -> list[dict[str, Any]]:
-    """Load Priority-0 operator requests to publish held security reviews."""
+def _load_publish_held_queue_unlocked(work_dir: Path) -> list[dict[str, Any]]:
     qpath = publish_held_queue_path(work_dir)
-    if not qpath.is_file():
+    if is_symlink_or_reparse(qpath) or not qpath.is_file():
         return []
     try:
         raw = json.loads(qpath.read_text(encoding="utf-8"))
@@ -427,8 +437,7 @@ def load_publish_held_queue(work_dir: Path) -> list[dict[str, Any]]:
     return result
 
 
-def save_publish_held_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
-    """Atomically persist the Priority-0 publish-held queue (removing file when empty)."""
+def _save_publish_held_queue_unlocked(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
     qpath = publish_held_queue_path(work_dir)
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -447,25 +456,26 @@ def save_publish_held_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]
             }
         )
     if not normalized:
+        if is_symlink_or_reparse(qpath):
+            raise OSError(f"Refusing to unlink symlink queue file: {qpath}")
         try:
             qpath.unlink(missing_ok=True)
         except OSError:
             pass
         return
-    qpath.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"requests": normalized}, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(qpath.parent), prefix=".publish_held_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_path, qpath)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(qpath, {"requests": normalized}, mode=0o600)
+
+
+def load_publish_held_queue(work_dir: Path) -> list[dict[str, Any]]:
+    """Load Priority-0 operator requests to publish held security reviews."""
+    with _queues_lock(work_dir):
+        return _load_publish_held_queue_unlocked(work_dir)
+
+
+def save_publish_held_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
+    """Atomically persist the Priority-0 publish-held queue (removing file when empty)."""
+    with _queues_lock(work_dir):
+        _save_publish_held_queue_unlocked(work_dir, requests)
 
 
 def enqueue_publish_held(
@@ -480,15 +490,16 @@ def enqueue_publish_held(
         raise ValueError(f"Invalid hold_id {hold_id!r}.")
     # Ensure the private repro bundle exists and is valid JSON before queueing.
     load_private_repro_bundle(work_dir, cleaned)
-    existing = [req for req in load_publish_held_queue(work_dir) if req["hold_id"] != cleaned]
-    entry: dict[str, Any] = {
-        "hold_id": cleaned,
-        "include_repro": bool(include_repro),
-        "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    existing.append(entry)
-    save_publish_held_queue(work_dir, existing)
-    return entry
+    with _queues_lock(work_dir):
+        existing = [req for req in _load_publish_held_queue_unlocked(work_dir) if req["hold_id"] != cleaned]
+        entry: dict[str, Any] = {
+            "hold_id": cleaned,
+            "include_repro": bool(include_repro),
+            "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        existing.append(entry)
+        _save_publish_held_queue_unlocked(work_dir, existing)
+        return entry
 
 
 def pending_audits_dir(work_dir: Path) -> Path:
@@ -532,20 +543,7 @@ def _delete_stale_target_pr_caches(work_dir: Path, pr_number: int) -> None:
 
 
 def _save_pending_audit(path: Path, record: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".pending_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(dict(record), fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(path, dict(record), mode=0o600)
 
 
 def _load_pending_audit(
@@ -1106,6 +1104,42 @@ def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
     return cleaned
 
 
+def _has_active_security_hold(
+    state: Mapping[str, Any],
+    *,
+    pr_number: int | None = None,
+    upstream_sha: str = "",
+) -> bool:
+    """Return True if an active (unpublished) security hold covers pr_number or upstream_sha."""
+    valid_pr = (
+        isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
+    )
+    norm_sha = (upstream_sha or "").strip().lower()
+    if valid_pr:
+        pr_reviews = state.get("pr_reviews")
+        if isinstance(pr_reviews, Mapping):
+            rec = pr_reviews.get(str(pr_number))
+            if isinstance(rec, Mapping) and bool(rec.get("security_hold")):
+                return True
+    held_list = state.get("held_security_reviews")
+    if isinstance(held_list, list):
+        for item in held_list:
+            if not isinstance(item, Mapping):
+                continue
+            if bool(item.get("published", False)):
+                continue
+            if valid_pr:
+                item_pr = item.get("pr_number")
+                if isinstance(item_pr, int) and not isinstance(item_pr, bool) and item_pr == pr_number:
+                    return True
+            if norm_sha:
+                for field in ("head_sha", "base_sha", "upstream_head_sha"):
+                    val = str(item.get(field) or "").strip().lower()
+                    if val and val == norm_sha:
+                        return True
+    return False
+
+
 def _normalize_issue_number(raw_val: Any) -> int | None:
     if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val > 0:
         return raw_val
@@ -1113,6 +1147,8 @@ def _normalize_issue_number(raw_val: Any) -> int | None:
 
 
 def load_direct_sync_state(path: Path) -> dict[str, Any]:
+    if is_symlink_or_reparse(path):
+        raise RuntimeError(f"Refusing symlink direct sync state file: {path}")
     if not path.is_file():
         return {
             "last_seen_sha": "",
@@ -1142,7 +1178,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
     if last_target_base and not _SHA40_RE.fullmatch(last_target_base):
         last_target_base = ""
     conflicts = [str(c) for c in raw.get("conflicts", []) if isinstance(c, str)]
-    return {
+    result_state: dict[str, Any] = {
         "last_seen_sha": last_sha,
         "updated_at": str(raw.get("updated_at") or ""),
         "conflicts": conflicts,
@@ -1159,14 +1195,20 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "webhook_last_detected_ref": str(raw.get("webhook_last_detected_ref") or "").strip(),
         "held_security_reviews": _normalize_held_security_reviews(raw.get("held_security_reviews")),
     }
+    raw_bot_uid = raw.get("bot_user_id")
+    if isinstance(raw_bot_uid, int) and not isinstance(raw_bot_uid, bool) and raw_bot_uid > 0:
+        result_state["bot_user_id"] = raw_bot_uid
+    raw_bot_login = str(raw.get("bot_login") or "").strip()
+    if raw_bot_login:
+        result_state["bot_login"] = raw_bot_login
+    return result_state
 
 
 def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     last_target_base = str(state.get("last_target_base_sha") or "").strip()
     if last_target_base and not _SHA40_RE.fullmatch(last_target_base):
         last_target_base = ""
-    payload = {
+    payload: dict[str, Any] = {
         "last_seen_sha": str(state.get("last_seen_sha") or ""),
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "conflicts": list(state.get("conflicts") or []),
@@ -1183,19 +1225,13 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "webhook_last_detected_ref": str(state.get("webhook_last_detected_ref") or "").strip(),
         "held_security_reviews": _normalize_held_security_reviews(state.get("held_security_reviews")),
     }
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    raw_bot_uid = state.get("bot_user_id")
+    if isinstance(raw_bot_uid, int) and not isinstance(raw_bot_uid, bool) and raw_bot_uid > 0:
+        payload["bot_user_id"] = raw_bot_uid
+    raw_bot_login = str(state.get("bot_login") or "").strip()
+    if raw_bot_login:
+        payload["bot_login"] = raw_bot_login
+    atomic_write_json(path, payload, mode=0o600)
 
 
 def _git_auth_env_for_url(repo_url: str, token: str) -> dict[str, str]:
@@ -1533,6 +1569,7 @@ def _post_upstream_pr_comment_and_labels(
     prior_comment_id: int | None = None,
     collapse_prior: bool = False,
     secrets: Sequence[str] = (),
+    state: dict[str, Any] | None = None,
 ) -> int | None:
     """Post the audit comment and attach upstream + review labels to an already-created PR."""
     marker = _format_review_comment_marker(pr_num, marker_head_sha) if marker_head_sha else ""
@@ -1556,6 +1593,7 @@ def _post_upstream_pr_comment_and_labels(
                 comment_id = cid
             user = posted.get("user")
             if isinstance(user, Mapping):
+                _record_observed_bot_identity(state, user)
                 uid = user.get("id")
                 if (
                     isinstance(uid, int)
@@ -1868,24 +1906,7 @@ def _refresh_open_pr_files_cache(
 
     if dirty and not dry_run:
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(cache_path.parent),
-                prefix=".open_pr_files_",
-                suffix=".tmp",
-            )
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(next_cache, fh, indent=2, sort_keys=True)
-                    fh.write("\n")
-                os.replace(tmp_path, cache_path)
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            atomic_write_json(cache_path, next_cache, mode=0o600, sort_keys=True)
         except OSError:
             pass
 
@@ -1979,11 +2000,15 @@ def _find_existing_target_pr(
     mirror_branch: str,
     sha: str,
     recent_prs: Sequence[Mapping[str, Any]],
+    trusted_authors: Sequence[str] = (),
+    trusted_author_associations: Sequence[str] = (),
 ) -> str:
-    """Return existing PR URL on target_repo matching branch, short SHA suffix, or commit URL."""
+    """Return existing PR URL on target_repo matching branch, short SHA suffix, or trusted commit URL."""
     short_sha = sha[:12].lower()
     commit_url = f"https://github.com/bitcoin/bitcoin/commit/{sha}".lower()
     owner_low = fork_owner.lower()
+    trusted_set = {a.strip().lower() for a in trusted_authors if isinstance(a, str) and a.strip()}
+    trusted_assocs = {a.strip().upper() for a in trusted_author_associations if isinstance(a, str) and a.strip()}
 
     for pr in recent_prs:
         head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
@@ -1998,9 +2023,21 @@ def _find_existing_target_pr(
                 or ref_low.endswith(f"/{short_sha}")
             ):
                 return str(pr.get("html_url") or "")
-        body = str(pr.get("body") or "").lower()
-        if commit_url in body:
-            return str(pr.get("html_url") or "")
+
+        user = pr.get("user") if isinstance(pr.get("user"), Mapping) else {}
+        author_login = str(user.get("login") or "").strip().lower()
+        author_assoc = str(pr.get("author_association") or "").strip().upper()
+        is_trusted_pr = (
+            (head_login == owner_low)
+            or (author_login in trusted_set)
+            or (bool(author_assoc) and author_assoc in trusted_assocs)
+        )
+        pr_state = str(pr.get("state") or "").strip().lower()
+        is_closed_unmerged = pr_state == "closed" and not pr.get("merged_at")
+        if is_trusted_pr and not (is_closed_unmerged and head_login != owner_low):
+            body = str(pr.get("body") or "").lower()
+            if commit_url in body:
+                return str(pr.get("html_url") or "")
 
     # Fallback exact head query in case the PR is older than the 100 most recent PRs.
     encoded_head = quote(f"{fork_owner}:{mirror_branch}", safe=":")
@@ -2028,15 +2065,23 @@ def _select_target_pr_queue(
     ds: DirectSyncConfig,
     recent_prs: Sequence[Mapping[str, Any]],
     pr_reviews: Mapping[str, Mapping[str, Any]],
+    *,
+    held_security_reviews: Sequence[Mapping[str, Any]] = (),
 ) -> list[tuple[int, str, dict[str, Any]]]:
     """Select eligible open target_repo PRs ordered by priority:
-    - Tier 2: trusted_authors (oldest PR first)
-    - Tier 3: maintainer-labeled queue_label (`needs-audit`) from non-trusted authors (oldest PR first)
+    - Tier 2: trusted_authors or own-fork bot PRs with queue_label (oldest PR first)
+    - Tier 3: maintainer-labeled queue_label (`needs-audit`) from non-trusted/external authors (oldest PR first)
     """
     trusted_set = {a.lower() for a in ds.trusted_authors}
     trusted_assocs = {a.upper() for a in ds.trusted_author_associations}
     queue_lbl = cfg.repository.queue_label.lower()
     reviewed_lbl = cfg.repository.reviewed_label.lower()
+    fork_repo_low = ds.fork_repo.strip().lower()
+    fork_owner_low = fork_repo_low.split("/", 1)[0]
+    hold_state = {
+        "pr_reviews": pr_reviews,
+        "held_security_reviews": list(held_security_reviews),
+    }
 
     candidates: list[tuple[int, int, str, dict[str, Any]]] = []
     for pr in recent_prs:
@@ -2081,15 +2126,24 @@ def _select_target_pr_queue(
         is_trusted = is_trusted_author or is_trusted_assoc
         pr_rec = pr_reviews.get(str(pr_num))
         last_head_sha = str(pr_rec.get("last_head_sha") or "") if isinstance(pr_rec, Mapping) else ""
-        if (
-            isinstance(pr_rec, Mapping)
-            and bool(pr_rec.get("security_hold"))
-            and last_head_sha.lower() == head_sha.lower()
-        ):
+        # Sticky responsible-disclosure hold: block held PR regardless of subsequent head_sha pushes.
+        if _has_active_security_hold(hold_state, pr_number=pr_num):
             continue
 
+        head_repo = head.get("repo") if isinstance(head.get("repo"), Mapping) else {}
+        head_repo_full = str(head_repo.get("full_name") or "").strip().lower()
+        head_user = head.get("user") if isinstance(head.get("user"), Mapping) else {}
+        head_login_low = str(head_user.get("login") or "").strip().lower()
+        is_own_fork_pr = bool(
+            (head_repo_full and head_repo_full == fork_repo_low)
+            or (not head_repo_full and head_login_low and head_login_low == fork_owner_low)
+        )
+
         if is_bot and has_needs_audit:
-            candidates.append((2, pr_num, "bot-re-audit", dict(pr)))
+            if is_own_fork_pr or is_trusted:
+                candidates.append((2, pr_num, "bot-re-audit", dict(pr)))
+            else:
+                candidates.append((3, pr_num, "needs-audit", dict(pr)))
         elif is_trusted:
             if has_needs_audit:
                 eligible = True
@@ -2122,7 +2176,7 @@ def _checkout_target_pr_for_review(
     base_sha: str,
     head_sha: str,
 ) -> tuple[str, str]:
-    """Fetch PR head via refs/pull/<N>/head from target_url and compute merge-base for accurate diff."""
+    """Fetch PR head via refs/pull/<N>/head from target_url and verify against vetted head_sha."""
     run_git(
         [
             "fetch",
@@ -2136,7 +2190,15 @@ def _checkout_target_pr_for_review(
     )
     resolved_head = run_git(["rev-parse", f"refs/remotes/target/pr-{pr_number}"], cwd=clone_dir).stdout.strip()
     if not _SHA40_RE.fullmatch(resolved_head):
-        resolved_head = head_sha
+        raise RuntimeError(
+            f"Fetched PR #{pr_number} ref did not resolve to a valid 40-char commit SHA ({resolved_head!r})."
+        )
+    expected_head = head_sha.strip()
+    if _SHA40_RE.fullmatch(expected_head) and resolved_head.lower() != expected_head.lower():
+        raise RuntimeError(
+            f"PR #{pr_number} head moved between REST snapshot ({expected_head[:12]}) and git fetch "
+            f"({resolved_head[:12]}); aborting to prevent TOCTOU race."
+        )
 
     resolved_base = base_sha
     probe_base = run_git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=clone_dir, check=False)
@@ -2160,57 +2222,7 @@ def _format_review_comment_marker(pr_number: int, head_sha: str) -> str:
 
 def _balance_details_tags(markdown: str) -> str:
     """Escape unmatched </details> tags and close unclosed fences/<details> outside code blocks."""
-    out_lines: list[str] = []
-    depth = 0
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-
-    for line in markdown.splitlines(keepends=True):
-        m_fence = _FENCE_LINE_RE.match(line)
-        if m_fence:
-            marker = m_fence.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len and line[m_fence.end() :].strip() == "":
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            out_lines.append(line)
-            continue
-
-        if in_fence:
-            out_lines.append(line)
-            continue
-
-        def _repl(match: re.Match[str]) -> str:
-            nonlocal depth
-            raw_tag = match.group(0)
-            is_close = bool(match.group(1))
-            if is_close:
-                if depth > 0:
-                    depth -= 1
-                    return raw_tag
-                return "&lt;/details>"
-            if raw_tag.rstrip().endswith("/>"):
-                return raw_tag
-            depth += 1
-            return raw_tag
-
-        out_lines.append(_DETAILS_TAG_RE.sub(_repl, line))
-
-    result = "".join(out_lines)
-    if in_fence:
-        if result and not result.endswith("\n"):
-            result += "\n"
-        result += fence_char * fence_len
-    if depth > 0:
-        if result and not result.endswith("\n"):
-            result += "\n"
-        result += "\n".join("</details>" for _ in range(depth))
-    return result
+    return balance_markdown_closures(markdown)
 
 
 def _wrap_superseded_review_body(old_body: str, *, max_chars: int = _GITHUB_HARD_COMMENT_CHARS) -> str:
@@ -2394,17 +2406,63 @@ def _collapse_superseded_target_pr_reviews(
     return collapsed
 
 
+def _is_trusted_bot_identity(
+    user: Mapping[str, Any],
+    *,
+    expected_bot_user_id: int | None = None,
+    expected_bot_login: str = "",
+    fork_owner: str = "",
+) -> bool:
+    """Verify a GitHub user object matches our App bot identity (or fork owner when configured)."""
+    user_type = str(user.get("type") or "").strip().lower()
+    login = str(user.get("login") or "").strip().lower()
+    uid = user.get("id")
+    valid_uid = uid if (isinstance(uid, int) and not isinstance(uid, bool) and uid > 0) else None
+    fork_low = fork_owner.strip().lower()
+    if fork_low and login == fork_low:
+        return True
+    if user_type != "bot":
+        return False
+    if (
+        isinstance(expected_bot_user_id, int)
+        and not isinstance(expected_bot_user_id, bool)
+        and expected_bot_user_id > 0
+    ):
+        return valid_uid == expected_bot_user_id
+    exp_login = expected_bot_login.strip().lower()
+    if exp_login:
+        return login == exp_login
+    return True
+
+
+def _record_observed_bot_identity(state: dict[str, Any] | None, user: Any) -> None:
+    if state is None or not isinstance(user, Mapping):
+        return
+    if str(user.get("type") or "").strip().lower() != "bot":
+        return
+    uid = user.get("id")
+    if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+        state["bot_user_id"] = uid
+    login = str(user.get("login") or "").strip()
+    if login:
+        state["bot_login"] = login
+
+
 def _inspect_existing_target_pr_review_comments(
     rest_client: GitHubClient,
     token: str,
     target_repo: str,
     pr_number: int,
     head_sha: str,
+    *,
+    expected_bot_user_id: int | None = None,
+    expected_bot_login: str = "",
+    fork_owner: str = "",
 ) -> tuple[bool, bool, int | None]:
     """Check existing bot review comments on a target PR when local state has no record.
 
     Returns (already_reviewed_at_head, has_any_prior_review, latest_matched_comment_id).
-    Only inspects Bot-authored comments so human commenters cannot spoof the marker.
+    Only inspects verified own-bot (or fork-owner) comments so external users/bots cannot spoof markers.
     """
     short_head = head_sha.strip()[:12].lower()
     already_at_head = False
@@ -2436,7 +2494,12 @@ def _inspect_existing_target_pr_review_comments(
             user = item.get("user")
             if not isinstance(user, Mapping):
                 continue
-            if str(user.get("type") or "").strip().lower() != "bot":
+            if not _is_trusted_bot_identity(
+                user,
+                expected_bot_user_id=expected_bot_user_id,
+                expected_bot_login=expected_bot_login,
+                fork_owner=fork_owner,
+            ):
                 continue
             body = item.get("body")
             if not isinstance(body, str) or not body.strip():
@@ -2493,6 +2556,7 @@ def _post_target_pr_review_and_labels(
     collapse_prior: bool = False,
     update_labels: bool = True,
     secrets: Sequence[str] = (),
+    state: dict[str, Any] | None = None,
 ) -> int | None:
     marker = _format_review_comment_marker(pr_number, head_sha)
     safe_audit = neutralize_github_refs(audit_markdown)
@@ -2518,6 +2582,7 @@ def _post_target_pr_review_and_labels(
             new_comment_id = cid
         user = created.get("user")
         if isinstance(user, Mapping):
+            _record_observed_bot_identity(state, user)
             uid = user.get("id")
             if (
                 isinstance(uid, int)
@@ -2569,11 +2634,15 @@ def _post_target_pr_review_and_labels(
                     "DELETE",
                     f"/repos/{ds.target_repo}/issues/{pr_number}/labels/{encoded_q}",
                     app_token,
-                    retry=False,
+                    retry=True,
                     accept_statuses=frozenset({200, 204, 404}),
                 )
-            except GitHubClientError:
-                pass
+            except GitHubClientError as exc:
+                _log_err(
+                    f"Warning: failed to remove label {cfg.repository.queue_label!r} from "
+                    f"{ds.target_repo}#{pr_number}: {_format_exc(exc)}",
+                    secrets,
+                )
 
     has_prior_id = (
         isinstance(prior_comment_id, int)
@@ -3240,6 +3309,37 @@ def _summarize_repro_for_hold_alert(
     return redact_secrets(outcome_str, secrets), redact_secrets("; ".join(summary_parts), secrets)
 
 
+def _pin_held_commit(clone_dir: Path, hold_id: str, commit_sha: str) -> None:
+    """Pin a held detached commit under refs/review-bot/held/<hold_id> so git gc cannot prune it."""
+    cleaned_sha = str(commit_sha or "").strip()
+    if (
+        not HOLD_ID_RE.fullmatch(hold_id)
+        or not _SHA40_RE.fullmatch(cleaned_sha)
+        or not (clone_dir / ".git").exists()
+    ):
+        return
+    try:
+        probe = run_git(["cat-file", "-e", f"{cleaned_sha}^{{commit}}"], cwd=clone_dir, check=False)
+        if probe.returncode == 0:
+            run_git(
+                ["update-ref", f"refs/review-bot/held/{hold_id}", cleaned_sha],
+                cwd=clone_dir,
+                check=False,
+            )
+    except Exception:
+        pass
+
+
+def _unpin_held_commit(clone_dir: Path, hold_id: str) -> None:
+    """Remove the GC-pin ref for a held commit once published (best-effort)."""
+    if not HOLD_ID_RE.fullmatch(hold_id) or not (clone_dir / ".git").exists():
+        return
+    try:
+        run_git(["update-ref", "-d", f"refs/review-bot/held/{hold_id}"], cwd=clone_dir, check=False)
+    except Exception:
+        pass
+
+
 def _handle_security_hold(
     cfg: BotConfig,
     *,
@@ -3300,8 +3400,17 @@ def _handle_security_hold(
         security_hold_reasons=reasons,
         repro_summary=result.repro_result,
         publish_metadata=publish_metadata,
+        repo_root=cfg.repository.clone_dir,
         extra_secrets=effective_secrets,
     )
+    pin_sha = str(
+        publish_metadata.get("cherry_commit_sha")
+        or publish_metadata.get("clean_push_sha")
+        or publish_metadata.get("resolved_head_sha")
+        or head_sha
+        or ""
+    ).strip()
+    _pin_held_commit(cfg.repository.clone_dir, hold_id, pin_sha)
 
     reason_summary = redact_secrets(
         "; ".join(reasons) or result.security_hold_reason or "Security-sensitive reproduced finding",
@@ -3472,56 +3581,31 @@ def _mark_private_repro_bundle_published(
     bundle["published_at_utc"] = published_at_utc
     out_dir = Path(work_dir) / "private_repros"
     json_path = out_dir / f"{hold_id}.json"
-    if json_path.is_symlink():
+    if is_symlink_or_reparse(json_path):
         raise ValueError(f"Refusing symlink private repro bundle: {json_path}")
-    payload = json.dumps(bundle, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{json_path.name}.", suffix=".tmp", dir=str(out_dir))
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name == "posix":
-            os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, json_path)
-        if os.name == "posix":
-            os.chmod(json_path, 0o600)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(json_path, bundle, mode=0o600, ensure_ascii=False)
 
 
 def _clear_cli_held_review_if_present(work_dir: Path, pr_number: int) -> None:
     cli_held_path = Path(work_dir) / "cli_held_reviews.json"
-    if not cli_held_path.is_file() or cli_held_path.is_symlink():
-        return
-    try:
-        raw = json.loads(cli_held_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return
-    if not isinstance(raw, dict) or str(pr_number) not in raw:
-        return
-    raw.pop(str(pr_number), None)
-    if not raw:
+    with _queues_lock(work_dir):
+        if is_symlink_or_reparse(cli_held_path) or not cli_held_path.is_file():
+            return
         try:
-            cli_held_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return
-    fd, tmp_name = tempfile.mkstemp(dir=str(cli_held_path.parent), prefix=".cli_held_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(raw, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_path, cli_held_path)
-    except Exception:
+            raw = json.loads(cli_held_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict) or str(pr_number) not in raw:
+            return
+        raw.pop(str(pr_number), None)
+        if not raw:
+            try:
+                cli_held_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
         try:
-            tmp_path.unlink(missing_ok=True)
+            atomic_write_json(cli_held_path, raw, mode=0o600)
         except OSError:
             pass
 
@@ -3541,6 +3625,7 @@ def _execute_publish_held_queue(
     dry_run: bool,
     secrets: Sequence[str],
     notifier: DiscordWebhookNotifier,
+    recent_target_prs: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[bool, bool]:
     """Process Priority-0 queued operator releases for held security reviews.
 
@@ -3610,6 +3695,20 @@ def _execute_publish_held_queue(
         post_review_body = publish_body
 
         try:
+            bundle_target_repo = str(bundle.get("target_repo") or "").strip()
+            if source_kind in (
+                "p1_upstream",
+                "pending_conflict",
+                "auto_drop",
+                "p2_target_pr",
+                "p0_manual_rereview",
+            ):
+                if bundle_target_repo and bundle_target_repo.lower() != ds.target_repo.lower():
+                    raise ValueError(
+                        f"Held bundle {hold_id} targets {bundle_target_repo!r}, which does not match "
+                        f"configured direct_sync.target_repo {ds.target_repo!r}."
+                    )
+
             if source_kind in ("p1_upstream", "pending_conflict"):
                 sha = str(meta.get("head_sha") or bundle.get("head_sha") or "").strip()
                 up_base = str(meta.get("base_sha") or bundle.get("base_sha") or "").strip()
@@ -3636,85 +3735,110 @@ def _execute_publish_held_queue(
                 )
                 raw_title = str(meta.get("raw_title") or pr_title)
 
-                if mode in ("cherry_picked", "original_commits"):
-                    need_prepare = not cherry_commit_sha
-                    if cherry_commit_sha:
-                        probe = run_git(
-                            ["cat-file", "-e", f"{cherry_commit_sha}^{{commit}}"],
-                            cwd=cfg.repository.clone_dir,
-                            check=False,
-                        )
-                        need_prepare = probe.returncode != 0
-                    if need_prepare and up_base and sha:
-                        prep_mode, prep_sha, prep_tree, prep_msg = _prepare_mirror_commit(
-                            cfg.repository.clone_dir,
-                            base_sha=up_base,
-                            head_sha=sha,
-                            target_base_sha=target_base_sha,
-                        )
-                        if prep_mode in ("fast_path", "original_commits", "cherry_picked"):
-                            mode = prep_mode
-                            cherry_commit_sha = "" if prep_mode == "fast_path" else prep_sha
-                            cherry_tree_sha = prep_tree
-                            cherry_msg = prep_msg
-                        else:
-                            raise RuntimeError(
-                                f"Cannot restore commit for held {source_kind} {hold_id}: _prepare_mirror_commit returned {prep_mode}"
+                existing_held_url = ""
+                if sha:
+                    existing_held_url = _find_existing_target_pr(
+                        rest_client,
+                        read_token,
+                        ds.target_repo,
+                        fork_owner=ds.fork_repo.split("/", 1)[0],
+                        mirror_branch=mirror_branch,
+                        sha=sha,
+                        recent_prs=recent_target_prs,
+                        trusted_authors=ds.trusted_authors,
+                        trusted_author_associations=ds.trusted_author_associations,
+                    )
+
+                if existing_held_url:
+                    _log_info(
+                        f"[P0 publish-held] PR already exists on {ds.target_repo} for {hold_id} "
+                        f"({existing_held_url}); marking published without opening a duplicate PR.",
+                        secrets,
+                    )
+                    published_pr_url = existing_held_url
+                    published_is_draft = draft_pr
+                    published_action = "already-opened"
+                    published_mode = mode
+                    published_head_sha = str(meta.get("effective_audit_head") or cherry_commit_sha or sha)
+                else:
+                    if mode in ("cherry_picked", "original_commits"):
+                        need_prepare = not cherry_commit_sha
+                        if cherry_commit_sha:
+                            probe = run_git(
+                                ["cat-file", "-e", f"{cherry_commit_sha}^{{commit}}"],
+                                cwd=cfg.repository.clone_dir,
+                                check=False,
                             )
+                            need_prepare = probe.returncode != 0
+                        if need_prepare and up_base and sha:
+                            prep_mode, prep_sha, prep_tree, prep_msg = _prepare_mirror_commit(
+                                cfg.repository.clone_dir,
+                                base_sha=up_base,
+                                head_sha=sha,
+                                target_base_sha=target_base_sha,
+                            )
+                            if prep_mode in ("fast_path", "original_commits", "cherry_picked"):
+                                mode = prep_mode
+                                cherry_commit_sha = "" if prep_mode == "fast_path" else prep_sha
+                                cherry_tree_sha = prep_tree
+                                cherry_msg = prep_msg
+                            else:
+                                raise RuntimeError(
+                                    f"Cannot restore commit for held {source_kind} {hold_id}: _prepare_mirror_commit returned {prep_mode}"
+                                )
 
-                tok = get_app_token()
-                upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
-                created_pr_num_holder: list[int] = []
-                posted_comment_id_holder: list[int | None] = []
+                    tok = get_app_token()
+                    upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+                    created_pr_num_holder: list[int] = []
+                    posted_comment_id_holder: list[int | None] = []
 
-                def _on_created_held(created_num: int, _created_url: str) -> None:
-                    created_pr_num_holder.append(created_num)
+                    def _on_created_held(created_num: int, _created_url: str) -> None:
+                        created_pr_num_holder.append(created_num)
 
-                def _on_comment_held(_num: int, cid: int | None) -> None:
-                    posted_comment_id_holder.append(cid)
+                    def _on_comment_held(_num: int, cid: int | None) -> None:
+                        posted_comment_id_holder.append(cid)
 
-                published_pr_url = _publish_branch_and_pr(
-                    cfg,
-                    ds,
-                    fork_token=fork_token,
-                    app_token=tok,
-                    rest_client=rest_client,
-                    mode=mode,
-                    head_sha=sha,
-                    target_base_sha=stored_target_base,
-                    mirror_branch=mirror_branch,
-                    cherry_commit_sha=cherry_commit_sha,
-                    cherry_tree_sha=cherry_tree_sha,
-                    cherry_msg="" if draft_pr else cherry_msg,
-                    pr_title=pr_title,
-                    pr_body=pr_body,
-                    audit_markdown=publish_body,
-                    help_wanted=help_wanted,
-                    upstream_labels=upstream_labels,
-                    on_pr_created=_on_created_held,
-                    draft=draft_pr,
-                    marker_head_sha=cherry_commit_sha if auto_resolved else "",
-                    on_comment_posted=_on_comment_held,
-                )
-                published_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
-                published_is_draft = draft_pr
-                published_action = "opened (unblocked conflict)" if source_kind == "pending_conflict" else "opened"
-                published_mode = mode
-                published_head_sha = str(meta.get("effective_audit_head") or cherry_commit_sha or sha)
+                    published_pr_url = _publish_branch_and_pr(
+                        cfg,
+                        ds,
+                        fork_token=fork_token,
+                        app_token=tok,
+                        rest_client=rest_client,
+                        mode=mode,
+                        head_sha=sha,
+                        target_base_sha=stored_target_base,
+                        mirror_branch=mirror_branch,
+                        cherry_commit_sha=cherry_commit_sha,
+                        cherry_tree_sha=cherry_tree_sha,
+                        cherry_msg="" if draft_pr else cherry_msg,
+                        pr_title=pr_title,
+                        pr_body=pr_body,
+                        audit_markdown=publish_body,
+                        help_wanted=help_wanted,
+                        upstream_labels=upstream_labels,
+                        on_pr_created=_on_created_held,
+                        draft=draft_pr,
+                        marker_head_sha=cherry_commit_sha if auto_resolved else "",
+                        on_comment_posted=_on_comment_held,
+                    )
+                    published_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
+                    published_is_draft = draft_pr
+                    published_action = "opened (unblocked conflict)" if source_kind == "pending_conflict" else "opened"
+                    published_mode = mode
+                    published_head_sha = str(meta.get("effective_audit_head") or cherry_commit_sha or sha)
 
-                if draft_pr and auto_resolved and published_pr_num is not None and cherry_commit_sha:
-                    auto_entry: dict[str, Any] = {
-                        "upstream_base_sha": up_base,
-                        "upstream_head_sha": sha,
-                        "mirror_branch": mirror_branch,
-                        "bot_pushed_sha": cherry_commit_sha,
-                        "conflict_files": conflict_files_list,
-                        "pr_title": pr_title,
-                    }
-                    if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
-                        auto_entry["last_comment_id"] = posted_comment_id_holder[0]
-                    state.setdefault("auto_resolved_prs", {})[str(published_pr_num)] = auto_entry
-                    state["last_target_base_sha"] = target_base_sha
+                    if draft_pr and auto_resolved and published_pr_num is not None and cherry_commit_sha:
+                        auto_entry: dict[str, Any] = {
+                            "upstream_base_sha": up_base,
+                            "upstream_head_sha": sha,
+                            "mirror_branch": mirror_branch,
+                            "bot_pushed_sha": cherry_commit_sha,
+                            "conflict_files": conflict_files_list,
+                            "pr_title": pr_title,
+                        }
+                        if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
+                            auto_entry["last_comment_id"] = posted_comment_id_holder[0]
+                        state.setdefault("auto_resolved_prs", {})[str(published_pr_num)] = auto_entry
 
                 pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
                 if sha in pending_map or sha in state.get("conflicts", []):
@@ -3724,9 +3848,16 @@ def _execute_publish_held_queue(
                     conflicts_changed = True
 
             elif source_kind == "auto_drop":
-                pr_num = int(meta.get("pr_number") or bundle.get("pr_number") or 0)
+                raw_pr_num = meta.get("pr_number") if meta.get("pr_number") is not None else bundle.get("pr_number")
+                if isinstance(raw_pr_num, bool) or not isinstance(raw_pr_num, int) or raw_pr_num <= 0:
+                    raise ValueError(f"Held auto_drop bundle {hold_id} has invalid pr_number: {raw_pr_num!r}")
+                pr_num = int(raw_pr_num)
                 mirror_branch = str(meta.get("mirror_branch") or "").strip()
                 clean_push_sha = str(meta.get("clean_push_sha") or bundle.get("head_sha") or "").strip()
+                if not mirror_branch or not _SHA40_RE.fullmatch(clean_push_sha):
+                    raise ValueError(
+                        f"Held auto_drop bundle {hold_id} missing valid mirror_branch/clean_push_sha."
+                    )
                 clean_mode = str(meta.get("clean_mode") or "cherry_picked").strip()
                 prior_comment_id = meta.get("prior_comment_id")
                 is_draft = bool(meta.get("is_draft", True))
@@ -3735,6 +3866,28 @@ def _execute_publish_held_queue(
                 published_pr_url = str(
                     meta.get("pr_url") or bundle.get("url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
                 )
+
+                # Verify live PR is still open and has not received external manual commits before force-pushing.
+                live_pr = _fetch_target_pr_by_number(rest_client, read_token, ds.target_repo, pr_num)
+                if live_pr is None or str(live_pr.get("state") or "").strip().lower() != "open":
+                    raise RuntimeError(
+                        f"Held auto_drop PR #{pr_num} is no longer open on {ds.target_repo}; refusing force-push."
+                    )
+                auto_map_cur = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
+                expected_bot_sha = str(
+                    meta.get("bot_pushed_sha")
+                    or (auto_map_cur.get(str(pr_num)) or {}).get("bot_pushed_sha")
+                    or ""
+                ).strip()
+                live_head_obj = live_pr.get("head") if isinstance(live_pr.get("head"), Mapping) else {}
+                live_head_sha = str(live_head_obj.get("sha") or "").strip()
+                if expected_bot_sha and live_head_sha.lower() != expected_bot_sha.lower():
+                    raise RuntimeError(
+                        f"Held auto_drop PR #{pr_num} head SHA changed externally "
+                        f"({live_head_sha[:12]} != {expected_bot_sha[:12]}); refusing force-push."
+                    )
+                if not node_id:
+                    node_id = str(live_pr.get("node_id") or "").strip()
 
                 fork_url = f"https://github.com/{ds.fork_repo}.git"
                 push_env = _git_auth_env_for_url(fork_url, fork_token)
@@ -3768,14 +3921,11 @@ def _execute_publish_held_queue(
                     ),
                     collapse_prior=True,
                     secrets=secrets,
+                    state=state,
                 )
 
                 promoted = False
                 if is_draft:
-                    if not node_id:
-                        live_pr = _fetch_target_pr_by_number(rest_client, read_token, ds.target_repo, pr_num)
-                        if live_pr:
-                            node_id = str(live_pr.get("node_id") or "").strip()
                     promoted = _promote_draft_pr_to_ready(
                         rest_client,
                         tok,
@@ -3787,6 +3937,13 @@ def _execute_publish_held_queue(
                 auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
                 auto_map.pop(str(pr_num), None)
                 state["auto_resolved_prs"] = auto_map
+                pr_reviews_auto = _normalize_pr_reviews(state.get("pr_reviews"))
+                if str(pr_num) in pr_reviews_auto:
+                    rec_auto = dict(pr_reviews_auto[str(pr_num)])
+                    rec_auto.pop("security_hold", None)
+                    rec_auto["last_head_sha"] = clean_push_sha
+                    pr_reviews_auto[str(pr_num)] = rec_auto
+                    state["pr_reviews"] = pr_reviews_auto
 
                 published_pr_num = pr_num
                 published_is_draft = bool(is_draft and not promoted)
@@ -3796,7 +3953,10 @@ def _execute_publish_held_queue(
                 post_review_body = comment_body
 
             elif source_kind in ("p2_target_pr", "p0_manual_rereview", "cli_review_pr"):
-                pr_num = int(meta.get("pr_number") or bundle.get("pr_number") or 0)
+                raw_pr_num = meta.get("pr_number") if meta.get("pr_number") is not None else bundle.get("pr_number")
+                if isinstance(raw_pr_num, bool) or not isinstance(raw_pr_num, int) or raw_pr_num <= 0:
+                    raise ValueError(f"Held {source_kind} bundle {hold_id} has invalid pr_number: {raw_pr_num!r}")
+                pr_num = int(raw_pr_num)
                 head_sha = str(meta.get("head_sha") or bundle.get("head_sha") or "").strip()
                 update_labels = (
                     False
@@ -3810,44 +3970,78 @@ def _execute_publish_held_queue(
                 )
                 prior_comment_id = meta.get("prior_comment_id")
                 collapse_prior = bool(meta.get("collapse_prior", True))
-                published_pr_url = str(
-                    bundle.get("url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
-                )
 
-                tok = get_app_token()
-                posted_cid = _post_target_pr_review_and_labels(
-                    cfg,
-                    ds,
-                    app_token=tok,
-                    rest_client=rest_client,
-                    pr_number=pr_num,
-                    audit_markdown=publish_body,
-                    help_wanted=help_wanted,
-                    remove_queue_label=remove_queue_label,
-                    head_sha=head_sha,
-                    prior_comment_id=(
-                        prior_comment_id
-                        if isinstance(prior_comment_id, int)
-                        and not isinstance(prior_comment_id, bool)
-                        and prior_comment_id > 0
-                        else None
-                    ),
-                    collapse_prior=collapse_prior,
-                    update_labels=update_labels,
-                    secrets=secrets,
-                )
+                cli_repo = str(bundle.get("target_repo") or meta.get("owner_repo") or "").strip()
+                if source_kind == "cli_review_pr" and cli_repo and cli_repo.lower() != ds.target_repo.lower():
+                    # Route CLI review bundle strictly to its own target repository via GitHubClient.
+                    cli_client = GitHubClient(
+                        owner_repo=cli_repo,
+                        token_env=cfg.repository.github_token_env,
+                    )
+                    marker = _format_review_comment_marker(pr_num, head_sha)
+                    safe_audit = neutralize_github_refs(publish_body)
+                    max_body = max(0, cfg.pipeline.max_comment_chars - len(marker))
+                    final_cli_body = marker + safe_audit[:max_body]
+                    cli_client.post_pr_comment(pr_num, final_cli_body)
+                    if update_labels:
+                        add_lbls = [cfg.repository.reviewed_label] if cfg.repository.reviewed_label else []
+                        if (
+                            help_wanted
+                            and cfg.repository.help_wanted_label
+                            and cfg.repository.help_wanted_label.lower() not in {n.lower() for n in add_lbls}
+                        ):
+                            add_lbls.append(cfg.repository.help_wanted_label)
+                        rem_lbls = (
+                            [cfg.repository.queue_label]
+                            if remove_queue_label
+                            and cfg.repository.queue_label.lower() not in {n.lower() for n in add_lbls}
+                            else []
+                        )
+                        if add_lbls or rem_lbls:
+                            cli_client.update_pr_labels(pr_num, add=add_lbls, remove=rem_lbls)
+                    _clear_cli_held_review_if_present(cfg.repository.work_dir, pr_num)
+                    published_pr_url = str(
+                        bundle.get("url") or f"https://github.com/{cli_repo}/pull/{pr_num}"
+                    )
+                else:
+                    published_pr_url = str(
+                        bundle.get("url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
+                    )
+                    tok = get_app_token()
+                    posted_cid = _post_target_pr_review_and_labels(
+                        cfg,
+                        ds,
+                        app_token=tok,
+                        rest_client=rest_client,
+                        pr_number=pr_num,
+                        audit_markdown=publish_body,
+                        help_wanted=help_wanted,
+                        remove_queue_label=remove_queue_label,
+                        head_sha=head_sha,
+                        prior_comment_id=(
+                            prior_comment_id
+                            if isinstance(prior_comment_id, int)
+                            and not isinstance(prior_comment_id, bool)
+                            and prior_comment_id > 0
+                            else None
+                        ),
+                        collapse_prior=collapse_prior,
+                        update_labels=update_labels,
+                        secrets=secrets,
+                        state=state,
+                    )
 
-                pr_reviews_map = _normalize_pr_reviews(state.get("pr_reviews"))
-                pr_key = str(pr_num)
-                existing_rec = dict(pr_reviews_map.get(pr_key) or {"count": 1, "last_head_sha": head_sha})
-                existing_rec.pop("security_hold", None)
-                if head_sha:
-                    existing_rec["last_head_sha"] = head_sha
-                if isinstance(posted_cid, int) and not isinstance(posted_cid, bool) and posted_cid > 0:
-                    existing_rec["last_comment_id"] = posted_cid
-                pr_reviews_map[pr_key] = existing_rec
-                state["pr_reviews"] = pr_reviews_map
-                _clear_cli_held_review_if_present(cfg.repository.work_dir, pr_num)
+                    pr_reviews_map = _normalize_pr_reviews(state.get("pr_reviews"))
+                    pr_key = str(pr_num)
+                    existing_rec = dict(pr_reviews_map.get(pr_key) or {"count": 1, "last_head_sha": head_sha})
+                    existing_rec.pop("security_hold", None)
+                    if head_sha:
+                        existing_rec["last_head_sha"] = head_sha
+                    if isinstance(posted_cid, int) and not isinstance(posted_cid, bool) and posted_cid > 0:
+                        existing_rec["last_comment_id"] = posted_cid
+                    pr_reviews_map[pr_key] = existing_rec
+                    state["pr_reviews"] = pr_reviews_map
+                    _clear_cli_held_review_if_present(cfg.repository.work_dir, pr_num)
 
                 published_pr_num = pr_num
                 published_is_draft = bool(meta.get("is_draft", False))
@@ -3866,6 +4060,7 @@ def _execute_publish_held_queue(
 
         published_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         _mark_private_repro_bundle_published(cfg.repository.work_dir, hold_id, published_at_utc)
+        _unpin_held_commit(cfg.repository.clone_dir, hold_id)
         for h_item in state.get("held_security_reviews") or []:
             if isinstance(h_item, dict) and h_item.get("hold_id") == hold_id:
                 h_item["published"] = True
@@ -3904,9 +4099,10 @@ def _execute_publish_held_queue(
         )
 
     if not dry_run and completed_or_dropped:
-        latest_q = load_publish_held_queue(cfg.repository.work_dir)
-        still_pending = [item for item in latest_q if str(item["hold_id"]) not in completed_or_dropped]
-        save_publish_held_queue(cfg.repository.work_dir, still_pending)
+        with _queues_lock(cfg.repository.work_dir):
+            latest_q = _load_publish_held_queue_unlocked(cfg.repository.work_dir)
+            still_pending = [item for item in latest_q if str(item["hold_id"]) not in completed_or_dropped]
+            _save_publish_held_queue_unlocked(cfg.repository.work_dir, still_pending)
 
     return all_ok, conflicts_changed
 
@@ -3965,6 +4161,8 @@ def _reconcile_auto_resolved_prs(
         entry = auto_map[pr_key]
         pr_num = int(pr_key)
         cfiles = set(entry.get("conflict_files") or [])
+        if _has_active_security_hold(state, pr_number=pr_num, upstream_sha=entry.get("upstream_head_sha", "")):
+            continue
 
         # Fetch live PR status (checks closed/merged AND guards against overwriting manual human commits).
         try:
@@ -4013,13 +4211,7 @@ def _reconcile_auto_resolved_prs(
             continue
 
         # Skip unrelated merges on master unless conflict_files overlap changed_on_master.
-        is_semantic_entry = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
-        if is_semantic_entry:
-            if entry.get("last_attempted_base_sha", "").lower() == target_base_sha.lower():
-                continue
-            if changed_on_master and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master):
-                continue
-        elif changed_on_master and cfiles and not (changed_on_master & cfiles):
+        if changed_on_master and cfiles and not (changed_on_master & cfiles):
             continue
 
         up_base = entry["upstream_base_sha"]
@@ -4183,6 +4375,8 @@ def _reconcile_auto_resolved_prs(
                 repo_url=ds.upstream_url,
                 overlapping_open_prs=auto_drop_overlap,
                 allow_dynamic=True,
+                extra_secrets=secrets,
+                persist_private_repro=False,
                 **worker_patch_kw,
                 **dyn_target_kw,
                 **extra_worker_kw,
@@ -4227,6 +4421,21 @@ def _reconcile_auto_resolved_prs(
                 "and ran a fresh audit below.\n\n"
             )
             auto_pr_url_held = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+            _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
+            pr_reviews_auto_held = _normalize_pr_reviews(state.get("pr_reviews"))
+            prior_auto_rec = pr_reviews_auto_held.get(pr_key, {"count": 0, "last_head_sha": ""})
+            prior_auto_cnt = int(prior_auto_rec.get("count", 0)) if isinstance(prior_auto_rec, Mapping) else 0
+            held_pr_entry: dict[str, Any] = {
+                "count": prior_auto_cnt + 1,
+                "last_head_sha": clean_push_sha,
+                "security_hold": True,
+            }
+            if isinstance(entry.get("last_comment_id"), int) and not isinstance(entry.get("last_comment_id"), bool):
+                held_pr_entry["last_comment_id"] = entry["last_comment_id"]
+            elif isinstance(prior_auto_rec.get("last_comment_id"), int) and not isinstance(prior_auto_rec.get("last_comment_id"), bool):
+                held_pr_entry["last_comment_id"] = prior_auto_rec["last_comment_id"]
+            pr_reviews_auto_held[pr_key] = held_pr_entry
+            state["pr_reviews"] = pr_reviews_auto_held
             auto_map.pop(pr_key, None)
             dirty_state = True
             daily_count, processed_new, _, _ = _handle_security_hold(
@@ -4243,6 +4452,7 @@ def _reconcile_auto_resolved_prs(
                     "pr_number": pr_num,
                     "pr_url": auto_pr_url_held,
                     "mirror_branch": entry["mirror_branch"],
+                    "bot_pushed_sha": entry["bot_pushed_sha"],
                     "clean_mode": clean_mode,
                     "clean_push_sha": clean_push_sha,
                     "upstream_base_sha": up_base,
@@ -4297,6 +4507,7 @@ def _reconcile_auto_resolved_prs(
             prior_comment_id=entry.get("last_comment_id"),
             collapse_prior=True,
             secrets=secrets,
+            state=state,
         )
 
         promoted = False
@@ -4438,7 +4649,12 @@ def _sync_conflict_tracking_issue(
                         if not isinstance(item, Mapping) or "pull_request" in item:
                             continue
                         user = item.get("user") if isinstance(item.get("user"), Mapping) else {}
-                        if str(user.get("type") or "").strip().lower() != "bot":
+                        if not _is_trusted_bot_identity(
+                            user,
+                            expected_bot_user_id=state.get("bot_user_id"),
+                            expected_bot_login=str(state.get("bot_login") or ""),
+                            fork_owner=ds.fork_repo.split("/", 1)[0],
+                        ):
                             continue
                         body_txt = str(item.get("body") or "")
                         if _CONFLICT_TRACKER_MARKER in body_txt:
@@ -4503,6 +4719,7 @@ def _sync_conflict_tracking_issue(
             if c_status in (200, 201):
                 created = json.loads(c_raw) if c_raw else None
                 if isinstance(created, Mapping):
+                    _record_observed_bot_identity(state, created.get("user"))
                     new_num = _normalize_issue_number(created.get("number"))
                     if new_num is not None:
                         state["conflict_tracking_issue_number"] = new_num
@@ -4622,6 +4839,16 @@ def _reconcile_pending_conflicts(
         up_base = entry["upstream_base_sha"]
         cfiles = set(entry.get("conflict_files") or [])
 
+        if _has_active_security_hold(state, upstream_sha=sha):
+            _log_info(
+                f"[Pending conflict] Commit {short_sha}: active security hold exists; removing from conflict tracker.",
+                secrets,
+            )
+            if not dry_run:
+                _remove_conflict(sha)
+                save_direct_sync_state(state_path, state)
+            continue
+
         existing_url = _find_existing_target_pr(
             rest_client,
             read_token,
@@ -4630,6 +4857,8 @@ def _reconcile_pending_conflicts(
             mirror_branch=mirror_branch,
             sha=sha,
             recent_prs=recent_target_prs,
+            trusted_authors=ds.trusted_authors,
+            trusted_author_associations=ds.trusted_author_associations,
         )
         if existing_url:
             _log_info(
@@ -4912,6 +5141,8 @@ def _reconcile_pending_conflicts(
                 overlapping_open_prs=pending_overlap_audit,
                 allow_dynamic=True,
                 dynamic_result_override=dyn_res_override,
+                extra_secrets=secrets,
+                persist_private_repro=False,
                 **worker_patch_kw,
                 **dyn_target_kw,
                 **extra_worker_kw,
@@ -5239,18 +5470,39 @@ def run_direct_sync_cycle(
         return True
 
     app_token = ""
+    app_token_expires_at: datetime | None = None
 
     def _get_app_token() -> str:
-        nonlocal app_token
-        if not app_token and not dry_run:
-            app_token, _ = mint_installation_token(
+        nonlocal app_token, app_token_expires_at
+        if dry_run:
+            return app_token
+        now_utc = datetime.now(timezone.utc)
+        near_expiry = (
+            app_token_expires_at is not None
+            and now_utc >= app_token_expires_at - timedelta(seconds=300)
+        )
+        if app_token and near_expiry:
+            old_tok = app_token
+            app_token = ""
+            app_token_expires_at = None
+            try:
+                revoke_installation_token(old_tok)
+            except Exception:
+                pass
+        if not app_token:
+            minted_tok, expires_at_raw = mint_installation_token(
                 ds.app_client_id,
                 ds.app_private_key_path,
                 ds.target_repo,
                 permissions={"pull_requests": "write", "issues": "write"},
                 openssl_path=ds.openssl_path,
             )
-            all_secrets.append(app_token)
+            app_token = minted_tok
+            app_token_expires_at = _parse_github_iso_utc(expires_at_raw)
+            if app_token and app_token not in all_secrets:
+                all_secrets.append(app_token)
+            if app_token:
+                effective_notifier.add_secret(app_token)
         return app_token
 
     # Read target PRs with fork_token (the user PAT) rather than the repo-scoped GitHub App token:
@@ -5324,6 +5576,7 @@ def run_direct_sync_cycle(
                 dry_run=dry_run,
                 secrets=all_secrets,
                 notifier=effective_notifier,
+                recent_target_prs=recent_target_prs,
             )
             if not held_ok:
                 all_ok = False
@@ -5340,6 +5593,7 @@ def run_direct_sync_cycle(
                 req_allow_dynamic = bool(req.get("allow_dynamic", True))
                 req_collapse_prior = bool(req.get("collapse_prior", True))
                 req_allow_security_publish = bool(req.get("allow_security_publish", False))
+                req_head_sha = str(req.get("head_sha") or "").strip()
                 if dry_run:
                     _log_info(
                         f"[dry-run] [P0 manual-rereview] Would re-review {ds.target_repo}#{pr_num} "
@@ -5349,6 +5603,17 @@ def run_direct_sync_cycle(
                     continue
 
                 if preflight_blocked:
+                    continue
+
+                if _has_active_security_hold(state, pr_number=pr_num) and not req_allow_security_publish:
+                    _log_err(
+                        f"[P0 manual-rereview] Refusing to re-review/publish {ds.target_repo}#{pr_num}: "
+                        f"active security hold exists (pass --allow-security-publish or release via queue-publish-held).",
+                        all_secrets,
+                    )
+                    _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
+                    completed_or_dropped_p0.add(pr_num)
+                    all_ok = False
                     continue
 
                 try:
@@ -5390,6 +5655,16 @@ def run_direct_sync_cycle(
                 if not _SHA40_RE.fullmatch(head_sha) or not _SHA40_RE.fullmatch(base_sha):
                     _log_err(
                         f"[P0 manual-rereview] {ds.target_repo}#{pr_num} has invalid head/base SHA; dropping from queue.",
+                        all_secrets,
+                    )
+                    completed_or_dropped_p0.add(pr_num)
+                    all_ok = False
+                    continue
+
+                if req_head_sha and head_sha.lower() != req_head_sha.lower():
+                    _log_err(
+                        f"[P0 manual-rereview] {ds.target_repo}#{pr_num} head SHA changed "
+                        f"({head_sha[:12]} != pinned {req_head_sha[:12]}); dropping from queue.",
                         all_secrets,
                     )
                     completed_or_dropped_p0.add(pr_num)
@@ -5467,6 +5742,8 @@ def run_direct_sync_cycle(
                         test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                         repo_url=ds.target_url,
                         allow_dynamic=req_allow_dynamic,
+                        extra_secrets=all_secrets,
+                        persist_private_repro=False,
                         **extra_worker_kw,
                     )
                 except Exception as exc:
@@ -5510,6 +5787,7 @@ def run_direct_sync_cycle(
                     else None
                 )
                 if result.security_hold and not req_allow_security_publish:
+                    _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
                     pr_entry_held: dict[str, Any] = {
                         "count": pr_count + 1,
                         "last_head_sha": resolved_head,
@@ -5565,6 +5843,7 @@ def run_direct_sync_cycle(
                         collapse_prior=req_collapse_prior,
                         update_labels=False,
                         secrets=all_secrets,
+                        state=state,
                     )
                 except Exception as exc:
                     _log_err(
@@ -5581,6 +5860,16 @@ def run_direct_sync_cycle(
                     pr_entry["last_comment_id"] = posted_cid
                 pr_reviews_p0[pr_key] = pr_entry
                 state["pr_reviews"] = pr_reviews_p0
+                if req_allow_security_publish:
+                    pub_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    for h_item in state.get("held_security_reviews") or []:
+                        if (
+                            isinstance(h_item, dict)
+                            and h_item.get("pr_number") == pr_num
+                            and not bool(h_item.get("published", False))
+                        ):
+                            h_item["published"] = True
+                            h_item["published_at_utc"] = pub_ts
                 save_direct_sync_state(state_path, state)
                 processed_new += 1
                 _log_info(
@@ -5613,11 +5902,12 @@ def run_direct_sync_cycle(
                 )
 
             if not dry_run and completed_or_dropped_p0:
-                latest_disk_queue = load_manual_rereview_queue(cfg.repository.work_dir)
-                still_pending = [
-                    item for item in latest_disk_queue if int(item["pr_number"]) not in completed_or_dropped_p0
-                ]
-                save_manual_rereview_queue(cfg.repository.work_dir, still_pending)
+                with _queues_lock(cfg.repository.work_dir):
+                    latest_disk_queue = _load_manual_rereview_queue_unlocked(cfg.repository.work_dir)
+                    still_pending = [
+                        item for item in latest_disk_queue if int(item["pr_number"]) not in completed_or_dropped_p0
+                    ]
+                    _save_manual_rereview_queue_unlocked(cfg.repository.work_dir, still_pending)
 
         # --- Auto-dropper: check open auto-resolved Draft PRs when target_base_sha advances ---
         daily_count, processed_new, drop_preflight_blocked, drop_deferred = _reconcile_auto_resolved_prs(
@@ -5695,6 +5985,16 @@ def run_direct_sync_cycle(
                 break
             short_sha = sha[:12]
             mirror_branch = f"{ds.branch_prefix}{short_sha}"
+            if _has_active_security_hold(state, upstream_sha=sha):
+                _log_info(
+                    f"[P1 upstream] Commit {short_sha}: active responsible-disclosure security hold exists; skipping.",
+                    all_secrets,
+                )
+                if not dry_run:
+                    _delete_pending_audit(_pending_upstream_cache_path(cfg.repository.work_dir, sha))
+                    state["last_seen_sha"] = sha
+                    save_direct_sync_state(state_path, state)
+                continue
             base_sha = run_git(["rev-parse", f"{sha}^1"], cwd=cfg.repository.clone_dir).stdout.strip()
             raw_title = run_git(["log", "-1", "--format=%s", sha], cwd=cfg.repository.clone_dir).stdout.rstrip("\r\n")
             raw_body = run_git(["log", "-1", "--format=%b", sha], cwd=cfg.repository.clone_dir).stdout.rstrip("\r\n")
@@ -5788,7 +6088,6 @@ def run_direct_sync_cycle(
                     if resumed_comment_id is not None:
                         auto_entry["last_comment_id"] = resumed_comment_id
                     state.setdefault("auto_resolved_prs", {})[str(created_pr_num)] = auto_entry
-                    state["last_target_base_sha"] = target_base_sha
 
                 _delete_pending_audit(cache_path)
                 state["last_seen_sha"] = sha
@@ -5835,6 +6134,8 @@ def run_direct_sync_cycle(
                 mirror_branch=mirror_branch,
                 sha=sha,
                 recent_prs=recent_target_prs,
+                trusted_authors=ds.trusted_authors,
+                trusted_author_associations=ds.trusted_author_associations,
             )
             if existing_url:
                 if dry_run:
@@ -6189,6 +6490,8 @@ def run_direct_sync_cycle(
                         overlapping_open_prs=p1_overlap_audit,
                         allow_dynamic=True,
                         dynamic_result_override=dyn_res_override,
+                        extra_secrets=all_secrets,
+                        persist_private_repro=False,
                         **worker_patch_kw,
                         **dyn_target_kw,
                         **extra_worker_kw,
@@ -6374,7 +6677,6 @@ def run_direct_sync_cycle(
                 if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
                     auto_entry["last_comment_id"] = posted_comment_id_holder[0]
                 state.setdefault("auto_resolved_prs", {})[str(auto_pr_num)] = auto_entry
-                state["last_target_base_sha"] = target_base_sha
 
             _delete_pending_audit(cache_path)
             state["last_seen_sha"] = sha
@@ -6421,7 +6723,13 @@ def run_direct_sync_cycle(
         if ds.review_target_prs and processed_new < limit and can_check_target_prs:
             pr_reviews = _normalize_pr_reviews(state.get("pr_reviews"))
             state["pr_reviews"] = pr_reviews
-            target_queue = _select_target_pr_queue(cfg, ds, recent_target_prs, pr_reviews)
+            target_queue = _select_target_pr_queue(
+                cfg,
+                ds,
+                open_target_prs,
+                pr_reviews,
+                held_security_reviews=state.get("held_security_reviews") or (),
+            )
             if not target_queue:
                 if not commits:
                     _log_info(
@@ -6484,6 +6792,9 @@ def run_direct_sync_cycle(
                             ds.target_repo,
                             pr_num,
                             head_sha,
+                            expected_bot_user_id=state.get("bot_user_id"),
+                            expected_bot_login=str(state.get("bot_login") or ""),
+                            fork_owner=fork_owner,
                         )
                     )
                     if already_at_head:
@@ -6622,6 +6933,8 @@ def run_direct_sync_cycle(
                             test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                             repo_url=ds.target_url,
                             allow_dynamic=(tier == 2),
+                            extra_secrets=all_secrets,
+                            persist_private_repro=False,
                             **extra_worker_kw,
                         )
                     except Exception as exc:
@@ -6747,6 +7060,7 @@ def run_direct_sync_cycle(
                         ),
                         collapse_prior=(pr_count > 0 or has_audited or has_prior_review_comment or has_needs_audit),
                         secrets=all_secrets,
+                        state=state,
                     )
                 except Exception as exc:
                     _log_err(

@@ -81,6 +81,7 @@ def _sandbox_safe_file_transport(upstream: Path, pr_sha: str):
             ["clone", "--no-checkout", "--", upstream.as_uri(), str(probe_dir)],
             cwd=bundle_dir,
             check=False,
+            allow_local_repos=True,
         )
         return proc.returncode == 0
 
@@ -88,21 +89,21 @@ def _sandbox_safe_file_transport(upstream: Path, pr_sha: str):
         yield
         return
 
-    def patched_run_git(args, *, cwd, timeout_s=600.0, env=None, check=True):
+    def patched_run_git(args, *, cwd, timeout_s=600.0, env=None, check=True, allow_local_repos=False):
         arg_list = list(args)
         if arg_list and arg_list[0] == "clone":
             target = Path(arg_list[-1])
             url = arg_list[-2]
             target.mkdir(parents=True, exist_ok=True)
-            real_run_git(["init"], cwd=target, timeout_s=timeout_s, env=env, check=True)
-            real_run_git(["remote", "add", "origin", "--", url], cwd=target, timeout_s=timeout_s, env=env, check=True)
-            real_run_git(["bundle", "unbundle", str(main_bundle)], cwd=target, timeout_s=timeout_s, env=env, check=True)
+            real_run_git(["init"], cwd=target, timeout_s=timeout_s, env=env, check=True, allow_local_repos=allow_local_repos)
+            real_run_git(["remote", "add", "origin", "--", url], cwd=target, timeout_s=timeout_s, env=env, check=True, allow_local_repos=allow_local_repos)
+            real_run_git(["bundle", "unbundle", str(main_bundle)], cwd=target, timeout_s=timeout_s, env=env, check=True, allow_local_repos=allow_local_repos)
             return subprocess.CompletedProcess(["git", *arg_list], 0, "", "")
 
         if arg_list and arg_list[0] == "fetch":
             ref = arg_list[-1]
             if ref == "refs/pull/42/head":
-                real_run_git(["bundle", "unbundle", str(pr_bundle)], cwd=cwd, timeout_s=timeout_s, env=env, check=True)
+                real_run_git(["bundle", "unbundle", str(pr_bundle)], cwd=cwd, timeout_s=timeout_s, env=env, check=True, allow_local_repos=allow_local_repos)
                 return subprocess.CompletedProcess(["git", *arg_list], 0, "", "")
             if ref == pr_sha:
                 # Mirror uploadpack.allowReachableSHA1InWant=false so refs/pull/42/head fallback triggers.
@@ -110,14 +111,21 @@ def _sandbox_safe_file_transport(upstream: Path, pr_sha: str):
                     raise GitSyncError("unadvertised SHA fetch refused")
                 return subprocess.CompletedProcess(["git", *arg_list], 1, "", "unadvertised SHA fetch refused")
             if ref == upstream.as_uri():
-                real_run_git(["bundle", "unbundle", str(main_bundle)], cwd=cwd, timeout_s=timeout_s, env=env, check=True)
+                real_run_git(["bundle", "unbundle", str(main_bundle)], cwd=cwd, timeout_s=timeout_s, env=env, check=True, allow_local_repos=allow_local_repos)
                 return subprocess.CompletedProcess(["git", *arg_list], 0, "", "")
             # Arbitrary missing SHA
             if check:
                 raise GitSyncError(f"couldn't find remote ref {ref}")
             return subprocess.CompletedProcess(["git", *arg_list], 128, "", "not found")
 
-        return real_run_git(arg_list, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+        return real_run_git(
+            arg_list,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            env=env,
+            check=check,
+            allow_local_repos=allow_local_repos,
+        )
 
     with mock.patch("bitcoin_audit_worker.git_sync.run_git", side_effect=patched_run_git):
         yield

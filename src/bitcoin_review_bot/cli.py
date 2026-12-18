@@ -10,7 +10,6 @@ import os
 import re
 import signal
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -33,6 +32,7 @@ from bitcoin_review_bot.direct_sync import (
     enqueue_publish_held,
     run_direct_sync_cycle,
 )
+from bitcoin_review_bot.fs_utils import atomic_write_json, is_symlink_or_reparse
 from bitcoin_review_bot.github_client import (
     CrossRepositoryError,
     GitHubClientError,
@@ -55,6 +55,10 @@ from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _WAIT_SLICE_SECONDS: float = 0.25
+
+
+class _TerminationRequested(BaseException):
+    """Raised on SIGTERM in one-shot sync-upstream so finally blocks revoke App tokens."""
 
 
 def _wait_interruptible(
@@ -232,21 +236,25 @@ def cli_held_reviews_path(work_dir: Path) -> Path:
 
 def _load_cli_held_reviews(work_dir: Path) -> dict[str, dict[str, Any]]:
     path = cli_held_reviews_path(work_dir)
-    if not path.is_file() or path.is_symlink():
+    if is_symlink_or_reparse(path):
+        raise RuntimeError(f"Refusing symlink cli_held_reviews.json at {path}")
+    if not path.exists():
         return {}
+    if not path.is_file():
+        raise RuntimeError(f"cli_held_reviews.json is not a regular file: {path}")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Corrupt or unreadable cli_held_reviews.json ({path}): {exc}"
+        ) from exc
     if not isinstance(raw, Mapping):
-        return {}
+        raise RuntimeError(f"cli_held_reviews.json root must be a JSON object ({path})")
     cleaned: dict[str, dict[str, Any]] = {}
     for key, val in raw.items():
         if not isinstance(key, str) or not key.isdigit() or not isinstance(val, Mapping):
             continue
         head_sha = str(val.get("head_sha") or "").strip()
-        if not head_sha:
-            continue
         cleaned[key] = {
             "pr_number": int(key),
             "head_sha": head_sha,
@@ -259,43 +267,36 @@ def _load_cli_held_reviews(work_dir: Path) -> dict[str, dict[str, Any]]:
 def _save_cli_held_reviews(work_dir: Path, data: Mapping[str, Mapping[str, Any]]) -> None:
     path = cli_held_reviews_path(work_dir)
     if not data:
+        if is_symlink_or_reparse(path):
+            raise RuntimeError(f"Refusing to unlink symlink cli_held_reviews.json at {path}")
         try:
             path.unlink(missing_ok=True)
         except OSError:
             pass
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(dict(data), indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".cli_held_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(path, dict(data), mode=0o600)
 
 
 def _record_cli_held_review(work_dir: Path, pr_number: int, head_sha: str, hold_id: str) -> None:
-    data = _load_cli_held_reviews(work_dir)
-    data[str(pr_number)] = {
-        "pr_number": pr_number,
-        "head_sha": head_sha,
-        "hold_id": hold_id,
-        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    _save_cli_held_reviews(work_dir, data)
+    lock = FileLock(Path(work_dir) / "queues.lock", blocking=True, timeout_s=10.0)
+    with lock:
+        data = _load_cli_held_reviews(work_dir)
+        data[str(pr_number)] = {
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "hold_id": hold_id,
+            "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        _save_cli_held_reviews(work_dir, data)
 
 
 def _clear_cli_held_review(work_dir: Path, pr_number: int) -> None:
-    data = _load_cli_held_reviews(work_dir)
-    if str(pr_number) in data:
-        data.pop(str(pr_number), None)
-        _save_cli_held_reviews(work_dir, data)
+    lock = FileLock(Path(work_dir) / "queues.lock", blocking=True, timeout_s=10.0)
+    with lock:
+        data = _load_cli_held_reviews(work_dir)
+        if str(pr_number) in data:
+            data.pop(str(pr_number), None)
+            _save_cli_held_reviews(work_dir, data)
 
 
 def _summarize_cli_hold_alert(
@@ -341,8 +342,15 @@ def _process_pr(
         f"Reviewing PR #{pr.number} ({cfg.repository.owner_repo}): {pr.title}",
         secrets,
     )
+    allow_dynamic = bool(cfg.audit_worker is not None and cfg.audit_worker.dynamic_enabled)
     try:
-        result = run_review_pipeline(cfg, pr)
+        result = run_review_pipeline(
+            cfg,
+            pr,
+            allow_dynamic=allow_dynamic,
+            extra_secrets=secrets,
+            persist_private_repro=False,
+        )
     except Exception as exc:
         _log_stderr(f"Review pipeline error for PR #{pr.number}: {exc}", secrets)
         return False
@@ -400,6 +408,7 @@ def _process_pr(
                 "remove_queue_label": cfg.repository.queue_label in pr.labels,
                 "update_labels": True,
             },
+            repo_root=cfg.repository.clone_dir,
             extra_secrets=effective_secrets,
         )
         _record_cli_held_review(cfg.repository.work_dir, pr.number, pr.head_sha, hold_id)
@@ -528,12 +537,12 @@ def _run_poll_cycle(cfg: BotConfig, *, secrets: Sequence[str]) -> bool:
             _log_stderr(f"Warning: skipping malformed PR #{pr.number} ({bad_reason}).", secrets)
             continue
         held_rec = held_reviews.get(str(pr.number))
-        if (
-            isinstance(held_rec, dict)
-            and str(held_rec.get("head_sha") or "").strip().lower() == pr.head_sha.strip().lower()
-        ):
+        if isinstance(held_rec, dict):
+            held_sha = str(held_rec.get("head_sha") or "").strip()
             _log_info(
-                f"Skipping PR #{pr.number} (held under security hold {held_rec.get('hold_id') or ''} at {pr.head_sha[:12]}).",
+                f"Skipping PR #{pr.number} (active security hold "
+                f"{held_rec.get('hold_id') or ''} from {held_sha[:12] or 'unknown'}; "
+                f"explicit --allow-security-publish or queue-publish-held required).",
                 secrets,
             )
             continue
@@ -632,6 +641,17 @@ def _cmd_review_pr(
         return 1
 
     try:
+        held_reviews = _load_cli_held_reviews(cfg.repository.work_dir)
+        held_rec = held_reviews.get(str(pr_number))
+        if isinstance(held_rec, dict) and not allow_security_publish:
+            hold_id = str(held_rec.get("hold_id") or "").strip()
+            _log_stderr(
+                f"Refusing to review/publish PR #{pr_number}: active security hold "
+                f"{hold_id or '(unknown)'} exists in cli_held_reviews.json. "
+                f"Re-run with --allow-security-publish or release via queue-publish-held.",
+                secrets,
+            )
+            return 1
         pr = get_pr(
             cfg.repository.owner_repo,
             pr_number,
@@ -672,6 +692,7 @@ def _cmd_sync_upstream_once(
     max_prs: int | None = None,
     dry_run: bool = False,
     secrets: Sequence[str],
+    _install_sigterm: bool = True,
 ) -> int:
     if cfg.direct_sync is None:
         _log_stderr("Configuration error: missing [direct_sync] section in config.toml.", secrets)
@@ -686,6 +707,21 @@ def _cmd_sync_upstream_once(
         _log_stderr("Another review cycle holds review.lock; skipping sync-upstream.", secrets)
         return 0
 
+    installed_sigterm: tuple[int, object] | None = None
+    if _install_sigterm and threading.current_thread() is threading.main_thread():
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is not None:
+            try:
+                prev = signal.getsignal(sigterm)
+
+                def _handle_sigterm(_signum: int, _frame: object) -> None:
+                    raise _TerminationRequested("SIGTERM received")
+
+                signal.signal(sigterm, _handle_sigterm)
+                installed_sigterm = (sigterm, prev)
+            except (OSError, ValueError):
+                pass
+
     try:
         all_ok = run_direct_sync_cycle(
             cfg,
@@ -695,6 +731,9 @@ def _cmd_sync_upstream_once(
             secrets=secrets,
         )
         return 0 if all_ok else 1
+    except _TerminationRequested:
+        _log_stderr("sync-upstream interrupted by SIGTERM.", secrets)
+        return 143
     except ConfigError as exc:
         _log_stderr(f"Configuration error: {exc}", secrets)
         return 2
@@ -702,6 +741,12 @@ def _cmd_sync_upstream_once(
         _log_stderr(f"sync-upstream failed: {exc}", secrets)
         return 1
     finally:
+        if installed_sigterm is not None:
+            sig, prev = installed_sigterm
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
         lock.release()
 
 
@@ -754,6 +799,7 @@ def _cmd_sync_upstream_loop(
                 max_prs=max_prs,
                 dry_run=dry_run,
                 secrets=secrets,
+                _install_sigterm=False,
             )
             first_cycle = False
             if _wait_interruptible(stop, interval_s, lambda: signaled):
@@ -923,6 +969,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Override responsible-disclosure security hold and publish publicly if a security-sensitive repro is found.",
     )
+    queue_rr.add_argument(
+        "--head-sha",
+        default="",
+        metavar="SHA",
+        help="Optional 40-char commit SHA to pin the re-review against (aborts if PR head moves).",
+    )
     queue_ph = subparsers.add_parser(
         "queue-publish-held",
         help="Enqueue a held security review (<HOLD_ID>) for Priority-0 publishing on the next sync-upstream cycle (zero extra LLM tokens).",
@@ -998,15 +1050,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_dynamic=not bool(args.no_dynamic),
                 collapse_prior=not bool(args.no_collapse_prior),
                 allow_security_publish=bool(args.allow_security_publish),
+                head_sha=str(args.head_sha or "").strip(),
             )
         except (ValueError, OSError) as exc:
             _log_stderr(f"Failed to queue re-review: {exc}")
             return 2
         target_label = cfg.direct_sync.target_repo if cfg.direct_sync else cfg.repository.owner_repo
+        pin_note = f", head_sha={entry['head_sha'][:12]}" if entry.get("head_sha") else ""
         _log_info(
             f"Queued {target_label}#{entry['pr_number']} for Priority-0 re-review "
             f"(allow_dynamic={entry['allow_dynamic']}, collapse_prior={entry['collapse_prior']}, "
-            f"allow_security_publish={entry['allow_security_publish']}, update_labels=False)."
+            f"allow_security_publish={entry['allow_security_publish']}{pin_note}, update_labels=False)."
         )
         return 0
 

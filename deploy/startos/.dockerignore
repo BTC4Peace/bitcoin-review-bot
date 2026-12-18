@@ -12,3 +12,7 @@ icon.svg
 instructions.md
 README.md
 LICENSE
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*

@@ -16,8 +16,16 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
+
+def _redact_http_text(text: str, extra_secrets: list[str] | None = None) -> str:
+    """Redact credentials without creating a top-level import cycle with backends/config."""
+    from bitcoin_review_bot.backends.base import redact_secrets
+
+    return redact_secrets(text, extra_secrets)
+
 HTTP_TIMEOUT_SECONDS: float = 120.0
 MAX_API_RESPONSE_BYTES: int = 2 * 1024 * 1024
+MAX_HTTP_ERROR_BODY_BYTES: int = 8192
 MAX_RETRY_AFTER_SECONDS: float = 30.0
 MIN_RETRY_AFTER_SECONDS: float = 0.05
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
@@ -68,6 +76,23 @@ def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
     return default_wait
 
 
+def _extract_header_secrets(headers: Mapping[str, str]) -> list[str]:
+    secrets: list[str] = []
+    for k, v in headers.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        val = v.strip()
+        if not val:
+            continue
+        low_k = k.strip().lower()
+        if low_k in ("authorization", "x-api-key", "x-goog-api-key", "api-key", "proxy-authorization"):
+            secrets.append(val)
+            parts = val.split(None, 1)
+            if len(parts) == 2 and parts[1].strip():
+                secrets.append(parts[1].strip())
+    return secrets
+
+
 def _request_json(
     method: str,
     url: str,
@@ -83,23 +108,31 @@ def _request_json(
     allow_local_http: bool = False,
 ) -> dict[str, Any]:
     """Send an HTTP(S) JSON request (GET or POST) without following redirects."""
+    header_secrets = _extract_header_secrets(headers)
     if not isinstance(url, str) or not url.strip():
         raise ValueError(f"Refusing empty endpoint URL for {provider_label}.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError(f"Refusing endpoint URL with whitespace/control chars for {provider_label}.")
     try:
         parsed = urllib.parse.urlparse(url)
         hostname = parsed.hostname
+        port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Invalid endpoint URL for {provider_label}: {url!r}") from exc
+        raise ValueError(f"Invalid endpoint URL for {provider_label}.") from exc
 
     scheme = parsed.scheme.lower()
-    if not parsed.netloc or not hostname:
-        raise ValueError(f"Refusing non-HTTPS endpoint URL for {provider_label}: {url!r}")
+    if not parsed.netloc or not hostname or parsed.netloc.startswith("-") or hostname.startswith("-"):
+        raise ValueError(f"Refusing non-HTTPS endpoint URL for {provider_label}.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Refusing endpoint URL with embedded userinfo for {provider_label}.")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Refusing endpoint URL with out-of-range port for {provider_label}.")
     if scheme == "https":
         pass
     elif scheme == "http" and allow_local_http and is_allowed_local_http_host(hostname):
         pass
     else:
-        raise ValueError(f"Refusing non-HTTPS endpoint URL for {provider_label}: {url!r}")
+        raise ValueError(f"Refusing non-HTTPS endpoint URL for {provider_label}.")
 
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"timeout must be a finite number > 0 (got {timeout!r}).")
@@ -116,7 +149,11 @@ def _request_json(
             urllib.request.HTTPSHandler(context=ctx),
         )
     else:
-        opener = urllib.request.build_opener(_NoRedirectHandler())
+        # Never forward local/bridge HTTP requests (or Bearer tokens) through ambient HTTP_PROXY.
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
     last_err = ""
     for attempt in range(1, max_attempts + 1):
@@ -148,7 +185,7 @@ def _request_json(
         except urllib.error.HTTPError as exc:
             try:
                 body = (
-                    exc.read(500).decode("utf-8", errors="replace")
+                    exc.read(MAX_HTTP_ERROR_BODY_BYTES).decode("utf-8", errors="replace")
                     if getattr(exc, "fp", None) is not None
                     else str(exc.reason)
                 )
@@ -157,7 +194,8 @@ def _request_json(
                     exc.close()
                 except Exception:
                     pass
-            last_err = f"HTTP {exc.code}: {body}"
+            safe_body = _redact_http_text(body, header_secrets)
+            last_err = f"HTTP {exc.code}: {safe_body}"
             if exc.code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
                 wait = _retry_delay(exc, attempt)
                 if deadline_monotonic is not None and (time.monotonic() + wait) >= deadline_monotonic:
@@ -179,20 +217,21 @@ def _request_json(
             UnicodeDecodeError,
             json.JSONDecodeError,
         ) as exc:
+            safe_exc = _redact_http_text(str(exc), header_secrets)
             if deadline_monotonic is not None and (
                 time.monotonic() >= deadline_monotonic
                 or (isinstance(exc, TimeoutError) and req_timeout < float(timeout))
             ):
                 raise TimeoutError(f"{provider_label} exceeded deadline.") from exc
-            last_err = str(exc)
+            last_err = safe_exc
             if attempt < max_attempts:
                 wait = float(attempt * 5)
                 if deadline_monotonic is not None and (time.monotonic() + wait) >= deadline_monotonic:
                     raise TimeoutError(
-                        f"{provider_label} exceeded deadline waiting to retry: {exc}"
+                        f"{provider_label} exceeded deadline waiting to retry: {safe_exc}"
                     ) from exc
                 print(
-                    f"{provider_label} network error (attempt {attempt}/{max_attempts}): {exc}; retrying in {wait}s...",
+                    f"{provider_label} network error (attempt {attempt}/{max_attempts}): {safe_exc}; retrying in {wait}s...",
                     file=sys.stderr,
                 )
                 time.sleep(wait)

@@ -425,21 +425,23 @@ def _terminate_process_tree(
     job_assigned: bool = False,
 ) -> None:
     """Terminate a subprocess and its entire descendant process tree."""
+    pid = getattr(proc, "pid", None)
+    valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
     if os.name == "nt":
         killed = False
         if win_job is not None and job_assigned:
             killed = win_job.terminate()
-        if not killed:
+        if not killed and valid_pid:
             try:
                 res = subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
                     timeout=2,
                 )
                 killed = res.returncode == 0
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
                 killed = False
         if not killed:
             try:
@@ -448,7 +450,10 @@ def _terminate_process_tree(
                 pass
     else:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if valid_pid:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                proc.kill()
         except OSError:
             try:
                 proc.kill()
@@ -457,7 +462,7 @@ def _terminate_process_tree(
 
     try:
         proc.communicate(timeout=5)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, ValueError, TypeError, OSError):
         try:
             proc.kill()
         except OSError:
@@ -543,6 +548,7 @@ class AgyCliBackend(ReviewerBackend):
         with tempfile.TemporaryDirectory(prefix="agy_usage_") as cwd_dir:
             win_job = _WindowsJobObject() if os.name == "nt" else None
             job_assigned = False
+            proc: subprocess.Popen[str] | None = None
             try:
                 try:
                     proc = subprocess.Popen(
@@ -576,6 +582,9 @@ class AgyCliBackend(ReviewerBackend):
                         reason="agy usage --json timed out after 30s.",
                     )
             finally:
+                poll_fn = getattr(proc, "poll", None)
+                if proc is not None and callable(poll_fn) and poll_fn() is None:
+                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
                 if win_job is not None:
                     win_job.close()
 
@@ -720,6 +729,18 @@ class AgyCliBackend(ReviewerBackend):
             details="\n".join(detail_lines),
         )
 
+    @staticmethod
+    def _validate_extra_args(extra_args: tuple[str, ...]) -> None:
+        forbidden_exact = frozenset({"--settings", "--yolo", "--allow-non-workspace-access"})
+        forbidden_prefixes = ("--settings=", "--yolo=", "--allow-non-workspace-access=")
+        for raw_arg in extra_args:
+            low = str(raw_arg).strip().lower()
+            if low in forbidden_exact or low.startswith(forbidden_prefixes):
+                raise ValueError(
+                    f"Refusing dangerous agy CLI extra_args flag {raw_arg!r} "
+                    "(cannot override read-only sandbox settings)."
+                )
+
     def build_command(
         self,
         request: StageRequest,
@@ -727,6 +748,7 @@ class AgyCliBackend(ReviewerBackend):
         settings_path: Path | None = None,
         extra_add_dirs: list[Path] | tuple[Path, ...] = (),
     ) -> list[str]:
+        self._validate_extra_args(self.cfg.extra_args)
         cli_exe = self._resolve_cli_path()
         cmd = [
             cli_exe,
@@ -744,7 +766,7 @@ class AgyCliBackend(ReviewerBackend):
         cmd.extend(["--add-dir", str(request.repo_root)])
         for extra_dir in extra_add_dirs:
             cmd.extend(["--add-dir", str(extra_dir)])
-        if settings_path is not None and "--settings" not in self.cfg.extra_args:
+        if settings_path is not None:
             cmd.extend(["--settings", str(settings_path)])
         cmd.extend(self.cfg.extra_args)
         return cmd
@@ -784,12 +806,27 @@ class AgyCliBackend(ReviewerBackend):
             settings_payload["useG1Credits"] = bool(self.cfg.use_g1_credits)
             settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
             extra_dirs = (context_dir,) if context_dir is not None else ()
-            cmd = self.build_command(request, settings_path=settings_path, extra_add_dirs=extra_dirs)
+            try:
+                cmd = self.build_command(request, settings_path=settings_path, extra_add_dirs=extra_dirs)
+            except ValueError as exc:
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=default_model,
+                    body="",
+                    usage=TokenUsage(),
+                    elapsed_s=time.monotonic() - start_time,
+                    rounds_used=0,
+                    help_wanted=False,
+                    ok=False,
+                    error=redact_secrets(str(exc)),
+                )
 
             prompt_path = prompt_dir_path / "prompt.jsonl"
             prompt_path.write_bytes(ndjson_payload.encode("utf-8", errors="replace"))
             win_job = _WindowsJobObject() if os.name == "nt" else None
             job_assigned = False
+            proc: subprocess.Popen[str] | None = None
             try:
                 prompt_fh = prompt_path.open("rb")
                 try:
@@ -842,6 +879,9 @@ class AgyCliBackend(ReviewerBackend):
                         error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
                     )
             finally:
+                poll_fn = getattr(proc, "poll", None)
+                if proc is not None and callable(poll_fn) and poll_fn() is None:
+                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
                 if win_job is not None:
                     win_job.close()
 
@@ -931,11 +971,13 @@ class AgyCliBackend(ReviewerBackend):
         )
         if not isinstance(raw_resp, str):
             raw_resp = ""
+        is_raw_json_mode = request.mode in ("resolve", "repro_json")
         clean_body = (
             raw_resp.strip()
-            if request.mode == "resolve"
+            if is_raw_json_mode
             else sanitize_markdown(raw_resp, repo_root=request.repo_root).strip()
         )
+        clean_body = redact_secrets(clean_body)
         if not clean_body:
             return StageResult(
                 stage_name=request.stage_name,
@@ -965,6 +1007,6 @@ class AgyCliBackend(ReviewerBackend):
             usage=usage,
             elapsed_s=elapsed_s,
             rounds_used=rounds_used,
-            help_wanted=False if request.mode == "resolve" else detect_help_wanted(clean_body),
+            help_wanted=False if is_raw_json_mode else detect_help_wanted(clean_body),
             ok=True,
         )

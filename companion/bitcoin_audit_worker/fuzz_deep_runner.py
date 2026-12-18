@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -21,6 +22,15 @@ from pathlib import Path
 from typing import Any
 
 from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, run_git
+from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_MAX_CAPTURE_BYTES,
+    OOM_GUARD_RETURN_CODE,
+    _BoundedTailBuffer,
+    _kill_process_group,
+    register_active_child_pid,
+    scrub_subprocess_env,
+    unregister_active_child_pid,
+)
 
 logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
 
@@ -40,10 +50,36 @@ SLOW_FUZZ_REPLAY_THRESHOLD_S = 30.0
 MAX_FUZZ_SMOKE_TARGETS = 12
 MAX_INLINE_CORPUS_BYTES = 4 * 1024 * 1024
 MAX_NONDET_SEEDS_PER_TARGET = 128
-_EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_LLVM_COV_EXPORT_MAX_BYTES = 32 * 1024 * 1024
+_SAFE_FUZZ_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+_EVAL_TARGET_RE = _SAFE_FUZZ_TARGET_RE
+_EVAL_CRASH_MARKER_RE = re.compile(
+    r"(?:==\d+==ERROR:|AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer"
+    r"|MemorySanitizer|LeakSanitizer|runtime error:|DEADLYSIGNAL|\bSIGSEGV\b|\bSIGABRT\b"
+    r"|Assertion .* failed|Check failed|stack-overflow|heap-use-after-free|heap-buffer-overflow)"
+)
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
 _COV_IGNORE_REGEX = r"(^|/)(src/crc32c/|src/leveldb/|src/minisketch/|src/secp256k1/|src/test/)"
+
+
+def is_safe_fuzz_target(target: str) -> bool:
+    """Return True if target is a strict single-segment fuzz target name (no traversal or leading '-')."""
+    if not isinstance(target, str) or not target:
+        return False
+    if ".." in target or "/" in target or "\\" in target:
+        return False
+    return _SAFE_FUZZ_TARGET_RE.fullmatch(target) is not None
+
+
+def _safe_child_path(base_dir: Path, *parts: str) -> Path:
+    """Resolve base_dir / parts and verify the result stays strictly inside base_dir."""
+    base_resolved = base_dir.resolve()
+    child = base_dir.joinpath(*parts)
+    child_resolved = child.resolve()
+    if child_resolved == base_resolved or not child_resolved.is_relative_to(base_resolved):
+        raise ValueError(f"Path {child!r} escapes base directory {base_dir!r}")
+    return child
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -120,10 +156,29 @@ def _exec_subproc(
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
     low_priority: bool = True,
+    max_capture_bytes: int | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
-    return dynamic_runner._run_subprocess(
+    fn = dynamic_runner._run_subprocess
+    if max_capture_bytes is not None:
+        try:
+            sig = inspect.signature(fn)
+            if "max_capture_bytes" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return fn(
+                    cmd,
+                    cwd=cwd,
+                    env=env,
+                    timeout_s=timeout_s,
+                    low_priority=low_priority,
+                    max_capture_bytes=max_capture_bytes,
+                )
+        except (TypeError, ValueError):
+            pass
+
+    return fn(
         cmd,
         cwd=cwd,
         env=env,
@@ -228,22 +283,36 @@ def build_cov_cmake_configure_cmd(
 
 
 def _find_dict_file(corpora_dir: Path, target: str) -> Path | None:
+    if not is_safe_fuzz_target(target):
+        return None
     dicts_dir = corpora_dir / "fuzz_dicts"
     if not dicts_dir.is_dir():
         return None
-    for cand in (dicts_dir / f"{target}.dict", dicts_dir / target):
+    for name in (f"{target}.dict", target):
+        try:
+            cand = _safe_child_path(dicts_dir, name)
+        except ValueError:
+            continue
         if cand.is_file():
             return cand
     return None
 
 
 def _find_seed_dir(corpora_dir: Path, target: str) -> Path | None:
-    nested = corpora_dir / "fuzz_corpora" / target
-    if nested.is_dir() and any(nested.iterdir()):
-        return nested
-    direct = corpora_dir / target
-    if direct.is_dir() and any(direct.iterdir()):
-        return direct
+    if not is_safe_fuzz_target(target):
+        return None
+    try:
+        nested = _safe_child_path(corpora_dir, "fuzz_corpora", target)
+        if nested.is_dir() and any(nested.iterdir()):
+            return nested
+    except ValueError:
+        pass
+    try:
+        direct = _safe_child_path(corpora_dir, target)
+        if direct.is_dir() and any(direct.iterdir()):
+            return direct
+    except ValueError:
+        pass
     return None
 
 
@@ -253,6 +322,9 @@ def ensure_fuzz_corpus_and_dicts(
     corpora_lock: threading.Lock,
 ) -> tuple[Path | None, Path | None]:
     """Ensure qa-assets fuzz_corpora/<target> and fuzz_dicts/ are fetched lazily under lock."""
+    if not is_safe_fuzz_target(target):
+        logger.warning("Refusing fuzz corpus fetch for unsafe target name: %r", target)
+        return None, None
     corpora_dir = Path(config.fuzz_corpora_dir)
     seed_dir = _find_seed_dir(corpora_dir, target)
     dict_file = _find_dict_file(corpora_dir, target)
@@ -286,7 +358,7 @@ def ensure_fuzz_corpus_and_dicts(
                     timeout_s=30.0,
                 )
             run_git(
-                ["sparse-checkout", "add", f"fuzz_corpora/{target}", "fuzz_dicts"],
+                ["sparse-checkout", "add", "--", f"fuzz_corpora/{target}", "fuzz_dicts"],
                 cwd=corpora_dir,
                 timeout_s=60.0,
             )
@@ -331,6 +403,8 @@ def _save_private_crash(
     repro_command: str,
     stack_tail: str,
 ) -> dict[str, Any]:
+    if not is_safe_fuzz_target(target):
+        raise ValueError(f"Unsafe fuzz target name for crash persistence: {target!r}")
     fuzz_crashes_dir.mkdir(parents=True, exist_ok=True)
     crash_id = f"{target}_{uuid.uuid4().hex[:12]}"
     raw_bytes = artifact_path.read_bytes()
@@ -340,7 +414,7 @@ def _save_private_crash(
         if size_bytes <= MAX_MINIMIZED_B64_BYTES
         else ""
     )
-    bin_dest = fuzz_crashes_dir / f"{crash_id}.bin"
+    bin_dest = _safe_child_path(fuzz_crashes_dir, f"{crash_id}.bin")
     bin_dest.write_bytes(raw_bytes)
 
     found_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -355,7 +429,7 @@ def _save_private_crash(
         "stack_tail": _tail_utf8(stack_tail, MAX_TAIL_BYTES),
         "base64_payload": b64_payload,
     }
-    json_dest = fuzz_crashes_dir / f"{crash_id}.json"
+    json_dest = _safe_child_path(fuzz_crashes_dir, f"{crash_id}.json")
     json_dest.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return record
 
@@ -564,6 +638,29 @@ def run_deep_fuzz(
     target_replay_s: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute 2-stage PR fuzzing (Stage A -runs=1 replay + Stage B live burst + merge + crash minimization)."""
+    safe_targets: list[str] = []
+    for t in targets:
+        if is_safe_fuzz_target(t):
+            safe_targets.append(t)
+        else:
+            logger.warning("fuzz_smoke: skipping unsafe fuzz target name %r", t)
+    if not safe_targets:
+        return (
+            {
+                "ran": False,
+                "ok": True,
+                "seconds_per_target": int(seconds_per_target),
+                "elapsed_s": 0.0,
+                "timed_out": False,
+                "oom_guarded": False,
+                "nondeterminism_ok": True,
+                "nondeterminism_tail": "",
+                "results": [],
+            },
+            False,
+        )
+    targets = safe_targets
+
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
     tmp_job_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -690,16 +787,18 @@ def run_deep_fuzz(
             )
         inline_seed_dir = _prepare_inline_seed_dir(
             seed_dir,
-            tmp_job_dir / "staged_corpus" / target,
+            _safe_child_path(tmp_job_dir, "staged_corpus", target),
             target=target,
             suite_label="fuzz_smoke",
             max_seeds=eff_max_seeds,
         )
-        discovered_dir = Path(config.fuzz_discovered_dir) / target
+        discovered_root = Path(config.fuzz_discovered_dir)
+        discovered_root.mkdir(parents=True, exist_ok=True)
+        discovered_dir = _safe_child_path(discovered_root, target)
         discovered_dir.mkdir(parents=True, exist_ok=True)
-        work_corpus = tmp_job_dir / "work" / target
+        work_corpus = _safe_child_path(tmp_job_dir, "work", target)
         work_corpus.mkdir(parents=True, exist_ok=True)
-        art_dir = tmp_job_dir / "artifacts" / target
+        art_dir = _safe_child_path(tmp_job_dir, "artifacts", target)
         art_dir.mkdir(parents=True, exist_ok=True)
 
         t_env = dict(env)
@@ -720,6 +819,7 @@ def run_deep_fuzz(
         live_runs = 0
         fuzz_failed = False
         fuzz_timed_out = False
+        fuzz_oom = False
         new_seeds_merged = 0
         new_seed_files: list[str] = []
         failure_out = ""
@@ -770,7 +870,12 @@ def run_deep_fuzz(
                     for p in Path(d_str).iterdir()
                     if p.is_file()
                 )
-            if b_to or b_rc != 0:
+            b_oom = b_rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (b_out or "")
+            if b_oom:
+                fuzz_failed = True
+                fuzz_oom = True
+                failure_out = b_out or "[OOM-GUARD] Fuzz target terminated by RAM guard"
+            elif b_to or b_rc != 0:
                 fuzz_failed = True
                 fuzz_timed_out = b_to
                 failure_out = b_out
@@ -828,22 +933,23 @@ def run_deep_fuzz(
                         nondeterminism_ok = False
                         nondeterminism_tails.append(msg)
 
-        # Crash reproduction & minimization
+        # Crash reproduction & minimization (never record OOM-guard kills as fuzz crashes)
         minimized_reproducer = _default_minimized_reproducer()
-        if fuzz_failed:
+        if fuzz_failed and not fuzz_oom:
             artifacts = sorted(p for p in art_dir.iterdir() if p.is_file()) if art_dir.is_dir() else []
             if artifacts:
                 raw_art = artifacts[0]
                 r_rem = deadline - time.monotonic()
                 reproduced = False
                 if r_rem > 1.0:
-                    r_rc, _r_out, r_to, _ = _exec_subproc(
+                    r_rc, r_out, r_to, _ = _exec_subproc(
                         [str(fuzz_bin), str(raw_art)],
                         cwd=worktree_dir,
                         env=t_env,
                         timeout_s=min(30.0, r_rem),
                     )
-                    reproduced = (not r_to) and (r_rc != 0)
+                    r_oom = r_rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (r_out or "")
+                    reproduced = (not r_to) and (not r_oom) and (r_rc != 0)
 
                 min_art = art_dir / f"min_{raw_art.name}"
                 m_rem = deadline - time.monotonic()
@@ -898,7 +1004,7 @@ def run_deep_fuzz(
             done_idx,
             total_targets,
             target,
-            "TIMEOUT" if any_to else ("OK" if t_ok else "FAIL"),
+            "OOM-GUARD" if fuzz_oom else ("TIMEOUT" if any_to else ("OK" if t_ok else "FAIL")),
             replay_runs,
             live_runs,
             new_seeds_merged,
@@ -908,6 +1014,7 @@ def run_deep_fuzz(
             {
                 "target": target,
                 "ok": t_ok,
+                "oom_guarded": fuzz_oom,
                 "seeded_corpus": seed_dir is not None,
                 "used_dict": dict_file is not None,
                 "replay_runs": replay_runs,
@@ -926,7 +1033,8 @@ def run_deep_fuzz(
             outcomes = list(pool.map(_exec_target, targets))
         results = [item[0] for item in outcomes]
         any_timeout = any(item[1] for item in outcomes)
-        ok = (not any_timeout) and all(r["ok"] for r in results) and nondeterminism_ok
+        any_oom = any(bool(r.get("oom_guarded")) for r in results)
+        ok = (not any_timeout) and (not any_oom) and all(r["ok"] for r in results) and nondeterminism_ok
         return (
             {
                 "ran": True,
@@ -934,6 +1042,7 @@ def run_deep_fuzz(
                 "seconds_per_target": effective_seconds,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "timed_out": any_timeout,
+                "oom_guarded": any_oom,
                 "nondeterminism_ok": nondeterminism_ok,
                 "nondeterminism_tail": _tail_utf8("\n".join(nondeterminism_tails), MAX_TAIL_BYTES),
                 "results": results,
@@ -967,11 +1076,13 @@ def run_valgrind_fuzz(
     if not targets or not config.valgrind_fuzz_enabled:
         return default_res, False
 
-    effective_targets = list(targets)
+    effective_targets = [t for t in targets if is_safe_fuzz_target(t)]
+    if not effective_targets:
+        return default_res, False
     if new_seeds_by_target is not None:
         effective_targets = [
             t
-            for t in targets
+            for t in effective_targets
             if any(str(f).strip() for f in (new_seeds_by_target.get(t) or ()))
         ]
         if not effective_targets:
@@ -1159,7 +1270,8 @@ def run_valgrind_fuzz(
                 True,
             )
 
-        discovered_dir = Path(config.fuzz_discovered_dir) / target
+        discovered_root = Path(config.fuzz_discovered_dir)
+        discovered_dir = _safe_child_path(discovered_root, target)
         all_seeds: list[Path] = []
         if new_seeds_by_target is not None:
             seen_names: set[str] = set()
@@ -1171,7 +1283,7 @@ def run_valgrind_fuzz(
                 if not safe_name or safe_name in (".", "..") or safe_name in seen_names:
                     continue
                 seen_names.add(safe_name)
-                cand_path = discovered_dir / safe_name
+                cand_path = _safe_child_path(discovered_dir, safe_name)
                 if cand_path.is_file():
                     all_seeds.append(cand_path)
         else:
@@ -1196,7 +1308,7 @@ def run_valgrind_fuzz(
                 False,
             )
 
-        subset_dir = tmp_vg_dir / target
+        subset_dir = _safe_child_path(tmp_vg_dir, target)
         subset_dir.mkdir(parents=True, exist_ok=True)
         for idx, src_seed in enumerate(subset):
             shutil.copy2(src_seed, subset_dir / f"{idx:03d}_{src_seed.name}")
@@ -1528,6 +1640,10 @@ def run_fuzz_coverage(
     if not targets or not changed_lines_by_file or not config.fuzz_coverage_enabled:
         return default_res, {}, False
 
+    targets = [t for t in targets if is_safe_fuzz_target(t)]
+    if not targets:
+        return default_res, {}, False
+
     started = time.monotonic()
     cov_build_dir = Path(config.cov_build_dir)
     cov_build_dir.mkdir(parents=True, exist_ok=True)
@@ -1623,22 +1739,22 @@ def run_fuzz_coverage(
         seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
         inline_seed_dir = _prepare_inline_seed_dir(
             seed_dir,
-            tmp_cov_dir / "staged_corpus" / target,
+            _safe_child_path(tmp_cov_dir, "staged_corpus", target),
             target=target,
             suite_label="fuzz_coverage",
         )
-        discovered_dir = Path(config.fuzz_discovered_dir) / target
+        discovered_dir = _safe_child_path(Path(config.fuzz_discovered_dir), target)
         corpus_dirs: list[str] = []
         if inline_seed_dir is not None:
             corpus_dirs.append(str(inline_seed_dir))
         if discovered_dir.is_dir() and any(discovered_dir.iterdir()):
             corpus_dirs.append(str(discovered_dir))
         if not corpus_dirs:
-            empty_c = tmp_cov_dir / f"empty_{target}"
+            empty_c = _safe_child_path(tmp_cov_dir, f"empty_{target}")
             empty_c.mkdir(parents=True, exist_ok=True)
             corpus_dirs.append(str(empty_c))
 
-        profraw = tmp_cov_dir / f"{target}.profraw"
+        profraw = _safe_child_path(tmp_cov_dir, f"{target}.profraw")
         t_env = dict(env)
         t_env["FUZZ"] = target
         t_env["LLVM_PROFILE_FILE"] = str(profraw)
@@ -1714,6 +1830,7 @@ def run_fuzz_coverage(
                 cwd=worktree_dir,
                 env=env,
                 timeout_s=min(30.0, max(1.0, rem_t)),
+                max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
             )
         except OSError:
             return target, None
@@ -1810,6 +1927,7 @@ def run_fuzz_coverage(
                 cwd=worktree_dir,
                 env=env,
                 timeout_s=min(60.0, max(1.0, rem)),
+                max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
             )
         except OSError:
             return default_res, {}, False
@@ -1939,32 +2057,13 @@ class IdleFuzzerController:
             proc = self._active_proc
         if proc is None or proc.poll() is not None:
             return
-        if os.name != "nt":
+        try:
+            _kill_process_group(proc)
+        except Exception:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
+                proc.kill()
+            except Exception:
                 pass
-            deadline = time.monotonic() + 2.0
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-        else:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            deadline = time.monotonic() + 2.0
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
 
     def pause_and_wait(self, timeout_s: float = 10.0, *, manual: bool = False) -> dict[str, Any]:
         """Preempt any running idle fuzzing subprocess and block until parked (< 5s)."""
@@ -2020,6 +2119,9 @@ class IdleFuzzerController:
     ) -> tuple[int, str, bool]:
         from bitcoin_audit_worker import dynamic_runner
 
+        if self._stop_event.is_set() or self._preempt_event.is_set():
+            return -1, "", True
+
         actual_cmd = dynamic_runner._wrap_low_priority(cmd)
         if os.name != "nt" and shutil.which("nice"):
             if len(actual_cmd) >= 3 and actual_cmd[0] == "nice" and actual_cmd[1] == "-n":
@@ -2028,7 +2130,7 @@ class IdleFuzzerController:
 
         popen_kwargs: dict[str, Any] = {
             "cwd": str(cwd),
-            "env": dict(env),
+            "env": scrub_subprocess_env(env),
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
@@ -2039,6 +2141,7 @@ class IdleFuzzerController:
             popen_kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(actual_cmd, **popen_kwargs)
+        register_active_child_pid(proc.pid)
         if os.name != "nt":
             try:
                 Path(f"/proc/{proc.pid}/oom_score_adj").write_text(
@@ -2047,38 +2150,99 @@ class IdleFuzzerController:
                 )
             except OSError:
                 pass
+
+        should_kill_immediately = False
         with self._lock:
             self._active_proc = proc
+            if self._stop_event.is_set() or self._preempt_event.is_set():
+                should_kill_immediately = True
+
+        # Drain stdout continuously in a bounded reader thread to prevent 64 KiB pipe deadlock
+        buf = _BoundedTailBuffer(DEFAULT_MAX_CAPTURE_BYTES)
+        stream = getattr(proc, "stdout", None)
+        reader_thread: threading.Thread | None = None
+        if stream is not None:
+            def _drain() -> None:
+                try:
+                    for line in stream:
+                        buf.append(line)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+            reader_thread = threading.Thread(
+                target=_drain,
+                name="idle-fuzzer-stdout",
+                daemon=True,
+            )
+            reader_thread.start()
+
         deadline = time.monotonic() + max(1.0, timeout_s)
         next_ram_check = time.monotonic() + dynamic_runner.RAM_WATCHDOG_POLL_S
         max_ram_gb = float(getattr(self.config, "max_worker_ram_gb", 28))
         min_free_gb = float(getattr(self.config, "min_host_free_ram_gb", 12))
+        oom_killed = False
+        oom_reason = ""
         try:
-            while proc.poll() is None:
-                now = time.monotonic()
-                if self._stop_event.is_set() or self._preempt_event.is_set() or now >= deadline:
-                    self._terminate_active_proc()
-                    break
-                if now >= next_ram_check:
-                    next_ram_check = now + dynamic_runner.RAM_WATCHDOG_POLL_S
-                    breached, reason = dynamic_runner.check_ram_guard(
-                        proc.pid,
-                        max_ram_gb=max_ram_gb,
-                        min_host_free_ram_gb=min_free_gb,
-                    )
-                    if breached:
-                        logger.warning("[idle-fuzzer] %s", reason)
+            if should_kill_immediately:
+                self._terminate_active_proc()
+            else:
+                while proc.poll() is None:
+                    now = time.monotonic()
+                    if self._stop_event.is_set() or self._preempt_event.is_set() or now >= deadline:
                         self._terminate_active_proc()
                         break
-                time.sleep(0.1)
-            try:
-                out, _ = proc.communicate(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                self._terminate_active_proc()
-                out, _ = proc.communicate(timeout=2.0)
+                    if now >= next_ram_check:
+                        next_ram_check = now + dynamic_runner.RAM_WATCHDOG_POLL_S
+                        breached, reason = dynamic_runner.check_ram_guard(
+                            proc.pid,
+                            max_ram_gb=max_ram_gb,
+                            min_host_free_ram_gb=min_free_gb,
+                        )
+                        if breached:
+                            logger.warning("[idle-fuzzer] %s", reason)
+                            oom_killed = True
+                            oom_reason = reason
+                            self._terminate_active_proc()
+                            break
+                    time.sleep(0.1)
+
+            if reader_thread is not None:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._terminate_active_proc()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                reader_thread.join(timeout=2.0)
+                out = buf.getvalue()
+            else:
+                out = ""
+                try:
+                    comm_out, _ = proc.communicate(timeout=2.0)
+                    out = comm_out or ""
+                except subprocess.TimeoutExpired:
+                    self._terminate_active_proc()
+                    try:
+                        comm_out, _ = proc.communicate(timeout=2.0)
+                        out = comm_out or ""
+                    except subprocess.TimeoutExpired:
+                        out = ""
+
+            if oom_killed:
+                notice = f"[OOM-GUARD] {oom_reason}\n" if oom_reason else "[OOM-GUARD] Terminated idle fuzzer\n"
+                return OOM_GUARD_RETURN_CODE, (out + "\n" + notice if out else notice), False
+
             rc = proc.returncode if proc.returncode is not None else -1
-            return rc, out or "", self._preempt_event.is_set() or self._stop_event.is_set()
+            return rc, out, self._preempt_event.is_set() or self._stop_event.is_set()
         finally:
+            unregister_active_child_pid(proc.pid)
             with self._lock:
                 if self._active_proc is proc:
                     self._active_proc = None
@@ -2101,10 +2265,15 @@ class IdleFuzzerController:
         )
         if preempted or rc != 0:
             return
-        targets = [ln.strip() for ln in list_out.splitlines() if ln.strip()]
+        targets = [ln.strip() for ln in list_out.splitlines() if is_safe_fuzz_target(ln.strip())]
         if not targets:
             self._preempt_event.wait(timeout=1.0)
             return
+
+        discovered_root = Path(self.config.fuzz_discovered_dir)
+        tmp_root = Path(self.config.tmp_dir)
+        discovered_root.mkdir(parents=True, exist_ok=True)
+        tmp_root.mkdir(parents=True, exist_ok=True)
 
         for target in targets:
             if self._stop_event.is_set() or self._preempt_event.is_set():
@@ -2112,14 +2281,20 @@ class IdleFuzzerController:
             ready, _s1, _s2 = self._can_run_fn()
             if not ready:
                 return
+            if not is_safe_fuzz_target(target):
+                continue
+            try:
+                discovered_dir = _safe_child_path(discovered_root, target)
+                tmp_idle_dir = _safe_child_path(tmp_root, f"idle_{target}")
+            except ValueError:
+                continue
+
             with self._lock:
                 self._current_target = target
                 self._state = "running"
 
             seed_dir, dict_file = ensure_fuzz_corpus_and_dicts(target, self.config, self._corpora_lock)
-            discovered_dir = Path(self.config.fuzz_discovered_dir) / target
             discovered_dir.mkdir(parents=True, exist_ok=True)
-            tmp_idle_dir = Path(self.config.tmp_dir) / f"idle_{target}"
             tmp_idle_dir.mkdir(parents=True, exist_ok=True)
             work_corpus = tmp_idle_dir / "work"
             art_dir = tmp_idle_dir / "artifacts"
@@ -2153,6 +2328,9 @@ class IdleFuzzerController:
                 )
                 if preempted:
                     return
+                if f_rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (f_out or ""):
+                    logger.warning("[idle-fuzzer] target %s terminated by OOM guard; skipping crash save", target)
+                    continue
 
                 if f_rc == 0 and any(work_corpus.iterdir()):
                     # ASan/UBSan replay of newly discovered seeds before merging
@@ -2164,6 +2342,9 @@ class IdleFuzzerController:
                     )
                     if preempted:
                         return
+                    if a_rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (a_out or ""):
+                        logger.warning("[idle-fuzzer] ASan replay of %s terminated by OOM guard", target)
+                        continue
                     if a_rc == 0:
                         self._run_preemptible(
                             [str(asan_bin), "-merge=1", "-set_cover_merge=1", "-prefer_small=1", str(discovered_dir), str(work_corpus)],
@@ -2175,7 +2356,7 @@ class IdleFuzzerController:
                         f_rc = a_rc
                         f_out = a_out
 
-                if f_rc != 0:
+                if f_rc != 0 and f_rc != OOM_GUARD_RETURN_CODE and "[OOM-GUARD]" not in (f_out or ""):
                     artifacts = sorted(p for p in art_dir.iterdir() if p.is_file())
                     if artifacts:
                         rec = _save_private_crash(
@@ -2205,16 +2386,24 @@ class IdleFuzzerController:
             else:
                 ready, fuzz_sha, nosan_sha = False, "", ""
 
-            if not ready or not fuzz_sha or not nosan_sha:
-                with self._lock:
+            # Atomically re-check preemption under lock before clearing _parked_event
+            with self._lock:
+                if (
+                    self._stop_event.is_set()
+                    or self._manual_paused
+                    or self._preempt_event.is_set()
+                    or not ready
+                    or not fuzz_sha
+                    or not nosan_sha
+                ):
                     if self._state == "running":
                         self._state = "preempted" if self._preempt_event.is_set() else "idle"
                     self._current_target = ""
                     self._parked_event.set()
                     self._wake_cond.wait(timeout=0.5)
-                continue
+                    continue
+                self._parked_event.clear()
 
-            self._parked_event.clear()
             try:
                 self._run_idle_iteration(nosan_sha)
             except Exception as exc:
@@ -2245,8 +2434,19 @@ def run_eval_harness(
 ) -> dict[str, Any]:
     """Run an isolated Ephyra evaluation harness (functional_script or fuzz_inputs) under timeout."""
     started = time.monotonic()
-    if not _EVAL_TARGET_RE.fullmatch(target) or target in (".", "..") or target.startswith("-"):
+    if not is_safe_fuzz_target(target):
         raise ValueError("Invalid eval target name")
+    if mode not in ("functional_script", "fuzz_inputs"):
+        raise ValueError(f"Unsupported eval mode: {mode}")
+
+    if mode == "functional_script":
+        from bitcoin_audit_worker.repro_runner import validate_python_test_code
+
+        try:
+            script_text = payload_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("functional_script payload must be valid UTF-8") from exc
+        validate_python_test_code(script_text)
 
     eval_root = Path(config.tmp_dir) / f"{job_id}_eval"
     eval_root.mkdir(parents=True, exist_ok=True)
@@ -2285,7 +2485,8 @@ def run_eval_harness(
                 env=env,
                 timeout_s=min(float(timeout_s), 120.0),
             )
-            crashed = bool(timed_out or rc != 0 or "ERROR:" in out or "runtime error:" in out)
+            has_crash_marker = _EVAL_CRASH_MARKER_RE.search(out or "") is not None
+            crashed = bool(timed_out or rc != 0 or has_crash_marker)
             ok = (not timed_out) and (rc == 0) and (not crashed)
             status = "timed_out" if timed_out else "completed"
             failure_tail = "" if ok else _tail_utf8(out, MAX_TAIL_BYTES)
@@ -2322,7 +2523,8 @@ def run_eval_harness(
                 env=env,
                 timeout_s=min(float(timeout_s), 120.0),
             )
-            crashed = bool(timed_out or rc != 0 or "ERROR:" in out or "runtime error:" in out)
+            has_crash_marker = _EVAL_CRASH_MARKER_RE.search(out or "") is not None
+            crashed = bool(timed_out or rc != 0 or has_crash_marker)
             ok = (not timed_out) and (rc == 0) and (not crashed)
             status = "timed_out" if timed_out else "completed"
             failure_tail = "" if ok else _tail_utf8(out, MAX_TAIL_BYTES)
@@ -2343,6 +2545,7 @@ def run_eval_harness(
                             cwd=eval_root,
                             env=env,
                             timeout_s=20.0,
+                            max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
                         )
                         if not e_to and e_rc == 0 and e_out.strip():
                             cov_data = json.loads(e_out)

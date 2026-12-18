@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from bitcoin_review_bot.fs_utils import is_symlink_or_reparse, truncate_utf8
+
 if os.name == "nt":
     import ctypes
     import ctypes.wintypes as _wintypes
@@ -90,30 +92,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
 
 def truncate_bytes(text: str, limit: int = MAX_TOOL_OUTPUT_BYTES) -> str:
     """Truncate text so its UTF-8 encoding fits strictly within limit bytes."""
-    if limit <= 0:
-        return ""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= limit:
-        return text
-    suffix = "\n... [truncated]"
-    suffix_bytes = len(suffix.encode("utf-8"))
-    if limit <= suffix_bytes:
-        return encoded[:limit].decode("utf-8", errors="ignore")
-    return encoded[: limit - suffix_bytes].decode("utf-8", errors="ignore") + suffix
+    return truncate_utf8(text, limit)
 
 
 def _is_symlink_or_reparse(path: Path) -> bool:
     """Detect POSIX symlinks and Windows symlinks/junctions (reparse points)."""
-    try:
-        if path.is_symlink():
-            return True
-        st = path.lstat()
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        if reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag):
-            return True
-    except OSError:
-        return False
-    return False
+    return is_symlink_or_reparse(path)
 
 
 def resolve_repo_path(repo_root: Path, rel_path: str) -> Path:
@@ -221,17 +205,23 @@ def tool_read_file(repo_root: Path, args: dict[str, Any]) -> str:
     return truncate_bytes(header + "\n".join(selected))
 
 
-def _iter_grep_files(target: Path) -> list[Path]:
+def _iter_grep_files(target: Path, *, deadline: float | None = None) -> list[Path]:
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeoutError("grep directory walk timed out.")
     if target.is_file():
         return [] if _is_symlink_or_reparse(target) else [target]
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("grep directory walk timed out.")
         dp = Path(dirpath)
         dirnames[:] = sorted(
             d for d in dirnames
             if d.lower() != ".git" and not _is_symlink_or_reparse(dp / d)
         )
         for fname in sorted(filenames):
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("grep directory walk timed out.")
             fpath = dp / fname
             if not _is_symlink_or_reparse(fpath):
                 files.append(fpath)
@@ -378,7 +368,7 @@ def _run_regex_grep_subprocess(
         return "Error: grep timed out."
 
     if proc.returncode != 0:
-        detail = stderr_text.strip() or f"exit code {proc.returncode}"
+        detail = truncate_bytes(stderr_text.strip(), 1024) or f"exit code {proc.returncode}"
         return f"Error running regex grep: {detail}"
 
     try:
@@ -426,7 +416,12 @@ def tool_grep_code(repo_root: Path, args: dict[str, Any]) -> str:
     omitted = False
     regex_candidates: list[tuple[str, str]] = []
 
-    for fpath in _iter_grep_files(target):
+    try:
+        walk_files = _iter_grep_files(target, deadline=deadline)
+    except TimeoutError:
+        return "Error: grep timed out."
+
+    for fpath in walk_files:
         if time.monotonic() > deadline:
             return "Error: grep timed out."
         try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
@@ -13,8 +14,33 @@ MAX_CHANGED_FUNCTIONS = 32
 MAX_CANDIDATES_PER_FILE = 40
 MAX_CANDIDATES_PER_CATEGORY = 25
 MAX_STRING_LITERALS = 25
+MAX_STRING_LITERAL_CHARS = 256
+MAX_RELATIONSHIPS = 20
+MAX_RELATIONSHIP_CHARS = 128
+MAX_SHORT_TEXT_CHARS = 512
 MAX_UNATTRIBUTED_CHANGES = 50
 MAX_CALL_DEPTH = 8
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_finite_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return fval if math.isfinite(fval) else default
 
 _CPP_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh")
 _STRENGTH_RANK = {
@@ -76,7 +102,12 @@ def _enum_str(value: Any, default: str = "") -> str:
     return str(value)
 
 
-def _to_str_list(value: Any, *, limit: int | None = None) -> list[str]:
+def _to_str_list(
+    value: Any,
+    *,
+    limit: int | None = None,
+    max_item_chars: int | None = None,
+) -> list[str]:
     if not value:
         return []
     out: list[str] = []
@@ -92,6 +123,8 @@ def _to_str_list(value: Any, *, limit: int | None = None) -> list[str]:
     for item in items:
         text = _enum_str(item)
         if text:
+            if max_item_chars is not None and len(text) > max_item_chars:
+                text = text[:max_item_chars]
             out.append(text)
             if limit is not None and len(out) >= limit:
                 break
@@ -224,8 +257,8 @@ def _extract_changed_functions(raw_functions: Any) -> tuple[list[dict[str, Any]]
         else:
             enclosing_scope = str(raw_scope or "")
         kind = _enum_str(get_field(fn, "kind", default="function_definition"), "function_definition")
-        start_line = int(get_field(fn, "start_line", default=0) or 0)
-        end_line = int(get_field(fn, "end_line", default=0) or 0)
+        start_line = _safe_int(get_field(fn, "start_line", default=0), 0)
+        end_line = _safe_int(get_field(fn, "end_line", default=0), 0)
         changed_lines = _to_int_list(get_field(fn, "changed_lines", default=[]))
         rpc_name = str(get_field(fn, "rpc_name", default="") or "")
         snippet = str(get_field(fn, "snippet", "code", "source", default="") or "")
@@ -263,11 +296,12 @@ def _normalize_candidate_item(
     test_id = str(get_field(item, "test_id", "id", "name", "target", default="") or "")
     strength = _enum_str(get_field(item, "strength", default="weak"), "weak").lower()
     raw_score = get_field(item, "score", default=0.0)
-    try:
-        score = float(raw_score)
-    except (TypeError, ValueError):
-        score = 0.0
-    relationships = _to_str_list(get_field(item, "relationships", "relations", default=[]))
+    score = _safe_finite_float(raw_score, 0.0)
+    relationships = _to_str_list(
+        get_field(item, "relationships", "relations", default=[]),
+        limit=MAX_RELATIONSHIPS,
+        max_item_chars=MAX_RELATIONSHIP_CHARS,
+    )
     raw_evidence = get_field(item, "evidence", "reason", "description", default="")
     if isinstance(raw_evidence, Sequence) and not isinstance(raw_evidence, (str, bytes)):
         ev_parts: list[str] = []
@@ -366,6 +400,18 @@ def _extract_candidate_tests(
     return result
 
 
+def _sanitize_unattributed_value(val: Any) -> Any:
+    if isinstance(val, bool) or isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else 0.0
+    if isinstance(val, str):
+        return val[:MAX_SHORT_TEXT_CHARS]
+    if isinstance(val, list):
+        return [_sanitize_unattributed_value(v) for v in val[:200]]
+    return None
+
+
 def _extract_unattributed_changes(raw_unattributed: Any) -> list[Any]:
     if not raw_unattributed:
         return []
@@ -376,21 +422,25 @@ def _extract_unattributed_changes(raw_unattributed: Any) -> list[Any]:
     out: list[Any] = []
     for item in seq[:MAX_UNATTRIBUTED_CHANGES]:
         if isinstance(item, (str, int, float, bool)):
-            out.append(item)
+            out.append(_sanitize_unattributed_value(item))
         elif isinstance(item, Mapping):
-            out.append({str(k): v for k, v in item.items() if isinstance(v, (str, int, float, bool, list))})
+            cleaned: dict[str, Any] = {}
+            for k, v in item.items():
+                if isinstance(v, (str, int, float, bool, list)):
+                    cleaned[str(k)] = _sanitize_unattributed_value(v)
+            out.append(cleaned)
         else:
             file_path = get_field(item, "file", "file_path", "path", default="")
             lines = _to_int_list(get_field(item, "lines", "changed_lines", default=[]))
             count = get_field(item, "count", "line_count", default=None)
             entry: dict[str, Any] = {}
             if file_path:
-                entry["file"] = str(file_path)
+                entry["file"] = str(file_path)[:MAX_SHORT_TEXT_CHARS]
             if lines:
                 entry["lines"] = lines
-            if count is not None:
-                entry["count"] = int(count)
-            out.append(entry if entry else str(item))
+            if count is not None and not isinstance(count, bool):
+                entry["count"] = _safe_int(count, 0)
+            out.append(entry if entry else str(item)[:MAX_SHORT_TEXT_CHARS])
     return out
 
 
@@ -400,16 +450,25 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
     analysis_limitations = _to_str_list(
         get_field(ctx, "analysis_limitations", "limitations", default=[]),
         limit=25,
+        max_item_chars=MAX_SHORT_TEXT_CHARS,
     )
-    warnings = _to_str_list(get_field(ctx, "warnings", default=[]), limit=25)
+    warnings = _to_str_list(
+        get_field(ctx, "warnings", default=[]),
+        limit=25,
+        max_item_chars=MAX_SHORT_TEXT_CHARS,
+    )
 
     raw_counts = get_field(ctx, "file_counts_by_class", default=None)
     file_counts_by_class: dict[str, int] = {}
     if isinstance(raw_counts, Mapping) and raw_counts:
         for k, v in raw_counts.items():
+            if isinstance(v, bool):
+                continue
             try:
+                if isinstance(v, float) and not math.isfinite(v):
+                    continue
                 file_counts_by_class[_enum_str(k)] = int(v)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
     else:
         raw_changed_files = get_field(ctx, "changed_files", default=[]) or []
@@ -455,10 +514,16 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
                         "snippet": get_field(fn, "snippet", default=""),
                     }
                 )
-            for cls_item in _to_str_list(get_field(pf, "affected_classes", default=[])):
+            for cls_item in _to_str_list(
+                get_field(pf, "affected_classes", default=[]),
+                max_item_chars=MAX_SHORT_TEXT_CHARS,
+            ):
                 if cls_item not in nested_affected_classes:
                     nested_affected_classes.append(cls_item)
-            for lit in _to_str_list(get_field(pf, "changed_string_literals", default=[])):
+            for lit in _to_str_list(
+                get_field(pf, "changed_string_literals", default=[]),
+                max_item_chars=MAX_STRING_LITERAL_CHARS,
+            ):
                 if lit not in nested_string_literals:
                     nested_string_literals.append(lit)
             unattr_lines = _to_int_list(get_field(pf, "unattributed_changed_lines", default=[]))
@@ -489,7 +554,7 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
 
     raw_affected = get_field(ctx, "affected_classes", default=None)
     if raw_affected is not None:
-        affected_classes = _to_str_list(raw_affected, limit=50)
+        affected_classes = _to_str_list(raw_affected, limit=50, max_item_chars=MAX_SHORT_TEXT_CHARS)
     elif nested_affected_classes:
         affected_classes = nested_affected_classes[:50]
     else:
@@ -497,14 +562,14 @@ def extract_static_payload(ctx: Any) -> dict[str, Any]:
         for fn in changed_functions:
             scope = fn.get("enclosing_scope", "")
             if scope and scope not in seen_classes:
-                seen_classes.append(scope)
+                seen_classes.append(scope[:MAX_SHORT_TEXT_CHARS])
         affected_classes = seen_classes[:50]
 
     raw_literals = get_field(ctx, "changed_string_literals", "string_literals", default=None)
     changed_string_literals = (
-        _to_str_list(raw_literals, limit=MAX_STRING_LITERALS)
+        _to_str_list(raw_literals, limit=MAX_STRING_LITERALS, max_item_chars=MAX_STRING_LITERAL_CHARS)
         if raw_literals is not None
-        else nested_string_literals[:MAX_STRING_LITERALS]
+        else [s[:MAX_STRING_LITERAL_CHARS] for s in nested_string_literals[:MAX_STRING_LITERALS]]
     )
 
     evidence_by_id: dict[str, str] = {}

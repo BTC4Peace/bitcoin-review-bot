@@ -23,9 +23,32 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, repro_runner, tsan_matrix_runner
-from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, isolated_git_env, run_git
+from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, proc_utils, repro_runner, tsan_matrix_runner
+from bitcoin_audit_worker.git_sync import (
+    GitCloneManager,
+    _remove_tree,
+    apply_patch_index,
+    run_git,
+)
 from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
+from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_CHILD_OOM_SCORE_ADJ,
+    DEFAULT_MAX_CAPTURE_BYTES,
+    OOM_GUARD_RETURN_CODE,
+    RAM_WATCHDOG_POLL_S,
+    _effective_ram_limits_mb,
+    _kill_process_group,
+    _tail_utf8,
+    configure_ram_guard,
+    get_active_child_pids,
+    get_ram_guard_config,
+    read_host_memory_mb,
+    read_process_group_rss_mb,
+    read_process_groups_rss_mb,
+    register_active_child_pid,
+    scrub_subprocess_env,
+    unregister_active_child_pid,
+)
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 from bitcoin_audit_worker.telemetry import TelemetryRecorder, format_snapshot_inline
 
@@ -55,20 +78,15 @@ MAX_PATCH_BYTES = 1_048_576
 JOB_RING_BUFFER_SIZE = 32
 DEFAULT_SANITIZERS = "address,float-divide-by-zero,integer,undefined"
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
-DEFAULT_CHILD_OOM_SCORE_ADJ = 900
-OOM_GUARD_RETURN_CODE = -9
-RAM_WATCHDOG_POLL_S = 0.5
 
-_RAM_GUARD_LOCK = threading.Lock()
-_ACTIVE_MAX_RAM_GB: float = 28.0
-_ACTIVE_MIN_HOST_FREE_RAM_GB: float = 12.0
 _LSAN_PROBE_LOCK = threading.Lock()
 _LSAN_PROBE_RESULT: bool | None = None
 
 _BOOST_SUITE_RE = re.compile(
     r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
 )
-_SAFE_UNIT_SUITE_RE = re.compile(r"^[A-Za-z0-9_/-]{1,128}$")
+_SAFE_UNIT_SUITE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/-]{0,127}$")
+_SAFE_FUNC_SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.py$")
 _CONFLICT_MARKER_RE = re.compile(r"leftover conflict marker", re.IGNORECASE)
 _SLOW_CANDIDATE_FUNC_SUBSTRINGS = (
     "feature_dbcrash",
@@ -267,29 +285,6 @@ def _normalize_rel_path(path: str) -> str:
     return norm.lstrip("/")
 
 
-def _tail_utf8(text: str, max_bytes: int = MAX_TAIL_BYTES) -> str:
-    """Return the last <= max_bytes UTF-8 bytes without splitting multi-byte chars."""
-    if not text or max_bytes <= 0:
-        return ""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return text
-    marker = "[truncated]...\n"
-    marker_bytes = marker.encode("utf-8")
-    if max_bytes <= len(marker_bytes):
-        tail = encoded[-max_bytes:]
-        start = 0
-        while start < len(tail) and (tail[start] & 0xC0) == 0x80:
-            start += 1
-        return tail[start:].decode("utf-8", errors="replace")
-    budget = max_bytes - len(marker_bytes)
-    tail = encoded[-budget:]
-    start = 0
-    while start < len(tail) and (tail[start] & 0xC0) == 0x80:
-        start += 1
-    return marker + tail[start:].decode("utf-8", errors="replace")
-
-
 def reset_lsan_probe_cache() -> None:
     """Reset cached LSan ptrace probe result (used by unit tests)."""
     global _LSAN_PROBE_RESULT
@@ -340,14 +335,7 @@ def probe_lsan_supported(
     return supported
 
 
-_SENSITIVE_ENV_SUBSTRINGS = (
-    "API_KEY",
-    "SECRET",
-    "TOKEN",
-    "PASSWORD",
-    "WEBHOOK",
-    "PRIVATE_KEY",
-)
+_SENSITIVE_ENV_SUBSTRINGS = proc_utils._SENSITIVE_ENV_SUBSTRINGS
 
 
 def build_sanitizer_env(
@@ -357,11 +345,7 @@ def build_sanitizer_env(
     detect_leaks: bool = False,
 ) -> dict[str, str]:
     """Build runtime environment with ASan/LSan/UBSan options, symbolizer, Qt minimal, and ccache."""
-    env = os.environ.copy()
-    for key in list(env.keys()):
-        upper = key.upper()
-        if upper.startswith("WORKER_") or any(sub in upper for sub in _SENSITIVE_ENV_SUBSTRINGS):
-            del env[key]
+    env = scrub_subprocess_env()
     env["ASAN_OPTIONS"] = (
         f"detect_leaks={1 if detect_leaks else 0}:"
         "detect_stack_use_after_return=1:"
@@ -404,137 +388,6 @@ def build_sanitizer_env(
     return env
 
 
-def configure_ram_guard(max_worker_ram_gb: float, min_host_free_ram_gb: float) -> None:
-    """Update process-wide RAM watchdog defaults from active DynamicConfig."""
-    global _ACTIVE_MAX_RAM_GB, _ACTIVE_MIN_HOST_FREE_RAM_GB
-    with _RAM_GUARD_LOCK:
-        _ACTIVE_MAX_RAM_GB = max(0.0, float(max_worker_ram_gb))
-        _ACTIVE_MIN_HOST_FREE_RAM_GB = max(0.0, float(min_host_free_ram_gb))
-
-
-def get_ram_guard_config() -> tuple[float, float]:
-    """Return active (max_worker_ram_gb, min_host_free_ram_gb) thresholds."""
-    with _RAM_GUARD_LOCK:
-        return _ACTIVE_MAX_RAM_GB, _ACTIVE_MIN_HOST_FREE_RAM_GB
-
-
-def read_host_memory_mb() -> tuple[float, float] | None:
-    """Read Linux /proc/meminfo and return (mem_total_mb, mem_available_mb), or None on non-Linux."""
-    meminfo = Path("/proc/meminfo")
-    if not meminfo.exists():
-        return None
-    total_kb = 0
-    avail_kb: int | None = None
-    free_kb = 0
-    buffers_kb = 0
-    cached_kb = 0
-    try:
-        with meminfo.open("r", encoding="ascii", errors="replace") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        total_kb = int(parts[1])
-                elif line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        avail_kb = int(parts[1])
-                elif line.startswith("MemFree:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        free_kb = int(parts[1])
-                elif line.startswith("Buffers:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        buffers_kb = int(parts[1])
-                elif line.startswith("Cached:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        cached_kb = int(parts[1])
-    except (OSError, ValueError):
-        return None
-    if total_kb <= 0:
-        return None
-    effective_avail_kb = avail_kb if avail_kb is not None else (free_kb + buffers_kb + cached_kb)
-    return (round(total_kb / 1024.0, 1), round(max(0, effective_avail_kb) / 1024.0, 1))
-
-
-def read_process_group_rss_mb(root_pid: int) -> float:
-    """Sum physical VmRSS (MiB) across all Linux processes in root_pid's process group or subtree."""
-    proc_root = Path("/proc")
-    if root_pid <= 0 or not proc_root.exists():
-        return 0.0
-    children_by_ppid: dict[int, list[int]] = {}
-    matching_pids: set[int] = {root_pid}
-    try:
-        entries = list(proc_root.iterdir())
-    except OSError:
-        return 0.0
-
-    for entry in entries:
-        name = entry.name
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        try:
-            stat_text = (entry / "stat").read_text(encoding="ascii", errors="replace")
-        except OSError:
-            continue
-        rparen = stat_text.rfind(")")
-        if rparen == -1:
-            continue
-        fields = stat_text[rparen + 2 :].split()
-        if len(fields) < 3:
-            continue
-        try:
-            ppid = int(fields[1])
-            pgrp = int(fields[2])
-        except ValueError:
-            continue
-        children_by_ppid.setdefault(ppid, []).append(pid)
-        if pgrp == root_pid:
-            matching_pids.add(pid)
-
-    # BFS descendants so even sub-session child daemons are accounted for
-    queue = deque(matching_pids)
-    while queue:
-        cur = queue.popleft()
-        for child in children_by_ppid.get(cur, ()):
-            if child not in matching_pids:
-                matching_pids.add(child)
-                queue.append(child)
-
-    total_rss_kb = 0
-    for pid in matching_pids:
-        try:
-            status_text = (proc_root / str(pid) / "status").read_text(encoding="ascii", errors="replace")
-        except OSError:
-            continue
-        for line in status_text.splitlines():
-            if line.startswith("VmRSS:"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    try:
-                        total_rss_kb += int(parts[1])
-                    except ValueError:
-                        pass
-                break
-    return round(total_rss_kb / 1024.0, 1)
-
-
-def _effective_ram_limits_mb(
-    max_ram_gb: float,
-    min_host_free_ram_gb: float,
-    mem_total_mb: float,
-) -> tuple[float, float]:
-    """Convert GB limits to MiB, adapting reserve gracefully on small CI hosts."""
-    max_ram_mb = max(0.0, float(max_ram_gb) * 1024.0)
-    min_free_mb = max(0.0, float(min_host_free_ram_gb) * 1024.0)
-    if min_free_mb > 0.0 and mem_total_mb > 0.0 and min_free_mb >= mem_total_mb * 0.6:
-        min_free_mb = max(512.0, round(mem_total_mb * 0.20, 1))
-    return max_ram_mb, min_free_mb
-
-
 def check_ram_guard(
     root_pid: int | None,
     *,
@@ -542,33 +395,13 @@ def check_ram_guard(
     min_host_free_ram_gb: float,
 ) -> tuple[bool, str]:
     """Check whether child RSS or host MemAvailable breached the configured RAM guard."""
-    if max_ram_gb <= 0.0 and min_host_free_ram_gb <= 0.0:
-        return False, ""
-    mem = read_host_memory_mb()
-    if mem is None:
-        return False, ""
-    mem_total_mb, mem_avail_mb = mem
-    max_ram_mb, min_free_mb = _effective_ram_limits_mb(
-        max_ram_gb,
-        min_host_free_ram_gb,
-        mem_total_mb,
+    return proc_utils.check_ram_guard(
+        root_pid,
+        max_ram_gb=max_ram_gb,
+        min_host_free_ram_gb=min_host_free_ram_gb,
+        read_host_memory_fn=read_host_memory_mb,
+        read_rss_fn=read_process_group_rss_mb,
     )
-    child_rss_mb = read_process_group_rss_mb(root_pid) if root_pid else 0.0
-    if max_ram_mb > 0.0 and child_rss_mb > max_ram_mb:
-        return (
-            True,
-            f"[OOM-GUARD] Terminated subprocess group (pgid={root_pid}): "
-            f"child_rss={child_rss_mb:.0f}MB exceeded limit={max_ram_mb:.0f}MB "
-            f"(host_avail={mem_avail_mb:.0f}MB / total={mem_total_mb:.0f}MB)",
-        )
-    if min_free_mb > 0.0 and mem_avail_mb < min_free_mb:
-        return (
-            True,
-            f"[OOM-GUARD] Terminated subprocess group (pgid={root_pid}): "
-            f"host_avail={mem_avail_mb:.0f}MB dropped below reserve={min_free_mb:.0f}MB "
-            f"(child_rss={child_rss_mb:.0f}MB, total={mem_total_mb:.0f}MB)",
-        )
-    return False, ""
 
 
 def wait_for_host_memory(
@@ -579,51 +412,12 @@ def wait_for_host_memory(
     stop_event: threading.Event | None = None,
 ) -> tuple[bool, str]:
     """Pre-suite memory gate: wait briefly for host MemAvailable to meet reserve before launching."""
-    if min_host_free_ram_gb <= 0.0:
-        return True, ""
-    mem = read_host_memory_mb()
-    if mem is None:
-        return True, ""
-    mem_total_mb, mem_avail_mb = mem
-    _, min_free_mb = _effective_ram_limits_mb(0.0, min_host_free_ram_gb, mem_total_mb)
-    if min_free_mb <= 0.0 or mem_avail_mb >= min_free_mb:
-        return True, ""
-
-    label = suite_name or "heavy suite"
-    logger.warning(
-        "[OOM-GUARD] Host MemAvailable=%.0fMB < reserve=%.0fMB before %s; waiting up to %.0fs...",
-        mem_avail_mb,
-        min_free_mb,
-        label,
-        max_wait_s,
-    )
-    deadline = time.monotonic() + max(0.0, max_wait_s)
-    while time.monotonic() < deadline:
-        if stop_event is not None and stop_event.is_set():
-            break
-        sleep_step = min(2.0, max(0.1, deadline - time.monotonic()))
-        if stop_event is not None:
-            stop_event.wait(timeout=sleep_step)
-        else:
-            time.sleep(sleep_step)
-        mem = read_host_memory_mb()
-        if mem is None:
-            return True, ""
-        mem_total_mb, mem_avail_mb = mem
-        _, min_free_mb = _effective_ram_limits_mb(0.0, min_host_free_ram_gb, mem_total_mb)
-        if mem_avail_mb >= min_free_mb:
-            logger.info(
-                "[OOM-GUARD] Host MemAvailable recovered to %.0fMB (>= %.0fMB); proceeding with %s.",
-                mem_avail_mb,
-                min_free_mb,
-                label,
-            )
-            return True, ""
-
-    return (
-        False,
-        f"[OOM-GUARD] Aborted {label} before launch: host_avail={mem_avail_mb:.0f}MB "
-        f"remained below reserve={min_free_mb:.0f}MB (total={mem_total_mb:.0f}MB)",
+    return proc_utils.wait_for_host_memory(
+        min_host_free_ram_gb,
+        max_wait_s=max_wait_s,
+        suite_name=suite_name,
+        stop_event=stop_event,
+        read_host_memory_fn=read_host_memory_mb,
     )
 
 
@@ -643,11 +437,7 @@ def _wrap_oom_score_adj(
     cmd: Sequence[str],
     score: int = DEFAULT_CHILD_OOM_SCORE_ADJ,
 ) -> list[str]:
-    """Raise Linux child oom_score_adj via sh exec so kernel OOM sacrifices test children first.
-
-    Uses a lightweight shell exec wrapper instead of subprocess preexec_fn to avoid
-    multithreaded fork deadlocks while ensuring every descendant inherits oom_score_adj.
-    """
+    """Raise Linux child oom_score_adj via sh exec so kernel OOM sacrifices test children first."""
     if os.name == "nt" or not Path("/proc/self/oom_score_adj").exists():
         return list(cmd)
     sh_bin = shutil.which("sh")
@@ -663,23 +453,6 @@ def _wrap_oom_score_adj(
     ]
 
 
-def _kill_process_group(proc: subprocess.Popen[str], *, force: bool = False) -> None:
-    """Terminate or force-kill a subprocess and its POSIX process group."""
-    if os.name != "nt":
-        sig = signal.SIGKILL if force else signal.SIGTERM
-        try:
-            os.killpg(proc.pid, sig)
-        except OSError:
-            pass
-    try:
-        if force:
-            proc.kill()
-        else:
-            proc.terminate()
-    except OSError:
-        pass
-
-
 def _run_subprocess(
     cmd: Sequence[str],
     *,
@@ -691,168 +464,27 @@ def _run_subprocess(
     max_ram_gb: float | None = None,
     min_host_free_ram_gb: float | None = None,
     oom_score_adj: int | None = DEFAULT_CHILD_OOM_SCORE_ADJ,
+    max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
 ) -> tuple[int, str, bool, float]:
-    """Run a subprocess with process-group timeout, physical RAM watchdog, and oom_score_adj."""
-    actual_cmd = _wrap_low_priority(cmd) if low_priority else list(cmd)
-    if oom_score_adj is not None:
-        actual_cmd = _wrap_oom_score_adj(actual_cmd, oom_score_adj)
-    started = time.monotonic()
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "env": dict(env) if env is not None else None,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if on_line is not None:
-        popen_kwargs["bufsize"] = 1
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-
-    proc = subprocess.Popen(actual_cmd, **popen_kwargs)
-
-    cfg_max_gb, cfg_min_free_gb = get_ram_guard_config()
-    eff_max_gb = cfg_max_gb if max_ram_gb is None else max(0.0, float(max_ram_gb))
-    eff_min_free_gb = cfg_min_free_gb if min_host_free_ram_gb is None else max(0.0, float(min_host_free_ram_gb))
-
-    stop_watchdog = threading.Event()
-    oom_lock = threading.Lock()
-    oom_reason_box: list[str] = []
-    watchdog: threading.Thread | None = None
-
-    if (eff_max_gb > 0.0 or eff_min_free_gb > 0.0) and read_host_memory_mb() is not None:
-        def _ram_watchdog() -> None:
-            while not stop_watchdog.wait(RAM_WATCHDOG_POLL_S):
-                if proc.poll() is not None:
-                    return
-                breached, reason = check_ram_guard(
-                    proc.pid,
-                    max_ram_gb=eff_max_gb,
-                    min_host_free_ram_gb=eff_min_free_gb,
-                )
-                if breached:
-                    with oom_lock:
-                        if not oom_reason_box:
-                            oom_reason_box.append(reason)
-                    logger.warning("%s", reason)
-                    _kill_process_group(proc, force=True)
-                    return
-
-        watchdog = threading.Thread(
-            target=_ram_watchdog,
-            name="subproc-ram-watchdog",
-            daemon=True,
-        )
-        watchdog.start()
-
-    def _finish_watchdog() -> str:
-        stop_watchdog.set()
-        if watchdog is not None:
-            watchdog.join(timeout=2.0)
-        with oom_lock:
-            return oom_reason_box[0] if oom_reason_box else ""
-
-    if on_line is not None:
-        chunks: list[str] = []
-
-        def _drain_stdout() -> None:
-            stream = proc.stdout
-            if stream is None:
-                return
-            try:
-                for line in stream:
-                    chunks.append(line)
-                    try:
-                        on_line(line)
-                    except Exception:
-                        pass
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-
-        reader = threading.Thread(target=_drain_stdout, name="subproc-stdout-drain", daemon=True)
-        reader.start()
-        try:
-            proc.wait(timeout=max(0.1, timeout_s))
-            oom_reason = _finish_watchdog()
-            reader.join(timeout=5.0)
-            elapsed = round(time.monotonic() - started, 3)
-            if oom_reason:
-                chunks.append(f"\n{oom_reason}\n")
-                try:
-                    on_line(oom_reason + "\n")
-                except Exception:
-                    pass
-                return OOM_GUARD_RETURN_CODE, "".join(chunks), False, elapsed
-            rc = proc.returncode if proc.returncode is not None else 0
-            return rc, "".join(chunks), False, elapsed
-        except subprocess.TimeoutExpired:
-            oom_reason = _finish_watchdog()
-            _kill_process_group(proc, force=False)
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(proc, force=True)
-                try:
-                    proc.wait(timeout=3.0)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-            reader.join(timeout=3.0)
-            elapsed = round(time.monotonic() - started, 3)
-            if oom_reason:
-                chunks.append(f"\n{oom_reason}\n")
-                return OOM_GUARD_RETURN_CODE, "".join(chunks), False, elapsed
-            return -1, "".join(chunks), True, elapsed
-
-    try:
-        stdout, _ = proc.communicate(timeout=max(0.1, timeout_s))
-        oom_reason = _finish_watchdog()
-        elapsed = round(time.monotonic() - started, 3)
-        if oom_reason:
-            out_text = (stdout or "") + f"\n{oom_reason}\n"
-            return OOM_GUARD_RETURN_CODE, out_text, False, elapsed
-        rc = proc.returncode if proc.returncode is not None else 0
-        return rc, stdout or "", False, elapsed
-    except subprocess.TimeoutExpired as exc:
-        oom_reason = _finish_watchdog()
-        chunks = []
-        partial = getattr(exc, "stdout", None) or getattr(exc, "output", None)
-        if isinstance(partial, bytes):
-            chunks.append(partial.decode("utf-8", errors="replace"))
-        elif isinstance(partial, str):
-            chunks.append(partial)
-
-        _kill_process_group(proc, force=False)
-        try:
-            tail_out, _ = proc.communicate(timeout=3.0)
-            if tail_out:
-                if chunks and tail_out.startswith(chunks[0]):
-                    tail_out = tail_out[len(chunks[0]):]
-                if tail_out:
-                    chunks.append(tail_out)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, force=True)
-            try:
-                tail_out, _ = proc.communicate(timeout=3.0)
-                if tail_out:
-                    if chunks and tail_out.startswith(chunks[0]):
-                        tail_out = tail_out[len(chunks[0]):]
-                    if tail_out:
-                        chunks.append(tail_out)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-
-        elapsed = round(time.monotonic() - started, 3)
-        if oom_reason:
-            chunks.append(f"\n{oom_reason}\n")
-            return OOM_GUARD_RETURN_CODE, "".join(chunks), False, elapsed
-        return -1, "".join(chunks), True, elapsed
+    """Run a subprocess with scrubbed env, pre-wrap binary check, bounded capture, and RAM guard."""
+    return proc_utils._run_subprocess(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+        on_line=on_line,
+        max_ram_gb=max_ram_gb,
+        min_host_free_ram_gb=min_host_free_ram_gb,
+        oom_score_adj=oom_score_adj,
+        max_capture_bytes=max_capture_bytes,
+        poll_interval_s=RAM_WATCHDOG_POLL_S,
+        read_host_memory_fn=read_host_memory_mb,
+        check_ram_guard_fn=check_ram_guard,
+        kill_fn=_kill_process_group,
+        wrap_low_priority_fn=_wrap_low_priority,
+        wrap_oom_score_adj_fn=_wrap_oom_score_adj,
+    )
 
 
 def _call_subprocess(
@@ -1009,14 +641,19 @@ def _is_contrib_code_or_build(path: str) -> bool:
     return name == "cmakelists.txt" or lowered.endswith(_CONTRIB_CODE_OR_BUILD_SUFFIXES)
 
 
-_IWYU_INCLUDE_RE = re.compile(r'^#\s*include\s*(?:<[^>\n]+>|"[^"\n]+")\s*(?://.*|/\*.*\*/)?$')
+_BLOCK_COMMENT_NONGREEDY = r"/\*(?:(?!\*/).)*\*/"
+_TRAIL_COMMENT = rf"(?://.*|{_BLOCK_COMMENT_NONGREEDY})?"
+_IWYU_INCLUDE_RE = re.compile(rf'^#\s*include\s*(?:<[^>\n]+>|"[^"\n]+")\s*{_TRAIL_COMMENT}$')
 _IWYU_FWD_DECL_RE = re.compile(
     r"^(?:namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{\s*)?"
-    r"(?:class|struct|enum\s+class)\s+[A-Za-z_][A-Za-z0-9_]*\s*;\s*\}?\s*(?://.*|/\*.*\*/)?$"
+    rf"(?:class|struct|enum\s+class)\s+[A-Za-z_][A-Za-z0-9_]*\s*;\s*\}}?\s*{_TRAIL_COMMENT}$"
 )
-_IWYU_NS_OPEN_RE = re.compile(r"^namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{\s*(?://.*|/\*.*\*/)?$")
-_IWYU_NS_CLOSE_RE = re.compile(r"^\}\s*;?\s*(?://.*|/\*.*\*/)?$")
-_IWYU_SINGLE_COMMENT_RE = re.compile(r"^(?://.*|/\*.*\*/)$")
+_IWYU_NS_OPEN_RE = re.compile(rf"^namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{{\s*{_TRAIL_COMMENT}$")
+_IWYU_NS_CLOSE_RE = re.compile(rf"^\}}\s*{_TRAIL_COMMENT}$")
+_IWYU_NS_CLOSE_LABELED_RE = re.compile(
+    rf"^\}}\s*(?://\s*namespace\b.*|/\*\s*namespace\b(?:(?!\*/).)*\*/)$"
+)
+_IWYU_SINGLE_COMMENT_RE = re.compile(rf"^(?://.*|{_BLOCK_COMMENT_NONGREEDY})$")
 
 
 def _is_benign_iwyu_diff_line(text: str) -> bool:
@@ -1027,7 +664,7 @@ def _is_benign_iwyu_diff_line(text: str) -> bool:
         _IWYU_INCLUDE_RE.fullmatch(stripped)
         or _IWYU_FWD_DECL_RE.fullmatch(stripped)
         or _IWYU_NS_OPEN_RE.fullmatch(stripped)
-        or _IWYU_NS_CLOSE_RE.fullmatch(stripped)
+        or _IWYU_NS_CLOSE_LABELED_RE.fullmatch(stripped)
         or _IWYU_SINGLE_COMMENT_RE.fullmatch(stripped)
     )
 
@@ -1058,13 +695,34 @@ def _is_iwyu_or_comment_only_diff(
     if proc.returncode != 0 or not proc.stdout:
         return False
     saw_change = False
+    open_ns: dict[str, int] = {"+": 0, "-": 0}
     for raw_line in proc.stdout.splitlines():
-        if raw_line.startswith(("+++", "---", "@@", "diff --git", "index ", "new file", "deleted file", "rename ", "similarity ")):
+        if raw_line.startswith("diff --git "):
+            if open_ns["+"] != 0 or open_ns["-"] != 0:
+                return False
+            continue
+        if raw_line.startswith(("+++", "---", "@@", "index ", "new file", "deleted file", "rename ", "similarity ")):
             continue
         if raw_line.startswith(("+", "-")):
             saw_change = True
-            if not _is_benign_iwyu_diff_line(raw_line[1:]):
+            sign = raw_line[0]
+            content = raw_line[1:].strip()
+            if not content:
+                continue
+            if _IWYU_NS_OPEN_RE.fullmatch(content):
+                open_ns[sign] += 1
+                continue
+            if _IWYU_NS_CLOSE_RE.fullmatch(content):
+                if open_ns[sign] > 0:
+                    open_ns[sign] -= 1
+                    continue
+                if _IWYU_NS_CLOSE_LABELED_RE.fullmatch(content):
+                    continue
                 return False
+            if not _is_benign_iwyu_diff_line(content):
+                return False
+    if open_ns["+"] != 0 or open_ns["-"] != 0:
+        return False
     return saw_change
 
 
@@ -1302,7 +960,7 @@ def _query_ccache_hit_rate(env: Mapping[str, str], cwd: Path) -> str:
         proc = subprocess.run(
             ["ccache", "-s"],
             cwd=str(cwd),
-            env=dict(env),
+            env=scrub_subprocess_env(env),
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -1373,20 +1031,23 @@ def _collect_candidate_functional_scripts(
     scripts: list[str] = []
     seen: set[str] = set()
 
+    func_root = (worktree_dir / "test" / "functional").resolve()
     for raw in changed_files or ():
         rel = _normalize_rel_path(str(raw or ""))
         if not _is_standalone_functional_py(rel):
             continue
         short_name = rel[len("test/functional/"):]
         if (
-            not short_name.endswith(".py")
-            or "/" in short_name
-            or short_name == "test_runner.py"
-            or short_name.startswith("-")
+            not _SAFE_FUNC_SCRIPT_RE.fullmatch(short_name)
             or ".." in short_name
+            or short_name == "test_runner.py"
         ):
             continue
-        if not (worktree_dir / "test" / "functional" / short_name).is_file():
+        cand_path = worktree_dir / "test" / "functional" / short_name
+        try:
+            if not cand_path.is_file() or not cand_path.resolve().is_relative_to(func_root):
+                continue
+        except OSError:
             continue
         if short_name not in seen:
             seen.add(short_name)
@@ -1399,14 +1060,16 @@ def _collect_candidate_functional_scripts(
             parts = short_name.split()
             short_name = parts[0] if parts else ""
             if (
-                not short_name.endswith(".py")
-                or "/" in short_name
-                or short_name == "test_runner.py"
-                or short_name.startswith("-")
+                not _SAFE_FUNC_SCRIPT_RE.fullmatch(short_name)
                 or ".." in short_name
+                or short_name == "test_runner.py"
             ):
                 continue
-            if not (worktree_dir / "test" / "functional" / short_name).is_file():
+            cand_path = worktree_dir / "test" / "functional" / short_name
+            try:
+                if not cand_path.is_file() or not cand_path.resolve().is_relative_to(func_root):
+                    continue
+            except OSError:
                 continue
             if short_name not in seen:
                 seen.add(short_name)
@@ -2209,11 +1872,28 @@ class DynamicRunner:
         deadline: float,
     ) -> tuple[dict[str, Any], bool]:
         """Run fast Python syntax (py_compile), git conflict-marker, and optional ruff checks."""
-        py_files = [
-            rel
-            for rel in changed_files
-            if rel.lower().endswith(".py") and (worktree_dir / rel).is_file()
-        ]
+        wt_resolved = worktree_dir.resolve()
+        py_files: list[str] = []
+        for raw_rel in changed_files:
+            rel = _normalize_rel_path(str(raw_rel or ""))
+            if (
+                not rel
+                or not rel.lower().endswith(".py")
+                or rel.startswith("-")
+                or "\x00" in rel
+                or ".." in rel.split("/")
+            ):
+                continue
+            cand = worktree_dir / rel
+            try:
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                resolved = cand.resolve()
+                if resolved == wt_resolved or not resolved.is_relative_to(wt_resolved):
+                    continue
+            except OSError:
+                continue
+            py_files.append(rel)
         if not py_files:
             return (
                 {
@@ -2253,11 +1933,13 @@ class DynamicRunner:
         ruff_warnings: list[str] = []
         failure_parts: list[str] = []
         any_timeout = False
+        lint_env = scrub_subprocess_env()
 
-        # 1. Hard-gating Python syntax compilation check
+        # 1. Hard-gating Python syntax compilation check (-I isolates from untrusted worktree imports)
         rc, py_out, py_to, _ = _run_subprocess(
-            [sys.executable, "-m", "py_compile", *py_files],
+            [sys.executable, "-I", "-m", "py_compile", "--", *py_files],
             cwd=worktree_dir,
+            env=lint_env,
             timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
             low_priority=True,
         )
@@ -2295,8 +1977,9 @@ class DynamicRunner:
         ruff_bin = shutil.which("ruff")
         if not any_timeout and rem > 0 and ruff_bin:
             r_rc, r_out, r_to, _ = _run_subprocess(
-                [ruff_bin, "check", "--output-format=concise", *py_files],
+                [ruff_bin, "check", "--output-format=concise", "--", *py_files],
                 cwd=worktree_dir,
+                env=lint_env,
                 timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
                 low_priority=True,
             )
@@ -2355,7 +2038,13 @@ class DynamicRunner:
         if not boost_suites and not run_qt_tests and candidate_unit_tests:
             for cand in candidate_unit_tests:
                 sname = str(cand or "").strip()
-                if not sname or not _SAFE_UNIT_SUITE_RE.fullmatch(sname):
+                if (
+                    not sname
+                    or not _SAFE_UNIT_SUITE_RE.fullmatch(sname)
+                    or ".." in sname
+                    or "//" in sname
+                    or sname.endswith("/")
+                ):
                     continue
                 if sname not in seen_suites:
                     seen_suites.add(sname)
@@ -2445,7 +2134,7 @@ class DynamicRunner:
             passed_cnt = 0
             failed_cnt = 0
             tail = ""
-            for _ in range(self.config.unit_runs):
+            for _ in range(runs_target):
                 rem = self._remaining_s(deadline)
                 if rem <= 0:
                     any_timeout = True
@@ -2484,13 +2173,13 @@ class DynamicRunner:
         ok = (
             (not any_timeout)
             and bool(results)
-            and all(r["failed"] == 0 and r["runs"] == self.config.unit_runs for r in results)
+            and all(r["failed"] == 0 and r["runs"] == runs_target for r in results)
         )
         return (
             {
                 "ran": True,
                 "ok": ok,
-                "runs_per_suite": self.config.unit_runs,
+                "runs_per_suite": runs_target,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "timed_out": any_timeout,
                 "results": results,
@@ -2683,7 +2372,7 @@ class DynamicRunner:
             if launch_gcc_dbcrash:
                 db_tmp_dir = tmp_job_dir / "dbcrash_gcc"
                 db_tmp_dir.mkdir(parents=True, exist_ok=True)
-                db_env = os.environ.copy()
+                db_env = scrub_subprocess_env()
                 for san_var in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS"):
                     db_env.pop(san_var, None)
                 db_env["PYTHONUNBUFFERED"] = "1"
@@ -2889,10 +2578,17 @@ class DynamicRunner:
         scripts: list[str] = []
         seen_scripts: set[str] = set()
         used_candidates = False
+        func_root = (worktree_dir / "test" / "functional").resolve()
         for rel in changed_files:
             if not _is_standalone_functional_py(rel):
                 continue
             short_name = rel[len("test/functional/"):]
+            if (
+                not _SAFE_FUNC_SCRIPT_RE.fullmatch(short_name)
+                or ".." in short_name
+                or short_name == "test_runner.py"
+            ):
+                continue
             if allowed_scripts and short_name not in allowed_scripts:
                 continue
             if short_name not in seen_scripts:
@@ -2903,14 +2599,22 @@ class DynamicRunner:
             for cand in candidate_functional_tests:
                 norm_c = _normalize_rel_path(str(cand or ""))
                 short_name = norm_c[len("test/functional/"):] if norm_c.startswith("test/functional/") else norm_c
-                if not short_name.endswith(".py") or "/" in short_name or short_name == "test_runner.py":
+                if (
+                    not _SAFE_FUNC_SCRIPT_RE.fullmatch(short_name)
+                    or ".." in short_name
+                    or short_name == "test_runner.py"
+                ):
                     continue
                 low_name = short_name.lower()
                 if any(bad in low_name for bad in _SLOW_CANDIDATE_FUNC_SUBSTRINGS):
                     continue
                 if allowed_scripts and short_name not in allowed_scripts:
                     continue
-                if not (worktree_dir / "test" / "functional" / short_name).is_file():
+                cand_path = worktree_dir / "test" / "functional" / short_name
+                try:
+                    if not cand_path.is_file() or not cand_path.resolve().is_relative_to(func_root):
+                        continue
+                except OSError:
                     continue
                 if short_name not in seen_scripts:
                     seen_scripts.add(short_name)
@@ -3053,7 +2757,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": ok,
-                    "runs_per_file": self.config.flake_runs,
+                    "runs_per_file": runs_per_file,
                     "elapsed_s": elapsed,
                     "timed_out": timed_out,
                     "results": results,
@@ -3084,12 +2788,12 @@ class DynamicRunner:
                 cpp_path = worktree_dir / rel
                 if cpp_path.exists():
                     for t in extract_fuzz_targets(cpp_path):
-                        if t not in seen:
+                        if fuzz_deep_runner.is_safe_fuzz_target(t) and t not in seen:
                             seen.add(t)
                             targets.append(t)
         if isinstance(candidate_tests, Mapping):
             for t in _normalize_candidate_list(candidate_tests.get("fuzz")):
-                if t not in seen:
+                if fuzz_deep_runner.is_safe_fuzz_target(t) and t not in seen:
                     seen.add(t)
                     targets.append(t)
         return targets
@@ -3378,6 +3082,7 @@ class DynamicRunner:
         }
         suite_results = _default_suites_payload(self.config)
         patch_applied = False
+        job_warnings: list[str] = []
 
         def _finalize(status: str, error: str = "") -> dict[str, Any]:
             all_passed = _compute_all_passed(
@@ -3447,6 +3152,7 @@ class DynamicRunner:
                 "patch_applied": patch_applied,
                 "elapsed_s": elapsed_total,
                 "error": error,
+                "warnings": list(job_warnings),
                 "telemetry": job_tel,
                 "worker_log_summary": worker_log_summary,
                 "build": build,
@@ -3478,28 +3184,8 @@ class DynamicRunner:
 
         if patch_text:
             try:
-                apply_proc = subprocess.run(
-                    [
-                        "git",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "apply",
-                        "--index",
-                        "--whitespace=nowarn",
-                        "-",
-                    ],
-                    cwd=str(wt),
-                    input=patch_text,
-                    env=isolated_git_env(),
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60.0,
-                    check=False,
-                )
-            except subprocess.SubprocessError as exc:
+                apply_proc = apply_patch_index(wt, patch_text, timeout_s=60.0)
+            except (ValueError, subprocess.SubprocessError) as exc:
                 build["ok"] = False
                 build["error_tail"] = _tail_utf8(f"git apply failed: {exc}", MAX_TAIL_BYTES)
                 return _finalize("failed", "Patch failed to apply")
@@ -3518,6 +3204,7 @@ class DynamicRunner:
                     "user.email=worker@local",
                     "commit",
                     "--no-gpg-sign",
+                    "--no-verify",
                     "--allow-empty",
                     "-m",
                     "draft_compile_check",
@@ -3577,6 +3264,18 @@ class DynamicRunner:
                 ]
             except Exception as exc:
                 logger.debug("git diff --name-only fallback failed: %s", exc)
+
+        suppression_edits = [
+            p for p in norm_changed if p.startswith("test/sanitizer_suppressions/")
+        ]
+        if suppression_edits:
+            supp_msg = (
+                "PR modifies sanitizer suppression file(s): "
+                + ", ".join(suppression_edits[:10])
+                + " — review carefully for suppressed sanitizer bugs."
+            )
+            job_warnings.append(supp_msg)
+            logger.warning("[job %s] %s", job_tag, supp_msg)
 
         change_class = classify_changed_files(
             norm_changed,
@@ -3966,7 +3665,8 @@ class DynamicRunner:
                         "passed": 0,
                         "failed": 0,
                         "skipped": 0,
-                        "failed_tests": [],
+                        "skipped_tests": [],
+                        "failed_results": [],
                         "failure_tail": mem_reason,
                     }
                     func_to = False
@@ -4535,6 +4235,8 @@ class DynamicJobManager:
         self._last_completed_job: dict[str, Any] | None = None
         self._busy_or_warming = False
         self._warming_active = False
+        self._warmup_in_progress = False
+        self._clearing_cache = False
         self._high_queue: deque[tuple[str, dict[str, Any]]] = deque()
         self._low_queue: deque[tuple[str, dict[str, Any]]] = deque()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -4567,6 +4269,8 @@ class DynamicJobManager:
                 and self.config.idle_fuzz_enabled
                 and self._state == "ready"
                 and not self._warming_active
+                and not self._warmup_in_progress
+                and not self._clearing_cache
                 and not self._active_job_id
                 and not self._high_queue
                 and not self._low_queue
@@ -4666,10 +4370,18 @@ class DynamicJobManager:
         with self._lock:
             if not self.config.enabled:
                 raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
-            if self._busy_or_warming or self._active_job_id or self._high_queue or self._low_queue:
+            if (
+                self._busy_or_warming
+                or self._warmup_in_progress
+                or self._clearing_cache
+                or self._active_job_id
+                or self._high_queue
+                or self._low_queue
+            ):
                 raise DynamicConflictError("Worker is already warming up or executing a dynamic job.")
             self._busy_or_warming = True
             self._warming_active = True
+            self._warmup_in_progress = True
             self._state = "warming"
             self._last_error = ""
 
@@ -4688,6 +4400,7 @@ class DynamicJobManager:
                         self._cond.wait(timeout=min(1.0, rem_wait))
                     if self._stop:
                         self._warming_active = False
+                        self._warmup_in_progress = False
                         self._busy_or_warming = False
                         self._state = "idle"
                         return
@@ -4738,6 +4451,7 @@ class DynamicJobManager:
                     self._state = "error"
                     self._last_error = str(exc)
                     self._warming_active = False
+                    self._warmup_in_progress = False
                     self._busy_or_warming = bool(self._active_job_id or self._high_queue or self._low_queue)
                     self._cond.notify_all()
                 self._notify_infra_error(
@@ -4750,8 +4464,43 @@ class DynamicJobManager:
 
             try:
                 for idx, (label, fn, attr) in enumerate(enabled_optional, start=2):
+                    yielded = False
                     with self._lock:
                         if self._stop:
+                            break
+                        # Allow queued high-priority PR jobs to run between optional warmup stages
+                        if self._high_queue:
+                            yielded = True
+                            self._warming_active = False
+                            self._cond.notify_all()
+                            logger.info(
+                                "[warmup] Yielding before Stage %d/%d (%s) to %d high-priority job(s)...",
+                                idx,
+                                total_stages,
+                                label,
+                                len(self._high_queue),
+                            )
+                            while not self._stop and (self._high_queue or self._active_job_id):
+                                self._cond.wait(timeout=0.5)
+                            if self._stop:
+                                break
+                            self._warming_active = True
+                            self._busy_or_warming = True
+                    if yielded:
+                        self.idle_fuzzer.pause_and_wait()
+                        try:
+                            self.git_manager.prepare_worktree(
+                                self.config.warmup_repo_url,
+                                sha,
+                                sha,
+                                self.config.worktree_dir,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "[warmup] Failed to restore worktree to %s after PR yield: %s",
+                                sha[:12],
+                                exc,
+                            )
                             break
                     mem_ok, mem_reason = wait_for_host_memory(
                         self.config.min_host_free_ram_gb,
@@ -4811,6 +4560,7 @@ class DynamicJobManager:
                     self._ccache_size_mb_cached = ccache_now_mb
                     self._ccache_size_cached_at = time.monotonic()
                     self._warming_active = False
+                    self._warmup_in_progress = False
                     self._busy_or_warming = bool(self._active_job_id or self._high_queue or self._low_queue)
                     can_resume_idle = (
                         self._state == "ready"
@@ -4848,69 +4598,88 @@ class DynamicJobManager:
             raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
         # Pause idle fuzzer first so idle fuzzing never causes a spurious 409 Conflict
         self.idle_fuzzer.pause_and_wait()
-        can_resume_idle = False
         with self._lock:
             if not self.config.enabled:
                 raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
-            if self._busy_or_warming or self._active_job_id or self._high_queue or self._low_queue:
+            if (
+                self._busy_or_warming
+                or self._warmup_in_progress
+                or self._clearing_cache
+                or self._active_job_id
+                or self._high_queue
+                or self._low_queue
+            ):
                 raise DynamicConflictError("Cannot clear cache while warming up or running a dynamic job.")
+            # Reserve exclusive access while releasing self._lock for potentially multi-GB rmtree calls
+            self._clearing_cache = True
+            self._busy_or_warming = True
 
-            if clear_build:
-                _remove_tree(self.config.build_dir)
-                self.config.build_dir.mkdir(parents=True, exist_ok=True)
-                self._warmed_sha = ""
-            if clear_fuzz_build:
-                _remove_tree(self.config.fuzz_build_dir)
-                self.config.fuzz_build_dir.mkdir(parents=True, exist_ok=True)
-                self._fuzz_warmed_sha = ""
-            if clear_ccache:
-                _remove_tree(self.config.ccache_dir)
-                self.config.ccache_dir.mkdir(parents=True, exist_ok=True)
-                self._ccache_cache_gen += 1
-                self._ccache_size_mb_cached = 0.0
-                self._ccache_size_cached_at = 0.0
-            if clear_fuzz_corpora:
-                _remove_tree(self.config.fuzz_corpora_dir)
-                self.config.fuzz_corpora_dir.mkdir(parents=True, exist_ok=True)
-            if clear_tsan_build:
-                _remove_tree(self.config.tsan_build_dir)
-                self.config.tsan_build_dir.mkdir(parents=True, exist_ok=True)
-                self._tsan_warmed_sha = ""
-            if clear_nowallet_build:
-                _remove_tree(self.config.nowallet_build_dir)
-                self.config.nowallet_build_dir.mkdir(parents=True, exist_ok=True)
-                self._nowallet_warmed_sha = ""
-            if clear_gcc_build:
-                _remove_tree(self.config.gcc_build_dir)
-                self.config.gcc_build_dir.mkdir(parents=True, exist_ok=True)
-                self._gcc_warmed_sha = ""
-            if clear_fuzz_nosan_build:
-                _remove_tree(self.config.fuzz_nosan_build_dir)
-                self.config.fuzz_nosan_build_dir.mkdir(parents=True, exist_ok=True)
-                self._fuzz_nosan_warmed_sha = ""
-            if clear_valgrind_build:
-                _remove_tree(self.config.valgrind_build_dir)
-                self.config.valgrind_build_dir.mkdir(parents=True, exist_ok=True)
-                self._valgrind_warmed_sha = ""
-            if clear_cov_build:
-                _remove_tree(self.config.cov_build_dir)
-                self.config.cov_build_dir.mkdir(parents=True, exist_ok=True)
-                self._cov_warmed_sha = ""
-            if clear_fuzz_discovered:
-                _remove_tree(self.config.fuzz_discovered_dir)
-                self.config.fuzz_discovered_dir.mkdir(parents=True, exist_ok=True)
-            if clear_mutation:
-                _remove_tree(self.config.mutation_dir)
-                self.config.mutation_dir.mkdir(parents=True, exist_ok=True)
-
-            if clear_build and not self._warmed_sha:
-                self._state = "idle"
-            self._last_error = ""
-            can_resume_idle = (
-                self._state == "ready"
-                and bool(self._fuzz_warmed_sha)
-                and bool(self._fuzz_nosan_warmed_sha)
-            )
+        can_resume_idle = False
+        cleared_targets: set[str] = set()
+        try:
+            dir_plan: list[tuple[bool, str, Path, bool]] = [
+                (clear_build, "build", self.config.build_dir, False),
+                (clear_fuzz_build, "fuzz_build", self.config.fuzz_build_dir, False),
+                (clear_ccache, "ccache", self.config.ccache_dir, False),
+                (clear_fuzz_corpora, "fuzz_corpora", self.config.fuzz_corpora_dir, True),
+                (clear_tsan_build, "tsan_build", self.config.tsan_build_dir, False),
+                (clear_nowallet_build, "nowallet_build", self.config.nowallet_build_dir, False),
+                (clear_gcc_build, "gcc_build", self.config.gcc_build_dir, False),
+                (clear_fuzz_nosan_build, "fuzz_nosan_build", self.config.fuzz_nosan_build_dir, False),
+                (clear_valgrind_build, "valgrind_build", self.config.valgrind_build_dir, False),
+                (clear_cov_build, "cov_build", self.config.cov_build_dir, False),
+                (clear_fuzz_discovered, "fuzz_discovered", self.config.fuzz_discovered_dir, False),
+                (clear_mutation, "mutation", self.config.mutation_dir, False),
+            ]
+            for should_clear, key, path, need_corpora_lock in dir_plan:
+                if not should_clear:
+                    continue
+                if need_corpora_lock:
+                    with self.runner._corpora_lock:
+                        _remove_tree(path)
+                        path.mkdir(parents=True, exist_ok=True)
+                else:
+                    _remove_tree(path)
+                    path.mkdir(parents=True, exist_ok=True)
+                cleared_targets.add(key)
+        finally:
+            with self._lock:
+                if "build" in cleared_targets:
+                    self._warmed_sha = ""
+                if "fuzz_build" in cleared_targets:
+                    self._fuzz_warmed_sha = ""
+                if "ccache" in cleared_targets:
+                    self._ccache_cache_gen += 1
+                    self._ccache_size_mb_cached = 0.0
+                    self._ccache_size_cached_at = 0.0
+                if "tsan_build" in cleared_targets:
+                    self._tsan_warmed_sha = ""
+                if "nowallet_build" in cleared_targets:
+                    self._nowallet_warmed_sha = ""
+                if "gcc_build" in cleared_targets:
+                    self._gcc_warmed_sha = ""
+                if "fuzz_nosan_build" in cleared_targets:
+                    self._fuzz_nosan_warmed_sha = ""
+                if "valgrind_build" in cleared_targets:
+                    self._valgrind_warmed_sha = ""
+                if "cov_build" in cleared_targets:
+                    self._cov_warmed_sha = ""
+                if "build" in cleared_targets and not self._warmed_sha:
+                    self._state = "idle"
+                self._last_error = ""
+                self._clearing_cache = False
+                self._busy_or_warming = (
+                    self._warming_active
+                    or self._warmup_in_progress
+                    or bool(self._active_job_id or self._high_queue or self._low_queue)
+                )
+                can_resume_idle = (
+                    self._state == "ready"
+                    and not self._busy_or_warming
+                    and bool(self._fuzz_warmed_sha)
+                    and bool(self._fuzz_nosan_warmed_sha)
+                )
+                self._cond.notify_all()
 
         if can_resume_idle:
             self.idle_fuzzer.resume()
@@ -5313,7 +5082,7 @@ class DynamicJobManager:
                 elif sname == "mutation_test":
                     entry["killed"] = int(sres.get("killed", 0) or 0)
                     entry["survived"] = int(sres.get("survived", 0) or 0)
-                    entry["tested"] = int(sres.get("mutants_tested", 0) or 0)
+                    entry["tested"] = int(sres.get("total_mutants", sres.get("mutants_tested", 0)) or 0)
                 timings[sname] = entry
         if str(result.get("job_type") or "") == "verify_repro":
             repro = result.get("repro_result")
@@ -5391,10 +5160,20 @@ class DynamicJobManager:
             for sname, sres in suites.items():
                 if not isinstance(sres, Mapping):
                     continue
-                for fld in ("error_tail", "error", "details"):
+                for fld in ("failure_tail", "error_tail", "error", "details"):
                     txt = str(sres.get(fld) or "")
                     if "[OOM-GUARD]" in txt:
                         return f"{sname}: {txt}"
+                sub_results = sres.get("results")
+                if isinstance(sub_results, Sequence) and not isinstance(sub_results, (str, bytes)):
+                    for item in sub_results:
+                        if not isinstance(item, Mapping):
+                            continue
+                        for fld in ("failure_tail", "error_tail", "error"):
+                            txt = str(item.get(fld) or "")
+                            if "[OOM-GUARD]" in txt:
+                                label = str(item.get("target") or item.get("suite") or item.get("test") or "item")
+                                return f"{sname}[{label}]: {txt}"
         repro = result.get("repro_result")
         if isinstance(repro, Mapping):
             for phase_key in ("head_result", "base_result"):
@@ -5446,7 +5225,11 @@ class DynamicJobManager:
     def _worker_loop(self) -> None:
         while True:
             with self._lock:
-                while not self._stop and (self._warming_active or (not self._high_queue and not self._low_queue)):
+                while not self._stop and (
+                    self._warming_active
+                    or self._clearing_cache
+                    or (not self._high_queue and not self._low_queue)
+                ):
                     self._cond.wait(timeout=0.5)
                 if self._stop:
                     return
@@ -5611,7 +5394,12 @@ class DynamicJobManager:
                 self._active_job_progress = None
                 if not result.get("all_passed") and result.get("error"):
                     self._last_error = str(result["error"])[:300]
-                self._busy_or_warming = self._warming_active or bool(self._high_queue or self._low_queue)
+                self._busy_or_warming = (
+                    self._warming_active
+                    or self._warmup_in_progress
+                    or self._clearing_cache
+                    or bool(self._high_queue or self._low_queue)
+                )
                 if not self._busy_or_warming:
                     self._state = (
                         "ready"
@@ -5622,6 +5410,12 @@ class DynamicJobManager:
                         self._state == "ready"
                         and bool(self._fuzz_warmed_sha)
                         and bool(self._fuzz_nosan_warmed_sha)
+                    )
+                elif self._warmup_in_progress and not self._high_queue and not self._active_job_id:
+                    self._state = (
+                        "ready"
+                        if (self._warmed_sha or self.runner._has_warm_binaries())
+                        else "warming"
                     )
                 self._cond.notify_all()
             self._notify_job_infra_outcome(job_id, result, unhandled_exc=unhandled_exc)

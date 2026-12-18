@@ -14,6 +14,7 @@ from typing import Any
 
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import AuditWorkerConfig, resolve_secret
+from bitcoin_review_bot.fs_utils import truncate_utf8
 from bitcoin_review_bot.http_client import get_json, post_json
 from bitcoin_review_bot.models import (
     DynamicVerificationResult,
@@ -26,6 +27,20 @@ ADVISORY_DYNAMIC_SUITES: frozenset[str] = frozenset(
     {"mutation_test", "fuzz_coverage", "clang_tidy"}
 )
 _WAITING_JOB_STATUSES: frozenset[str] = frozenset({"queued", "warming"})
+_ACTIVE_JOB_STATUSES: frozenset[str] = frozenset({"queued", "warming", "running", "pending"})
+_TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "timed_out"})
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS = 3
+
+
+def _is_transient_poll_error(err_text: str) -> bool:
+    """Return True if a polling error is a transient network or 429/5xx HTTP failure."""
+    m = _HTTP_CODE_RE.match(err_text.strip())
+    if m:
+        code = int(m.group(1))
+        return code == 429 or 500 <= code < 600
+    # Non-HTTP exceptions (URLError, OSError, connection reset, etc.) are transient.
+    return True
 
 
 def _log_worker(message: str) -> None:
@@ -59,18 +74,7 @@ def _classify_waitable_analyze_error(err_text: str) -> str | None:
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     """Truncate text to at most max_bytes UTF-8 bytes without breaking multibyte characters."""
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return text
-    notice_bytes = len(_TRUNCATION_NOTICE.encode("utf-8"))
-    if max_bytes <= notice_bytes:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    head = encoded[: max_bytes - notice_bytes].decode("utf-8", errors="ignore").rstrip()
-    if not head:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return head + _TRUNCATION_NOTICE
+    return truncate_utf8(text, max_bytes, suffix=_TRUNCATION_NOTICE)
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -189,10 +193,11 @@ def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 24_0
             lines.append(f"- {loc} {label}{meta_str}")
             snippet = str(fn.get("snippet") or "").strip()
             if snippet:
-                lines.append("  ```cpp")
+                fence = _fence_for_text(snippet)
+                lines.append(f"  {fence}cpp")
                 for sline in snippet.splitlines():
                     lines.append(f"  {sline}")
-                lines.append("  ```")
+                lines.append(f"  {fence}")
 
     changed_literals = _as_str_list(data.get("changed_string_literals"))
     if changed_literals:
@@ -279,10 +284,11 @@ def format_historical_bugs(data: Mapping[str, Any] | None, max_bytes: int = 16_0
         if reason:
             lines.append(f"   - Reason: {reason}")
         if excerpt:
-            lines.append("   ```diff")
+            fence = _fence_for_text(excerpt)
+            lines.append(f"   {fence}diff")
             for eline in excerpt.splitlines():
                 lines.append(f"   {eline}")
-            lines.append("   ```")
+            lines.append(f"   {fence}")
 
     return _truncate_utf8("\n".join(lines).strip(), max_bytes)
 
@@ -1003,6 +1009,12 @@ class AuditWorkerClient:
         with self._health_lock:
             return self._repro_verify_enabled
 
+    @staticmethod
+    def _validate_token_value(tok: str) -> str:
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in tok):
+            raise RuntimeError("Audit worker Bearer token must not contain whitespace or control characters.")
+        return tok
+
     def resolve_token(self) -> str:
         """Resolve Bearer token from token_file (JSON apiKey or plain text) or token_env."""
         if self.config.token_file is not None:
@@ -1019,14 +1031,14 @@ class AuditWorkerClient:
                     if isinstance(parsed, Mapping):
                         api_key = parsed.get("apiKey")
                         if isinstance(api_key, str) and api_key.strip():
-                            return api_key.strip()
+                            return self._validate_token_value(api_key.strip())
                     raise RuntimeError("Audit worker token_file JSON missing non-empty 'apiKey'.")
-                return raw
+                return self._validate_token_value(raw)
 
         if self.config.token_env:
             secret = resolve_secret(self.config.token_env, required=False)
             if secret:
-                return secret
+                return self._validate_token_value(secret)
 
         raise RuntimeError("Audit worker Bearer token is not available in token_file or token_env.")
 
@@ -1226,6 +1238,8 @@ class AuditWorkerClient:
                 payload["patch_text"] = patch_text
             url = f"{self.config.url.rstrip('/')}/v1/analyze"
             wait_started: float | None = None
+            busy_deadline: float | None = None
+            next_req_timeout = float(self.config.timeout_s)
             last_wait_log = 0.0
             while True:
                 try:
@@ -1234,8 +1248,9 @@ class AuditWorkerClient:
                         headers,
                         payload,
                         provider_label="audit_worker",
-                        timeout=self.config.timeout_s,
+                        timeout=next_req_timeout,
                         max_attempts=1 if wait_started is not None else 2,
+                        deadline_monotonic=busy_deadline,
                         allow_local_http=True,
                     )
                     if wait_started is not None:
@@ -1251,6 +1266,7 @@ class AuditWorkerClient:
                     now = time.monotonic()
                     if wait_started is None:
                         wait_started = now
+                        busy_deadline = now + _ANALYZE_BUSY_WAIT_CAP_S
                         last_wait_log = now
                         _log_worker(
                             f"/v1/analyze waiting ({wait_reason}; will retry for up to "
@@ -1266,6 +1282,8 @@ class AuditWorkerClient:
                             f"waited {int(waited)}s / cap {int(_ANALYZE_BUSY_WAIT_CAP_S)}s)"
                         )
                     sleep_s = min(_ANALYZE_BUSY_POLL_INTERVAL_S, max(0.0, _ANALYZE_BUSY_WAIT_CAP_S - waited))
+                    rem_after_sleep = max(1.0, _ANALYZE_BUSY_WAIT_CAP_S - waited - sleep_s)
+                    next_req_timeout = min(float(self.config.timeout_s), rem_after_sleep)
                     if sleep_s > 0:
                         time.sleep(sleep_s)
         except Exception as exc:
@@ -1288,8 +1306,14 @@ class AuditWorkerClient:
         raw_rag = data.get("rag")
         rag_map = raw_rag if isinstance(raw_rag, Mapping) else None
 
-        static_md = format_static_analysis(static_map, max_bytes=self.config.max_static_bytes)
-        rag_md = format_historical_bugs(rag_map, max_bytes=self.config.max_rag_bytes)
+        static_md = redact_secrets(
+            format_static_analysis(static_map, max_bytes=self.config.max_static_bytes),
+            [token],
+        )
+        rag_md = redact_secrets(
+            format_historical_bugs(rag_map, max_bytes=self.config.max_rag_bytes),
+            [token],
+        )
 
         has_prod_cpp = bool(static_map.get("has_prod_cpp_changes", False)) if static_map else False
         changed_prod_count = (
@@ -1365,9 +1389,9 @@ class AuditWorkerClient:
             post_headers, token = self._resolve_auth_headers(
                 base_headers={"Content-Type": "application/json", "Accept": "application/json"}
             )
-            poll_headers, _ = self._resolve_auth_headers(
-                base_headers={"Accept": "application/json"}
-            )
+            poll_headers = {"Accept": "application/json"}
+            if "Authorization" in post_headers:
+                poll_headers["Authorization"] = post_headers["Authorization"]
         except Exception as exc:
             return DynamicVerificationResult(
                 ok=False,
@@ -1506,13 +1530,13 @@ class AuditWorkerClient:
                 return res_err
 
         job_id = str(submit_resp.get("job_id") or "").strip()
-        if not job_id:
+        if not job_id or not _JOB_ID_RE.fullmatch(job_id):
             return DynamicVerificationResult(
                 ok=False,
                 ran=False,
                 all_passed=False,
                 build_ok=True,
-                error="Audit worker /v1/dynamic/jobs response missing job_id.",
+                error="Audit worker /v1/dynamic/jobs response missing or invalid job_id.",
             )
 
         poll_url = f"{base_url}/v1/dynamic/jobs/{job_id}"
@@ -1525,8 +1549,8 @@ class AuditWorkerClient:
                     f"{queue_wait_cap_s:.0f}s while job {job_id} remained queued."
                 )
                 return DynamicVerificationResult(
-                    ok=True,
-                    ran=True,
+                    ok=False,
+                    ran=False,
                     all_passed=False,
                     build_ok=True,
                     failure_summary=msg,
@@ -1560,6 +1584,7 @@ class AuditWorkerClient:
         waiting_logged = False
         waited_in_queue = False
         last_wait_log_at = submitted_at
+        consecutive_poll_errors = 0
 
         while True:
             now = time.monotonic()
@@ -1577,12 +1602,30 @@ class AuditWorkerClient:
                     deadline_monotonic=active_deadline,
                     allow_local_http=True,
                 )
-            except TimeoutError:
+                consecutive_poll_errors = 0
+            except TimeoutError as exc:
+                now_err = time.monotonic()
+                if now_err >= active_deadline or "exceeded deadline" in str(exc).lower():
+                    return _timeout_result(queued_only=(run_deadline is None))
+                consecutive_poll_errors += 1
+                if consecutive_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                    sleep_rem = active_deadline - now_err
+                    if sleep_rem > 0:
+                        time.sleep(min(poll_interval, sleep_rem))
+                    continue
                 return _timeout_result(queued_only=(run_deadline is None))
             except Exception as exc:
                 err_text = redact_secrets(str(exc), [token])
-                if time.monotonic() >= active_deadline:
+                now_err = time.monotonic()
+                if now_err >= active_deadline:
                     return _timeout_result(queued_only=(run_deadline is None))
+                if _is_transient_poll_error(err_text):
+                    consecutive_poll_errors += 1
+                    if consecutive_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                        sleep_rem = active_deadline - now_err
+                        if sleep_rem > 0:
+                            time.sleep(min(poll_interval, sleep_rem))
+                        continue
                 return DynamicVerificationResult(
                     ok=False,
                     ran=False,
@@ -1592,8 +1635,21 @@ class AuditWorkerClient:
                 )
 
             status = str(job_data.get("status") or "").strip().lower()
-            if status in ("completed", "failed", "timed_out"):
+            if status in _TERMINAL_JOB_STATUSES:
                 break
+            if status and status not in _ACTIVE_JOB_STATUSES:
+                err_msg = redact_secrets(
+                    str(job_data.get("error") or f"Unrecognized dynamic job status: {status!r}"),
+                    [token],
+                )
+                return DynamicVerificationResult(
+                    ok=False,
+                    ran=(run_deadline is not None),
+                    all_passed=False,
+                    build_ok=True,
+                    failure_summary=err_msg,
+                    error=err_msg,
+                )
 
             now_after = time.monotonic()
             if status in _WAITING_JOB_STATUSES and run_deadline is None:
@@ -1797,9 +1853,9 @@ class AuditWorkerClient:
             post_headers, token = self._resolve_auth_headers(
                 base_headers={"Content-Type": "application/json", "Accept": "application/json"}
             )
-            poll_headers, _ = self._resolve_auth_headers(
-                base_headers={"Accept": "application/json"}
-            )
+            poll_headers = {"Accept": "application/json"}
+            if "Authorization" in post_headers:
+                poll_headers["Authorization"] = post_headers["Authorization"]
         except Exception as exc:
             return WorkerReproResult(
                 ok=False,
@@ -1898,7 +1954,7 @@ class AuditWorkerClient:
             )
 
         job_id = str(submit_resp.get("job_id") or "").strip()
-        if not job_id:
+        if not job_id or not _JOB_ID_RE.fullmatch(job_id):
             return WorkerReproResult(
                 ok=False,
                 ran=False,
@@ -1906,7 +1962,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
-                error="Audit worker /v1/dynamic/verify-repro response missing job_id.",
+                error="Audit worker /v1/dynamic/verify-repro response missing or invalid job_id.",
             )
 
         poll_url = f"{base_url}/v1/dynamic/jobs/{job_id}"
@@ -1949,6 +2005,7 @@ class AuditWorkerClient:
                 ),
             )
 
+        consecutive_repro_poll_errors = 0
         while True:
             now = time.monotonic()
             active_deadline = run_deadline if run_deadline is not None else queue_deadline
@@ -1966,10 +2023,31 @@ class AuditWorkerClient:
                     deadline_monotonic=active_deadline,
                     allow_local_http=True,
                 )
-            except TimeoutError:
+                consecutive_repro_poll_errors = 0
+            except TimeoutError as exc:
                 now_err = time.monotonic()
-                if run_deadline is not None and now_err >= active_deadline:
-                    return _deadline_result(now_err, running=True)
+                if now_err >= active_deadline or "exceeded deadline" in str(exc).lower():
+                    if run_deadline is not None:
+                        return _deadline_result(now_err, running=True)
+                    return WorkerReproResult(
+                        ok=False,
+                        ran=False,
+                        outcome="INCONCLUSIVE",
+                        mode=mode,
+                        target_file=target_file,
+                        test_case_name=test_case_name,
+                        elapsed_s=max(0.0, now_err - submitted_at),
+                        error=redact_secrets(
+                            f"Repro verification polling timed out for job {job_id}.",
+                            secrets,
+                        ),
+                    )
+                consecutive_repro_poll_errors += 1
+                if consecutive_repro_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                    sleep_rem = active_deadline - now_err
+                    if sleep_rem > 0:
+                        time.sleep(min(poll_interval, sleep_rem))
+                    continue
                 return WorkerReproResult(
                     ok=False,
                     ran=False,
@@ -1998,6 +2076,13 @@ class AuditWorkerClient:
                         elapsed_s=max(0.0, now_err - submitted_at),
                         error=err_text,
                     )
+                if _is_transient_poll_error(err_text) and now_err < active_deadline:
+                    consecutive_repro_poll_errors += 1
+                    if consecutive_repro_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                        sleep_rem = active_deadline - now_err
+                        if sleep_rem > 0:
+                            time.sleep(min(poll_interval, sleep_rem))
+                        continue
                 return WorkerReproResult(
                     ok=False,
                     ran=False,
@@ -2010,8 +2095,22 @@ class AuditWorkerClient:
                 )
 
             status = str(job_data.get("status") or "").strip().lower()
-            if status in ("completed", "failed", "timed_out"):
+            if status in _TERMINAL_JOB_STATUSES:
                 break
+            if status and status not in _ACTIVE_JOB_STATUSES:
+                return WorkerReproResult(
+                    ok=False,
+                    ran=(run_deadline is not None),
+                    outcome="INCONCLUSIVE",
+                    mode=mode,
+                    target_file=target_file,
+                    test_case_name=test_case_name,
+                    elapsed_s=max(0.0, time.monotonic() - submitted_at),
+                    error=redact_secrets(
+                        str(job_data.get("error") or f"Unrecognized repro job status: {status!r}"),
+                        secrets,
+                    ),
+                )
 
             now_after = time.monotonic()
             if status in _WAITING_JOB_STATUSES and run_deadline is None:

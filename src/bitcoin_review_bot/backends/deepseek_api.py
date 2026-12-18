@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
+from bitcoin_review_bot.backends.agy_cli import _WindowsJobObject, _terminate_process_tree
 from bitcoin_review_bot.backends.base import (
     PreflightResult,
     ReviewerBackend,
@@ -290,6 +293,8 @@ class DeepSeekApiBackend(ReviewerBackend):
                 str(usr_file),
                 "--output-json",
                 str(out_json),
+                "--mode",
+                request.mode,
                 "--max-rounds",
                 str(request.max_rounds),
                 "--soft-time-budget",
@@ -298,33 +303,51 @@ class DeepSeekApiBackend(ReviewerBackend):
                 str(request.hard_timeout_s),
             ]
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(tmp_path),
-                env=child_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                encoding="utf-8",
-                errors="replace",
-            )
+            popen_kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            win_job = _WindowsJobObject() if os.name == "nt" else None
+            job_assigned = False
+            proc: subprocess.Popen[str] | None = None
             try:
-                stdout_text, stderr_text = proc.communicate(timeout=request.hard_timeout_s)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                return StageResult(
-                    stage_name=request.stage_name,
-                    backend_name=self.name,
-                    model=model,
-                    body="",
-                    usage=TokenUsage(),
-                    elapsed_s=time.monotonic() - start_time,
-                    rounds_used=0,
-                    help_wanted=False,
-                    ok=False,
-                    error=f"{self.name} worker exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(tmp_path),
+                    env=child_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    encoding="utf-8",
+                    errors="replace",
+                    **popen_kwargs,
                 )
+                if win_job is not None:
+                    job_assigned = win_job.assign(proc)
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=request.hard_timeout_s)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
+                    return StageResult(
+                        stage_name=request.stage_name,
+                        backend_name=self.name,
+                        model=model,
+                        body="",
+                        usage=TokenUsage(),
+                        elapsed_s=time.monotonic() - start_time,
+                        rounds_used=0,
+                        help_wanted=False,
+                        ok=False,
+                        error=f"{self.name} worker exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
+                    )
+            finally:
+                poll_fn = getattr(proc, "poll", None)
+                if proc is not None and callable(poll_fn) and poll_fn() is None:
+                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
+                if win_job is not None:
+                    win_job.close()
 
             elapsed_s = time.monotonic() - start_time
             data: dict[str, object] = {}
@@ -352,11 +375,13 @@ class DeepSeekApiBackend(ReviewerBackend):
                 )
 
             raw_body = str(data.get("body") or "")
+            is_raw_json_mode = request.mode in ("resolve", "repro_json")
             clean_body = (
                 raw_body.strip()
-                if request.mode == "resolve"
+                if is_raw_json_mode
                 else sanitize_markdown(raw_body, repo_root=request.repo_root).strip()
             )
+            clean_body = redact_secrets(clean_body, [api_key])
             if not clean_body:
                 return StageResult(
                     stage_name=request.stage_name,
@@ -389,6 +414,6 @@ class DeepSeekApiBackend(ReviewerBackend):
                 usage=usage,
                 elapsed_s=float(data.get("elapsed_s") or elapsed_s),
                 rounds_used=int(data.get("rounds_used") or 1),
-                help_wanted=False if request.mode == "resolve" else detect_help_wanted(clean_body),
+                help_wanted=False if is_raw_json_mode else detect_help_wanted(clean_body),
                 ok=True,
             )

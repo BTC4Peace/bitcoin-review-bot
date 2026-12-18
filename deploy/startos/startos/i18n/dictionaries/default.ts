@@ -162,6 +162,32 @@ const dict = {
   'Webhook HTTP Timeout (seconds)': 136,
   'HTTP timeout for webhook alert delivery (1 to 30 seconds).': 137,
   'Notification Webhook URL must be a valid https:// URL.': 138,
+
+  // Post-Review Auditor & Phase 3b PoC Repro Verifier
+  'Post-Review Auditor Backend': 139,
+  'Optional QA meta-auditor backend that evaluates posted reviews and sends Discord summary embeds.': 140,
+  'Post-Review Auditor Max Rounds': 141,
+  'Maximum agentic rounds for the Post-Review Auditor (1 to 32).': 142,
+  'Post-Review Soft Timeout (seconds)': 143,
+  'Post-Review Hard Timeout (seconds)': 144,
+  'Post-Review Retained Reports': 145,
+  'Number of recent post-review audit reports retained on disk (1 to 10000).': 146,
+  'Phase 3b PoC Repro Verifier Backend': 147,
+  'Optional AI backend that generates bounded base-vs-head PoC reproductions on the audit worker for high-severity findings.': 148,
+  'Repro Verifier Max Findings': 149,
+  'Maximum high-severity findings to attempt PoC verification on per PR (1 to 10).': 150,
+  'Repro Verifier Max Compile Retries': 151,
+  'Maximum compile/test fix retries per finding (0 to 10).': 152,
+  'Repro Verifier Max Rounds': 153,
+  'Repro Verifier Soft Timeout (seconds)': 154,
+  'Repro Verifier Hard Timeout (seconds)': 155,
+  'Repro Verifier Total Budget (seconds)': 156,
+  'Repro Single Run Timeout (seconds)': 157,
+  'Repro Reconcile Max Rounds': 158,
+  'Post-Review Webhook URL (optional)': 159,
+  'Optional dedicated HTTPS Discord-compatible webhook URL for Post-Review Auditor embeds (falls back to Notification Webhook URL if blank). Leave blank to keep saved URL.': 160,
+  'Clear Saved Post-Review Webhook URL': 161,
+  'Post-Review Webhook URL must be a valid https:// URL.': 162,
 } as const
 
 /**

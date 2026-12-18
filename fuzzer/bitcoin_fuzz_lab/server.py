@@ -82,10 +82,18 @@ class FuzzLabHTTPServer(ThreadingHTTPServer):
 
     @staticmethod
     def _build_trusted_ips(gateway_ip: str) -> frozenset[str]:
-        ips = {"127.0.0.1", "::1"}
+        # Never trust loopback addresses (127.0.0.0/8, ::1) for proxy auth bypass: untrusted
+        # fuzz targets running inside the container could otherwise download private crash
+        # artifacts over loopback without a Bearer token. Only a non-loopback reverse-proxy
+        # gateway IP (e.g. STARTOS_GATEWAY_IP) is trusted for read-only proxy access.
+        ips: set[str] = set()
         norm_gw = normalize_ip(gateway_ip)
         if norm_gw:
-            ips.add(norm_gw)
+            try:
+                if not ipaddress.ip_address(norm_gw).is_loopback:
+                    ips.add(norm_gw)
+            except ValueError:
+                pass
         return frozenset(ips)
 
     def current_auth_token(self) -> str:

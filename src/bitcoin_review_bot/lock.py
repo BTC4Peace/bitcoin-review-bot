@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from types import TracebackType
 
+from bitcoin_review_bot.fs_utils import is_symlink_or_reparse, match_parent_owner_if_root
+
 
 class LockBusyError(RuntimeError):
     """Raised when a non-blocking or timed lock cannot be acquired."""
@@ -48,7 +50,15 @@ class FileLock:
             return self
 
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if is_symlink_or_reparse(self.lock_path):
+            raise OSError(errno.ELOOP, f"Refusing symlink lock file: {self.lock_path}")
+        open_flags = os.O_CREAT | os.O_RDWR
+        if not _is_windows():
+            open_flags |= getattr(os, "O_NOFOLLOW", 0)
+            open_flags |= getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(self.lock_path), open_flags, 0o600)
+        if not _is_windows():
+            match_parent_owner_if_root(fd, self.lock_path.parent)
         deadline = (
             time.monotonic() + self.timeout_s
             if self.blocking and self.timeout_s is not None
@@ -99,6 +109,7 @@ class FileLock:
 
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
                 os.write(fd, f"{os.getpid()}\n".encode("ascii"))
             except OSError:
                 pass

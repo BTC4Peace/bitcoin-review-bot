@@ -7,7 +7,6 @@ from typing import Any
 
 from bitcoin_review_bot.config import BackendConfig
 from bitcoin_review_bot.providers.base import BaseProvider
-from bitcoin_review_bot.providers.gemini import GeminiProvider
 from bitcoin_review_bot.providers.openai_compat import OpenAICompatProvider
 from bitcoin_review_bot.tools import TOOL_SPECS
 
@@ -25,24 +24,9 @@ PROVIDERS: dict[str, ProviderSpec] = {
         default_model="deepseek-reasoner",
         default_api_url="https://api.deepseek.com/chat/completions",
     ),
-    "deepseek": ProviderSpec(
-        kind="openai_compat",
-        default_model="deepseek-reasoner",
-        default_api_url="https://api.deepseek.com/chat/completions",
-    ),
     "openai_compat": ProviderSpec(
         kind="openai_compat",
         default_model="",
-        default_api_url="",
-    ),
-    "gemini_api": ProviderSpec(
-        kind="gemini",
-        default_model="gemini-2.5-pro",
-        default_api_url="",
-    ),
-    "gemini": ProviderSpec(
-        kind="gemini",
-        default_model="gemini-2.5-pro",
         default_api_url="",
     ),
 }
@@ -74,13 +58,6 @@ def create_provider(
             model=resolved_model,
             api_key=api_key,
             tool_specs=specs,
-        )
-    if spec.kind == "gemini":
-        return GeminiProvider(
-            model=resolved_model,
-            api_key=api_key,
-            tool_specs=specs,
-            api_url=resolved_url,
         )
     raise ValueError(f"Unsupported provider kind: {spec.kind!r}")
 

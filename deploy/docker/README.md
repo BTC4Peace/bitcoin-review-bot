@@ -2,7 +2,7 @@
 
 Mirrors the two-service StartOS architecture (`bitcoin-audit-worker` + `bitcoin-review-bot`) using Docker Compose over a private bridge network (`audit_net`).
 
-- **`bitcoin-audit-worker`**: Secret-less Linux container with Clang 19 + ASan/UBSan/TSan `libc++` + Valgrind + `bcore-mutation` + FAISS RAG + `0.3.0:3` physical RAM watchdog & TSan caps. Exposes `/v1/health` and API strictly on the private Docker network and `127.0.0.1:8787` (Bearer auth).
+- **`bitcoin-audit-worker`**: Isolated Linux container with Clang 19 + ASan/UBSan/TSan `libc++` + Valgrind + `bcore-mutation` + FAISS RAG + `0.3.0:3` physical RAM watchdog & TSan caps. Exposes `/v1/health` and API strictly on the private Docker network and `127.0.0.1:8787` (Bearer auth).
 - **`bitcoin-review-bot`**: Secret-bearing container (`GH_TOKEN`, `DEEPSEEK_API_KEY`, read-only GitHub App `.pem`, persistent `agy` login in `bot_data:/data/home`). Waits automatically via `depends_on: condition: service_healthy` until the worker's RAG index is ready.
 
 ## 1. Windows Docker Desktop (WSL2) One-Time RAM Tuning
@@ -54,24 +54,24 @@ curl -s http://127.0.0.1:8787/v1/health \
 If migrating from Start9 (or another machine), seed `last_seen_sha` into the `bot_data` volume **before** starting the bot loop so previously audited upstream merges are not re-audited:
 
 ```bash
-# Create/seed /data/work/direct_sync_state.json inside the bot_data volume:
-docker compose run --rm --no-deps --entrypoint bash bitcoin-review-bot -c '
+# Create/seed /data/work/direct_sync_state.json inside the bot_data volume (runs as `bot` via entrypoint):
+docker compose run --rm --no-deps bitcoin-review-bot bash -c '
   mkdir -p /data/work &&
   printf "{\"last_seen_sha\": \"<LATEST_AUDITED_UPSTREAM_SHA>\"}\n" > /data/work/direct_sync_state.json
 '
 ```
 
-Authenticate `agy` once inside the persistent `bot_data:/data/home` volume (unless using `GEMINI_API_KEY`):
+Authenticate `agy` once inside the persistent `bot_data:/data/home` volume:
 
 ```bash
-docker compose run --rm --no-deps --entrypoint bash bitcoin-review-bot -c 'agy login'
+docker compose run --rm --no-deps bitcoin-review-bot agy login
 ```
 
 Verify with a zero-token dry-run before starting the continuous service:
 
 ```bash
-docker compose run --rm --entrypoint python3 bitcoin-review-bot \
-  -u -m bitcoin_review_bot --config /data/config.toml sync-upstream --dry-run
+docker compose run --rm bitcoin-review-bot \
+  python3 -u -m bitcoin_review_bot --config /data/config.toml sync-upstream --dry-run
 ```
 
 ## 5. Start Both Containers Together
@@ -92,7 +92,7 @@ docker compose logs -f
   ```
 - **Queue a manual PR re-review (without touching labels):**
   ```bash
-  docker compose exec bitcoin-review-bot \
+  docker compose exec -u bot bitcoin-review-bot \
     python3 -m bitcoin_review_bot --config /data/config.toml queue-rereview 67
   ```
 - **Stop everything cleanly before handing back to Start9 or migrating to a Linux laptop:**
@@ -101,5 +101,5 @@ docker compose logs -f
   ```
 - **Export `direct_sync_state.json` when moving to another machine:**
   ```bash
-  docker compose run --rm --no-deps --entrypoint cat bitcoin-review-bot /data/work/direct_sync_state.json
+  docker compose run --rm --no-deps --user bot --entrypoint cat bitcoin-review-bot /data/work/direct_sync_state.json
   ```

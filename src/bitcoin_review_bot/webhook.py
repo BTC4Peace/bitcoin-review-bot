@@ -362,6 +362,11 @@ class DiscordWebhookNotifier:
     def enabled(self) -> bool:
         return bool(self.webhook_url)
 
+    def add_secret(self, secret: str) -> None:
+        """Register an additional secret string (e.g. minted App token) for redaction."""
+        if isinstance(secret, str) and secret and secret not in self._extra_secrets:
+            self._extra_secrets = (*self._extra_secrets, secret)
+
     def _sanitize(self, text: str) -> str:
         return redact_secrets(str(text or ""), self._extra_secrets)
 
@@ -426,12 +431,6 @@ class DiscordWebhookNotifier:
         if isinstance(res, int):
             return res, None
         return 204, None
-
-    def _call_custom_post(
-        self, url: str, headers: dict[str, str], body: bytes
-    ) -> int:
-        status, _ = self._call_custom_post_raw(url, headers, body)
-        return status
 
     def _default_post(self, url: str, headers: dict[str, str], body: bytes) -> int:
         opener = urllib.request.build_opener(
@@ -555,7 +554,11 @@ class DiscordWebhookNotifier:
         if len(safe_content) > _MAX_DISCORD_CONTENT_CHARS:
             safe_content = safe_content[: _MAX_DISCORD_CONTENT_CHARS - 3] + "..."
 
-        return self._post_json(url, {"content": safe_content}, secrets=self._extra_secrets)
+        return self._post_json(
+            url,
+            {"content": safe_content, "allowed_mentions": {"parse": []}},
+            secrets=self._extra_secrets,
+        )
 
     def send_embeds(
         self,
@@ -599,7 +602,11 @@ class DiscordWebhookNotifier:
                 return False
 
             if not sanitized_embeds:
-                return self._post_json(url, {"content": safe_content}, secrets=secrets)
+                return self._post_json(
+                    url,
+                    {"content": safe_content, "allowed_mentions": {"parse": []}},
+                    secrets=secrets,
+                )
 
             batches: list[list[dict[str, Any]]] = []
             current_batch: list[dict[str, Any]] = []
@@ -620,7 +627,7 @@ class DiscordWebhookNotifier:
 
             all_ok = True
             for idx, batch in enumerate(batches):
-                payload: dict[str, Any] = {"embeds": batch}
+                payload: dict[str, Any] = {"embeds": batch, "allowed_mentions": {"parse": []}}
                 if idx == 0 and safe_content:
                     payload["content"] = safe_content
                 if not self._post_json(url, payload, secrets=secrets):
@@ -965,12 +972,12 @@ class DiscordWebhookNotifier:
             ref_value = " — ".join(ref_parts) if ref_parts else (safe_hold_id or "-")
 
             cmd_lines = [
-                f"`docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {safe_hold_id}`",
-                f"`docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {safe_hold_id} --include-repro`",
+                f"`docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {safe_hold_id}`",
+                f"`docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {safe_hold_id} --include-repro`",
             ]
             if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0:
                 cmd_lines.append(
-                    f"`docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-rereview {pr_number} --allow-security-publish`"
+                    f"`docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-rereview {pr_number} --allow-security-publish`"
                 )
 
             fields: list[dict[str, Any]] = [

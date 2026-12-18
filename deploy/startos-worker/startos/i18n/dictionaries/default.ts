@@ -152,6 +152,10 @@ const dict = {
   'Full --extended Suite (Always)': 125,
   'Replay Only New Fuzz Seeds Under Valgrind': 126,
   'Skip valgrind_fuzz when fuzz_smoke merges 0 new seeds, and replay only newly discovered seeds otherwise (static qa-assets covered by CI).': 127,
+
+  // Phase 3b PoC repro verification
+  'Enable Phase 3b PoC Repro Verification': 128,
+  'Allow the companion worker to compile and execute bounded base-vs-head PoC reproductions via /v1/dynamic/repro.': 129,
 } as const
 
 /**

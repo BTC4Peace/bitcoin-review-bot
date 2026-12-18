@@ -21,7 +21,6 @@ from bitcoin_review_bot.providers.base import (
     run_provider_stage,
     strip_leaked_tool_markup,
 )
-from bitcoin_review_bot.providers.gemini import GeminiProvider
 from bitcoin_review_bot.providers.openai_compat import OpenAICompatProvider
 from bitcoin_review_bot.tools import TOOL_SPECS
 
@@ -73,15 +72,13 @@ class ProvidersTests(unittest.TestCase):
         compat = create_provider_from_config(compat_cfg, api_key="sk-custom")
         self.assertIsInstance(compat, OpenAICompatProvider)
 
-        gem = create_provider("gemini_api", api_key="gem-key")
-        self.assertIsInstance(gem, GeminiProvider)
+        with self.assertRaises(ValueError):
+            create_provider("gemini_api", api_key="gem-key")
 
         with self.assertRaises(ValueError):
             create_provider("unknown_provider", api_key="sk-x")
         with self.assertRaises(ValueError):
             create_provider("openai_compat", model="m", api_url="", api_key="sk-x")
-        with self.assertRaises(ValueError):
-            create_provider("gemini_api", model="bad/model", api_key="sk-x")
 
     def test_openai_compat_headers_reasoning_content_and_usage(self) -> None:
         prov = OpenAICompatProvider(
@@ -151,66 +148,6 @@ class ProvidersTests(unittest.TestCase):
         msgs = captured_calls[1][2]["messages"]
         asst = [m for m in msgs if m["role"] == "assistant"][0]
         self.assertEqual(asst["reasoning_content"], "COT_KEEP_ME")
-
-    def test_gemini_provider_headers_thought_signature_and_nudge_merge(self) -> None:
-        prov = GeminiProvider(model="gemini-2.5-pro", api_key="gem-secret", tool_specs=TOOL_SPECS)
-        prov.init_conversation("sys", "usr")
-
-        resp1 = {
-            "modelVersion": "gemini-2.5-pro",
-            "usageMetadata": {
-                "promptTokenCount": 500,
-                "cachedContentTokenCount": 100,
-                "candidatesTokenCount": 40,
-                "thoughtsTokenCount": 20,
-                "totalTokenCount": 560,
-            },
-            "candidates": [
-                {
-                    "finishReason": "STOP",
-                    "content": {
-                        "role": "model",
-                        "parts": [
-                            {"text": "internal", "thought": True},
-                            {"functionCall": {"id": "f1", "name": "list_dir", "args": {}}, "thoughtSignature": "SIG_123"},
-                        ],
-                    },
-                }
-            ],
-        }
-        resp2 = {
-            "modelVersion": "gemini-2.5-pro",
-            "usageMetadata": {"promptTokenCount": 600, "candidatesTokenCount": 50},
-            "candidates": [
-                {
-                    "finishReason": "MAX_TOKENS",
-                    "content": {"role": "model", "parts": [{"text": "Done."}]},
-                }
-            ],
-        }
-
-        calls: list[tuple[dict, dict]] = []
-
-        def fake_post(url, headers, payload, **kwargs):
-            calls.append((dict(headers), dict(payload)))
-            return resp1 if len(calls) == 1 else resp2
-
-        with mock.patch("bitcoin_review_bot.providers.gemini.post_json", side_effect=fake_post):
-            t1 = prov.call_turn(allow_tools=True)
-            self.assertEqual(t1.usage.completion, 60)
-            self.assertEqual(t1.usage.reasoning, 20)
-            self.assertEqual(t1.usage.api_calls, 1)
-            prov.append_tool_results(t1, [(t1.tool_calls[0], "src/")])
-            prov.append_final_nudge("Final nudge")
-            t2 = prov.call_turn(allow_tools=False)
-
-        self.assertEqual(calls[0][0]["x-goog-api-key"], "gem-secret")
-        self.assertIn("MAX_TOKENS", t2.text)
-        contents = calls[1][1]["contents"]
-        self.assertEqual(contents[1]["parts"][1]["thoughtSignature"], "SIG_123")
-        # Nudge merged into trailing user turn rather than consecutive user roles
-        self.assertEqual(contents[-1]["role"], "user")
-        self.assertEqual(contents[-1]["parts"][-1], {"text": "Final nudge"})
 
     def test_run_provider_stage_caps_rounds_tools_timeouts_and_sanitizes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -749,7 +749,7 @@ class DiscordEmbedAndPostReviewTests(unittest.TestCase):
         self.assertIn("bin/test_bitcoin failed", fields["Repro Summary"])
         override_cmd_field = fields["Publish Anyway (Operator Override)"]
         self.assertIn(
-            "docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held 20261218T120000Z_pr42_abc123",
+            "docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held 20261218T120000Z_pr42_abc123",
             override_cmd_field,
         )
         self.assertIn(

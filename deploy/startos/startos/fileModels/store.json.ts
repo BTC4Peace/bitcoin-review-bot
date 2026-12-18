@@ -16,6 +16,20 @@ export const storeSchema = z.looseObject({
   testAuditor: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('agy_cli'),
   testMaxRounds: z.number().catch(8),
   conflictResolver: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('agy_cli'),
+  postReviewAuditor: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('disabled'),
+  postReviewMaxRounds: z.number().catch(6),
+  postReviewSoftTimeoutS: z.number().catch(150),
+  postReviewHardTimeoutS: z.number().catch(210),
+  postReviewRetainReports: z.number().catch(100),
+  reproVerifier: z.enum(['agy_cli', 'deepseek_api', 'disabled']).catch('disabled'),
+  reproMaxFindings: z.number().catch(2),
+  reproMaxRetries: z.number().catch(2),
+  reproMaxRounds: z.number().catch(6),
+  reproSoftTimeoutS: z.number().catch(150),
+  reproHardTimeoutS: z.number().catch(210),
+  reproTotalBudgetS: z.number().catch(600),
+  reproSingleRunTimeoutS: z.number().catch(180),
+  reproReconcileMaxRounds: z.number().catch(4),
   fallbackOnFailure: z.boolean().catch(false),
   deepseekModel: z.string().catch('deepseek-v4-pro'),
   agyModel: z.string().catch('gemini-4-neon-high'),
@@ -61,6 +75,7 @@ export const storeSchema = z.looseObject({
 
   // Optional Discord-compatible HTTPS webhook notifications
   webhookUrl: z.string().catch(''),
+  postReviewWebhookUrl: z.string().catch(''),
   webhookTimeoutS: z.number().catch(10),
 })
 

@@ -83,18 +83,16 @@ export const reReviewPr = sdk.Action.withInput(
       async (sub) => {
         await sub.execFail(
           [
-            'python3',
+            '/bin/bash',
             '-c',
             [
-              'import os',
-              'from pathlib import Path',
-              'from bitcoin_review_bot.direct_sync import enqueue_manual_rereview',
-              'enqueue_manual_rereview(',
-              '    Path("/data/work"),',
-              '    int(os.environ["PR_NUMBER"]),',
-              '    allow_dynamic=os.environ.get("ALLOW_DYNAMIC") == "1",',
-              '    collapse_prior=os.environ.get("COLLAPSE_PRIOR") == "1",',
-              ')',
+              'set -euo pipefail',
+              'if [ "$(id -u)" = "0" ]; then',
+              '  if [ -d /data ] && [ ! -L /data ] && [ "$(stat -c %u /data)" = "0" ]; then chown bot:bot /data; fi',
+              '  if [ -e /data/work ] && [ ! -L /data/work ] && [ "$(stat -c %u /data/work)" = "0" ]; then chown -R bot:bot /data/work; fi',
+              '  exec gosu bot python3 -c "$PY_CODE"',
+              'fi',
+              'exec python3 -c "$PY_CODE"',
             ].join('\n'),
           ],
           {
@@ -102,6 +100,17 @@ export const reReviewPr = sdk.Action.withInput(
               PR_NUMBER: String(prNum),
               ALLOW_DYNAMIC: input.allowDynamic ? '1' : '0',
               COLLAPSE_PRIOR: input.collapsePrior ? '1' : '0',
+              PY_CODE: [
+                'import os',
+                'from pathlib import Path',
+                'from bitcoin_review_bot.direct_sync import enqueue_manual_rereview',
+                'enqueue_manual_rereview(',
+                '    Path("/data/work"),',
+                '    int(os.environ["PR_NUMBER"]),',
+                '    allow_dynamic=os.environ.get("ALLOW_DYNAMIC") == "1",',
+                '    collapse_prior=os.environ.get("COLLAPSE_PRIOR") == "1",',
+                ')',
+              ].join('\n'),
             },
           },
         )

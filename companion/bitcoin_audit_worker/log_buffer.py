@@ -6,12 +6,13 @@ import logging
 import re
 import threading
 from collections import deque
+from collections.abc import Callable
 
 _JOB_TAG_RE = re.compile(r"\[job\s+([^\]]+)\]")
 
 _CTEST_TICK_RE = re.compile(r"ctest_all:\s+\d+/\d+\s+\(\d+s\)\s*$")
 _FUNC_TICK_RE = re.compile(
-    r"functional_all:\s+\d+/\d+\s+\([^)]*\bpassed\b[^)]*\bskipped\b[^)]*\bfailed\b[^)]*\)\s*$"
+    r"functional_all:\s+\d+/\d+\s+\(\d+\s+passed,\s+\d+\s+skipped,\s+\d+\s+failed(?:,\s+\d+s)?\)\s*$"
 )
 _TSAN_TICK_RE = re.compile(r"tsan_verify:\s+(?:ctest|func)\s+\d+/\d+\b")
 
@@ -22,6 +23,16 @@ _PRESERVE_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ANSI CSI/OSC escape sequences and C0/DEL control characters (excluding \t which is normalized to space)
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HTTP_ACCESS_LOG_RE = re.compile(
+    r'\s-\s+"(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+\S+\s+HTTP/[0-9.]+"\s+\d{3}\b'
+)
+
+MAX_ENTRY_BYTES = 2048
 _TRUNCATION_NOTICE = "[... earlier log lines truncated ...]\n"
 
 
@@ -29,6 +40,29 @@ def _is_benign_startup_warning(levelno: int, logger_name: str, text: str) -> boo
     if levelno != logging.WARNING or logger_name != "huggingface_hub.hf_api":
         return False
     return "offline mode is enabled" in text and "Using cached commit hash" in text
+
+
+def _is_http_access_log(logger_name: str, text: str) -> bool:
+    if logger_name != "bitcoin_audit_worker":
+        return False
+    return _HTTP_ACCESS_LOG_RE.search(text) is not None
+
+
+def _sanitize_and_cap_entry(text: str, max_bytes: int = MAX_ENTRY_BYTES) -> str:
+    """Strip ANSI escapes/control chars, fold newlines onto one line, and cap UTF-8 byte length."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    cleaned = _CONTROL_CHAR_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return ""
+    encoded = cleaned.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return cleaned
+    ellipsis = b"..."
+    budget = max(0, max_bytes - len(ellipsis))
+    prefix = encoded[:budget]
+    # Avoid splitting a multi-byte UTF-8 sequence at the boundary
+    return prefix.decode("utf-8", errors="ignore") + "..."
 
 
 def _is_collapsible_tick(levelno: int, logger_name: str, text: str) -> bool:
@@ -89,19 +123,43 @@ def _truncate_tail_utf8(text: str, max_bytes: int) -> str:
 class WorkerLogRingBuffer(logging.Handler):
     """Thread-safe bounded logging.Handler capturing worker logs for post-review handoff."""
 
-    def __init__(self, *, maxlen: int = 2000, pre_job_cap: int = 40) -> None:
+    def __init__(
+        self,
+        *,
+        maxlen: int = 2000,
+        pre_job_cap: int = 40,
+        max_entry_bytes: int = MAX_ENTRY_BYTES,
+        redactor: Callable[[str], str] | None = None,
+    ) -> None:
         super().__init__()
         self._maxlen = max(1, int(maxlen))
         self._pre_job_cap = max(0, int(pre_job_cap))
+        self._max_entry_bytes = max(64, int(max_entry_bytes))
         self._buf_lock = threading.Lock()
+        self._redactor: Callable[[str], str] | None = redactor
         self._entries: deque[tuple[int, int, str, str]] = deque(maxlen=self._maxlen)
         self._seq = 0
+
+    def set_redactor(self, redactor: Callable[[str], str] | None) -> None:
+        """Install or replace a secret-redaction callback applied to every log entry."""
+        with self._buf_lock:
+            self._redactor = redactor
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             text = self.format(record)
             if not isinstance(text, str):
                 text = str(text)
+            if not text:
+                return
+            with self._buf_lock:
+                redactor = self._redactor
+            if redactor is not None:
+                try:
+                    text = redactor(text)
+                except Exception:
+                    pass
+            text = _sanitize_and_cap_entry(text, self._max_entry_bytes)
             if not text:
                 return
             levelno = int(getattr(record, "levelno", logging.INFO))
@@ -135,6 +193,8 @@ class WorkerLogRingBuffer(logging.Handler):
         for item in entries:
             seq, levelno, logger_name, text = item
             if _is_benign_startup_warning(levelno, logger_name, text):
+                continue
+            if _is_http_access_log(logger_name, text):
                 continue
             if seq <= start_seq:
                 if "[warmup]" in text or levelno >= logging.WARNING:

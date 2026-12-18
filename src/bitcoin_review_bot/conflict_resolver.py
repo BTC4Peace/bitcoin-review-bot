@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from bitcoin_review_bot.backends.base import ReviewerBackend, redact_secrets
-from bitcoin_review_bot.git_ops import escape_tags, run_git
+from bitcoin_review_bot.fs_utils import is_symlink_or_reparse, truncate_utf8
+from bitcoin_review_bot.git_ops import _validate_sha, escape_tags, run_git
 from bitcoin_review_bot.models import StageRequest, TokenUsage
 
 DEFAULT_CONFLICT_MAX_FILES = 3
@@ -29,7 +30,7 @@ MAX_UPSTREAM_PATCH_BYTES = 32_000
 MAX_RANGE_DIFF_BYTES = 8_000
 HUNK_CONTEXT_LINES = 20
 
-_MARKER_LINE_RE = re.compile(r"^(?:<<<<<<<|(\|\|\|\|\|\|\|)|=======|>>>>>>>)(?: |$)")
+_MARKER_LINE_RE = re.compile(r"^(?:<<<<<<<|(\|\|\|\|\|\|\|)|=======|>>>>>>>)(?: |\r?$)")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
 CONFLICT_RESOLVER_SYSTEM_PROMPT = """You are a senior Bitcoin Core C++/Python engineer resolving a **git cherry-pick conflict** between an upstream commit and a slightly diverged target branch (`HEAD`).
@@ -133,19 +134,20 @@ class ConflictResolution:
 
 
 def _truncate_utf8(text: str, max_bytes: int, suffix: str = "\n... [truncated]") -> str:
-    encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return text
-    suffix_bytes = len(suffix.encode("utf-8"))
-    if max_bytes <= suffix_bytes:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return encoded[: max_bytes - suffix_bytes].decode("utf-8", errors="ignore").rstrip() + suffix
+    return truncate_utf8(text, max_bytes, suffix=suffix)
+
+
+def _normalize_rel_path(path: str) -> str:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
 
 
 def _is_protected_path(path: str, protected_paths: Sequence[str]) -> bool:
-    norm = path.replace("\\", "/").lstrip("./")
+    norm = _normalize_rel_path(path).lower()
     for raw_prefix in protected_paths:
-        prefix = raw_prefix.replace("\\", "/").lstrip("./")
+        prefix = _normalize_rel_path(raw_prefix).lower()
         if not prefix:
             continue
         if prefix.endswith("/"):
@@ -154,6 +156,29 @@ def _is_protected_path(path: str, protected_paths: Sequence[str]) -> bool:
         elif norm == prefix or norm.startswith(prefix + "/"):
             return True
     return False
+
+
+def _validate_contained_regular_file(clone_dir: Path, rel: str) -> Path:
+    """Resolve clone_dir/rel and verify strict containment with no symlink/reparse hops."""
+    clone_resolved = clone_dir.resolve()
+    norm = _normalize_rel_path(rel)
+    if not norm or norm.startswith("/") or "\x00" in norm:
+        raise ConflictBailout(f"Invalid conflicted path {rel!r}.")
+    current = clone_resolved
+    for part in norm.split("/"):
+        if not part or part == ".":
+            continue
+        if part == ".." or part.lower() == ".git":
+            raise ConflictBailout(f"Unsafe conflicted path {rel!r}.")
+        current = current / part
+        if is_symlink_or_reparse(current):
+            raise ConflictBailout(f"Conflicted path {rel!r} traverses a symlink.")
+    resolved = current.resolve()
+    if not resolved.is_relative_to(clone_resolved):
+        raise ConflictBailout(f"Conflicted path {rel!r} escapes repository root.")
+    if not resolved.is_file() or is_symlink_or_reparse(resolved):
+        raise ConflictBailout(f"Conflicted path {rel!r} is not a regular file.")
+    return resolved
 
 
 def list_unmerged_paths_best_effort(clone_dir: Path) -> list[str]:
@@ -212,9 +237,7 @@ def inspect_unmerged_files(
     for rel in unmerged:
         if _is_protected_path(rel, protected_paths):
             raise ConflictBailout(f"Conflict touches protected path {rel!r}; refusing auto-resolve.")
-        full = clone_dir / rel
-        if not full.is_file() or full.is_symlink():
-            raise ConflictBailout(f"Conflicted path {rel!r} is not a regular file.")
+        full = _validate_contained_regular_file(clone_dir, rel)
         raw_bytes = full.read_bytes()
         if b"\x00" in raw_bytes:
             raise ConflictBailout(f"Conflicted path {rel!r} appears to be binary.")
@@ -477,7 +500,22 @@ def parse_resolver_response(raw_body: str) -> ResolverResponse:
     try:
         parsed = json.loads(candidate)
     except json.JSONDecodeError as exc:
-        raise ConflictBailout(f"Conflict resolver returned invalid JSON: {exc}") from exc
+        parsed = None
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(text):
+            if ch != "{":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and (
+                "resolutions" in obj or "abort" in obj
+            ):
+                parsed = obj
+                break
+        if parsed is None:
+            raise ConflictBailout(f"Conflict resolver returned invalid JSON: {exc}") from exc
 
     if not isinstance(parsed, dict):
         raise ConflictBailout("Conflict resolver JSON root must be an object.")
@@ -523,7 +561,7 @@ def parse_resolver_response(raw_body: str) -> ResolverResponse:
         for item in raw_extra:
             if not isinstance(item, Mapping):
                 raise ConflictBailout("Each entry in 'extra_edits' must be a JSON object.")
-            fpath = str(item.get("file") or "").strip().replace("\\", "/").lstrip("./")
+            fpath = _normalize_rel_path(str(item.get("file") or "").strip())
             old_t = item.get("old_text")
             new_t = item.get("new_text")
             if not fpath or not isinstance(old_t, str) or not old_t or not isinstance(new_t, str):
@@ -697,6 +735,9 @@ def cherry_pick_with_auto_resolve(
     overlapping_open_prs: str = "",
 ) -> ConflictResolution:
     """Replay base_sha..head_sha onto target_base_sha, resolving text conflicts via hunk-only AI."""
+    base_sha = _validate_sha(base_sha, "base_sha")
+    head_sha = _validate_sha(head_sha, "head_sha")
+    target_base_sha = _validate_sha(target_base_sha, "target_base_sha")
     clone_path = Path(clone_dir)
     run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_path)
     run_git(["clean", "-fdx"], cwd=clone_path)
@@ -791,7 +832,9 @@ def cherry_pick_with_auto_resolve(
             hunks_by_file: dict[str, list[ConflictHunk]] = {}
             commit_hunks: list[ConflictHunk] = []
             for rel in commit_files:
-                text = (clone_path / rel).read_text(encoding="utf-8", errors="strict")
+                src_file = _validate_contained_regular_file(clone_path, rel)
+                with src_file.open("r", encoding="utf-8", errors="strict", newline="") as fh:
+                    text = fh.read()
                 file_texts[rel] = text
                 parsed_hunks = parse_diff3_hunks(rel, text, start_id=len(commit_hunks))
                 if not parsed_hunks:
@@ -850,7 +893,7 @@ def cherry_pick_with_auto_resolve(
             if extra_ids:
                 raise ConflictBailout(f"Conflict resolver returned unknown hunk id(s): {', '.join(extra_ids)}.")
 
-            norm_commit_files = {rel.replace("\\", "/").lstrip("./"): rel for rel in commit_files}
+            norm_commit_files = {_normalize_rel_path(rel): rel for rel in commit_files}
             extra_edits_by_file: dict[str, list[ExtraEdit]] = {}
             if resp.extra_edits:
                 used_extra_edits = True
@@ -870,7 +913,9 @@ def cherry_pick_with_auto_resolve(
                 file_extra = extra_edits_by_file.get(rel)
                 if file_extra:
                     resolved_text = apply_extra_edits(rel, resolved_text, file_extra)
-                (clone_path / rel).write_text(resolved_text, encoding="utf-8")
+                target_file = _validate_contained_regular_file(clone_path, rel)
+                with target_file.open("w", encoding="utf-8", newline="") as fh:
+                    fh.write(resolved_text)
 
             run_git(["add", "--", *commit_files], cwd=clone_path)
 

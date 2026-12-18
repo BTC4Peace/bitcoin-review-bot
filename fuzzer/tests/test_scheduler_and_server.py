@@ -593,8 +593,9 @@ class HTTPServerAndCLITests(unittest.TestCase):
     def test_proxy_mode_unknown_auth_mode_and_campaign_run_202(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Proxy mode trusts loopback / gateway_ip for read-only GETs,
-            # while mutating POST endpoints always require a valid Bearer token.
+            # Proxy mode trusts ONLY the configured non-loopback gateway_ip for read-only GETs
+            # (never 127.0.0.1 / ::1, so untrusted fuzz targets cannot download crashes over
+            # loopback without a Bearer token), while mutating POST endpoints always require Bearer.
             cfg_proxy = FuzzerConfig(
                 data_dir=root / "d1",
                 http_host="127.0.0.1",
@@ -616,18 +617,40 @@ class HTTPServerAndCLITests(unittest.TestCase):
                 ephyra_replay_text="EPHYRA_REPLAY=1:1",
             )
             srv = build_server(cfg_proxy, scheduler=sched, start_scheduler=False)
+            self.assertEqual(srv.trusted_proxy_ips, frozenset({"10.0.0.1"}))
+            self.assertEqual(FuzzLabHTTPServer._build_trusted_ips("127.0.0.1"), frozenset())
+            self.assertEqual(FuzzLabHTTPServer._build_trusted_ips("::1"), frozenset())
+            self.assertEqual(FuzzLabHTTPServer._build_trusted_ips("::ffff:127.0.0.1"), frozenset())
             port = srv.server_address[1]
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
+                # Loopback /v1/health stays accessible for local healthchecks without Bearer
+                st_health, _, _ = self._request(port, "GET", "/v1/health")
+                self.assertEqual(st_health, 200)
+
+                # Unauthenticated loopback GET / hides private crash rows and /v1/crashes* returns 401
                 st, _, body = self._request(port, "GET", "/")
                 self.assertEqual(st, 200)
-                self.assertIn(rec.crash_id, body.decode("utf-8"))
+                self.assertNotIn(rec.crash_id, body.decode("utf-8"))
 
-                st_cr, _, _ = self._request(port, "GET", "/v1/crashes")
-                self.assertEqual(st_cr, 200)
+                st_cr_anon, _, _ = self._request(port, "GET", "/v1/crashes")
+                self.assertEqual(st_cr_anon, 401)
+                st_art_anon, _, _ = self._request(
+                    port, "GET", f"/v1/crashes/{rec.crash_id}/artifact/trace.txt"
+                )
+                self.assertEqual(st_art_anon, 401)
 
                 with mock.patch.dict(os.environ, {"FUZZ_LAB_PROXY_TEST_KEY": "proxy-write-secret-999"}):
+                    auth_hdr = {"Authorization": "Bearer proxy-write-secret-999"}
+                    # Loopback with valid Bearer token is authorized for both dashboard & /v1/crashes
+                    st_auth, _, body_auth = self._request(port, "GET", "/", headers=auth_hdr)
+                    self.assertEqual(st_auth, 200)
+                    self.assertIn(rec.crash_id, body_auth.decode("utf-8"))
+
+                    st_cr_auth, _, _ = self._request(port, "GET", "/v1/crashes", headers=auth_hdr)
+                    self.assertEqual(st_cr_auth, 200)
+
                     # Unauthenticated POST is rejected even in proxy mode (dashboard is strictly read-only)
                     st_denied, _, _ = self._request(
                         port,
@@ -645,7 +668,7 @@ class HTTPServerAndCLITests(unittest.TestCase):
                             "/v1/campaign/run",
                             headers={
                                 "Content-Type": "application/json",
-                                "Authorization": "Bearer proxy-write-secret-999",
+                                **auth_hdr,
                             },
                             body=json.dumps({"subsystem": "txgraph_model"}).encode("utf-8"),
                         )

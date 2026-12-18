@@ -1082,8 +1082,8 @@ class AuditWorkerClientTests(unittest.TestCase):
         ):
             res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
 
-        self.assertTrue(res.ok)
-        self.assertTrue(res.ran)
+        self.assertFalse(res.ok)
+        self.assertFalse(res.ran)
         self.assertFalse(res.all_passed)
         self.assertTrue(res.timed_out)
         self.assertIn("queue/warm-up wait deadline exceeded", res.failure_summary.lower())

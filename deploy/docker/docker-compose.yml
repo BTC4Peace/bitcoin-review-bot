@@ -9,10 +9,21 @@ services:
     container_name: bitcoin-audit-worker
     restart: unless-stopped
     init: true
-    # Allow LLVM 19 TSan runtime to call personality(ADDR_NO_RANDOMIZE) on Linux 6.6+
-    # (matching upstream Bitcoin Core's TSan CI container; worker holds zero secrets).
+    # Hardened container posture: drop all Linux capabilities except the minimal set
+    # needed by entrypoint.sh to normalize /data ownership and drop privileges via gosu.
+    # Note: unconfined seccomp is intentionally omitted (WORKER_TSAN_ENABLED defaults to
+    # false). If TSan is ever enabled on Linux 6.6+, attach a minimal custom seccomp
+    # profile allowing only personality(ADDR_NO_RANDOMIZE) instead of unconfined.
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - FOWNER
     security_opt:
-      - seccomp:unconfined
+      - no-new-privileges:true
+    pids_limit: 512
     mem_limit: ${WORKER_MEM_LIMIT:-20g}
     ports:
       - "127.0.0.1:${WORKER_LOCAL_PORT:-8787}:8787"
@@ -84,6 +95,16 @@ services:
     container_name: bitcoin-review-bot
     restart: unless-stopped
     init: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     mem_limit: ${BOT_MEM_LIMIT:-4g}
     depends_on:
       bitcoin-audit-worker:
@@ -93,8 +114,10 @@ services:
       GH_TOKEN: "${GH_TOKEN:?Set GH_TOKEN in deploy/docker/.env}"
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY in deploy/docker/.env}"
       AUDIT_WORKER_API_KEY: "${AUDIT_WORKER_API_KEY:?Set AUDIT_WORKER_API_KEY in deploy/docker/.env}"
+      # Legacy/unused by agy_cli (stripped from subprocess env; authenticate agy via `agy login` OAuth):
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       WEBHOOK_URL: "${WEBHOOK_URL:-}"
+      POST_REVIEW_WEBHOOK_URL: "${POST_REVIEW_WEBHOOK_URL:-}"
       POLL_INTERVAL: "${POLL_INTERVAL:-300}"
     volumes:
       - bot_data:/data
@@ -102,6 +125,20 @@ services:
       - ${GITHUB_APP_PEM_HOST_PATH:?Set GITHUB_APP_PEM_HOST_PATH in deploy/docker/.env}:/run/secrets/github-app.pem:ro
     networks:
       - audit_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "pgrep",
+          "-u",
+          "bot",
+          "-f",
+          "bitcoin_review_bot.*sync-upstream",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
 volumes:
   worker_data:
