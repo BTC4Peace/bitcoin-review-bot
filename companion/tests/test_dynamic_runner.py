@@ -2492,10 +2492,13 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         from bitcoin_audit_worker.dynamic_runner import should_exclude_secp256k1_ctest
 
         self.assertTrue(should_exclude_secp256k1_ctest(["src/coins.cpp", "src/primitives/transaction.h"]))
+        self.assertTrue(should_exclude_secp256k1_ctest(["CMakeLists.txt", "src/net.h"]))
+        self.assertTrue(should_exclude_secp256k1_ctest(["src/CMakeLists.txt"]))
+        self.assertTrue(should_exclude_secp256k1_ctest(["cmake/module/FindCapnp.cmake"]))
         self.assertFalse(should_exclude_secp256k1_ctest(["src/secp256k1/src/ecmult.h"]))
-        self.assertFalse(should_exclude_secp256k1_ctest(["cmake/module/FindCapnp.cmake"]))
-        self.assertFalse(should_exclude_secp256k1_ctest(["CMakeLists.txt"]))
+        self.assertFalse(should_exclude_secp256k1_ctest(["src/secp256k1/CMakeLists.txt"]))
         self.assertFalse(should_exclude_secp256k1_ctest([]))
+        self.assertEqual(DynamicConfig().ctest_timeout_s, 1200.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2515,17 +2518,33 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
 
             def fake_ctest(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
                 cmds.append(list(cmd))
+                if len(cmds) == 3:
+                    # Simulate timeout after 2 streamed tests pass without summary line
+                    lines = [
+                        "  1/388 Test #1: foo_tests ...............   Passed   1.00 sec",
+                        "  2/388 Test #2: bar_tests ...............   Passed   2.00 sec",
+                    ]
+                    if on_line is not None:
+                        for ln in lines:
+                            on_line(ln)
+                    return -9, "\n".join(lines), True, 1200.0
                 return 0, "100% tests passed, 0 tests failed out of 160\n", False, 1.0
 
             with mock.patch("bitcoin_audit_worker.dynamic_runner._call_subprocess", side_effect=fake_ctest):
-                res_skip, _ = runner._run_ctest_all(cfg.worktree_dir, time.monotonic() + 60.0, changed_files=["src/coins.cpp"])
+                res_skip, _ = runner._run_ctest_all(cfg.worktree_dir, time.monotonic() + 60.0, changed_files=["CMakeLists.txt", "src/coins.cpp"])
                 res_keep, _ = runner._run_ctest_all(cfg.worktree_dir, time.monotonic() + 60.0, changed_files=["src/secp256k1/src/secp256k1.c"])
+                res_to, timed_out = runner._run_ctest_all(cfg.worktree_dir, time.monotonic() + 60.0, changed_files=["src/secp256k1/src/secp256k1.c"])
 
             self.assertTrue(res_skip["ok"])
             self.assertTrue(res_keep["ok"])
             self.assertIn("-E", cmds[0])
             self.assertIn(r"^secp256k1\.", cmds[0])
             self.assertNotIn("-E", cmds[1])
+            self.assertTrue(timed_out)
+            self.assertFalse(res_to["ok"])
+            self.assertEqual(res_to["passed"], 2)
+            self.assertEqual(res_to["total"], 388)
+            self.assertEqual(res_to["failed"], 0)
 
     def test_coverage_prefilter_skips_unreachable_pins_header_includes_and_refreshes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

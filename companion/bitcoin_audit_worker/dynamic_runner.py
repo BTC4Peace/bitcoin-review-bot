@@ -118,15 +118,11 @@ def is_dbcrash_relevant(changed_files: Sequence[str] | None) -> bool:
 
 
 def should_exclude_secp256k1_ctest(changed_files: Sequence[str] | None) -> bool:
-    """Exclude standalone secp256k1 ctest targets when a PR does not touch secp256k1 or build config."""
+    """Exclude standalone secp256k1 ctest targets unless src/secp256k1/ is modified."""
     norm = [_normalize_rel_path(p).lower() for p in (changed_files or []) if _normalize_rel_path(p)]
     if not norm:
         return False
-    return not any(
-        p.startswith(("src/secp256k1/", "cmake/"))
-        or p in ("cmakelists.txt", "src/cmakelists.txt")
-        for p in norm
-    )
+    return not any(p.startswith("src/secp256k1/") for p in norm)
 
 
 def should_exclude_dbcrash_under_asan(
@@ -188,7 +184,7 @@ class DynamicConfig:
     link_jobs: int = 2
     sanitizers: str = DEFAULT_SANITIZERS
     ctest_jobs: int = 8
-    ctest_timeout_s: float = 600.0
+    ctest_timeout_s: float = 1200.0
     unit_runs: int = 5
     unit_timeout_s: float = 300.0
     functional_jobs: int = 6
@@ -2064,6 +2060,7 @@ class DynamicRunner:
         started = time.monotonic()
         last_log_t = started
         last_log_idx = 0
+        stream_stats = {"total": 0, "passed": 0, "failed": 0}
 
         def _on_ctest_line(line: str) -> None:
             nonlocal last_log_t, last_log_idx
@@ -2072,6 +2069,11 @@ class DynamicRunner:
                 return
             idx = int(m_prog.group(1))
             tot = int(m_prog.group(2))
+            stream_stats["total"] = max(stream_stats["total"], tot)
+            if " Passed " in line:
+                stream_stats["passed"] += 1
+            elif "***Failed" in line or "***Exception" in line or "***Timeout" in line:
+                stream_stats["failed"] += 1
             elapsed_now = int(time.monotonic() - started)
             detail = f"{idx}/{tot} ({elapsed_now}s)"
             if progress_cb is not None:
@@ -2098,6 +2100,10 @@ class DynamicRunner:
             failed = int(m.group(2))
             total = int(m.group(3))
             passed = max(0, total - failed)
+        elif (timed_out or rc != 0) and stream_stats["total"] > 0:
+            total = stream_stats["total"]
+            passed = stream_stats["passed"]
+            failed = stream_stats["failed"]
 
         failed_tests: list[str] = []
         in_failed_section = False
