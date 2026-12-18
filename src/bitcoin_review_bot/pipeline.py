@@ -912,6 +912,13 @@ def run_review_pipeline(
             f"{_format_stage_summary('Audit B', audit_b)}"
         )
 
+    if audit_a.ok and audit_a.body:
+        audit_a = replace(audit_a, body=strip_leading_review_preamble(audit_a.body))
+    if audit_b.ok and audit_b.body:
+        audit_b = replace(audit_b, body=strip_leading_review_preamble(audit_b.body))
+    if test_res is not None and test_res.ok and test_res.body:
+        test_res = replace(test_res, body=strip_leading_review_preamble(test_res.body))
+
     cycle_events.append(_format_stage_summary("Audit A", audit_a))
     cycle_events.append(_format_stage_summary("Audit B", audit_b))
     if test_res is not None:

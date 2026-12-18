@@ -742,7 +742,7 @@ _VERDICT_RISK_LINE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _SUMMARY_HEADING_RE = re.compile(
-    r"^[ \t]*##[ \t]+Summary\b",
+    r"^[ \t]*#{1,3}[ \t]+(?:\d+\.[ \t]+)?(?:Summary|Test|Findings|Audit|Review|Verdict)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 _PREAMBLE_STRUCTURAL_RE = re.compile(

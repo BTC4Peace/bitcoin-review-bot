@@ -2075,6 +2075,87 @@ class PipelineTests(unittest.TestCase):
             shared_report = format_credit_report(cfg_shared, shared_res, shared_ok)
             self.assertIn("Post-Review Auditor", shared_report)
 
+    def test_audit_drafts_strip_leading_agent_preamble_before_judge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"README.md": "init\n"}, "Base")
+            merge_sha = _commit_files(
+                clone_dir,
+                {
+                    "src/val.cpp": "bool Check() { return true; }\n",
+                    "src/test/val_tests.cpp": "BOOST_AUTO_TEST_CASE(val_ok) {}\n",
+                },
+                "Merge #210: test preamble stripping",
+            )
+            pr = PullRequestInfo(
+                number=210,
+                title="[Review] Merge #210",
+                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/210",
+                base_ref="review/base-210",
+                head_ref="review/merge-210",
+                base_sha=base_sha,
+                head_sha=merge_sha,
+                is_cross_repository=False,
+            )
+            cfg = _make_cfg(clone_dir, work_dir, test_auditor="test_agy")
+            cfg.backends["test_agy"] = BackendConfig(name="test_agy", kind="agy_cli", model="gemini-neon")
+            stub_a = _StubBackend(
+                "deepseek_api",
+                [
+                    _stage_ok(
+                        "Audit A",
+                        "deepseek_api",
+                        "Checking diff hunks before writing.\n\n## Summary\n- Clean A\nTriage: routine",
+                    )
+                ],
+            )
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok(
+                        "Audit B",
+                        "agy_cli",
+                        "Waiting for the codebase grep survey to complete before finalizing the audit.\n\n"
+                        "## Summary\n- Clean B\nTriage: routine",
+                    ),
+                    _stage_ok("Judge", "agy_cli", "> **Risk:** Low | **Triage:** `routine`\n\n## Summary\n- OK\nTriage: routine"),
+                ],
+            )
+            stub_test = _StubBackend(
+                "test_agy",
+                [
+                    _stage_ok(
+                        "Test Auditor",
+                        "test_agy",
+                        "Now checking test files.\n\n## Test Adequacy Verdict\n- Clean tests",
+                    ),
+                ],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b, "test_agy": stub_test},
+                sync_clone=False,
+            )
+            self.assertTrue(res.ok)
+            assert res.audit_a is not None
+            assert res.audit_b is not None
+            assert res.test_auditor is not None
+            self.assertTrue(res.audit_a.body.startswith("## Summary"))
+            self.assertTrue(res.audit_b.body.startswith("## Summary"))
+            self.assertTrue(res.test_auditor.body.startswith("## Test Adequacy Verdict"))
+            self.assertNotIn("Checking diff hunks", res.audit_a.body)
+            self.assertNotIn("Waiting for the codebase grep survey", res.audit_b.body)
+            self.assertNotIn("Now checking test files", res.test_auditor.body)
+            # Judge must not see any leaked status chatter from drafts
+            judge_req = [r for r in stub_b.requests if r.stage_name == "Judge"][0]
+            self.assertNotIn("Checking diff hunks", judge_req.user_content)
+            self.assertNotIn("Waiting for the codebase grep survey", judge_req.user_content)
+            self.assertNotIn("Now checking test files", judge_req.user_content)
+
 
 if __name__ == "__main__":
     unittest.main()

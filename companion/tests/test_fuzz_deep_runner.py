@@ -1046,6 +1046,89 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(vg_all["results"][0]["seeds_checked"], 4)
             self.assertEqual(len(replayed_names[0]), 4)
 
+    def test_select_top_fuzz_smoke_targets_and_adaptive_slow_seed_cap(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            MAX_FUZZ_SMOKE_TARGETS,
+            SLOW_INLINE_CORPUS_SEEDS,
+            select_top_fuzz_smoke_targets,
+        )
+
+        # 1. Under cap -> unchanged order
+        small = [f"t{i}" for i in range(5)]
+        kept_s, def_s = select_top_fuzz_smoke_targets(small, max_targets=12)
+        self.assertEqual(kept_s, small)
+        self.assertEqual(def_s, [])
+
+        # 2. Over cap -> modified fuzzers > pinned > highest diff hits
+        many = [f"t{i}" for i in range(20)]
+        hits = {f"t{i}": i for i in range(20)}
+        kept, deferred = select_top_fuzz_smoke_targets(
+            many,
+            modified_fuzz_targets={"t0"},
+            pinned_targets={"t1"},
+            target_hits=hits,
+            max_targets=MAX_FUZZ_SMOKE_TARGETS,
+        )
+        self.assertEqual(len(kept), MAX_FUZZ_SMOKE_TARGETS)
+        self.assertEqual(len(deferred), 8)
+        self.assertIn("t0", kept)
+        self.assertIn("t1", kept)
+        # Highest hit targets t19..t10 (10 of them) + t0 + t1 = 12
+        for high_i in range(10, 20):
+            self.assertIn(f"t{high_i}", kept)
+        for low_i in range(2, 10):
+            self.assertIn(f"t{low_i}", deferred)
+
+        # 3. Adaptive seed cap trims slow coverage-replay target to 200 seeds while keeping fast target at full corpus
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            for tgt in ("slow_db", "fast_rpc"):
+                sdir = cfg.fuzz_corpora_dir / "fuzz_corpora" / tgt
+                sdir.mkdir(parents=True, exist_ok=True)
+                for idx in range(300):
+                    (sdir / f"seed_{idx:03d}").write_bytes(b"x")
+
+            staged_counts: dict[str, int] = {}
+
+            def fake_fuzz(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    # Last positional arg is the seed corpus directory
+                    seed_arg = Path(cmd_list[-1])
+                    staged_counts[tgt] = sum(1 for p in seed_arg.iterdir() if p.is_file())
+                    return 0, "Done 100 runs in 1 second(s)\n", False, 1.0
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fuzz):
+                res, to = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["slow_db", "fast_rpc"],
+                    seconds_per_target=60,
+                    head_sha="a" * 40,
+                    fuzz_bin=cfg.fuzz_build_dir / "bin" / "fuzz",
+                    config=cfg,
+                    job_id="adapt1",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                    target_replay_s={"slow_db": 45.0, "fast_rpc": 2.5},
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            self.assertEqual(staged_counts["slow_db"], SLOW_INLINE_CORPUS_SEEDS)
+            self.assertEqual(staged_counts["fast_rpc"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

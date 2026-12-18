@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -733,7 +735,7 @@ def run_clang_tidy(
         return res, True
 
     tu_args = [tu_by_rel[rel] for rel in selected_tus]
-    cmd = [
+    base_cmd = [
         "clang-tidy",
         "-p",
         str(build_dir),
@@ -743,52 +745,89 @@ def run_clang_tidy(
     ]
     if changed_headers:
         basenames = sorted({re.escape(Path(h).name) for h in changed_headers})
-        cmd.append(f"--header-filter=({'|'.join(basenames)})$")
-    cmd.extend(tu_args)
+        base_cmd.append(f"--header-filter=({'|'.join(basenames)})$")
 
-    try:
-        _rc, out, timed_out, elapsed = _exec_subproc(
-            cmd,
-            cwd=worktree_dir,
-            env=_base_ccache_env(config),
-            timeout_s=min(float(config.clang_tidy_timeout_s), max(1.0, rem)),
-            low_priority=True,
-        )
-    except OSError as exc:
+    tidy_started = time.monotonic()
+    tidy_deadline = min(deadline, tidy_started + float(config.clang_tidy_timeout_s))
+    tidy_env = _base_ccache_env(config)
+    tidy_workers = min(4, max(1, int(getattr(config, "build_jobs", 1))), len(tu_args))
+    stop_event = threading.Event()
+    os_err_holder: list[OSError] = []
+
+    def _run_single_tu(tu_path: str) -> tuple[str, bool, bool]:
+        if stop_event.is_set():
+            return "", True, False
+        tu_rem = tidy_deadline - time.monotonic()
+        if tu_rem <= 0:
+            stop_event.set()
+            return "", True, False
+        try:
+            _rc, tu_out, tu_to, _tu_el = _exec_subproc(
+                [*base_cmd, tu_path],
+                cwd=worktree_dir,
+                env=tidy_env,
+                timeout_s=max(1.0, tu_rem),
+                low_priority=True,
+            )
+        except OSError as exc:
+            stop_event.set()
+            os_err_holder.append(exc)
+            return "", False, False
+        if tu_to:
+            stop_event.set()
+            return tu_out, True, False
+        return tu_out, False, True
+
+    if len(tu_args) == 1 or tidy_workers <= 1:
+        tu_outcomes = [_run_single_tu(tu) for tu in tu_args]
+    else:
+        with ThreadPoolExecutor(max_workers=tidy_workers) as pool:
+            tu_outcomes = list(pool.map(_run_single_tu, tu_args))
+
+    if os_err_holder and not any(done for _o, _t, done in tu_outcomes):
         res = _default_clang_tidy_result()
-        res["error"] = f"clang-tidy unavailable: {exc}"
+        res["error"] = f"clang-tidy unavailable: {os_err_holder[0]}"
         return res, False
+
+    timed_out = any(to for _o, to, _done in tu_outcomes)
+    files_checked = sum(1 for _o, _to, done in tu_outcomes if done)
+    elapsed = round(time.monotonic() - tidy_started, 3)
 
     diagnostics: list[dict[str, Any]] = []
     seen_diags: set[tuple[str, int, int, str]] = set()
     wt_prefix = str(worktree_dir).replace("\\", "/").rstrip("/") + "/"
-    for line in out.splitlines():
-        m = _TIDY_DIAG_RE.match(line.strip())
-        if not m:
+    for tu_out, _tu_to, _tu_done in tu_outcomes:
+        if not tu_out:
             continue
-        raw_path, line_s, col_s, msg, check = m.groups()
-        norm_p = raw_path.replace("\\", "/")
-        if norm_p.startswith(wt_prefix):
-            norm_p = norm_p[len(wt_prefix):]
-        elif "/src/" in norm_p:
-            norm_p = norm_p[norm_p.find("/src/") + 1:]
-        norm_p = _normalize_rel_path(norm_p)
-        ln = int(line_s)
-        col = int(col_s)
-        chk = (check or "").strip()
-        key = (norm_p, ln, col, chk)
-        if key in seen_diags:
-            continue
-        seen_diags.add(key)
-        diagnostics.append(
-            {
-                "file": norm_p,
-                "line": ln,
-                "column": col,
-                "check": chk,
-                "message": msg.strip(),
-            }
-        )
+        for line in tu_out.splitlines():
+            m = _TIDY_DIAG_RE.match(line.strip())
+            if not m:
+                continue
+            raw_path, line_s, col_s, msg, check = m.groups()
+            norm_p = raw_path.replace("\\", "/")
+            if norm_p.startswith(wt_prefix):
+                norm_p = norm_p[len(wt_prefix):]
+            elif "/src/" in norm_p:
+                norm_p = norm_p[norm_p.find("/src/") + 1:]
+            norm_p = _normalize_rel_path(norm_p)
+            ln = int(line_s)
+            col = int(col_s)
+            chk = (check or "").strip()
+            key = (norm_p, ln, col, chk)
+            if key in seen_diags:
+                continue
+            seen_diags.add(key)
+            diagnostics.append(
+                {
+                    "file": norm_p,
+                    "line": ln,
+                    "column": col,
+                    "check": chk,
+                    "message": msg.strip(),
+                }
+            )
+            if len(diagnostics) >= MAX_TIDY_DIAGNOSTICS:
+                break
         if len(diagnostics) >= MAX_TIDY_DIAGNOSTICS:
             break
 
@@ -798,10 +837,14 @@ def run_clang_tidy(
             "ok": True,  # Advisory suite: tidy diagnostics never fail all_passed
             "timed_out": timed_out,
             "elapsed_s": elapsed,
-            "files_checked": len(selected_tus),
+            "files_checked": files_checked if timed_out else len(selected_tus),
             "warning_count": len(diagnostics),
             "diagnostics": diagnostics,
-            "error": "clang-tidy timed out" if timed_out else "",
+            "error": (
+                f"clang-tidy timed out ({files_checked}/{len(selected_tus)} files checked)"
+                if timed_out
+                else ""
+            ),
         },
         timed_out,
     )

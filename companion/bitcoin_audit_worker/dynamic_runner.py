@@ -3090,6 +3090,7 @@ class DynamicRunner:
         deadline: float,
         reserve_downstream: bool = True,
         changed_files: Sequence[str] | None = None,
+        target_replay_s: Mapping[str, float] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], bool, list[str]]:
         if not self.config.fuzz_enabled or not targets:
             return (
@@ -3242,6 +3243,7 @@ class DynamicRunner:
             corpora_lock=self._corpora_lock,
             reserve_downstream=reserve_downstream,
             changed_files=changed_files,
+            target_replay_s=target_replay_s,
         )
         return fuzz_build, fs_res, fuzz_to, valid_targets
 
@@ -4095,8 +4097,17 @@ class DynamicRunner:
 
         selected_fuzz_targets = list(fuzz_targets)
         filtered_out_fuzz_targets: list[str] = []
+        deferred_fuzz_targets: list[str] = []
+        cov_target_replay_s: dict[str, float] = {}
         prefilter_ran_cov = False
         prefilter_cov_res: dict[str, Any] = {}
+        modified_fuzz_targets: set[str] = set()
+        for rel in norm_changed:
+            if _PURE_FUZZ_CPP_RE.fullmatch(rel):
+                cpp_path = wt / rel
+                if cpp_path.is_file():
+                    modified_fuzz_targets.update(extract_fuzz_targets(cpp_path))
+        pinned_fuzz_targets: set[str] = set()
 
         # On 'full' PRs, run fuzz_coverage FIRST to measure per-target reachability across
         # changed production files (+ sibling .cpp for header-only edits). Unreachable targets
@@ -4138,6 +4149,13 @@ class DynamicRunner:
             suite_results["fuzz_coverage"] = fc_res
             if fc_res.get("ran"):
                 prefilter_ran_cov = True
+                raw_replay = fc_res.get("target_replay_s")
+                if isinstance(raw_replay, Mapping):
+                    cov_target_replay_s = {
+                        str(k): float(v)
+                        for k, v in raw_replay.items()
+                        if isinstance(v, (int, float))
+                    }
                 if fc_res.get("prefilter_complete"):
                     checked_list = list(fc_res.get("targets_checked") or [])
                     checked_set = set(checked_list)
@@ -4177,6 +4195,33 @@ class DynamicRunner:
                         )
                 else:
                     _log_suite_done("fuzz_coverage", fc_res)
+
+        # On wide 'full' PRs with > MAX_FUZZ_SMOKE_TARGETS reachable targets, prioritize
+        # modified fuzzers -> direct #include-pinned targets -> highest diff-hit targets
+        # so live fuzzing stays deep instead of starving across 25-30 targets.
+        if (
+            change_class == "full"
+            and len(selected_fuzz_targets) > fuzz_deep_runner.MAX_FUZZ_SMOKE_TARGETS
+        ):
+            raw_hits = prefilter_cov_res.get("target_hits") if isinstance(prefilter_cov_res, Mapping) else None
+            selected_fuzz_targets, deferred_fuzz_targets = fuzz_deep_runner.select_top_fuzz_smoke_targets(
+                selected_fuzz_targets,
+                modified_fuzz_targets=modified_fuzz_targets,
+                pinned_targets=pinned_fuzz_targets,
+                target_hits=raw_hits if isinstance(raw_hits, Mapping) else None,
+                max_targets=fuzz_deep_runner.MAX_FUZZ_SMOKE_TARGETS,
+            )
+            if deferred_fuzz_targets:
+                if isinstance(prefilter_cov_res, dict):
+                    prefilter_cov_res["targets_deferred_by_cap"] = list(deferred_fuzz_targets)
+                logger.info(
+                    "[job %s] fuzz_smoke target cap: selected top %d/%d reachable target(s) (deferred=%d: %s)",
+                    job_tag,
+                    len(selected_fuzz_targets),
+                    len(selected_fuzz_targets) + len(deferred_fuzz_targets),
+                    len(deferred_fuzz_targets),
+                    deferred_fuzz_targets,
+                )
 
         valid_fuzz_targets = list(selected_fuzz_targets)
 
@@ -4250,9 +4295,12 @@ class DynamicRunner:
                     deadline=deadline,
                     reserve_downstream=has_downstream,
                     changed_files=norm_changed,
+                    target_replay_s=cov_target_replay_s or None,
                 )
             if filtered_out_fuzz_targets:
                 fs_res["filtered_out_targets"] = list(filtered_out_fuzz_targets)
+            if deferred_fuzz_targets:
+                fs_res["deferred_by_cap_targets"] = list(deferred_fuzz_targets)
             fuzz_build.update(fb_res)
             suite_results["fuzz_smoke"] = fs_res
             if valid_from_smoke:

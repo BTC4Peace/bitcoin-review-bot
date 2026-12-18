@@ -35,6 +35,9 @@ FUZZ_DOWNSTREAM_RESERVE_MAX_S = 1800.0
 FUZZ_DOWNSTREAM_RESERVE_FRAC = 0.35
 FUZZ_PER_TARGET_OVERHEAD_S = 15.0
 MAX_INLINE_CORPUS_SEEDS = 1000
+SLOW_INLINE_CORPUS_SEEDS = 200
+SLOW_FUZZ_REPLAY_THRESHOLD_S = 30.0
+MAX_FUZZ_SMOKE_TARGETS = 12
 MAX_INLINE_CORPUS_BYTES = 4 * 1024 * 1024
 MAX_NONDET_SEEDS_PER_TARGET = 128
 _EVAL_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -507,6 +510,44 @@ def compute_valgrind_seeds_per_target(num_targets: int) -> int:
     )
 
 
+def select_top_fuzz_smoke_targets(
+    targets: Sequence[str],
+    *,
+    modified_fuzz_targets: set[str] | frozenset[str] = frozenset(),
+    pinned_targets: set[str] | frozenset[str] = frozenset(),
+    target_hits: Mapping[str, int] | None = None,
+    max_targets: int = MAX_FUZZ_SMOKE_TARGETS,
+) -> tuple[list[str], list[str]]:
+    """Cap reachable fuzz_smoke targets on wide PRs while prioritizing highest-impact targets.
+
+    Priority order:
+    1. Targets defined in directly modified fuzz .cpp files (never dropped even if > max_targets).
+    2. Targets pinned by direct #include of a changed header.
+    3. Coverage-reachable targets sorted by descending covered line hits in changed files.
+
+    When len(targets) <= max_targets, returns targets unchanged in original order.
+    """
+    ordered = list(dict.fromkeys(targets))
+    if max_targets <= 0 or len(ordered) <= max_targets:
+        return ordered, []
+
+    hits_map = target_hits or {}
+    ranked = sorted(
+        enumerate(ordered),
+        key=lambda item: (
+            0 if item[1] in modified_fuzz_targets else (1 if item[1] in pinned_targets else 2),
+            -int(hits_map.get(item[1], 0)),
+            item[0],
+        ),
+    )
+    keep_set = {tgt for _idx, tgt in ranked[:max_targets]}
+    # Never drop directly modified fuzz targets even if a PR edits > max_targets fuzzers
+    keep_set.update(t for t in ordered if t in modified_fuzz_targets)
+    kept = [t for t in ordered if t in keep_set]
+    deferred = [t for t in ordered if t not in keep_set]
+    return kept, deferred
+
+
 def run_deep_fuzz(
     worktree_dir: Path,
     targets: Sequence[str],
@@ -520,6 +561,7 @@ def run_deep_fuzz(
     corpora_lock: threading.Lock,
     reserve_downstream: bool = True,
     changed_files: Sequence[str] | None = None,
+    target_replay_s: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute 2-stage PR fuzzing (Stage A -runs=1 replay + Stage B live burst + merge + crash minimization)."""
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
@@ -630,11 +672,28 @@ def run_deep_fuzz(
             )
 
         seed_dir, dict_file = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+        cov_replay_s = float((target_replay_s or {}).get(target, 0.0) or 0.0)
+        eff_max_seeds = (
+            SLOW_INLINE_CORPUS_SEEDS
+            if cov_replay_s >= SLOW_FUZZ_REPLAY_THRESHOLD_S
+            else MAX_INLINE_CORPUS_SEEDS
+        )
+        if eff_max_seeds < MAX_INLINE_CORPUS_SEEDS:
+            logger.info(
+                "[job %s] fuzz_smoke: [%s] slow coverage replay (%.1fs >= %.0fs) -> adaptive seed cap %d -> %d",
+                job_tag,
+                target,
+                cov_replay_s,
+                SLOW_FUZZ_REPLAY_THRESHOLD_S,
+                MAX_INLINE_CORPUS_SEEDS,
+                eff_max_seeds,
+            )
         inline_seed_dir = _prepare_inline_seed_dir(
             seed_dir,
             tmp_job_dir / "staged_corpus" / target,
             target=target,
             suite_label="fuzz_smoke",
+            max_seeds=eff_max_seeds,
         )
         discovered_dir = Path(config.fuzz_discovered_dir) / target
         discovered_dir.mkdir(parents=True, exist_ok=True)
@@ -1462,6 +1521,7 @@ def run_fuzz_coverage(
         "targets_reaching_changed_files": [],
         "targets_filtered_out": [],
         "target_hits": {},
+        "target_replay_s": {},
         "prefilter_complete": False,
         "error": "",
     }
@@ -1553,13 +1613,13 @@ def run_fuzz_coverage(
     cov_workers = min(max(1, int(getattr(config, "fuzz_jobs", 1))), len(valid_targets))
     cov_stop = threading.Event()
 
-    def _run_cov_target(target: str) -> tuple[str, list[Path], bool, bool]:
+    def _run_cov_target(target: str) -> tuple[str, list[Path], bool, bool, float]:
         if cov_stop.is_set():
-            return target, [], False, False
+            return target, [], False, False, 0.0
         rem = deadline - time.monotonic()
         if rem <= 0:
             cov_stop.set()
-            return target, [], True, False
+            return target, [], True, False, 0.0
         seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
         inline_seed_dir = _prepare_inline_seed_dir(
             seed_dir,
@@ -1583,7 +1643,7 @@ def run_fuzz_coverage(
         t_env["FUZZ"] = target
         t_env["LLVM_PROFILE_FILE"] = str(profraw)
         try:
-            f_rc, f_out, t_to, _ = _exec_subproc(
+            f_rc, f_out, t_to, f_elapsed = _exec_subproc(
                 [str(cov_fuzz_bin), *corpus_dirs],
                 cwd=worktree_dir,
                 env=t_env,
@@ -1591,12 +1651,12 @@ def run_fuzz_coverage(
             )
         except OSError:
             cov_stop.set()
-            return target, [], False, True
+            return target, [], False, True, 0.0
         if t_to:
             logger.warning("fuzz_coverage target %s timed out; continuing with remaining targets", target)
             if deadline - time.monotonic() <= 5.0:
                 cov_stop.set()
-            return target, [], True, False
+            return target, [], True, False, round(float(f_elapsed), 2)
         if f_rc != 0:
             logger.warning(
                 "fuzz_coverage target %s exited %d: %s",
@@ -1609,7 +1669,7 @@ def run_fuzz_coverage(
             found.append(profraw)
         else:
             found.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
-        return target, found, False, False
+        return target, found, False, False, round(float(f_elapsed), 2)
 
     def _measure_target_reachability(
         target: str,
@@ -1678,7 +1738,9 @@ def run_fuzz_coverage(
                 cov_outcomes = list(pool.map(_run_cov_target, valid_targets))
         if any(item[3] for item in cov_outcomes):
             return default_res, {}, False
-        for _tgt, found_files, t_to, _ in cov_outcomes:
+        target_replay_s: dict[str, float] = {}
+        for _tgt, found_files, t_to, _, t_elapsed in cov_outcomes:
+            target_replay_s[_tgt] = t_elapsed
             profraw_files.extend(found_files)
             if t_to:
                 any_timeout = True
@@ -1695,7 +1757,7 @@ def run_fuzz_coverage(
             if cov_workers <= 1:
                 reach_outcomes = [
                     _measure_target_reachability(tgt, found_files, t_to)
-                    for tgt, found_files, t_to, _ in cov_outcomes
+                    for tgt, found_files, t_to, _, _ in cov_outcomes
                 ]
             else:
                 with ThreadPoolExecutor(max_workers=cov_workers) as pool:
@@ -1794,6 +1856,7 @@ def run_fuzz_coverage(
                 "targets_reaching_changed_files": list(targets_reaching),
                 "targets_filtered_out": list(targets_filtered),
                 "target_hits": dict(target_hits),
+                "target_replay_s": dict(target_replay_s),
                 "prefilter_complete": prefilter_complete,
                 "error": "",
             },

@@ -364,6 +364,66 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertNotIn("feature_dbcrash.py", scripts)
             self.assertNotIn("wallet_migration.py", scripts)
 
+    def test_clang_tidy_parallel_shards_and_preserves_partial_warnings_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "src" / "a.cpp").write_text("int fa() { return 1; }\n", encoding="utf-8")
+            (upstream / "src" / "b.cpp").write_text("int fb() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add a and b"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                cfg.build_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.build_dir / "compile_commands.json").write_text(
+                    json.dumps(
+                        [
+                            {"directory": str(cfg.build_dir), "command": "clang++ -c src/a.cpp", "file": str(wt / "src" / "a.cpp")},
+                            {"directory": str(cfg.build_dir), "command": "clang++ -c src/b.cpp", "file": str(wt / "src" / "b.cpp")},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+
+                called_tus: list[str] = []
+
+                def fake_tidy(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    tu = cmd[-1]
+                    called_tus.append(Path(tu).name)
+                    if Path(tu).name == "a.cpp":
+                        return 0, f"{wt}/src/a.cpp:1:10: warning: redundant return [misc-redundant]\n", False, 0.1
+                    return 124, "", True, 120.0
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tidy):
+                    res, to = run_clang_tidy(
+                        wt,
+                        ["src/a.cpp", "src/b.cpp"],
+                        head_sha,
+                        new_head,
+                        cfg,
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+            self.assertTrue(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["timed_out"])
+            self.assertEqual(sorted(called_tus), ["a.cpp", "b.cpp"])
+            # Partial warning from completed TU a.cpp is preserved even though b.cpp timed out
+            self.assertEqual(res["files_checked"], 1)
+            self.assertEqual(res["warning_count"], 1)
+            self.assertEqual(res["diagnostics"][0]["file"], "src/a.cpp")
+            self.assertIn("1/2 files checked", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
