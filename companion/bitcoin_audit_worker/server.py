@@ -161,15 +161,17 @@ class WorkerConfig:
     fuzz_enabled: bool = True
     fuzz_jobs: int = 2
     fuzz_rss_limit_mb: int = 4096
-    fuzz_seconds: int = 60
-    fuzz_deep_seconds: int = 180
+    fuzz_seconds: int = 180
+    fuzz_deep_seconds: int = 300
+    functional_scope: str = "candidate"
+    valgrind_new_seeds_only: bool = True
     dynamic_timeout_s: float = 3600.0
     mutation_enabled: bool = True
-    tsan_enabled: bool = True
+    tsan_enabled: bool = False
     tsan_ctest_jobs: int = 2
     tsan_functional_jobs: int = 1
     clang_tidy_enabled: bool = True
-    compile_matrix_enabled: bool = True
+    compile_matrix_enabled: bool = False
     valgrind_fuzz_enabled: bool = True
     fuzz_coverage_enabled: bool = True
     idle_fuzz_enabled: bool = True
@@ -212,6 +214,8 @@ class WorkerConfig:
             fuzz_seconds_per_target=self.fuzz_seconds,
             fuzz_deep_seconds=self.fuzz_deep_seconds,
             fuzz_pure_seconds_per_target=self.fuzz_deep_seconds,
+            functional_scope=self.functional_scope,
+            valgrind_new_seeds_only=self.valgrind_new_seeds_only,
             overall_timeout_s=self.dynamic_timeout_s,
             warmup_repo_url=self.default_repo_url,
             mutation_enabled=self.mutation_enabled,
@@ -1565,12 +1569,22 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--fuzz-seconds",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_SECONDS", "60")),
+        default=int(os.environ.get("WORKER_FUZZ_SECONDS", "180")),
     )
     parser.add_argument(
         "--fuzz-deep-seconds",
         type=int,
-        default=int(os.environ.get("WORKER_FUZZ_DEEP_SECONDS", "180")),
+        default=int(os.environ.get("WORKER_FUZZ_DEEP_SECONDS", "300")),
+    )
+    parser.add_argument(
+        "--functional-scope",
+        choices=("candidate", "full"),
+        default=(os.environ.get("WORKER_FUNCTIONAL_SCOPE", "candidate").strip().lower() or "candidate"),
+    )
+    parser.add_argument(
+        "--valgrind-new-seeds-only",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WORKER_VALGRIND_NEW_SEEDS_ONLY", True),
     )
     parser.add_argument(
         "--dynamic-timeout-s",
@@ -1585,7 +1599,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--tsan-enabled",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WORKER_TSAN_ENABLED", True),
+        default=_env_bool("WORKER_TSAN_ENABLED", False),
     )
     parser.add_argument(
         "--tsan-ctest-jobs",
@@ -1605,7 +1619,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
     parser.add_argument(
         "--compile-matrix-enabled",
         action=argparse.BooleanOptionalAction,
-        default=_env_bool("WORKER_COMPILE_MATRIX_ENABLED", True),
+        default=_env_bool("WORKER_COMPILE_MATRIX_ENABLED", False),
     )
     parser.add_argument(
         "--valgrind-fuzz-enabled",
@@ -1691,6 +1705,8 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         fuzz_rss_limit_mb=max(512, ns.fuzz_rss_limit_mb),
         fuzz_seconds=max(5, ns.fuzz_seconds),
         fuzz_deep_seconds=max(5, ns.fuzz_deep_seconds),
+        functional_scope=ns.functional_scope,
+        valgrind_new_seeds_only=bool(ns.valgrind_new_seeds_only),
         dynamic_timeout_s=max(60.0, ns.dynamic_timeout_s),
         mutation_enabled=bool(ns.mutation_enabled),
         tsan_enabled=bool(ns.tsan_enabled),

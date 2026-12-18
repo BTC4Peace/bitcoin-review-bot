@@ -18,6 +18,7 @@ from bitcoin_audit_worker.server import (
     WorkerConfig,
     build_server,
     normalize_ip,
+    parse_args,
     serve_until_stopped,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
@@ -734,6 +735,103 @@ class TestWorkerServer(unittest.TestCase):
             for h in list(root_logger.handlers):
                 if id(h) not in before_handlers:
                     root_logger.removeHandler(h)
+
+    def test_worker_config_defaults_and_parse_args_env_cli_overrides(self) -> None:
+        from unittest import mock
+
+        # 1. WorkerConfig defaults & to_dynamic_config() propagation
+        wcfg = WorkerConfig()
+        self.assertEqual(wcfg.fuzz_seconds, 180)
+        self.assertEqual(wcfg.fuzz_deep_seconds, 300)
+        self.assertEqual(wcfg.functional_scope, "candidate")
+        self.assertTrue(wcfg.valgrind_new_seeds_only)
+        self.assertFalse(wcfg.tsan_enabled)
+        self.assertFalse(wcfg.compile_matrix_enabled)
+        dcfg = wcfg.to_dynamic_config()
+        self.assertEqual(dcfg.fuzz_seconds_per_target, 180)
+        self.assertEqual(dcfg.fuzz_deep_seconds, 300)
+        self.assertEqual(dcfg.fuzz_pure_seconds_per_target, 300)
+        self.assertEqual(dcfg.functional_scope, "candidate")
+        self.assertTrue(dcfg.valgrind_new_seeds_only)
+        self.assertFalse(dcfg.tsan_enabled)
+        self.assertFalse(dcfg.compile_matrix_enabled)
+
+        # 2. parse_args() defaults with clean env
+        clean_env_keys = (
+            "WORKER_FUZZ_SECONDS",
+            "WORKER_FUZZ_DEEP_SECONDS",
+            "WORKER_FUNCTIONAL_SCOPE",
+            "WORKER_VALGRIND_NEW_SEEDS_ONLY",
+            "WORKER_TSAN_ENABLED",
+            "WORKER_COMPILE_MATRIX_ENABLED",
+        )
+        with mock.patch.dict("os.environ", {k: "" for k in clean_env_keys}, clear=False):
+            # Pop so os.environ.get(..., default) triggers
+            import os
+
+            for k in clean_env_keys:
+                os.environ.pop(k, None)
+            parsed_def = parse_args([])
+        self.assertEqual(parsed_def.fuzz_seconds, 180)
+        self.assertEqual(parsed_def.fuzz_deep_seconds, 300)
+        self.assertEqual(parsed_def.functional_scope, "candidate")
+        self.assertTrue(parsed_def.valgrind_new_seeds_only)
+        self.assertFalse(parsed_def.tsan_enabled)
+        self.assertFalse(parsed_def.compile_matrix_enabled)
+
+        # 3. Environment variable overrides
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "WORKER_FUZZ_SECONDS": "240",
+                "WORKER_FUZZ_DEEP_SECONDS": "420",
+                "WORKER_FUNCTIONAL_SCOPE": "full",
+                "WORKER_VALGRIND_NEW_SEEDS_ONLY": "false",
+                "WORKER_TSAN_ENABLED": "true",
+                "WORKER_COMPILE_MATRIX_ENABLED": "true",
+            },
+            clear=False,
+        ):
+            parsed_env = parse_args([])
+        self.assertEqual(parsed_env.fuzz_seconds, 240)
+        self.assertEqual(parsed_env.fuzz_deep_seconds, 420)
+        self.assertEqual(parsed_env.functional_scope, "full")
+        self.assertFalse(parsed_env.valgrind_new_seeds_only)
+        self.assertTrue(parsed_env.tsan_enabled)
+        self.assertTrue(parsed_env.compile_matrix_enabled)
+
+        # 4. CLI flags override env vars
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "WORKER_FUZZ_SECONDS": "240",
+                "WORKER_FUZZ_DEEP_SECONDS": "420",
+                "WORKER_FUNCTIONAL_SCOPE": "full",
+                "WORKER_VALGRIND_NEW_SEEDS_ONLY": "false",
+                "WORKER_TSAN_ENABLED": "true",
+                "WORKER_COMPILE_MATRIX_ENABLED": "true",
+            },
+            clear=False,
+        ):
+            parsed_cli = parse_args(
+                [
+                    "--fuzz-seconds",
+                    "120",
+                    "--fuzz-deep-seconds",
+                    "360",
+                    "--functional-scope",
+                    "candidate",
+                    "--valgrind-new-seeds-only",
+                    "--no-tsan-enabled",
+                    "--no-compile-matrix-enabled",
+                ]
+            )
+        self.assertEqual(parsed_cli.fuzz_seconds, 120)
+        self.assertEqual(parsed_cli.fuzz_deep_seconds, 360)
+        self.assertEqual(parsed_cli.functional_scope, "candidate")
+        self.assertTrue(parsed_cli.valgrind_new_seeds_only)
+        self.assertFalse(parsed_cli.tsan_enabled)
+        self.assertFalse(parsed_cli.compile_matrix_enabled)
 
 
 if __name__ == "__main__":

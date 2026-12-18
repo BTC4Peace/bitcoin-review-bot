@@ -30,7 +30,7 @@ MAX_VALGRIND_SEEDS_PER_TARGET = 64
 MIN_VALGRIND_SEEDS_PER_TARGET = 16
 VALGRIND_TOTAL_SEED_BUDGET = 640
 MIN_FUZZ_LIVE_SECONDS_PER_TARGET = 15
-FUZZ_SMOKE_TOTAL_BUDGET_S = 900.0
+FUZZ_SMOKE_TOTAL_BUDGET_S = 1500.0
 FUZZ_DOWNSTREAM_RESERVE_MAX_S = 1800.0
 FUZZ_DOWNSTREAM_RESERVE_FRAC = 0.35
 FUZZ_PER_TARGET_OVERHEAD_S = 15.0
@@ -411,7 +411,7 @@ def compute_effective_fuzz_seconds(
     """Auto-budget live fuzz time across all valid targets without dropping coverage.
 
     Normal PRs (1-5 targets) keep their full requested_seconds (e.g. 60s or 180s).
-    Wide header PRs (e.g. 25+ targets) stay bounded within max_total_budget_s (~15 min)
+    Wide header PRs (e.g. 25+ targets) stay bounded within max_total_budget_s (~25 min)
     regardless of overall_timeout_s, scaling evenly so every target still runs while
     preserving budget for downstream valgrind_fuzz / fuzz_coverage / mutation_test.
     """
@@ -621,6 +621,7 @@ def run_deep_fuzz(
                     "replay_runs": 0,
                     "runs": 0,
                     "new_seeds_merged": 0,
+                    "new_seed_files": [],
                     "elapsed_s": 0.0,
                     "failure_tail": "overall timeout exceeded before fuzz target",
                     "minimized_reproducer": _default_minimized_reproducer(),
@@ -661,6 +662,7 @@ def run_deep_fuzz(
         fuzz_failed = False
         fuzz_timed_out = False
         new_seeds_merged = 0
+        new_seed_files: list[str] = []
         failure_out = ""
 
         # Single-pass libFuzzer run: replays 100% of qa-assets + fuzz_discovered once,
@@ -715,7 +717,7 @@ def run_deep_fuzz(
                 failure_out = b_out
             elif any(work_corpus.iterdir()):
                 # Merge newly discovered coverage inputs permanently into /data/fuzz_discovered/<target>
-                before_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
+                before_names = {p.name for p in discovered_dir.iterdir() if p.is_file()}
                 merge_cmd = [
                     str(fuzz_bin),
                     "-merge=1",
@@ -732,8 +734,9 @@ def run_deep_fuzz(
                         env=t_env,
                         timeout_s=min(60.0, m_rem),
                     )
-                after_cnt = sum(1 for p in discovered_dir.iterdir() if p.is_file())
-                new_seeds_merged = max(0, after_cnt - before_cnt)
+                after_names = {p.name for p in discovered_dir.iterdir() if p.is_file()}
+                new_seed_files = sorted(after_names - before_names)
+                new_seeds_merged = len(new_seed_files)
 
         # Standalone primary /data/build/bin/fuzz replay (non-BUILD_FOR_FUZZING binary with
         # Bitcoin Core's dynamic fuzz determinism + CheckGlobals active).
@@ -851,6 +854,7 @@ def run_deep_fuzz(
                 "replay_runs": replay_runs,
                 "runs": live_runs,
                 "new_seeds_merged": new_seeds_merged,
+                "new_seed_files": new_seed_files,
                 "elapsed_s": t_elapsed,
                 "failure_tail": "" if t_ok else _tail_utf8(failure_out, MAX_TAIL_BYTES),
                 "minimized_reproducer": minimized_reproducer,
@@ -889,17 +893,37 @@ def run_valgrind_fuzz(
     job_id: str,
     deadline: float,
     corpora_lock: threading.Lock,
+    new_seeds_by_target: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Build /data/build-valgrind and replay up to 64 smallest seeds per target under Valgrind."""
+    """Build /data/build-valgrind and replay up to 64 smallest seeds (or only new seeds) per target under Valgrind."""
+    new_seeds_only = bool(new_seeds_by_target is not None)
     default_res = {
         "ran": False,
         "ok": True,
         "timed_out": False,
         "elapsed_s": 0.0,
+        "new_seeds_only": new_seeds_only,
         "results": [],
     }
     if not targets or not config.valgrind_fuzz_enabled:
         return default_res, False
+
+    effective_targets = list(targets)
+    if new_seeds_by_target is not None:
+        effective_targets = [
+            t
+            for t in targets
+            if any(str(f).strip() for f in (new_seeds_by_target.get(t) or ()))
+        ]
+        if not effective_targets:
+            return (
+                {
+                    **default_res,
+                    "new_seeds_only": True,
+                    "skip_reason": "0 new seeds discovered in fuzz_smoke; static qa-assets covered by CI MSan, fuzz",
+                },
+                False,
+            )
 
     started = time.monotonic()
     vg_build_dir = Path(config.valgrind_build_dir)
@@ -915,6 +939,7 @@ def run_valgrind_fuzz(
                 "ok": False,
                 "timed_out": True,
                 "elapsed_s": 0.0,
+                "new_seeds_only": new_seeds_only,
                 "results": [],
             },
             True,
@@ -936,9 +961,10 @@ def run_valgrind_fuzz(
                 "ok": False,
                 "timed_out": timed_out,
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "new_seeds_only": new_seeds_only,
                 "results": [
                     {
-                        "target": targets[0],
+                        "target": effective_targets[0],
                         "ok": False,
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
@@ -957,6 +983,7 @@ def run_valgrind_fuzz(
                 "ok": False,
                 "timed_out": True,
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "new_seeds_only": new_seeds_only,
                 "results": [],
             },
             True,
@@ -976,9 +1003,10 @@ def run_valgrind_fuzz(
                 "ok": False,
                 "timed_out": timed_out,
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "new_seeds_only": new_seeds_only,
                 "results": [
                     {
-                        "target": targets[0],
+                        "target": effective_targets[0],
                         "ok": False,
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
@@ -1000,6 +1028,7 @@ def run_valgrind_fuzz(
                 "ok": False,
                 "timed_out": True,
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "new_seeds_only": new_seeds_only,
                 "results": [],
             },
             True,
@@ -1018,9 +1047,10 @@ def run_valgrind_fuzz(
                 "ok": False,
                 "timed_out": l_to,
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "new_seeds_only": new_seeds_only,
                 "results": [
                     {
-                        "target": targets[0],
+                        "target": effective_targets[0],
                         "ok": False,
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
@@ -1032,7 +1062,7 @@ def run_valgrind_fuzz(
         )
 
     available = {ln.strip() for ln in l_out.splitlines() if ln.strip()}
-    valid_targets = [t for t in targets if t in available] if available else list(targets)
+    valid_targets = [t for t in effective_targets if t in available] if available else list(effective_targets)
     if not valid_targets:
         return default_res, False
 
@@ -1070,16 +1100,42 @@ def run_valgrind_fuzz(
                 True,
             )
 
-        seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
         discovered_dir = Path(config.fuzz_discovered_dir) / target
         all_seeds: list[Path] = []
-        for d in (seed_dir, discovered_dir):
-            if d is not None and d.is_dir():
-                for f in d.iterdir():
-                    if f.is_file():
-                        all_seeds.append(f)
+        if new_seeds_by_target is not None:
+            seen_names: set[str] = set()
+            for fname in (new_seeds_by_target.get(target) or ()):
+                raw_name = str(fname)
+                if not raw_name.strip():
+                    continue
+                safe_name = Path(raw_name).name
+                if not safe_name or safe_name in (".", "..") or safe_name in seen_names:
+                    continue
+                seen_names.add(safe_name)
+                cand_path = discovered_dir / safe_name
+                if cand_path.is_file():
+                    all_seeds.append(cand_path)
+        else:
+            seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+            for d in (seed_dir, discovered_dir):
+                if d is not None and d.is_dir():
+                    for f in d.iterdir():
+                        if f.is_file():
+                            all_seeds.append(f)
         all_seeds.sort(key=lambda p: (p.stat().st_size, p.name))
         subset = all_seeds[:seeds_per_target]
+
+        if new_seeds_by_target is not None and not subset:
+            return (
+                {
+                    "target": target,
+                    "ok": True,
+                    "seeds_checked": 0,
+                    "elapsed_s": 0.0,
+                    "failure_tail": "",
+                },
+                False,
+            )
 
         subset_dir = tmp_vg_dir / target
         subset_dir.mkdir(parents=True, exist_ok=True)
@@ -1145,6 +1201,7 @@ def run_valgrind_fuzz(
                 "ok": ok,
                 "timed_out": any_timeout,
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "new_seeds_only": new_seeds_only,
                 "results": results,
             },
             any_timeout,

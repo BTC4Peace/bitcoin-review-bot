@@ -1246,6 +1246,148 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("[REDACTED]", res.telemetry_summary)
         self.assertNotIn(secret, res.telemetry_summary)
 
+    def test_format_dynamic_verification_candidate_scope_and_skip_states(self) -> None:
+        # 1. functional_all candidate scope (with skipped > 0) + valgrind_fuzz new-seeds-only
+        cand_job = {
+            "job_id": "cand1",
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 85.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 20.0},
+            "suites": {
+                "functional_all": {
+                    "ran": True,
+                    "ok": True,
+                    "scope": "candidate",
+                    "total": 4,
+                    "passed": 3,
+                    "skipped": 1,
+                    "failed": 0,
+                    "elapsed_s": 25.0,
+                    "timed_out": False,
+                    "skipped_tests": ["interface_usdt_mempool.py"],
+                    "failed_results": [],
+                },
+                "valgrind_fuzz": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 14.5,
+                    "new_seeds_only": True,
+                    "results": [
+                        {"target": "tx_pool", "ok": True, "seeds_checked": 5, "elapsed_s": 9.0},
+                        {"target": "script", "ok": True, "seeds_checked": 2, "elapsed_s": 5.5},
+                    ],
+                },
+            },
+        }
+        md_cand, sum_cand = format_dynamic_verification(cand_job, max_bytes=16_000)
+        self.assertIn(
+            "- **functional_all**: `PASS` (candidate; 3/4 passed, 1 skipped, 0 failed, 25.0s)",
+            md_cand,
+        )
+        self.assertIn("func 3/4 (candidate, 1 skipped)", sum_cand)
+        self.assertIn(
+            "- **valgrind_fuzz**: `PASS` (new-seeds-only; 2 target(s), 7 seed(s), 14.5s)",
+            md_cand,
+        )
+        self.assertIn("valgrind 2 targets (7 new seeds)", sum_cand)
+
+        # 2. functional_all candidate scope with skipped == 0
+        cand_no_skip = {
+            "job_id": "cand2",
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 30.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 10.0},
+            "suites": {
+                "functional_all": {
+                    "ran": True,
+                    "ok": True,
+                    "scope": "candidate",
+                    "total": 2,
+                    "passed": 2,
+                    "skipped": 0,
+                    "failed": 0,
+                    "elapsed_s": 12.0,
+                    "timed_out": False,
+                },
+            },
+        }
+        md_c2, sum_c2 = format_dynamic_verification(cand_no_skip, max_bytes=16_000)
+        self.assertIn("(candidate; 2/2 passed, 0 skipped, 0 failed, 12.0s)", md_c2)
+        self.assertIn("func 2/2 (candidate)", sum_c2)
+
+        # 3. functional_all SKIPPED + valgrind_fuzz SKIPPED
+        skipped_job = {
+            "job_id": "skip1",
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 40.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 15.0},
+            "suites": {
+                "functional_all": {
+                    "ran": False,
+                    "ok": True,
+                    "scope": "candidate",
+                    "skip_reason": "0 candidate/changed functional scripts; full sweep delegated to CI",
+                },
+                "valgrind_fuzz": {
+                    "ran": False,
+                    "ok": True,
+                    "new_seeds_only": True,
+                    "skip_reason": "0 new seeds discovered in fuzz_smoke; static qa-assets covered by CI MSan, fuzz",
+                },
+            },
+        }
+        md_skip, sum_skip = format_dynamic_verification(skipped_job, max_bytes=16_000)
+        self.assertIn(
+            "- **functional_all**: `SKIPPED` (0 candidate/changed functional scripts; full sweep delegated to CI)",
+            md_skip,
+        )
+        self.assertIn("func 0 candidate scripts (skipped)", sum_skip)
+        self.assertIn(
+            "- **valgrind_fuzz**: `SKIPPED` (0 new seeds discovered in fuzz_smoke; static qa-assets covered by CI MSan, fuzz)",
+            md_skip,
+        )
+        self.assertIn("valgrind 0 new seeds (skipped)", sum_skip)
+
+        # 4. Full/legacy functional_all and valgrind_fuzz preserve existing format
+        legacy_job = {
+            "job_id": "leg1",
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 90.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 20.0},
+            "suites": {
+                "functional_all": {
+                    "ran": True,
+                    "ok": True,
+                    "scope": "full",
+                    "total": 506,
+                    "passed": 505,
+                    "skipped": 1,
+                    "failed": 0,
+                    "elapsed_s": 50.0,
+                    "timed_out": False,
+                },
+                "valgrind_fuzz": {
+                    "ran": True,
+                    "ok": True,
+                    "new_seeds_only": False,
+                    "elapsed_s": 20.0,
+                    "results": [{"target": "tx_pool", "ok": True, "seeds_checked": 64, "elapsed_s": 20.0}],
+                },
+            },
+        }
+        md_leg, sum_leg = format_dynamic_verification(legacy_job, max_bytes=16_000)
+        self.assertIn("- **functional_all**: `PASS` (505/506 passed, 1 skipped, 0 failed, 50.0s)", md_leg)
+        self.assertIn("func 505/506 (1 skipped)", sum_leg)
+        self.assertIn("- **valgrind_fuzz**: `PASS` (1 target(s), 20.0s)", md_leg)
+        self.assertIn("valgrind 1 targets", sum_leg)
+        self.assertNotIn("new-seeds-only", md_leg)
+        self.assertNotIn("new seeds", sum_leg)
+
 
 if __name__ == "__main__":
     unittest.main()

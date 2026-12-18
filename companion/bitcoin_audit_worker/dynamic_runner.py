@@ -199,24 +199,27 @@ class DynamicConfig:
     flake_timeout_s: float = 600.0
     fuzz_enabled: bool = True
     fuzz_jobs: int = 2
-    fuzz_seconds_per_target: int = 60
-    fuzz_pure_seconds_per_target: int = 180
-    fuzz_deep_seconds: int = 180
+    fuzz_seconds_per_target: int = 180
+    fuzz_pure_seconds_per_target: int = 300
+    fuzz_deep_seconds: int = 300
     fuzz_rss_limit_mb: int = 4096
     fuzz_timeout_s: float = 1200.0
     qa_assets_url: str = "https://github.com/bitcoin-core/qa-assets.git"
     overall_timeout_s: float = 3600.0
     warmup_repo_url: str = "https://github.com/bitcoin/bitcoin.git"
     warmup_branch: str = "master"
+    functional_scope: str = "candidate"
+    valgrind_new_seeds_only: bool = True
     mutation_enabled: bool = True
-    tsan_enabled: bool = True
+    tsan_enabled: bool = False
     tsan_ctest_jobs: int = 2
     tsan_functional_jobs: int = 1
     clang_tidy_enabled: bool = True
-    compile_matrix_enabled: bool = True
+    compile_matrix_enabled: bool = False
     valgrind_fuzz_enabled: bool = True
     fuzz_coverage_enabled: bool = True
     idle_fuzz_enabled: bool = True
+    bench_sanity_enabled: bool = False
     tsan_timeout_s: float = 1200.0
     clang_tidy_timeout_s: float = 120.0
     compile_matrix_timeout_s: float = 600.0
@@ -1350,6 +1353,57 @@ def _normalize_candidate_list(items: Any) -> list[str]:
     return out
 
 
+def _collect_candidate_functional_scripts(
+    worktree_dir: Path,
+    changed_files: Sequence[str] | None,
+    candidate_tests: Mapping[str, Any] | None,
+) -> list[str]:
+    """Collect deduped candidate/changed standalone test/functional/*.py scripts existing on disk."""
+    scripts: list[str] = []
+    seen: set[str] = set()
+
+    for raw in changed_files or ():
+        rel = _normalize_rel_path(str(raw or ""))
+        if not _is_standalone_functional_py(rel):
+            continue
+        short_name = rel[len("test/functional/"):]
+        if (
+            not short_name.endswith(".py")
+            or "/" in short_name
+            or short_name == "test_runner.py"
+            or short_name.startswith("-")
+            or ".." in short_name
+        ):
+            continue
+        if not (worktree_dir / "test" / "functional" / short_name).is_file():
+            continue
+        if short_name not in seen:
+            seen.add(short_name)
+            scripts.append(short_name)
+
+    if isinstance(candidate_tests, Mapping):
+        for cand in _normalize_candidate_list(candidate_tests.get("functional")):
+            norm_c = _normalize_rel_path(str(cand or ""))
+            short_name = norm_c[len("test/functional/"):] if norm_c.startswith("test/functional/") else norm_c
+            parts = short_name.split()
+            short_name = parts[0] if parts else ""
+            if (
+                not short_name.endswith(".py")
+                or "/" in short_name
+                or short_name == "test_runner.py"
+                or short_name.startswith("-")
+                or ".." in short_name
+            ):
+                continue
+            if not (worktree_dir / "test" / "functional" / short_name).is_file():
+                continue
+            if short_name not in seen:
+                seen.add(short_name)
+                scripts.append(short_name)
+
+    return scripts
+
+
 def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False) -> dict[str, dict[str, Any]]:
     fuzz_secs = config.fuzz_pure_seconds_per_target if is_pure_fuzz else config.fuzz_seconds_per_target
     return {
@@ -1933,6 +1987,15 @@ class DynamicRunner:
         )
         self._build_optional_tree(self.config.valgrind_build_dir, cmd, label="valgrind", deadline=deadline)
 
+    def warm_stage_cov(self) -> None:
+        deadline = time.monotonic() + self.config.overall_timeout_s
+        cmd = fuzz_deep_runner.build_cov_cmake_configure_cmd(
+            self.config.worktree_dir,
+            self.config.cov_build_dir,
+            self.config,
+        )
+        self._build_optional_tree(self.config.cov_build_dir, cmd, label="cov", deadline=deadline)
+
     def warm_stage_tsan(self) -> None:
         deadline = time.monotonic() + self.config.overall_timeout_s
         cmd = tsan_matrix_runner.build_tsan_cmake_configure_cmd(
@@ -2422,33 +2485,32 @@ class DynamicRunner:
         *,
         changed_files: Sequence[str] | None = None,
         gcc_build_ready: bool = False,
+        candidate_scripts: Sequence[str] | None = None,
+        scope: str = "full",
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
+        eff_scope = "candidate" if str(scope or "").strip().lower() == "candidate" else "full"
         rem = self._remaining_s(deadline)
         if rem <= 0:
-            return (
-                {
-                    "ran": True,
-                    "ok": False,
-                    "total": 0,
-                    "passed": 0,
-                    "skipped": 0,
-                    "failed": 0,
-                    "elapsed_s": 0.0,
-                    "timed_out": True,
-                    "skipped_tests": [],
-                    "failed_results": [],
-                    "failure_tail": "overall timeout exceeded before functional_all",
-                },
-                True,
-            )
+            to_res: dict[str, Any] = {
+                "ran": True,
+                "ok": False,
+                "scope": eff_scope,
+                "total": 0,
+                "passed": 0,
+                "skipped": 0,
+                "failed": 0,
+                "elapsed_s": 0.0,
+                "timed_out": True,
+                "skipped_tests": [],
+                "failed_results": [],
+                "failure_tail": "overall timeout exceeded before functional_all",
+            }
+            if eff_scope == "candidate":
+                to_res["scripts_requested"] = list(candidate_scripts or ())
+            return to_res, True
 
-        tmp_job_dir = self.config.tmp_dir / f"{job_id}_func"
-        tmp_job_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = tmp_job_dir / "results.csv"
-        runner_path = self.config.build_dir / "test" / "functional" / "test_runner.py"
-        env = build_sanitizer_env(worktree_dir, self.config)
-        env["PYTHONUNBUFFERED"] = "1"
+        exclude_dbcrash = should_exclude_dbcrash_under_asan(changed_files, self.config.sanitizers)
         run_gcc_dbcrash = should_run_gcc_dbcrash(
             changed_files,
             self.config.sanitizers,
@@ -2463,6 +2525,45 @@ class DynamicRunner:
             and gcc_bitcoind.exists()
             and db_rem >= 30.0
         )
+
+        scripts: list[str] = []
+        if eff_scope == "candidate":
+            for raw_s in candidate_scripts or ():
+                s = str(raw_s or "").strip()
+                if not s:
+                    continue
+                if exclude_dbcrash and s == "feature_dbcrash.py":
+                    continue
+                if s not in scripts:
+                    scripts.append(s)
+            if not scripts and not launch_gcc_dbcrash:
+                return (
+                    {
+                        "ran": False,
+                        "ok": True,
+                        "scope": "candidate",
+                        "skip_reason": "0 candidate/changed functional scripts; full sweep delegated to CI",
+                        "scripts_requested": [],
+                        "total": 0,
+                        "passed": 0,
+                        "skipped": 0,
+                        "failed": 0,
+                        "elapsed_s": 0.0,
+                        "timed_out": False,
+                        "skipped_tests": [],
+                        "failed_results": [],
+                        "failure_tail": "",
+                    },
+                    False,
+                )
+
+        run_asan_runner = (eff_scope == "full") or bool(scripts)
+        tmp_job_dir = self.config.tmp_dir / f"{job_id}_func"
+        tmp_job_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = tmp_job_dir / "results.csv"
+        runner_path = self.config.build_dir / "test" / "functional" / "test_runner.py"
+        env = build_sanitizer_env(worktree_dir, self.config)
+        env["PYTHONUNBUFFERED"] = "1"
         asan_func_jobs = (
             max(1, int(self.config.functional_jobs) - 1)
             if launch_gcc_dbcrash
@@ -2471,15 +2572,21 @@ class DynamicRunner:
         cmd = [
             sys.executable,
             str(runner_path),
-            "--extended",
+        ]
+        if eff_scope == "full":
+            cmd.append("--extended")
+        cmd.extend([
             f"--jobs={asan_func_jobs}",
             f"--timeout-factor={self.config.functional_timeout_factor}",
             f"--tmpdirprefix={tmp_job_dir}",
             "--combinedlogslen=25",
             f"--resultsfile={csv_path}",
-        ]
-        if should_exclude_dbcrash_under_asan(changed_files, self.config.sanitizers):
-            cmd.append("--exclude=feature_dbcrash.py")
+        ])
+        if eff_scope == "candidate" and scripts:
+            cmd.extend(scripts)
+        if exclude_dbcrash:
+            if eff_scope == "full":
+                cmd.append("--exclude=feature_dbcrash.py")
             if launch_gcc_dbcrash:
                 logger.info(
                     "[job %s] functional_all: excluding feature_dbcrash.py from ASan run "
@@ -2595,15 +2702,22 @@ class DynamicRunner:
                 db_thread = threading.Thread(target=_run_dbcrash_bg, name=f"dbcrash-gcc-{job_tag}", daemon=True)
                 db_thread.start()
 
-            try:
-                rc, out, timed_out, elapsed = _call_subprocess(
-                    cmd,
-                    cwd=worktree_dir,
-                    env=env,
-                    timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
-                    on_line=_on_func_line,
-                )
-            finally:
+            if run_asan_runner:
+                try:
+                    rc, out, timed_out, elapsed = _call_subprocess(
+                        cmd,
+                        cwd=worktree_dir,
+                        env=env,
+                        timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
+                        on_line=_on_func_line,
+                    )
+                finally:
+                    if db_thread is not None:
+                        if db_thread.is_alive() and progress_cb is not None:
+                            progress_cb("waiting on feature_dbcrash.py (non-ASan GCC)")
+                        db_thread.join()
+            else:
+                rc, out, timed_out, elapsed = 0, "", False, 0.0
                 if db_thread is not None:
                     if db_thread.is_alive() and progress_cb is not None:
                         progress_cb("waiting on feature_dbcrash.py (non-ASan GCC)")
@@ -2615,7 +2729,7 @@ class DynamicRunner:
             skipped_tests: list[str] = []
             failed_results: list[dict[str, str]] = []
 
-            if csv_path.exists():
+            if run_asan_runner and csv_path.exists():
                 with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
                     reader = csv.reader(fh)
                     for row in reader:
@@ -2636,7 +2750,7 @@ class DynamicRunner:
                             failed_results.append({"test": test_name, "status": status_val})
 
             total = passed + skipped + failed
-            if total == 0 and out:
+            if run_asan_runner and total == 0 and out:
                 # Fallback when test_runner.py timed out before writing results.csv:
                 # parse progress lines like "445/507 - wallet_sendall.py passed, 12 s".
                 reported_total = 0
@@ -2657,7 +2771,7 @@ class DynamicRunner:
                         failed += 1
                         failed_results.append({"test": test_name, "status": m.group(4)})
                 total = max(reported_total, passed + skipped + failed)
-            ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0)
+            ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0) if run_asan_runner else False
             combined_out = out
             dbcrash_gcc_info: dict[str, Any] | None = None
             if "result" in db_holder:
@@ -2706,12 +2820,16 @@ class DynamicRunner:
                 }
                 if db_to:
                     timed_out = True
-                if not db_ok:
+                if not run_asan_runner:
+                    ok = db_ok and (total > 0) and (failed == 0)
+                elif not db_ok:
                     ok = False
+                if not db_ok:
                     combined_out = (combined_out + "\n[feature_dbcrash.py (GCC)]\n" + db_out).strip()
             res_payload: dict[str, Any] = {
                 "ran": True,
                 "ok": ok,
+                "scope": eff_scope,
                 "total": total,
                 "passed": passed,
                 "skipped": skipped,
@@ -2722,6 +2840,8 @@ class DynamicRunner:
                 "failed_results": failed_results,
                 "failure_tail": "" if ok else _tail_utf8(combined_out, MAX_TAIL_BYTES),
             }
+            if eff_scope == "candidate":
+                res_payload["scripts_requested"] = list(scripts)
             if dbcrash_gcc_info is not None:
                 res_payload["dbcrash_gcc"] = dbcrash_gcc_info
             return res_payload, timed_out
@@ -3045,6 +3165,7 @@ class DynamicRunner:
                             "replay_runs": 0,
                             "runs": 0,
                             "new_seeds_merged": 0,
+                            "new_seed_files": [],
                             "elapsed_s": 0.0,
                             "failure_tail": _tail_utf8(list_out or "PRINT_ALL_FUZZ_TARGETS_AND_ABORT timed out", MAX_TAIL_BYTES),
                             "minimized_reproducer": fuzz_deep_runner._default_minimized_reproducer(),
@@ -3074,6 +3195,7 @@ class DynamicRunner:
                             "replay_runs": 0,
                             "runs": 0,
                             "new_seeds_merged": 0,
+                            "new_seed_files": [],
                             "elapsed_s": 0.0,
                             "failure_tail": _tail_utf8(list_out, MAX_TAIL_BYTES),
                             "minimized_reproducer": fuzz_deep_runner._default_minimized_reproducer(),
@@ -3766,57 +3888,99 @@ class DynamicRunner:
                 any_timeout = True
 
         if want_func and self._remaining_s(deadline) > 0:
-            mem_ok, mem_reason = wait_for_host_memory(
-                self.config.min_host_free_ram_gb,
-                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
-                suite_name="functional_all",
+            func_scope = (
+                "full"
+                if (self.config.functional_scope == "full" or change_class == "framework_or_util")
+                else "candidate"
             )
-            if not mem_ok:
-                func_res = {
-                    "ran": True,
-                    "ok": False,
-                    "timed_out": False,
-                    "oom_guarded": True,
-                    "elapsed_s": 0.0,
-                    "total": 0,
-                    "passed": 0,
-                    "failed": 0,
-                    "skipped": 0,
-                    "failed_tests": [],
-                    "failure_tail": mem_reason,
-                }
-                func_to = False
-            else:
-                func_cap = min(self.config.functional_timeout_s, max(1.0, self._remaining_s(deadline)))
-                _notify("suite_start", "functional_all", f"jobs={self.config.functional_jobs}, cap={int(func_cap)}s")
-                logger.info(
-                    "[job %s] functional_all -> starting (jobs=%d, timeout=%.0fs)...",
-                    job_tag,
-                    self.config.functional_jobs,
-                    func_cap,
+            cand_func_scripts = (
+                _collect_candidate_functional_scripts(wt, norm_changed, effective_candidates)
+                if func_scope == "candidate"
+                else []
+            )
+            gcc_ready = bool(
+                suite_results["gcc_compile"].get("ran")
+                and suite_results["gcc_compile"].get("ok")
+                and not suite_results["gcc_compile"].get("timed_out")
+            )
+            if (
+                func_scope == "candidate"
+                and not cand_func_scripts
+                and not should_run_gcc_dbcrash(
+                    norm_changed,
+                    self.config.sanitizers,
+                    gcc_build_ready=gcc_ready,
                 )
-                gcc_ready = bool(
-                    suite_results["gcc_compile"].get("ran")
-                    and suite_results["gcc_compile"].get("ok")
-                    and not suite_results["gcc_compile"].get("timed_out")
-                )
+            ):
                 func_res, func_to = self._run_functional_all(
                     wt,
                     job_id,
                     deadline,
                     changed_files=norm_changed,
                     gcc_build_ready=gcc_ready,
-                    progress_cb=lambda d: _notify("suite_progress", "functional_all", d),
+                    candidate_scripts=(),
+                    scope="candidate",
                 )
-            suite_results["functional_all"] = func_res
-            _log_suite_done(
-                "functional_all",
-                func_res,
-                f"{func_res.get('passed', 0)}/{func_res.get('total', 0)} passed, "
-                f"{func_res.get('skipped', 0)} skipped, {func_res.get('failed', 0)} failed",
-            )
-            if func_to:
-                any_timeout = True
+                suite_results["functional_all"] = func_res
+                skip_reason = str(func_res.get("skip_reason") or "0 candidate/changed functional scripts")
+                logger.info("[job %s] functional_all -> SKIP (%s)", job_tag, skip_reason)
+                _notify("suite_done", "functional_all", skip_reason, {"status": "skipped", "elapsed_s": 0.0})
+            else:
+                mem_ok, mem_reason = wait_for_host_memory(
+                    self.config.min_host_free_ram_gb,
+                    max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                    suite_name="functional_all",
+                )
+                if not mem_ok:
+                    func_res = {
+                        "ran": True,
+                        "ok": False,
+                        "scope": func_scope,
+                        "timed_out": False,
+                        "oom_guarded": True,
+                        "elapsed_s": 0.0,
+                        "total": 0,
+                        "passed": 0,
+                        "failed": 0,
+                        "skipped": 0,
+                        "failed_tests": [],
+                        "failure_tail": mem_reason,
+                    }
+                    func_to = False
+                else:
+                    func_cap = min(self.config.functional_timeout_s, max(1.0, self._remaining_s(deadline)))
+                    _notify("suite_start", "functional_all", f"jobs={self.config.functional_jobs}, cap={int(func_cap)}s")
+                    logger.info(
+                        "[job %s] functional_all -> starting (scope=%s, jobs=%d, timeout=%.0fs)...",
+                        job_tag,
+                        func_scope,
+                        self.config.functional_jobs,
+                        func_cap,
+                    )
+                    func_res, func_to = self._run_functional_all(
+                        wt,
+                        job_id,
+                        deadline,
+                        changed_files=norm_changed,
+                        gcc_build_ready=gcc_ready,
+                        candidate_scripts=cand_func_scripts if func_scope == "candidate" else None,
+                        scope=func_scope,
+                        progress_cb=lambda d: _notify("suite_progress", "functional_all", d),
+                    )
+                suite_results["functional_all"] = func_res
+                if not func_res.get("ran") and func_res.get("skip_reason"):
+                    skip_reason = str(func_res["skip_reason"])
+                    logger.info("[job %s] functional_all -> SKIP (%s)", job_tag, skip_reason)
+                    _notify("suite_done", "functional_all", skip_reason, {"status": "skipped", "elapsed_s": 0.0})
+                else:
+                    _log_suite_done(
+                        "functional_all",
+                        func_res,
+                        f"{func_res.get('passed', 0)}/{func_res.get('total', 0)} passed, "
+                        f"{func_res.get('skipped', 0)} skipped, {func_res.get('failed', 0)} failed",
+                    )
+                if func_to:
+                    any_timeout = True
 
         # 5. True ThreadSanitizer (TSan) verification (hard-gating)
         want_tsan = (
@@ -4106,19 +4270,35 @@ class DynamicRunner:
             and change_class in ("fuzz_only", "full")
         )
         if want_valgrind and self._remaining_s(deadline) > 0:
+            new_seeds_by_target: dict[str, list[str]] | None = None
+            if self.config.valgrind_new_seeds_only and want_fuzz:
+                new_seeds_by_target = {
+                    str(r["target"]): list(r.get("new_seed_files") or ())
+                    for r in (suite_results["fuzz_smoke"].get("results") or ())
+                    if isinstance(r, Mapping) and r.get("target")
+                }
             _notify("suite_start", "valgrind_fuzz", f"{len(valid_fuzz_targets)} target(s)")
             logger.info("[job %s] valgrind_fuzz -> starting (%d target(s))...", job_tag, len(valid_fuzz_targets))
+            vg_kwargs: dict[str, Any] = {
+                "job_id": job_id,
+                "deadline": deadline,
+                "corpora_lock": self._corpora_lock,
+            }
+            if new_seeds_by_target is not None:
+                vg_kwargs["new_seeds_by_target"] = new_seeds_by_target
             vg_res, vg_to = fuzz_deep_runner.run_valgrind_fuzz(
                 wt,
                 valid_fuzz_targets,
                 self.config,
-                job_id=job_id,
-                deadline=deadline,
-                corpora_lock=self._corpora_lock,
+                **vg_kwargs,
             )
             suite_results["valgrind_fuzz"] = vg_res
             if vg_res.get("ran"):
                 _log_suite_done("valgrind_fuzz", vg_res, f"{len(vg_res.get('results', []))} target(s)")
+            elif vg_res.get("skip_reason"):
+                skip_reason = str(vg_res["skip_reason"])
+                logger.info("[job %s] valgrind_fuzz -> SKIP (%s)", job_tag, skip_reason)
+                _notify("suite_done", "valgrind_fuzz", skip_reason, {"status": "skipped", "elapsed_s": 0.0})
             if vg_to:
                 any_timeout = True
         elif (
@@ -4278,6 +4458,7 @@ class DynamicJobManager:
         self._nowallet_warmed_sha = ""
         self._gcc_warmed_sha = ""
         self._valgrind_warmed_sha = ""
+        self._cov_warmed_sha = ""
         self._last_error = ""
         self._active_job_id = ""
         self._active_job_started = 0.0
@@ -4396,6 +4577,7 @@ class DynamicJobManager:
                 "tsan_warmed_sha": self._tsan_warmed_sha,
                 "nowallet_warmed_sha": self._nowallet_warmed_sha,
                 "gcc_warmed_sha": self._gcc_warmed_sha,
+                "cov_warmed_sha": self._cov_warmed_sha,
                 "sanitizers": self.config.sanitizers,
                 "ccache_size_mb": ccache_mb,
                 "overall_timeout_s": self.config.overall_timeout_s,
@@ -4443,7 +4625,8 @@ class DynamicJobManager:
             self.idle_fuzzer.pause_and_wait()
             optional_stages: list[tuple[bool, str, Any, str]] = [
                 (self.config.fuzz_enabled, "Fuzz", self.runner.warm_stage_fuzz, "_fuzz_warmed_sha"),
-                (self.config.fuzz_enabled, "Fuzz-nosan", self.runner.warm_stage_fuzz_nosan, "_fuzz_nosan_warmed_sha"),
+                (self.config.fuzz_enabled and self.config.idle_fuzz_enabled, "Fuzz-nosan", self.runner.warm_stage_fuzz_nosan, "_fuzz_nosan_warmed_sha"),
+                (self.config.fuzz_coverage_enabled, "Cov", self.runner.warm_stage_cov, "_cov_warmed_sha"),
                 (self.config.valgrind_fuzz_enabled, "Valgrind", self.runner.warm_stage_valgrind, "_valgrind_warmed_sha"),
                 (self.config.tsan_enabled, "TSan", self.runner.warm_stage_tsan, "_tsan_warmed_sha"),
                 (self.config.compile_matrix_enabled, "No-wallet", self.runner.warm_stage_nowallet, "_nowallet_warmed_sha"),
@@ -4642,6 +4825,7 @@ class DynamicJobManager:
             if clear_cov_build:
                 _remove_tree(self.config.cov_build_dir)
                 self.config.cov_build_dir.mkdir(parents=True, exist_ok=True)
+                self._cov_warmed_sha = ""
             if clear_fuzz_discovered:
                 _remove_tree(self.config.fuzz_discovered_dir)
                 self.config.fuzz_discovered_dir.mkdir(parents=True, exist_ok=True)
@@ -4821,10 +5005,22 @@ class DynamicJobManager:
         repo_url: str = "",
         commit_sha: str = "",
         mode: str = "full",
+        suites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Resolve an upstream commit (or latest C++ merge) and enqueue a zero-LLM dry-run benchmark job."""
         if not self.config.enabled:
             raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
+        explicit_suites: list[str] | None = None
+        if suites is not None:
+            if isinstance(suites, (str, bytes)):
+                raise ValueError("suites must be a sequence of suite names")
+            raw_list = [s.strip() if isinstance(s, str) else str(s).strip() for s in suites]
+            if not raw_list:
+                raise ValueError("suites must be non-empty when provided")
+            unsupported = [s for s in raw_list if s not in DYNAMIC_SUITES]
+            if unsupported:
+                raise ValueError(f"Unsupported dynamic suite(s): {', '.join(unsupported)}")
+            explicit_suites = list(dict.fromkeys(raw_list))
         target_repo = (repo_url or self.config.warmup_repo_url).strip()
         clean_mode = (mode or "full").strip().lower()
         if clean_mode not in ("full", "auto"):
@@ -4920,28 +5116,32 @@ class DynamicJobManager:
                 except Exception as exc:
                     logger.warning("Dry-run static analysis failed (continuing with diff files): %s", exc)
 
-        enabled_suites: list[str] = [
-            "ctest_all",
-            "bench_sanity",
-            "unit_stress",
-            "functional_all",
-            "flake_stress",
-            "lint_check",
-        ]
-        if self.config.fuzz_enabled:
-            enabled_suites.append("fuzz_smoke")
-        if self.config.valgrind_fuzz_enabled:
-            enabled_suites.append("valgrind_fuzz")
-        if self.config.fuzz_coverage_enabled:
-            enabled_suites.append("fuzz_coverage")
-        if self.config.tsan_enabled:
-            enabled_suites.append("tsan_verify")
-        if self.config.clang_tidy_enabled:
-            enabled_suites.append("clang_tidy")
-        if self.config.compile_matrix_enabled:
-            enabled_suites.extend(("nowallet_compile", "gcc_compile"))
-        if self.config.mutation_enabled:
-            enabled_suites.append("mutation_test")
+        if explicit_suites is not None:
+            enabled_suites = explicit_suites
+        else:
+            enabled_suites = [
+                "ctest_all",
+                "unit_stress",
+                "functional_all",
+                "flake_stress",
+                "lint_check",
+            ]
+            if self.config.bench_sanity_enabled:
+                enabled_suites.append("bench_sanity")
+            if self.config.fuzz_enabled:
+                enabled_suites.append("fuzz_smoke")
+            if self.config.valgrind_fuzz_enabled:
+                enabled_suites.append("valgrind_fuzz")
+            if self.config.fuzz_coverage_enabled:
+                enabled_suites.append("fuzz_coverage")
+            if self.config.tsan_enabled:
+                enabled_suites.append("tsan_verify")
+            if self.config.clang_tidy_enabled:
+                enabled_suites.append("clang_tidy")
+            if self.config.compile_matrix_enabled:
+                enabled_suites.extend(("nowallet_compile", "gcc_compile"))
+            if self.config.mutation_enabled:
+                enabled_suites.append("mutation_test")
 
         if clean_mode == "full":
             has_prod_cpp = True
@@ -5000,6 +5200,9 @@ class DynamicJobManager:
                     entry["skipped"] = int(sres.get("skipped", 0) or 0)
                     entry["failed"] = int(sres.get("failed", 0) or 0)
                     entry["total"] = int(sres.get("total", 0) or 0)
+                    f_scope = str(sres.get("scope") or "").strip()
+                    if f_scope:
+                        entry["scope"] = f_scope
                 elif sname == "mutation_test":
                     entry["killed"] = int(sres.get("killed", 0) or 0)
                     entry["survived"] = int(sres.get("survived", 0) or 0)

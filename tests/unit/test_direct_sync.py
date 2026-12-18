@@ -3412,12 +3412,50 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(spy_w1.calls[0]["base_sha"], c0)
             self.assertEqual(spy_w1.calls[0]["head_sha"], c0)
             self.assertIn("draft_compile_check", spy_w1.calls[0]["suites"])  # type: ignore[operator]
-            self.assertIn("nowallet_compile", spy_w1.calls[0]["suites"])  # type: ignore[operator]
-            self.assertIn("gcc_compile", spy_w1.calls[0]["suites"])  # type: ignore[operator]
+            self.assertIn("ctest_all", spy_w1.calls[0]["suites"])  # type: ignore[operator]
+            self.assertNotIn("nowallet_compile", spy_w1.calls[0]["suites"])  # type: ignore[operator]
+            self.assertNotIn("gcc_compile", spy_w1.calls[0]["suites"])  # type: ignore[operator]
             self.assertEqual(len(resolver1.requests), 2)
             self.assertNotIn("<compile_error>", resolver1.requests[0].user_content)
             self.assertIn("<compile_error>", resolver1.requests[1].user_content)
             self.assertIn("undeclared_var", resolver1.requests[1].user_content)
+
+            # Explicit dynamic_suites containing compile-matrix suites propagates them cleanly
+            cfg_matrix = dc_replace(
+                cfg,
+                audit_worker=AuditWorkerConfig(
+                    url="http://127.0.0.1:8787",
+                    dynamic_enabled=True,
+                    dynamic_suites=("draft_compile_check", "ctest_all", "nowallet_compile", "gcc_compile"),
+                ),
+            )
+            spy_matrix = _SpyWorker(
+                [
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=True,
+                        build_ok=True,
+                        markdown="Draft compile + matrix PASS",
+                        summary_line="ctest 10/10 in 12.0s",
+                    ),
+                ]
+            )
+            with mock.patch("sys.stdout", io.StringIO()):
+                res_m, dyn_m = _resolve_and_compile_check(
+                    cfg_matrix,
+                    cfg_matrix.direct_sync,  # type: ignore[arg-type]
+                    base_sha=c_prereq,
+                    head_sha=c_conflict,
+                    target_base_sha=c0,
+                    resolver_backend=_SequencedResolver([good_json]),
+                    worker_client=spy_matrix,  # type: ignore[arg-type]
+                )
+            self.assertTrue(res_m.ok)
+            self.assertIsNotNone(dyn_m)
+            self.assertIn("draft_compile_check", spy_matrix.calls[0]["suites"])  # type: ignore[operator]
+            self.assertIn("nowallet_compile", spy_matrix.calls[0]["suites"])  # type: ignore[operator]
+            self.assertIn("gcc_compile", spy_matrix.calls[0]["suites"])  # type: ignore[operator]
 
             # --- Part B: Compile failure after retry #1 -> bails out cleanly (0 audit tokens) ---
             spy_w2 = _SpyWorker(

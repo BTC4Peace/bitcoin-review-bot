@@ -116,6 +116,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
         WORKER_CTEST_JOBS: String(buildJobs),
         WORKER_UNIT_RUNS: String(unitRuns),
         WORKER_FUNCTIONAL_JOBS: String(functionalJobs),
+        WORKER_FUNCTIONAL_SCOPE: store.functionalScope,
         WORKER_FLAKE_RUNS: String(flakeRuns),
         WORKER_FUZZ_ENABLED: store.fuzzEnabled ? 'true' : 'false',
         WORKER_FUZZ_JOBS: String(fuzzJobs),
@@ -132,6 +133,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
           ? 'true'
           : 'false',
         WORKER_VALGRIND_FUZZ_ENABLED: store.valgrindFuzzEnabled
+          ? 'true'
+          : 'false',
+        WORKER_VALGRIND_NEW_SEEDS_ONLY: store.valgrindNewSeedsOnly
           ? 'true'
           : 'false',
         WORKER_FUZZ_COVERAGE_ENABLED: store.fuzzCoverageEnabled

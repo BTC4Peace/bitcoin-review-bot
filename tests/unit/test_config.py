@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 from bitcoin_review_bot.config import (
+    _ALLOWED_DYNAMIC_SUITES,
+    _DEFAULT_DYNAMIC_SUITES,
     AuditWorkerConfig,
     BotConfig,
     ConfigError,
@@ -435,16 +437,26 @@ class ConfigTests(unittest.TestCase):
                     "fuzz_smoke",
                     "draft_compile_check",
                     "mutation_test",
-                    "tsan_verify",
                     "clang_tidy",
-                    "nowallet_compile",
-                    "gcc_compile",
                     "valgrind_fuzz",
                     "fuzz_coverage",
-                    "bench_sanity",
                     "lint_check",
                 ),
             )
+            self.assertEqual(cfg_dis.audit_worker.dynamic_suites, _DEFAULT_DYNAMIC_SUITES)
+            for ci_delegated in ("bench_sanity", "tsan_verify", "nowallet_compile", "gcc_compile"):
+                self.assertNotIn(ci_delegated, cfg_dis.audit_worker.dynamic_suites)
+                self.assertIn(ci_delegated, _ALLOWED_DYNAMIC_SUITES)
+            self.assertEqual(len(_ALLOWED_DYNAMIC_SUITES), 15)
+
+            # All 15 suites remain toggleable when explicitly configured
+            all_15_toml = _BASE_VALID_TOML + (
+                '\n[audit_worker]\nurl = ""\n'
+                f'dynamic_suites = {json.dumps(sorted(_ALLOWED_DYNAMIC_SUITES))}\n'
+            )
+            cfg_all_15 = load_config(_write_toml(root, all_15_toml, "aw_all_15.toml"))
+            assert cfg_all_15.audit_worker is not None
+            self.assertEqual(set(cfg_all_15.audit_worker.dynamic_suites), _ALLOWED_DYNAMIC_SUITES)
 
             # Valid [audit_worker] with local/StartOS bridge URLs & test_auditor
             for valid_url in (

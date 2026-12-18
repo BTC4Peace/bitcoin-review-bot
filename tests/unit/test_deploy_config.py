@@ -7,7 +7,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from bitcoin_review_bot.config import load_config
+from bitcoin_review_bot.config import _DEFAULT_DYNAMIC_SUITES, load_config
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,6 +50,34 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIsNotNone(docker_cfg.webhook)
         assert docker_cfg.webhook is not None
         self.assertEqual(docker_cfg.webhook.post_review_url_env, "POST_REVIEW_WEBHOOK_URL")
+        assert docker_cfg.audit_worker is not None
+        self.assertEqual(docker_cfg.audit_worker.dynamic_suites, _DEFAULT_DYNAMIC_SUITES)
+        docker_raw = tomllib.loads(docker_cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(docker_raw["audit_worker"]["dynamic_suites"], list(_DEFAULT_DYNAMIC_SUITES))
+        for disabled_suite in ("bench_sanity", "tsan_verify", "nowallet_compile", "gcc_compile"):
+            self.assertNotIn(disabled_suite, docker_raw["audit_worker"]["dynamic_suites"])
+
+        # Verify docker-compose.yml & .env.example CI-complementing worker defaults
+        docker_compose_txt = (_PROJECT_ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+        docker_env_example_txt = (_PROJECT_ROOT / "deploy" / "docker" / ".env.example").read_text(encoding="utf-8")
+        for compose_needle in (
+            'WORKER_FUZZ_SECONDS: "${WORKER_FUZZ_SECONDS:-180}"',
+            'WORKER_FUZZ_DEEP_SECONDS: "${WORKER_FUZZ_DEEP_SECONDS:-300}"',
+            'WORKER_FUNCTIONAL_SCOPE: "${WORKER_FUNCTIONAL_SCOPE:-candidate}"',
+            'WORKER_VALGRIND_NEW_SEEDS_ONLY: "${WORKER_VALGRIND_NEW_SEEDS_ONLY:-true}"',
+            'WORKER_TSAN_ENABLED: "${WORKER_TSAN_ENABLED:-false}"',
+            'WORKER_COMPILE_MATRIX_ENABLED: "${WORKER_COMPILE_MATRIX_ENABLED:-false}"',
+        ):
+            self.assertIn(compose_needle, docker_compose_txt)
+        for env_needle in (
+            "WORKER_FUZZ_SECONDS=180",
+            "WORKER_FUZZ_DEEP_SECONDS=300",
+            "WORKER_FUNCTIONAL_SCOPE=candidate",
+            "WORKER_VALGRIND_NEW_SEEDS_ONLY=true",
+            "WORKER_TSAN_ENABLED=false",
+            "WORKER_COMPILE_MATRIX_ENABLED=false",
+        ):
+            self.assertIn(env_needle, docker_env_example_txt)
 
     def test_startos_i18n_keys_cover_configure_bot_and_defaults(self) -> None:
         startos_dir = _PROJECT_ROOT / "deploy" / "startos" / "startos"
@@ -87,43 +115,38 @@ class DeployAndConfigTests(unittest.TestCase):
         ):
             self.assertIn(toml_key, builder_ts)
 
-        # Verify Phase 3 bot defaults & all 15 dynamic suites in StartOS configBuilder / store / configureBot
+        # Verify Phase 3 bot defaults & 11-suite CI-complementing default in StartOS configBuilder / store / configureBot
         self.assertIn("z.number().catch(3600)", store_ts)
         self.assertIn("default: 3600", cfg_bot)
         self.assertIn("max_dynamic_bytes = 20000", builder_ts)
         self.assertIn("max_mutation_bytes = 12000", builder_ts)
         self.assertIn("max_coverage_bytes = 8000", builder_ts)
         self.assertIn("|| 3600", builder_ts)
-        expected_15_suites = (
-            "ctest_all",
-            "unit_stress",
-            "functional_all",
-            "flake_stress",
-            "fuzz_smoke",
-            "draft_compile_check",
-            "mutation_test",
-            "tsan_verify",
-            "clang_tidy",
-            "nowallet_compile",
-            "gcc_compile",
-            "valgrind_fuzz",
-            "fuzz_coverage",
-            "bench_sanity",
-            "lint_check",
-        )
-        for suite in expected_15_suites:
-            self.assertIn(f'"{suite}"', builder_ts)
+        import re
+
+        disabled_suites = ("bench_sanity", "tsan_verify", "nowallet_compile", "gcc_compile")
+        builder_suites_m = re.search(r"dynamic_suites\s*=\s*(\[[^\]]+\])", builder_ts)
+        self.assertIsNotNone(builder_suites_m, "Missing dynamic_suites assignment in configBuilder.ts")
+        assert builder_suites_m is not None
+        builder_suites = tomllib.loads(f"dynamic_suites = {builder_suites_m.group(1)}")["dynamic_suites"]
+        self.assertEqual(builder_suites, list(_DEFAULT_DYNAMIC_SUITES))
+        for suite in disabled_suites:
+            self.assertNotIn(suite, builder_suites)
 
         config_example_txt = (_PROJECT_ROOT / "config.example.toml").read_text(encoding="utf-8")
         self.assertIn("dynamic_timeout_s = 3600.0", config_example_txt)
         self.assertIn("max_dynamic_bytes = 20000", config_example_txt)
         self.assertIn("max_mutation_bytes = 12000", config_example_txt)
         self.assertIn("max_coverage_bytes = 8000", config_example_txt)
-        for suite in expected_15_suites:
-            self.assertIn(f'"{suite}"', config_example_txt)
+        cfg_ex_suites_m = re.search(r"^#\s*dynamic_suites\s*=\s*(\[[^\]]+\])", config_example_txt, re.MULTILINE)
+        self.assertIsNotNone(cfg_ex_suites_m, "Missing commented dynamic_suites assignment in config.example.toml")
+        assert cfg_ex_suites_m is not None
+        cfg_ex_suites = tomllib.loads(f"dynamic_suites = {cfg_ex_suites_m.group(1)}")["dynamic_suites"]
+        self.assertEqual(cfg_ex_suites, list(_DEFAULT_DYNAMIC_SUITES))
+        for suite in disabled_suites:
+            self.assertNotIn(suite, cfg_ex_suites)
 
         # Verify every single-quoted i18n('...') call across deploy/startos/startos/**/*.ts exists in default.ts
-        import re
 
         for ts_path in startos_dir.rglob("*.ts"):
             ts_text = ts_path.read_text(encoding="utf-8")
@@ -161,6 +184,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "buildJobs",
             "ccacheMaxGb",
             "functionalJobs",
+            "functionalScope",
             "flakeRuns",
             "unitRuns",
             "fuzzEnabled",
@@ -172,6 +196,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "clangTidyEnabled",
             "compileMatrixEnabled",
             "valgrindFuzzEnabled",
+            "valgrindNewSeedsOnly",
             "fuzzCoverageEnabled",
             "idleFuzzEnabled",
         ):
@@ -179,15 +204,23 @@ class DeployAndConfigTests(unittest.TestCase):
             self.assertIn(key, cfg_worker_ts)
             self.assertIn(key, main_ts)
 
-        # Verify Phase 3 worker defaults in store.json.ts and configureWorker.ts
+        # Verify CI-complementing worker defaults in store.json.ts and configureWorker.ts
         self.assertIn("ccacheMaxGb: z.number().catch(80)", store_ts)
-        self.assertIn("fuzzSeconds: z.number().catch(60)", store_ts)
-        self.assertIn("fuzzDeepSeconds: z.number().catch(180)", store_ts)
+        self.assertIn("fuzzSeconds: z.number().catch(180)", store_ts)
+        self.assertIn("fuzzDeepSeconds: z.number().catch(300)", store_ts)
+        self.assertIn("functionalScope: z.enum(['candidate', 'full']).catch('candidate')", store_ts)
+        self.assertIn("valgrindNewSeedsOnly: z.boolean().catch(true)", store_ts)
+        self.assertIn("tsanEnabled: z.boolean().catch(false)", store_ts)
+        self.assertIn("compileMatrixEnabled: z.boolean().catch(false)", store_ts)
         self.assertIn("dynamicTimeoutS: z.number().catch(3600)", store_ts)
         self.assertIn("default: 80", cfg_worker_ts)
-        self.assertIn("default: 60", cfg_worker_ts)
         self.assertIn("default: 180", cfg_worker_ts)
+        self.assertIn("default: 300", cfg_worker_ts)
+        self.assertIn("default: 'candidate'", cfg_worker_ts)
         self.assertIn("default: 3600", cfg_worker_ts)
+        self.assertIsNotNone(re.search(r"tsanEnabled:\s*Value\.toggle\(\{[^}]*default:\s*false", cfg_worker_ts, re.DOTALL))
+        self.assertIsNotNone(re.search(r"compileMatrixEnabled:\s*Value\.toggle\(\{[^}]*default:\s*false", cfg_worker_ts, re.DOTALL))
+        self.assertIsNotNone(re.search(r"valgrindNewSeedsOnly:\s*Value\.toggle\(\{[^}]*default:\s*true", cfg_worker_ts, re.DOTALL))
 
         for env_var in (
             "WORKER_DYNAMIC_ENABLED",
@@ -195,6 +228,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_CCACHE_MAX_GB",
             "WORKER_CTEST_JOBS",
             "WORKER_FUNCTIONAL_JOBS",
+            "WORKER_FUNCTIONAL_SCOPE",
             "WORKER_FLAKE_RUNS",
             "WORKER_UNIT_RUNS",
             "WORKER_FUZZ_ENABLED",
@@ -206,6 +240,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_CLANG_TIDY_ENABLED",
             "WORKER_COMPILE_MATRIX_ENABLED",
             "WORKER_VALGRIND_FUZZ_ENABLED",
+            "WORKER_VALGRIND_NEW_SEEDS_ONLY",
             "WORKER_FUZZ_COVERAGE_ENABLED",
             "WORKER_IDLE_FUZZ_ENABLED",
             "WORKER_TSAN_BUILD_DIR",
@@ -335,6 +370,30 @@ class DeployAndConfigTests(unittest.TestCase):
             self.assertIn(needle, readme)
         self.assertNotIn("ntfy", readme.lower())
         self.assertNotIn(".onion", readme.lower())
+
+        import re
+
+        readme_low = readme.lower()
+        for buzzword in (
+            "secret-less",
+            "zero-secret",
+            "zero-dependency",
+            "stdlib-only",
+            "pure-stdlib",
+        ):
+            self.assertNotIn(buzzword, readme_low, f"Prohibited buzzword {buzzword!r} found in README.md")
+        self.assertIsNone(
+            re.search(r"\b0\.\d+\.\d+(?::\d+)?\b", readme),
+            "Package version number found in README.md",
+        )
+        self.assertIsNone(
+            re.search(r"\b(?:Clang|GCC|LLVM)\s+\d+\b", readme),
+            "Compiler version number found in README.md",
+        )
+        self.assertIsNone(
+            re.search(r"\bStartOS\s+0\.4\.\d+\b", readme),
+            "Patch StartOS version number found in README.md",
+        )
 
     def test_windows_deploy_scripts_and_xml_templates(self) -> None:
         win_dir = _PROJECT_ROOT / "deploy" / "windows"

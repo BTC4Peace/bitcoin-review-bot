@@ -165,7 +165,9 @@ use_g1_credits = false
 # max_dynamic_bytes = 20000
 # max_mutation_bytes = 12000
 # max_coverage_bytes = 8000
-# dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check", "mutation_test", "tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile", "valgrind_fuzz", "fuzz_coverage", "bench_sanity", "lint_check"]
+# CI-complementing default profile (11 suites; bench_sanity, tsan_verify, nowallet_compile,
+# and gcc_compile are delegated to GitHub CI by default and can be re-enabled for repos without CI):
+# dynamic_suites = ["ctest_all", "unit_stress", "functional_all", "flake_stress", "fuzz_smoke", "draft_compile_check", "mutation_test", "clang_tidy", "valgrind_fuzz", "fuzz_coverage", "lint_check"]
 
 # Optional Discord-compatible HTTPS webhook notifications (new PR work, PR/Draft PR/Rolling Issue posts, quota margin, post-review embeds):
 # [webhook]

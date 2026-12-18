@@ -416,10 +416,16 @@ def format_dynamic_verification(
         f_skip = _safe_int(func_all.get("skipped", 0))
         f_fail = _safe_int(func_all.get("failed", 0))
         f_elapsed = _safe_float(func_all.get("elapsed_s", 0.0))
+        f_scope = str(func_all.get("scope") or "").strip().lower()
         f_tag = "TIMED_OUT" if f_to else ("PASS" if f_ok else "FAIL")
-        lines.append(
-            f"- **functional_all**: `{f_tag}` ({f_pass}/{f_tot} passed, {f_skip} skipped, {f_fail} failed, {f_elapsed:.1f}s)"
-        )
+        if f_scope == "candidate":
+            lines.append(
+                f"- **functional_all**: `{f_tag}` (candidate; {f_pass}/{f_tot} passed, {f_skip} skipped, {f_fail} failed, {f_elapsed:.1f}s)"
+            )
+        else:
+            lines.append(
+                f"- **functional_all**: `{f_tag}` ({f_pass}/{f_tot} passed, {f_skip} skipped, {f_fail} failed, {f_elapsed:.1f}s)"
+            )
         skipped_tests = _as_str_list(func_all.get("skipped_tests"))
         if skipped_tests:
             lines.append("  - Skipped tests: " + ", ".join(f"`{t}`" for t in skipped_tests[:30]))
@@ -434,8 +440,16 @@ def format_dynamic_verification(
                     lines.append(f"  - Failed: `{str(fr).strip()}`")
         if not f_ok or f_to:
             _append_tail("functional_all failure tail", func_all.get("failure_tail"))
-        skip_note = f" ({f_skip} skipped)" if f_skip > 0 else ""
-        summary_bits.append(f"func {f_pass}/{f_tot}{skip_note}" + (" (TIMEOUT)" if f_to else ""))
+        if f_scope == "candidate":
+            skip_note = f", {f_skip} skipped" if f_skip > 0 else ""
+            summary_bits.append(f"func {f_pass}/{f_tot} (candidate{skip_note})" + (" (TIMEOUT)" if f_to else ""))
+        else:
+            skip_note = f" ({f_skip} skipped)" if f_skip > 0 else ""
+            summary_bits.append(f"func {f_pass}/{f_tot}{skip_note}" + (" (TIMEOUT)" if f_to else ""))
+    elif func_all and str(func_all.get("skip_reason") or "").strip():
+        f_skip_reason = str(func_all.get("skip_reason") or "").strip()
+        lines.append(f"- **functional_all**: `SKIPPED` ({f_skip_reason})")
+        summary_bits.append("func 0 candidate scripts (skipped)")
 
     flake = suites_map.get("flake_stress") if isinstance(suites_map.get("flake_stress"), Mapping) else None
     if flake and bool(flake.get("ran", False)):
@@ -609,9 +623,16 @@ def format_dynamic_verification(
         vg_results = vg.get("results")
         vg_list = [r for r in vg_results if isinstance(r, Mapping)] if isinstance(vg_results, Sequence) and not isinstance(vg_results, (str, bytes, bytearray)) else []
         vg_tag = "TIMED_OUT" if vg_to else ("PASS" if vg_ok else "FAIL")
-        lines.append(
-            f"- **valgrind_fuzz**: `{vg_tag}` ({len(vg_list)} target(s), {vg_elapsed:.1f}s)"
-        )
+        vg_new_only = bool(vg.get("new_seeds_only", False))
+        vg_seeds_total = sum(_safe_int(item.get("seeds_checked", 0)) for item in vg_list)
+        if vg_new_only:
+            lines.append(
+                f"- **valgrind_fuzz**: `{vg_tag}` (new-seeds-only; {len(vg_list)} target(s), {vg_seeds_total} seed(s), {vg_elapsed:.1f}s)"
+            )
+        else:
+            lines.append(
+                f"- **valgrind_fuzz**: `{vg_tag}` ({len(vg_list)} target(s), {vg_elapsed:.1f}s)"
+            )
         for item in vg_list:
             tgt = str(item.get("target") or "unknown")
             tok = bool(item.get("ok", False))
@@ -622,7 +643,14 @@ def format_dynamic_verification(
             )
             if not tok:
                 _append_tail(f"`{tgt}` valgrind tail", item.get("failure_tail"))
-        summary_bits.append(f"valgrind {len(vg_list)} targets" + (" (TIMEOUT)" if vg_to else ""))
+        if vg_new_only:
+            summary_bits.append(f"valgrind {len(vg_list)} targets ({vg_seeds_total} new seeds)" + (" (TIMEOUT)" if vg_to else ""))
+        else:
+            summary_bits.append(f"valgrind {len(vg_list)} targets" + (" (TIMEOUT)" if vg_to else ""))
+    elif vg and str(vg.get("skip_reason") or "").strip():
+        vg_skip_reason = str(vg.get("skip_reason") or "").strip()
+        lines.append(f"- **valgrind_fuzz**: `SKIPPED` ({vg_skip_reason})")
+        summary_bits.append("valgrind 0 new seeds (skipped)")
 
     tidy = suites_map.get("clang_tidy") if isinstance(suites_map.get("clang_tidy"), Mapping) else None
     if tidy and bool(tidy.get("ran", False)):

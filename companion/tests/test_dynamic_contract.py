@@ -126,6 +126,10 @@ class TestDynamicContractLoopback(unittest.TestCase):
         *,
         secret_token: str = "contract-secret-token-987654",
         log_buffer: WorkerLogRingBuffer | None = None,
+        functional_scope: str = "candidate",
+        tsan_enabled: bool = False,
+        compile_matrix_enabled: bool = False,
+        valgrind_new_seeds_only: bool = True,
     ):
         upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
         bugs_path = root / "bugs.jsonl"
@@ -155,6 +159,10 @@ class TestDynamicContractLoopback(unittest.TestCase):
             flake_runs=2,
             fuzz_jobs=1,
             fuzz_seconds=5,
+            functional_scope=functional_scope,
+            tsan_enabled=tsan_enabled,
+            compile_matrix_enabled=compile_matrix_enabled,
+            valgrind_new_seeds_only=valgrind_new_seeds_only,
             dynamic_timeout_s=60.0,
         )
         fake_mod = _make_fake_mutant_rag()
@@ -236,7 +244,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
     def test_health_and_dynamic_pass_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = self._start_worker(root)
+            ctx = self._start_worker(root, functional_scope="full")
             try:
                 # Pre-seed fuzz corpus so offline test never tries to clone qa-assets.
                 seed_dir = ctx["cfg"].fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
@@ -336,7 +344,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
     def test_dynamic_failure_preserves_symbolized_asan_tail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = self._start_worker(root)
+            ctx = self._start_worker(root, functional_scope="full")
             try:
                 client = self._make_client(ctx["port"], ctx["token_file"])
                 asan_tail = (
@@ -598,6 +606,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
                 dyn = raw_health["dynamic"]
                 for key in (
                     "fuzz_nosan_warmed_sha",
+                    "cov_warmed_sha",
                     "tsan_warmed_sha",
                     "nowallet_warmed_sha",
                     "gcc_warmed_sha",
@@ -625,7 +634,13 @@ class TestDynamicContractLoopback(unittest.TestCase):
     def test_phase3_advisory_vs_hard_gating_suites(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = self._start_worker(root)
+            ctx = self._start_worker(
+                root,
+                functional_scope="full",
+                tsan_enabled=True,
+                compile_matrix_enabled=True,
+                valgrind_new_seeds_only=False,
+            )
             try:
                 cfg = ctx["cfg"]
                 seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"

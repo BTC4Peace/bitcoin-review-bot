@@ -162,13 +162,9 @@ _DEFAULT_DYNAMIC_SUITES: tuple[str, ...] = (
     "fuzz_smoke",
     "draft_compile_check",
     "mutation_test",
-    "tsan_verify",
     "clang_tidy",
-    "nowallet_compile",
-    "gcc_compile",
     "valgrind_fuzz",
     "fuzz_coverage",
-    "bench_sanity",
     "lint_check",
 )
 

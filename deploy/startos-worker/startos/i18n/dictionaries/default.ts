@@ -144,6 +144,14 @@ const dict = {
   'Webhook HTTP Timeout (seconds)': 119,
   'HTTP timeout for webhook alert delivery (1 to 30 seconds).': 120,
   'Error Notification Webhook URL must be a valid https:// URL.': 121,
+
+  // CI-complementing profile options
+  'Functional Test Scope': 122,
+  'Choose whether functional_all runs only candidate/changed functional scripts (escalating to full --extended when test_framework or test_runner changes) or always runs the full suite.': 123,
+  'Candidate & Changed Scripts (CI-Complementing)': 124,
+  'Full --extended Suite (Always)': 125,
+  'Replay Only New Fuzz Seeds Under Valgrind': 126,
+  'Skip valgrind_fuzz when fuzz_smoke merges 0 new seeds, and replay only newly discovered seeds otherwise (static qa-assets covered by CI).': 127,
 } as const
 
 /**

@@ -14,6 +14,7 @@ from unittest import mock
 
 from bitcoin_audit_worker.dynamic_runner import DynamicConfig
 from bitcoin_audit_worker.fuzz_deep_runner import (
+    FUZZ_SMOKE_TOTAL_BUDGET_S,
     IdleFuzzerController,
     build_cov_cmake_configure_cmd,
     build_fuzz_nosan_cmake_configure_cmd,
@@ -143,6 +144,7 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(r0["replay_runs"], 10)
             self.assertEqual(r0["runs"], 5000)
             self.assertEqual(r0["new_seeds_merged"], 1)
+            self.assertEqual(r0["new_seed_files"], ["merged_seed"])
 
             # Verify single-pass libFuzzer run (no redundant -runs=1 replay pass) with --checkaddrman=5
             self.assertFalse(any("-runs=1" in c for c, _ in calls))
@@ -582,24 +584,25 @@ class TestFuzzDeepRunner(unittest.TestCase):
             compute_valgrind_seeds_per_target,
         )
 
+        self.assertEqual(FUZZ_SMOKE_TOTAL_BUDGET_S, 1500.0)
         # Normal PR with 4 targets keeps full requested 180s/target
         self.assertEqual(
             compute_effective_fuzz_seconds(180, 4, workers=2, remaining_s=2400.0, reserve_downstream=True),
             180,
         )
-        # Wide 25-target PR even with huge 9000s overall timeout stays capped (~15 min wall budget)
+        # Wide 25-target PR even with huge 9000s overall timeout stays capped (~25 min wall budget -> 105s/target)
         eff_25_big_rem = compute_effective_fuzz_seconds(180, 25, workers=2, remaining_s=4738.0, reserve_downstream=True)
-        self.assertGreaterEqual(eff_25_big_rem, 45)
-        self.assertLessEqual(eff_25_big_rem, 65)
-        # Wide 28-target header PR at jobs=1 scales down smoothly within total wall budget
+        self.assertGreaterEqual(eff_25_big_rem, 95)
+        self.assertLessEqual(eff_25_big_rem, 115)
+        # Wide 28-target header PR at jobs=1 scales down smoothly within total wall budget (~38s/target)
         eff_28_j1 = compute_effective_fuzz_seconds(180, 28, workers=1, remaining_s=2460.0, reserve_downstream=True)
         self.assertLess(eff_28_j1, 180)
-        self.assertGreaterEqual(eff_28_j1, 15)
-        self.assertLessEqual(eff_28_j1, 30)
-        # Same 28 targets at jobs=2 increases per-target live fuzz time (~45-55s/target)
+        self.assertGreaterEqual(eff_28_j1, 30)
+        self.assertLessEqual(eff_28_j1, 45)
+        # Same 28 targets at jobs=2 increases per-target live fuzz time (~92s/target)
         eff_28_j2 = compute_effective_fuzz_seconds(180, 28, workers=2, remaining_s=2460.0, reserve_downstream=True)
         self.assertGreater(eff_28_j2, eff_28_j1)
-        self.assertLessEqual(eff_28_j2, 60)
+        self.assertLessEqual(eff_28_j2, 105)
         # Tight remaining time still floors at 15s (or 5s when <60s left)
         self.assertEqual(
             compute_effective_fuzz_seconds(180, 40, workers=1, remaining_s=120.0, reserve_downstream=True),
@@ -885,6 +888,163 @@ class TestFuzzDeepRunner(unittest.TestCase):
                 )
             self.assertTrue(fc_post["ran"])
             self.assertFalse(any(c[:1] == ["cmake"] for c in seen_cmds))
+
+    def test_deep_fuzz_records_new_seed_files_and_valgrind_new_seeds_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                valgrind_build_dir=root / "build-valgrind",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            static_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            static_dir.mkdir(parents=True, exist_ok=True)
+            (static_dir / "static_seed").write_bytes(b"static0")
+
+            disc_tx = cfg.fuzz_discovered_dir / "tx_pool"
+            disc_tx.mkdir(parents=True, exist_ok=True)
+            (disc_tx / "old_seed").write_bytes(b"old0")
+
+            # 1. run_deep_fuzz() records ONLY newly merged filenames (excludes pre-existing old_seed)
+            def fake_deep(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    work_dir = next(Path(a) for a in cmd_list if "work" in a and not a.startswith("-"))
+                    (work_dir / "cand1").write_bytes(b"new1")
+                    return 0, "Done 100 runs in 1 second(s)\n", False, 0.2
+                if "-merge=1" in cmd_list:
+                    d_dir = Path(cmd_list[cmd_list.index("-prefer_small=1") + 1])
+                    (d_dir / "fresh_b").write_bytes(b"bb")
+                    (d_dir / "fresh_a").write_bytes(b"a")
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_deep):
+                fz_res, fz_to = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    seconds_per_target=60,
+                    head_sha="c" * 40,
+                    fuzz_bin=cfg.fuzz_build_dir / "bin" / "fuzz",
+                    config=cfg,
+                    job_id="new_seeds_rec",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(fz_to)
+            self.assertTrue(fz_res["ok"])
+            r0 = fz_res["results"][0]
+            self.assertEqual(r0["new_seeds_merged"], 2)
+            self.assertEqual(r0["new_seed_files"], ["fresh_a", "fresh_b"])
+
+            # 2. run_valgrind_fuzz with 0 new seeds skips BEFORE building valgrind_build_dir
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess") as m_sub:
+                vg_skip, vg_skip_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool", "script"],
+                    cfg,
+                    job_id="vg_skip0",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                    new_seeds_by_target={"tx_pool": [], "script": ["   "]},
+                )
+            m_sub.assert_not_called()
+            self.assertFalse(vg_skip_to)
+            self.assertFalse(vg_skip["ran"])
+            self.assertTrue(vg_skip["ok"])
+            self.assertTrue(vg_skip["new_seeds_only"])
+            self.assertIn("0 new seeds", vg_skip["skip_reason"])
+            self.assertFalse(cfg.valgrind_build_dir.exists())
+
+            # 3. run_valgrind_fuzz with new_seeds_by_target replays ONLY newly discovered seeds
+            #    and sanitizes entries (ignoring '.', '..', path prefixes, and missing files)
+            outside_dir = cfg.fuzz_discovered_dir / "etc"
+            outside_dir.mkdir(parents=True, exist_ok=True)
+            (outside_dir / "passwd").write_bytes(b"evil")
+            (disc_tx / "fresh_a").write_bytes(b"a")
+            (disc_tx / "fresh_b").write_bytes(b"bb")
+
+            replayed_names: list[list[str]] = []
+
+            def fake_vg(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\nscript\n", False, 0.02
+                if cmd_list[0] == "valgrind":
+                    subset_dir = Path(cmd_list[-1])
+                    replayed_names.append(sorted(p.name for p in subset_dir.iterdir() if p.is_file()))
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.02
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg):
+                vg_new, vg_new_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool", "script"],
+                    cfg,
+                    job_id="vg_new_only",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                    new_seeds_by_target={
+                        "tx_pool": ["fresh_a", "../etc/passwd", ".", "..", "sub/fresh_b", "missing_seed", "fresh_a"],
+                        "script": [],
+                    },
+                )
+            self.assertFalse(vg_new_to)
+            self.assertTrue(vg_new["ran"])
+            self.assertTrue(vg_new["ok"])
+            self.assertTrue(vg_new["new_seeds_only"])
+            self.assertEqual(len(vg_new["results"]), 1)
+            self.assertEqual(vg_new["results"][0]["target"], "tx_pool")
+            self.assertEqual(vg_new["results"][0]["seeds_checked"], 2)
+            self.assertEqual(replayed_names, [["000_fresh_a", "001_fresh_b"]])
+
+            # 4. Vanished new seeds edge case: no valgrind subprocess invocation, seeds_checked=0
+            replayed_names.clear()
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg):
+                vg_vanished, vg_van_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_vanished",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                    new_seeds_by_target={"tx_pool": ["vanished_seed"]},
+                )
+            self.assertFalse(vg_van_to)
+            self.assertTrue(vg_vanished["ran"])
+            self.assertTrue(vg_vanished["ok"])
+            self.assertTrue(vg_vanished["new_seeds_only"])
+            self.assertEqual(vg_vanished["results"][0]["seeds_checked"], 0)
+            self.assertEqual(replayed_names, [])
+
+            # 5. Standalone fallback (new_seeds_by_target=None) replays static + discovered seeds
+            replayed_names.clear()
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg):
+                vg_all, vg_all_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_full",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                    new_seeds_by_target=None,
+                )
+            self.assertFalse(vg_all_to)
+            self.assertTrue(vg_all["ran"])
+            self.assertTrue(vg_all["ok"])
+            self.assertFalse(vg_all["new_seeds_only"])
+            # static_seed + old_seed + fresh_a + fresh_b = 4
+            self.assertEqual(vg_all["results"][0]["seeds_checked"], 4)
+            self.assertEqual(len(replayed_names[0]), 4)
 
 
 if __name__ == "__main__":

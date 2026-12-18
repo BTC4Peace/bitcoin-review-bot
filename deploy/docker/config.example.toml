@@ -97,6 +97,8 @@ dynamic_poll_interval_s = 5.0
 max_dynamic_bytes = 20000
 max_mutation_bytes = 12000
 max_coverage_bytes = 8000
+# CI-complementing default profile (11 suites; bench_sanity, tsan_verify, nowallet_compile,
+# and gcc_compile are delegated to GitHub CI by default and can be re-enabled for repos without CI):
 dynamic_suites = [
     "ctest_all",
     "unit_stress",
@@ -105,13 +107,9 @@ dynamic_suites = [
     "fuzz_smoke",
     "draft_compile_check",
     "mutation_test",
-    "tsan_verify",
     "clang_tidy",
-    "nowallet_compile",
-    "gcc_compile",
     "valgrind_fuzz",
     "fuzz_coverage",
-    "bench_sanity",
     "lint_check",
 ]
 

@@ -6,6 +6,11 @@ const { InputSpec, Value } = sdk
 
 const HTTPS_URL_PATTERN = /^https:\/\/[^\s/$.?#].[^\s]*$/i
 
+const FUNCTIONAL_SCOPE_CHOICES = {
+  candidate: i18n('Candidate & Changed Scripts (CI-Complementing)'),
+  full: i18n('Full --extended Suite (Always)'),
+} as const
+
 const inputSpec = InputSpec.of({
   upstreamUrl: Value.text({
     name: i18n('Default Upstream Git URL'),
@@ -78,6 +83,14 @@ const inputSpec = InputSpec.of({
     min: 1,
     max: 32,
   }),
+  functionalScope: Value.select({
+    name: i18n('Functional Test Scope'),
+    description: i18n(
+      'Choose whether functional_all runs only candidate/changed functional scripts (escalating to full --extended when test_framework or test_runner changes) or always runs the full suite.',
+    ),
+    default: 'candidate',
+    values: FUNCTIONAL_SCOPE_CHOICES,
+  }),
   flakeRuns: Value.number({
     name: i18n('Functional Flake Stress Runs'),
     description: i18n(
@@ -135,7 +148,7 @@ const inputSpec = InputSpec.of({
       'libFuzzer max_total_time in seconds per target for mixed PRs (5 to 300).',
     ),
     required: true,
-    default: 60,
+    default: 180,
     integer: true,
     min: 5,
     max: 300,
@@ -146,7 +159,7 @@ const inputSpec = InputSpec.of({
       'libFuzzer max_total_time in seconds per target for high-risk subsystems and fuzz-only PRs (5 to 600).',
     ),
     required: true,
-    default: 180,
+    default: 300,
     integer: true,
     min: 5,
     max: 600,
@@ -174,7 +187,7 @@ const inputSpec = InputSpec.of({
     description: i18n(
       'Compile and run ctest + concurrency functional tests against pre-built instrumented libc++ (/opt/tsan-libcxx).',
     ),
-    default: true,
+    default: false,
   }),
   tsanCtestJobs: Value.number({
     name: i18n('TSan Parallel CTest Jobs'),
@@ -210,12 +223,19 @@ const inputSpec = InputSpec.of({
     description: i18n(
       'Verify ENABLE_WALLET=OFF and GCC/g++ native-linker builds alongside the primary Clang ASan/UBSan build.',
     ),
-    default: true,
+    default: false,
   }),
   valgrindFuzzEnabled: Value.toggle({
     name: i18n('Enable Valgrind Fuzz Seed Replay'),
     description: i18n(
       'Replay mapped fuzz target corpora under Valgrind in /data/build-valgrind for MSan-class uninitialized read detection.',
+    ),
+    default: true,
+  }),
+  valgrindNewSeedsOnly: Value.toggle({
+    name: i18n('Replay Only New Fuzz Seeds Under Valgrind'),
+    description: i18n(
+      'Skip valgrind_fuzz when fuzz_smoke merges 0 new seeds, and replay only newly discovered seeds otherwise (static qa-assets covered by CI).',
     ),
     default: true,
   }),
@@ -309,6 +329,7 @@ export const configureWorker = sdk.Action.withInput(
       buildJobs: s.buildJobs,
       ccacheMaxGb: s.ccacheMaxGb,
       functionalJobs: s.functionalJobs,
+      functionalScope: s.functionalScope,
       flakeRuns: s.flakeRuns,
       unitRuns: s.unitRuns,
       fuzzEnabled: s.fuzzEnabled,
@@ -324,6 +345,7 @@ export const configureWorker = sdk.Action.withInput(
       clangTidyEnabled: s.clangTidyEnabled,
       compileMatrixEnabled: s.compileMatrixEnabled,
       valgrindFuzzEnabled: s.valgrindFuzzEnabled,
+      valgrindNewSeedsOnly: s.valgrindNewSeedsOnly,
       fuzzCoverageEnabled: s.fuzzCoverageEnabled,
       idleFuzzEnabled: s.idleFuzzEnabled,
       maxWorkerRamGb: s.maxWorkerRamGb,
@@ -408,6 +430,7 @@ export const configureWorker = sdk.Action.withInput(
       buildJobs,
       ccacheMaxGb,
       functionalJobs,
+      functionalScope: input.functionalScope,
       flakeRuns,
       unitRuns,
       fuzzEnabled: input.fuzzEnabled,
@@ -423,6 +446,7 @@ export const configureWorker = sdk.Action.withInput(
       clangTidyEnabled: input.clangTidyEnabled,
       compileMatrixEnabled: input.compileMatrixEnabled,
       valgrindFuzzEnabled: input.valgrindFuzzEnabled,
+      valgrindNewSeedsOnly: input.valgrindNewSeedsOnly,
       fuzzCoverageEnabled: input.fuzzCoverageEnabled,
       idleFuzzEnabled: input.idleFuzzEnabled,
       maxWorkerRamGb,
