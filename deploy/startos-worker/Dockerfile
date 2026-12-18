@@ -1,8 +1,8 @@
 # Stage 1: Build pinned brunoerg/bcore-mutation CLI binary
 FROM rust:slim-trixie AS mutation-builder
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
         git \
         libssl-dev \
@@ -17,8 +17,8 @@ RUN apt-get update \
 # Stage 2: Build TSan-instrumented LLVM 19 libc++ + libc++abi (matching upstream Bitcoin Core TSan CI)
 FROM debian:trixie-slim AS tsan-libcxx-builder
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
         clang \
         cmake \
@@ -59,8 +59,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     WORKER_BUGS_JSONL=/opt/audit-worker/data/bugs.jsonl \
     PATH="/usr/local/bin:${PATH}"
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \
         ca-certificates \
         capnproto \
         ccache \
