@@ -19,6 +19,10 @@ _ESCAPE_TAGS_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_PR_BODY_BYTES = 16_000
+MAX_W_FILE_CONTEXT_BYTES = 12_000
+MAX_W_FILE_CONTEXT_LINES = 250
+LARGE_CONTEXT_FALLBACK_LINES = 15
+_DIFF_SECTION_SPLIT_RE = re.compile(r"(?m)(?=^diff --git )")
 _EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
 _PR_BODY_TRUNCATED_SUFFIX = "\n... [PR description truncated]"
 _STRIPPED_GIT_ENV_KEYS = (
@@ -295,6 +299,91 @@ def sanitize_pr_body(pr_body: str, *, max_bytes: int = MAX_PR_BODY_BYTES) -> str
     return head_text.rstrip() + _PR_BODY_TRUNCATED_SUFFIX
 
 
+def _cap_large_function_context_sections(
+    repo_dir: Path,
+    rev_range: str,
+    diff_w: str,
+    changed_files: Sequence[str],
+    *,
+    max_w_file_bytes: int = MAX_W_FILE_CONTEXT_BYTES,
+    max_w_file_lines: int = MAX_W_FILE_CONTEXT_LINES,
+    fallback_context_lines: int = LARGE_CONTEXT_FALLBACK_LINES,
+) -> tuple[str, list[str]]:
+    """Downgrade individual files with oversized unchanged -W function context to -U<N>.
+
+    Preserves full -W function context for normal functions and genuinely large diffs,
+    while preventing a small edit inside a giant function (e.g. AppInitMain()) from
+    repeating ~1,000 lines of unrelated context across every review stage and tool round.
+    """
+    if not diff_w or not changed_files or max_w_file_bytes <= 0 or max_w_file_lines <= 0:
+        return diff_w, []
+
+    header_to_path = {f"diff --git a/{p} b/{p}": p for p in changed_files}
+    sections = _DIFF_SECTION_SPLIT_RE.split(diff_w)
+    out_sections: list[str] = []
+    demoted_files: list[str] = []
+
+    for section in sections:
+        if not section:
+            continue
+        first_nl = section.find("\n")
+        first_line = (section[:first_nl] if first_nl != -1 else section).rstrip("\r")
+        rel_path = header_to_path.get(first_line)
+        if rel_path is None:
+            out_sections.append(section)
+            continue
+
+        section_bytes = len(section.encode("utf-8", errors="replace"))
+        context_lines = 0
+        changed_lines = 0
+        in_hunk = False
+        for ln in section.splitlines():
+            if ln.startswith("@@ "):
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if ln.startswith(" "):
+                context_lines += 1
+            elif ln.startswith(("+", "-")):
+                changed_lines += 1
+
+        oversized = section_bytes > max_w_file_bytes or context_lines > max_w_file_lines
+        context_dominated = (
+            context_lines > 2 * max(1, fallback_context_lines)
+            and context_lines > 3 * max(1, changed_lines)
+        )
+        if not (oversized and context_dominated):
+            out_sections.append(section)
+            continue
+
+        u_proc = run_git(
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                f"-U{max(1, fallback_context_lines)}",
+                rev_range,
+                "--",
+                rel_path,
+            ],
+            cwd=repo_dir,
+            check=False,
+        )
+        u_text = u_proc.stdout if u_proc.returncode == 0 else ""
+        if u_text:
+            if section.endswith("\n") and not u_text.endswith("\n"):
+                u_text += "\n"
+            if len(u_text.encode("utf-8", errors="replace")) < section_bytes:
+                out_sections.append(u_text)
+                demoted_files.append(rel_path)
+                continue
+
+        out_sections.append(section)
+
+    return "".join(out_sections), demoted_files
+
+
 def build_diff_context(
     clone_dir: Path,
     base_sha: str,
@@ -304,8 +393,11 @@ def build_diff_context(
     exclude_paths: Sequence[str] = (":!src/qt/locale/*.ts",),
     pr_body: str = "",
     max_pr_body_bytes: int = MAX_PR_BODY_BYTES,
+    max_w_file_bytes: int = MAX_W_FILE_CONTEXT_BYTES,
+    max_w_file_lines: int = MAX_W_FILE_CONTEXT_LINES,
+    large_context_fallback_lines: int = LARGE_CONTEXT_FALLBACK_LINES,
 ) -> DiffPayload:
-    """Extract commit metadata and -W -> -U3 diff context for base_sha..merge_sha."""
+    """Extract commit metadata and -W (with per-file -U15 cap) -> -U3 diff context for base_sha..merge_sha."""
     validated_base = _validate_sha(base_sha, "base_sha")
     validated_merge = _validate_sha(merge_sha, "merge_sha")
     if max_diff_bytes < 0:
@@ -332,10 +424,27 @@ def build_diff_context(
         ["-c", "core.quotePath=false", "diff", "-W", rev_range, "--", *pathspecs],
         cwd=repo_dir,
     ).stdout
+    diff_w, demoted_files = _cap_large_function_context_sections(
+        repo_dir,
+        rev_range,
+        diff_w,
+        changed_files,
+        max_w_file_bytes=max_w_file_bytes,
+        max_w_file_lines=max_w_file_lines,
+        fallback_context_lines=large_context_fallback_lines,
+    )
     diff_w_bytes = len(diff_w.encode("utf-8", errors="replace"))
     if diff_w_bytes <= max_diff_bytes:
         diff_text = diff_w
-        diff_mode = "full function context (-W), complete"
+        if demoted_files:
+            shown = ", ".join(demoted_files[:5])
+            extra = f" (+{len(demoted_files) - 5} more)" if len(demoted_files) > 5 else ""
+            diff_mode = (
+                f"full function context (-W) with -U{max(1, large_context_fallback_lines)} "
+                f"for oversized function context ({shown}{extra}), complete"
+            )
+        else:
+            diff_mode = "full function context (-W), complete"
         truncated = False
         original_diff_bytes = diff_w_bytes
     else:

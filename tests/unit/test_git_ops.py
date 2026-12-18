@@ -712,6 +712,60 @@ class GitOpsUnitTests(unittest.TestCase):
             "<unrelated_tag></unrelated_tag>",
         )
 
+    def test_build_diff_context_per_file_caps_oversized_w_function_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _init_repo(repo)
+
+            # Giant function (~320 lines, like AppInitMain) + normal small function (~20 lines)
+            giant_lines = ["bool AppInitMain() {\n"]
+            for i in range(310):
+                giant_lines.append(f"    int step_{i} = {i};\n")
+            giant_lines.append("    return true;\n}\n")
+
+            small_lines = ["bool ConnectTor() {\n"]
+            for i in range(18):
+                small_lines.append(f"    int tor_{i} = {i};\n")
+            small_lines.append("    return true;\n}\n")
+
+            _git_commit_file(repo, "src/init.cpp", "".join(giant_lines), "Add init.cpp")
+            base_sha = _git_commit_file(repo, "src/torcontrol.cpp", "".join(small_lines), "Add torcontrol.cpp")
+
+            # Modify 1 line in the middle of the giant function AND 1 line in the small function,
+            # plus add a genuinely large new 280-line test file (which must NOT be downgraded).
+            giant_mod = list(giant_lines)
+            giant_mod[155] = "    int step_154 = 99999;\n"
+            small_mod = list(small_lines)
+            small_mod[9] = "    int tor_8 = 777;\n"
+            new_test_lines = ["void big_test() {\n"] + [f"    int t_{i} = {i};\n" for i in range(280)] + ["}\n"]
+
+            (repo / "src/init.cpp").write_text("".join(giant_mod), encoding="utf-8")
+            (repo / "src/torcontrol.cpp").write_text("".join(small_mod), encoding="utf-8")
+            (repo / "src/test").mkdir(parents=True, exist_ok=True)
+            (repo / "src/test/big_tests.cpp").write_text("".join(new_test_lines), encoding="utf-8")
+            run_git(["add", "src/init.cpp", "src/torcontrol.cpp", "src/test/big_tests.cpp"], cwd=repo)
+            run_git(["commit", "-m", "Edit giant + small + add big test"], cwd=repo)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            payload = build_diff_context(repo, base_sha, head_sha)
+            # Only src/init.cpp should be demoted to -U15; small file keeps full -W and new file stays intact.
+            self.assertIn("-U15 for oversized function context (src/init.cpp)", payload.diff_mode)
+            self.assertNotIn("src/torcontrol.cpp", payload.diff_mode)
+            self.assertNotIn("src/test/big_tests.cpp", payload.diff_mode)
+            # Far-away lines in AppInitMain are omitted, while nearby +/-15 context and edited line remain
+            self.assertIn("step_154 = 99999;", payload.diff)
+            self.assertIn("step_145 = 145;", payload.diff)
+            self.assertNotIn("step_5 = 5;", payload.diff)
+            self.assertNotIn("step_305 = 305;", payload.diff)
+            # Small function keeps full -W context from line 0 to end
+            self.assertIn("tor_0 = 0;", payload.diff)
+            self.assertIn("tor_8 = 777;", payload.diff)
+            self.assertIn("tor_17 = 17;", payload.diff)
+            # Brand-new 280-line test file is preserved completely
+            self.assertIn("+    int t_0 = 0;", payload.diff)
+            self.assertIn("+    int t_279 = 279;", payload.diff)
+
 
 if __name__ == "__main__":
     unittest.main()

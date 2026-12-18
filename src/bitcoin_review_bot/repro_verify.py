@@ -57,9 +57,10 @@ _CANDIDATE_BULLET_RE = re.compile(
 )
 _ANY_LIST_START_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 _PROVENANCE_PREFIX_RE = re.compile(
-    r"^[ \t]*(?:[*_]\(\s*(?:code-reading|dynamic-repro|mutation-survivor|repro-verified)\s*\)[*_][ \t]*)+",
+    r"^[ \t]*(?:[*_`]{0,3}\(\s*(?:code-reading|dynamic-repro|mutation[- ]survivor|repro-verified)\s*\)[*_`]{0,3}[ \t]*)+",
     re.IGNORECASE,
 )
+_MUTATION_SURVIVOR_TAG_RE = re.compile(r"\(\s*mutation[- ]survivor\s*\)", re.IGNORECASE)
 _DYNAMIC_REPRO_TAG_RE = re.compile(r"\*\(\s*dynamic-repro\s*\)\*", re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _BACKTICK_TOKEN_RE = re.compile(r"`([^`\n]{2,120})`")
@@ -219,6 +220,12 @@ def _matches_phase3a_failure(
     return False
 
 
+def _is_mutation_survivor_finding(first_line_rest: str) -> bool:
+    """Return True when a finding's leading provenance tag marks it as a mutation-survivor coverage gap."""
+    m = _PROVENANCE_PREFIX_RE.match(first_line_rest or "")
+    return bool(m and _MUTATION_SURVIVOR_TAG_RE.search(m.group(0)))
+
+
 def _clean_finding_title(first_line_rest: str, severity: str) -> str:
     cleaned = _PROVENANCE_PREFIX_RE.sub("", first_line_rest or "").strip()
     cleaned = re.sub(r"^[*_`:\-\u2014\s]+", "", cleaned)
@@ -290,6 +297,8 @@ def extract_candidate_repro_findings(
     risks: list[dict[str, str]] = []
 
     for sev, rest, b_lines in raw_bullets:
+        if _is_mutation_survivor_finding(rest):
+            continue
         full_text = "\n".join(b_lines).strip()
         if _matches_phase3a_failure(full_text, dyn_res, failed_suites, failed_ids, compile_files):
             continue

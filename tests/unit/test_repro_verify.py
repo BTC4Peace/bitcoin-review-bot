@@ -29,6 +29,7 @@ from bitcoin_review_bot.repro_verify import (
     format_repro_xml_for_judge,
     format_verified_repro_details_markdown,
     generate_hold_id,
+    has_top_level_repro_candidate,
     load_private_repro_bundle,
     parse_repro_writer_json,
     persist_private_repro_bundle,
@@ -616,6 +617,38 @@ class ReproVerifyTests(unittest.TestCase):
         md_trunc = format_verified_repro_details_markdown(summary_trunc)
         self.assertEqual(md_trunc.count("```") % 2, 0)
         self.assertTrue(md_trunc.endswith("\n</details>"))
+
+    def test_mutation_survivor_findings_are_skipped_deterministically(self) -> None:
+        # Routine review whose only [Risk] bullet is a *(mutation-survivor)* coverage gap
+        # must not trigger Repro Verifier at all.
+        survivor_only = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "## Code Quality & Test Coverage\n"
+            "- **`[Risk]`** *(mutation-survivor)* **Uncovered disjunction (`src/init.cpp:2324`):** "
+            "Mutating `||` to `&&` survived test execution.\n\n"
+            "Triage: routine\n"
+        )
+        self.assertFalse(has_top_level_repro_candidate(survivor_only))
+        self.assertEqual(
+            extract_candidate_repro_findings(survivor_only, None, require_help_wanted=False),
+            [],
+        )
+
+        # Bare (mutation-survivor) or stacked provenance tags are also skipped, while genuine
+        # code-reading [Bug]/[Risk] findings (even if body mentions "mutation-survivor") are kept.
+        mixed = (
+            "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+            "- **`[Risk]`** *(mutation-survivor)* Missing unit assertion for `foo()`.\n"
+            "- **`[Risk]`** *(code-reading)* *(mutation-survivor)* Stacked survivor gap.\n"
+            "- **`[Risk]`** (mutation survivor) Plain-text survivor gap.\n"
+            "- **`[Bug]`** *(code-reading)* Null deref in `src/net.cpp:42` (unrelated to mutation-survivor notes).\n\n"
+            "Triage: help-wanted\n"
+        )
+        self.assertTrue(has_top_level_repro_candidate(mixed))
+        cands = extract_candidate_repro_findings(mixed, None, max_findings=3)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["severity"], "Bug")
+        self.assertIn("Null deref", cands[0]["title"])
 
 
 if __name__ == "__main__":
