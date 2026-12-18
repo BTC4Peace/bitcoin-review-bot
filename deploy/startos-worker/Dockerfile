@@ -22,15 +22,28 @@ RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
         ca-certificates \
         clang-19 \
         cmake \
-        git \
+        curl \
         libclang-rt-19-dev \
         ninja-build \
         python3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && git clone --depth=1 --branch llvmorg-19.1.7 --filter=blob:none --sparse \
-        https://github.com/llvm/llvm-project.git /tmp/llvm-project \
-    && git -C /tmp/llvm-project sparse-checkout init --cone \
-    && git -C /tmp/llvm-project sparse-checkout set cmake runtimes libcxx libcxxabi libunwind llvm/cmake llvm/utils/llvm-lit third-party \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL --connect-timeout 30 --retry 5 --retry-delay 5 --retry-all-errors \
+        https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/llvm-project-19.1.7.src.tar.xz \
+        -o /tmp/llvm-project.tar.xz \
+    && echo "82401fea7b79d0078043f7598b835284d6650a75b93e64b6f761ea7b63097501  /tmp/llvm-project.tar.xz" | sha256sum -c - \
+    && mkdir -p /tmp/llvm-project \
+    && tar -xJf /tmp/llvm-project.tar.xz --strip-components=1 -C /tmp/llvm-project \
+        llvm-project-19.1.7.src/cmake \
+        llvm-project-19.1.7.src/runtimes \
+        llvm-project-19.1.7.src/libcxx \
+        llvm-project-19.1.7.src/libcxxabi \
+        llvm-project-19.1.7.src/libunwind \
+        llvm-project-19.1.7.src/llvm/cmake \
+        llvm-project-19.1.7.src/llvm/utils/llvm-lit \
+        llvm-project-19.1.7.src/third-party \
+    && rm -f /tmp/llvm-project.tar.xz \
     && cmake -G Ninja -S /tmp/llvm-project/runtimes -B /tmp/tsan-build \
         -DCMAKE_BUILD_TYPE=Release \
         -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
@@ -127,6 +140,16 @@ RUN mkdir -p /opt/audit-worker/data /opt/audit-worker/hf_cache \
 # Pre-cache BAAI/bge-base-en-v1.5 embeddings model for offline StartOS execution
 RUN python3 -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('BAAI/bge-base-en-v1.5')" \
     && chmod -R a+rX /opt/audit-worker
+
+# Provide standard /usr/bin/* symlinks for pinned LLVM/Clang 19 tools so persisted
+# CMakeCache.txt paths (e.g. /usr/bin/clang, /usr/bin/clang++) resolve without cache wipes.
+RUN for tool in clang clang++ clang-tidy lld ld.lld llvm-cov llvm-profdata llvm-symbolizer; do \
+        test -x "/usr/bin/${tool}-19" || exit 1; \
+        ln -sf "/usr/bin/${tool}-19" "/usr/bin/${tool}"; \
+    done \
+    && for tool in clang-cpp llvm-ar llvm-nm llvm-objdump llvm-ranlib llvm-strip; do \
+        if [ -x "/usr/bin/${tool}-19" ]; then ln -sf "/usr/bin/${tool}-19" "/usr/bin/${tool}"; fi; \
+    done
 
 WORKDIR /opt/audit-worker/app
 COPY app/pyproject.toml ./
