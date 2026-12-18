@@ -188,6 +188,15 @@ const dict = {
   'Optional dedicated HTTPS Discord-compatible webhook URL for Post-Review Auditor embeds (falls back to Notification Webhook URL if blank). Leave blank to keep saved URL.': 160,
   'Clear Saved Post-Review Webhook URL': 161,
   'Post-Review Webhook URL must be a valid https:// URL.': 162,
+
+  // Conflict Auditor
+  'Conflict Auditor Backend': 163,
+  'Optional AI backend that identifies blocking open PRs or pending conflicts for parked upstream merges.': 164,
+  'Conflict Auditor Max Rounds': 165,
+  'Conflict Audit Soft Timeout (seconds)': 166,
+  'Conflict Audit Hard Timeout (seconds)': 167,
+  'Conflict Audits Max Per Cycle': 168,
+  'Maximum LLM conflict audits executed per sync cycle (1 to 20).': 169,
 } as const
 
 /**

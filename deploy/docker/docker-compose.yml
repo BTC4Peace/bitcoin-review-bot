@@ -10,7 +10,9 @@ services:
     restart: unless-stopped
     init: true
     # Hardened container posture: drop all Linux capabilities except the minimal set
-    # needed by entrypoint.sh to normalize /data ownership and drop privileges via gosu.
+    # needed by entrypoint.sh to normalize /data ownership, drop privileges via gosu,
+    # and allow PID 1 tini (UID 0) to forward SIGTERM to UID 1000 children (gosu clears
+    # capabilities before execing the app process).
     # Note: unconfined seccomp is intentionally omitted (WORKER_TSAN_ENABLED defaults to
     # false). If TSan is ever enabled on Linux 6.6+, attach a minimal custom seccomp
     # profile allowing only personality(ADDR_NO_RANDOMIZE) instead of unconfined.
@@ -21,6 +23,7 @@ services:
       - SETGID
       - CHOWN
       - FOWNER
+      - KILL
     security_opt:
       - no-new-privileges:true
     pids_limit: 512
@@ -97,11 +100,14 @@ services:
     init: true
     cap_drop:
       - ALL
+    # PID 1 tini (UID 0) needs KILL to forward SIGTERM to UID 1000 children; gosu clears
+    # all capabilities before execing the app process.
     cap_add:
       - SETUID
       - SETGID
       - CHOWN
       - FOWNER
+      - KILL
     security_opt:
       - no-new-privileges:true
     pids_limit: 256

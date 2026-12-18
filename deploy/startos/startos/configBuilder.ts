@@ -52,6 +52,14 @@ export function renderBotConfigToml(
   const trustedAssociationsToml = `[${trustedAssociations.map(tomlString).join(', ')}]`
   const conflictProtectedPaths = parseCsvList(store.conflictProtectedPaths)
   const conflictProtectedPathsToml = `[${conflictProtectedPaths.map(tomlString).join(', ')}]`
+  const conflictAuditSoftS = Math.max(
+    15,
+    Number(store.conflictAuditSoftTimeoutS) || 90,
+  )
+  const conflictAuditHardS = Math.max(
+    conflictAuditSoftS,
+    Number(store.conflictAuditHardTimeoutS) || 150,
+  )
   const postReviewSoftS = Math.max(30, Number(store.postReviewSoftTimeoutS) || 150)
   const postReviewHardS = Math.max(
     postReviewSoftS,
@@ -83,6 +91,11 @@ export function renderBotConfigToml(
     `test_auditor = ${tomlString(store.testAuditor === 'disabled' ? '' : store.testAuditor)}`,
     `test_max_rounds = ${Math.max(1, Math.trunc(store.testMaxRounds))}`,
     `conflict_resolver = ${tomlString(store.conflictResolver === 'disabled' ? '' : store.conflictResolver)}`,
+    `conflict_auditor = ${tomlString(store.conflictAuditor === 'disabled' ? '' : store.conflictAuditor)}`,
+    `conflict_audit_max_rounds = ${Math.max(1, Math.trunc(store.conflictAuditMaxRounds || 4))}`,
+    `conflict_audit_soft_timeout_s = ${conflictAuditSoftS.toFixed(1)}`,
+    `conflict_audit_hard_timeout_s = ${conflictAuditHardS.toFixed(1)}`,
+    `conflict_audit_max_per_cycle = ${Math.max(1, Math.trunc(store.conflictAuditMaxPerCycle || 3))}`,
     `fallback_on_failure = ${store.fallbackOnFailure ? 'true' : 'false'}`,
     'max_rounds_src = 16',
     'max_rounds_other = 10',

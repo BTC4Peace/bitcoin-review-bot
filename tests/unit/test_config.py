@@ -961,6 +961,59 @@ post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
                     with self.assertRaises(ConfigError):
                         load_config(_write_toml(root, bad_toml, f"repro_bad_{label}.toml"))
 
+    def test_conflict_auditor_config_defaults_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Defaults
+            cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "ca_def.toml"))
+            self.assertEqual(cfg_def.pipeline.conflict_auditor, "")
+            self.assertEqual(cfg_def.pipeline.conflict_audit_max_rounds, 4)
+            self.assertEqual(cfg_def.pipeline.conflict_audit_soft_timeout_s, 90.0)
+            self.assertEqual(cfg_def.pipeline.conflict_audit_hard_timeout_s, 150.0)
+            self.assertEqual(cfg_def.pipeline.conflict_audit_max_per_cycle, 3)
+
+            # Valid explicit values (including hard == soft boundary)
+            valid_toml = _BASE_VALID_TOML.replace(
+                'judge = "agy_cli"',
+                'judge = "agy_cli"\n'
+                'conflict_auditor = "agy_cli"\n'
+                "conflict_audit_max_rounds = 6\n"
+                "conflict_audit_soft_timeout_s = 120.0\n"
+                "conflict_audit_hard_timeout_s = 120.0\n"
+                "conflict_audit_max_per_cycle = 5",
+            )
+            cfg_ok = load_config(_write_toml(root, valid_toml, "ca_ok.toml"))
+            self.assertEqual(cfg_ok.pipeline.conflict_auditor, "agy_cli")
+            self.assertEqual(cfg_ok.pipeline.conflict_audit_max_rounds, 6)
+            self.assertEqual(cfg_ok.pipeline.conflict_audit_soft_timeout_s, 120.0)
+            self.assertEqual(cfg_ok.pipeline.conflict_audit_hard_timeout_s, 120.0)
+            self.assertEqual(cfg_ok.pipeline.conflict_audit_max_per_cycle, 5)
+
+            bad_cases = [
+                ("unknown_conflict_auditor", 'conflict_auditor = "missing_backend"'),
+                ("zero_max_rounds", "conflict_audit_max_rounds = 0"),
+                ("bool_max_rounds", "conflict_audit_max_rounds = true"),
+                ("zero_soft_timeout", "conflict_audit_soft_timeout_s = 0.0"),
+                ("bool_soft_timeout", "conflict_audit_soft_timeout_s = false"),
+                ("nan_soft_timeout", "conflict_audit_soft_timeout_s = nan"),
+                ("zero_hard_timeout", "conflict_audit_hard_timeout_s = 0.0"),
+                (
+                    "hard_lt_soft",
+                    "conflict_audit_soft_timeout_s = 160.0\nconflict_audit_hard_timeout_s = 150.0",
+                ),
+                ("zero_max_per_cycle", "conflict_audit_max_per_cycle = 0"),
+                ("bool_max_per_cycle", "conflict_audit_max_per_cycle = true"),
+            ]
+            for label, injection in bad_cases:
+                with self.subTest(label=label):
+                    bad_toml = _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        f'judge = "agy_cli"\n{injection}',
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, bad_toml, f"ca_bad_{label}.toml"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5234,6 +5234,1013 @@ class DirectSyncTests(unittest.TestCase):
         self.assertEqual(composed.lower().count("<details>"), composed.lower().count("</details>"))
         self.assertEqual(composed.count("```") % 2, 0)
 
+    def test_refresh_open_pr_files_cache_upstream_sha_and_legacy_backfill(self) -> None:
+        from bitcoin_review_bot.direct_sync import _refresh_open_pr_files_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            work_dir.mkdir()
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int a = 0;\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int a = 1;\n"}, "Commit 1")
+            c2 = _commit(clone_dir, {"src/b.cpp": "int b = 2;\n"}, "Commit 2")
+            self.assertTrue(c0)
+
+            file_fetches: list[str] = []
+
+            class _FakeRest:
+                def _rest_request(self, method: str, path: str, _token: str, **_kw: object) -> tuple[int, str]:
+                    file_fetches.append(path)
+                    if "/pulls/10/files" in path:
+                        return 200, json.dumps([{"filename": "src/a.cpp"}])
+                    if "/pulls/11/files" in path:
+                        return 200, json.dumps([{"filename": "src/b.cpp"}])
+                    if "/pulls/12/files" in path:
+                        return 200, json.dumps([{"filename": "doc/native.md"}])
+                    return 404, "{}"
+
+            open_prs = [
+                {
+                    "number": 10,
+                    "state": "open",
+                    "draft": False,
+                    "title": "[Review] Merge #10",
+                    "base": {"ref": "master"},
+                    "head": {"ref": "mirror/pr-10", "sha": "1" * 40},
+                    "body": f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c1}\n",
+                },
+                {
+                    "number": 11,
+                    "state": "open",
+                    "draft": False,
+                    "title": "[Review] Merge #11",
+                    "base": {"ref": "master"},
+                    "head": {"ref": f"mirror/pr-{c2[:10]}", "sha": "2" * 40},
+                    "body": "No URL here",
+                },
+                {
+                    "number": 12,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Native PR",
+                    "base": {"ref": "master"},
+                    "head": {"ref": "feature/native", "sha": "3" * 40},
+                    "body": "Native target PR",
+                },
+            ]
+
+            rest = _FakeRest()
+            idx1 = _refresh_open_pr_files_cache(
+                work_dir,
+                rest,  # type: ignore[arg-type]
+                "tok",
+                "example-org/bitcoin",
+                "master",
+                open_prs,
+                clone_dir=clone_dir,
+            )
+            self.assertEqual(len(file_fetches), 3)
+            self.assertEqual(idx1[10]["upstream_sha"], c1.lower())
+            self.assertEqual(idx1[11]["upstream_sha"], c2.lower())
+            self.assertEqual(idx1[12]["upstream_sha"], "")
+
+            cache_path = work_dir / "open_pr_files_cache.json"
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(cached["10"]["upstream_sha"], c1.lower())
+            self.assertEqual(cached["11"]["upstream_sha"], c2.lower())
+            self.assertEqual(cached["12"]["upstream_sha"], "")
+
+            # Simulate legacy cache entries lacking "upstream_sha": must backfill with 0 /files API calls
+            for k in list(cached.keys()):
+                cached[k].pop("upstream_sha", None)
+            cache_path.write_text(json.dumps(cached), encoding="utf-8")
+
+            idx2 = _refresh_open_pr_files_cache(
+                work_dir,
+                rest,  # type: ignore[arg-type]
+                "tok",
+                "example-org/bitcoin",
+                "master",
+                open_prs,
+                clone_dir=clone_dir,
+            )
+            self.assertEqual(len(file_fetches), 3)
+            self.assertEqual(idx2[10]["upstream_sha"], c1.lower())
+            self.assertEqual(idx2[11]["upstream_sha"], c2.lower())
+            self.assertEqual(idx2[12]["upstream_sha"], "")
+
+            backfilled = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(backfilled["10"]["upstream_sha"], c1.lower())
+            self.assertEqual(backfilled["11"]["upstream_sha"], c2.lower())
+            self.assertIn("upstream_sha", backfilled["12"])
+
+    def test_format_overlapping_open_prs_ancestor_fallback_descendant_exclusion_and_cap(self) -> None:
+        from bitcoin_review_bot.direct_sync import _format_overlapping_open_prs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            c0 = _init_repo(repo, {"src/net.h": "void Foo();\n", "src/other.cpp": "int o = 0;\n"}, "Base")
+            c_anc = _commit(repo, {"src/net.h": "void Foo();\nvoid Bar();\n"}, "Ancestor PR #30")
+            c_up_base = _commit(repo, {"doc/base.md": "base\n"}, "Upstream base")
+            c_blocked = _commit(repo, {"src/bench/foo.cpp": "int f() { return 1; }\n"}, "Blocked commit")
+            c_desc = _commit(repo, {"src/desc.cpp": "int d = 1;\n"}, "Descendant PR #31")
+
+            run_git(["checkout", "-b", "side", c0], cwd=repo)
+            c_side = _commit(repo, {"src/other.cpp": "int o = 1;\n"}, "Side PR #32")
+            run_git(["checkout", "master"], cwd=repo)
+
+            open_pr_index = {
+                30: {
+                    "title": "Add Bar() in net.h",
+                    "draft": False,
+                    "upstream_sha": c_anc,
+                    "files": frozenset({"src/net.h"}),
+                },
+                31: {
+                    "title": "Future descendant PR",
+                    "draft": False,
+                    "upstream_sha": c_desc,
+                    "files": frozenset({"src/desc.cpp"}),
+                },
+                32: {
+                    "title": "Side branch overlapping other.cpp",
+                    "draft": False,
+                    "upstream_sha": c_side,
+                    "files": frozenset({"src/other.cpp"}),
+                },
+            }
+
+            # Zero file overlap, but clone_dir + upstream_base_sha yields ancestor PR #30 (excluding descendant #31)
+            anc_only = _format_overlapping_open_prs(
+                open_pr_index,
+                ["src/bench/foo.cpp"],
+                clone_dir=repo,
+                upstream_base_sha=c_up_base,
+                blocked_sha=c_blocked,
+            )
+            self.assertIn("Recent open upstream-ancestor PRs on the target branch", anc_only)
+            self.assertIn("PR #30 [Ready] (upstream distance=1)", anc_only)
+            self.assertIn("`src/net.h`", anc_only)
+            self.assertNotIn("PR #31", anc_only)
+            self.assertNotIn("PR #32", anc_only)
+
+            # With file overlap on PR #32 AND ancestor PR #30, both sections are emitted
+            both = _format_overlapping_open_prs(
+                open_pr_index,
+                ["src/other.cpp"],
+                clone_dir=repo,
+                upstream_base_sha=c_up_base,
+                blocked_sha=c_blocked,
+            )
+            self.assertIn("Open PRs on the target branch touching overlapping files", both)
+            self.assertIn("PR #32 [Ready]", both)
+            self.assertIn("Recent open upstream-ancestor PRs (possible header/API prerequisites):", both)
+            self.assertIn("PR #30 [Ready]", both)
+            self.assertNotIn("PR #31", both)
+
+            # Enforces max_bytes UTF-8 cap
+            capped = _format_overlapping_open_prs(
+                open_pr_index,
+                ["src/other.cpp"],
+                clone_dir=repo,
+                upstream_base_sha=c_up_base,
+                blocked_sha=c_blocked,
+                max_bytes=120,
+            )
+            self.assertLessEqual(len(capped.encode("utf-8")), 120)
+            self.assertTrue(capped.endswith("... [truncated]"))
+
+    def test_normalize_pending_conflicts_and_state_roundtrip_new_blocker_fields(self) -> None:
+        from bitcoin_review_bot.direct_sync import _normalize_pending_conflicts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = state_file_path(Path(tmp))
+            sha_main = "A" * 40
+            sha_up = "b" * 40
+            sha_pend_valid = ["C" * 40, "d" * 40] + [f"{i:040x}" for i in range(1, 15)]
+            many_diag_files = [f"src\\file_{i:02d}.cpp" for i in range(25)] + [
+                "../etc/passwd",
+                "/abs/path.cpp",
+                "./src/file_00.cpp",
+            ]
+
+            raw_pending = {
+                sha_main: {
+                    "upstream_base_sha": sha_up,
+                    "pr_title": "Test PR",
+                    "conflict_files": ["src/a.cpp"],
+                    "reason": "compile failed",
+                    "recorded_at": "2026-12-18T10:00:00Z",
+                    "kind": "semantic_compile",
+                    "compile_error_files": many_diag_files,
+                    "blocking_prs": [True, False, -1, 0, 50, 30, 30] + list(range(100, 120)),
+                    "blocking_pending_shas": ["invalid", "123"] + sha_pend_valid,
+                    "blocker_summary": "x" * 350,
+                    "blocker_confidence": "HIGH",
+                    "blocker_analyzed_at": "2026-12-18T12:00:00Z",
+                    "blocker_analysis_source": "FALLBACK",
+                    "blocker_retry_after": "2026-12-18T13:00:00Z",
+                    "analyzed_ancestor_prs": [True, 0, -5, 30, 10, 30],
+                }
+            }
+            norm = _normalize_pending_conflicts(raw_pending)
+            entry = norm[sha_main.lower()]
+            self.assertEqual(len(entry["compile_error_files"]), 20)
+            self.assertNotIn("../etc/passwd", entry["compile_error_files"])
+            self.assertNotIn("/abs/path.cpp", entry["compile_error_files"])
+            self.assertIn("src/file_00.cpp", entry["compile_error_files"])
+            self.assertEqual(len(entry["blocking_prs"]), 10)
+            self.assertEqual(entry["blocking_prs"][0], 30)
+            self.assertEqual(len(entry["blocking_pending_shas"]), 10)
+            self.assertEqual(entry["blocker_summary"], "x" * 300)
+            self.assertEqual(entry["blocker_confidence"], "high")
+            self.assertEqual(entry["blocker_analyzed_at"], "2026-12-18T12:00:00Z")
+            self.assertEqual(entry["blocker_analysis_source"], "fallback")
+            self.assertEqual(entry["blocker_retry_after"], "2026-12-18T13:00:00Z")
+            self.assertEqual(entry["analyzed_ancestor_prs"], [10, 30])
+
+            # blocker_retry_after MUST be stripped when blocker_analysis_source != "fallback"
+            non_fb = _normalize_pending_conflicts(
+                {
+                    sha_main: {
+                        **raw_pending[sha_main],
+                        "blocker_analysis_source": "llm",
+                    }
+                }
+            )
+            self.assertNotIn("blocker_retry_after", non_fb[sha_main.lower()])
+
+            # Save and reload round-trip including conflict_tracking_issue_hash
+            save_direct_sync_state(
+                st_path,
+                {
+                    "pending_conflicts": norm,
+                    "conflict_tracking_issue_hash": "abc123hash",
+                },
+            )
+            loaded = load_direct_sync_state(st_path)
+            self.assertEqual(loaded["conflict_tracking_issue_hash"], "abc123hash")
+            self.assertEqual(loaded["pending_conflicts"][sha_main.lower()], entry)
+
+    def test_reconcile_pending_conflicts_blocker_aware_suppression_and_safety_valve(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(
+                clone_dir,
+                {
+                    "src/unrelated.cpp": "int u = 0;\n",
+                    "src/wallet/wallet.h": "int w = 0;\n",
+                    "src/net/prereq.h": "int p = 0;\n",
+                    "src/bench/foo.cpp": "int foo() { return 0; }\n",
+                    "doc/notes.md": "v0\n",
+                },
+                "Base",
+            )
+            # Master advances on target branch:
+            run_git(["checkout", "-b", "target_branch", c0], cwd=clone_dir)
+            c_unrelated = _commit(clone_dir, {"src/unrelated.cpp": "int u = 1;\n"}, "Unrelated C++ change")
+            c_watched_err = _commit(clone_dir, {"src/wallet/wallet.h": "int w = 1;\n"}, "Touch compile_error_file")
+            c_watched_pr = _commit(clone_dir, {"src/net/prereq.h": "int p = 1;\n"}, "Touch live blocker PR file")
+            c_docs_after = _commit(clone_dir, {"doc/notes.md": "v1\n"}, "Docs update after blocker cleared")
+
+            # Upstream PR commit cleanly cherry-picks onto all target commits
+            run_git(["checkout", "master"], cwd=clone_dir)
+            c_up_base = _commit(clone_dir, {"doc/up.md": "up\n"}, "Upstream base")
+            c_blocked = _commit(clone_dir, {"src/bench/foo.cpp": "int foo() { return 42; }\n"}, "Blocked bench PR")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+
+            state: dict[str, Any] = {
+                "conflicts": [c_blocked],
+                "pending_conflicts": {
+                    c_blocked: {
+                        "upstream_base_sha": c_up_base,
+                        "pr_title": "Bench foo PR",
+                        "conflict_files": ["src/bench/foo.cpp"],
+                        "compile_error_files": ["src/wallet/wallet.h"],
+                        "reason": "missing wallet helper",
+                        "recorded_at": "2026-12-18T00:00:00Z",
+                        "kind": "semantic_compile",
+                        "last_attempted_base_sha": c0,
+                        "blocking_prs": [30],
+                        "blocking_pending_shas": [],
+                        "blocker_summary": "Waiting on #30",
+                        "blocker_confidence": "high",
+                        "blocker_analyzed_at": "2026-12-18T01:00:00Z",
+                        "blocker_analysis_source": "llm",
+                        "analyzed_ancestor_prs": [30],
+                    }
+                },
+            }
+            save_direct_sync_state(st_path, state)
+
+            open_pr_index: dict[int, dict[str, Any]] = {
+                30: {
+                    "number": 30,
+                    "title": "Prereq net PR",
+                    "draft": False,
+                    "upstream_sha": c_up_base,
+                    "files": frozenset({"src/net/prereq.h"}),
+                }
+            }
+
+            pipeline_calls: list[str] = []
+            compile_mode = {"fail": True}
+
+            def _pipeline(cfg_a, pr_a, **kw):  # noqa: ANN001
+                pipeline_calls.append(pr_a.base_sha)
+                if compile_mode["fail"]:
+                    return PipelineResult(
+                        pr_number=0,
+                        ok=False,
+                        target_compile_failed=True,
+                        target_compile_error="/data/worktrees/dynamic/src/wallet/wallet.h:12: error: missing Foo\n",
+                    )
+                return PipelineResult(pr_number=0, ok=True, final_markdown="LGTM\nTriage: routine")
+
+            real_run_git = run_git
+
+            def _no_push_git(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            fake_rest = mock.MagicMock()
+            fake_rest._rest_request.return_value = (200, json.dumps({"number": 88, "html_url": "https://github.com/example-org/example-repo/pull/88"}))
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_no_push_git),
+                mock.patch("bitcoin_review_bot.direct_sync._find_existing_target_pr", return_value=""),
+                mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                mock.patch("sys.stdout", stdout_buf),
+            ):
+                # 1. Unrelated C++ commit on master while #30 is still open -> suppressed (0 pipeline calls)
+                _reconcile_pending_conflicts(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c0,
+                    target_base_sha=c_unrelated,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=fake_rest,
+                    recent_target_prs=[],
+                    fork_owner="example-user",
+                    state=state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipeline,
+                    open_pr_index=open_pr_index,
+                )
+                self.assertEqual(pipeline_calls, [])
+                self.assertIn("skipping retry", stdout_buf.getvalue())
+
+                # 2. Watched-file safety valve (compile_error_files): master touches src/wallet/wallet.h -> retries immediately!
+                _reconcile_pending_conflicts(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_unrelated,
+                    target_base_sha=c_watched_err,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=fake_rest,
+                    recent_target_prs=[],
+                    fork_owner="example-user",
+                    state=state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipeline,
+                    open_pr_index=open_pr_index,
+                )
+                self.assertEqual(len(pipeline_calls), 1)
+                # On retry failure, compile_error_files and existing blocker metadata MUST be preserved
+                st_mid = load_direct_sync_state(st_path)
+                mid_entry = st_mid["pending_conflicts"][c_blocked]
+                self.assertEqual(mid_entry["compile_error_files"], ["src/wallet/wallet.h"])
+                self.assertEqual(mid_entry["blocking_prs"], [30])
+                self.assertEqual(mid_entry["blocker_summary"], "Waiting on #30")
+                self.assertEqual(mid_entry["analyzed_ancestor_prs"], [30])
+
+                # 3. Watched-file safety valve (live blocker PR files): master touches src/net/prereq.h -> retries immediately!
+                _reconcile_pending_conflicts(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_watched_err,
+                    target_base_sha=c_watched_pr,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=fake_rest,
+                    recent_target_prs=[],
+                    fork_owner="example-user",
+                    state=state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipeline,
+                    open_pr_index=open_pr_index,
+                )
+                self.assertEqual(len(pipeline_calls), 2)
+
+                # 4. Blocker PR #30 closes (removed from open_pr_index) + docs advance -> retries immediately & unblocks!
+                compile_mode["fail"] = False
+                _, _, _, _, changed_unblocked = _reconcile_pending_conflicts(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_watched_pr,
+                    target_base_sha=c_docs_after,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=fake_rest,
+                    recent_target_prs=[],
+                    fork_owner="example-user",
+                    state=state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipeline,
+                    open_pr_index={},
+                )
+                self.assertTrue(changed_unblocked)
+                self.assertEqual(len(pipeline_calls), 3)
+                self.assertEqual(load_direct_sync_state(st_path)["pending_conflicts"], {})
+
+    def test_audit_pending_conflicts_lifecycle_caps_cooldown_and_cycle_integration(self) -> None:
+        from dataclasses import replace as dc_replace
+        from datetime import timedelta
+        from bitcoin_review_bot.backends.base import ReviewerBackend
+        from bitcoin_review_bot.direct_sync import _audit_pending_conflicts
+        from bitcoin_review_bot.models import PreflightResult, StageRequest, StageResult
+
+        class _FakeAuditor(ReviewerBackend):
+            def __init__(self) -> None:
+                super().__init__("agy_cli")
+                self.credit_ok = True
+                self.next_prs: list[int] = [30]
+                self.calls: list[StageRequest] = []
+                self.credit_calls = 0
+
+            def check_credits(self, *, force: bool = False) -> PreflightResult:
+                self.credit_calls += 1
+                if not self.credit_ok:
+                    return PreflightResult(backend_name="agy_cli", ok=False, reason="low quota")
+                return PreflightResult(backend_name="agy_cli", ok=True, summary="ok")
+
+            def run_stage(self, request: StageRequest) -> StageResult:
+                self.calls.append(request)
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name="agy_cli",
+                    model="fake",
+                    body=json.dumps(
+                        {
+                            "blocking_prs": self.next_prs,
+                            "blocking_pending_shas": [],
+                            "summary": "Blocked by ancestor PR" if self.next_prs else "No open blocker found",
+                            "confidence": "high" if self.next_prs else "low",
+                        }
+                    ),
+                    usage=TokenUsage(prompt=10, completion=5, total=15),
+                    elapsed_s=0.1,
+                    rounds_used=1,
+                    help_wanted=False,
+                    ok=True,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.h": "int a();\n"}, "Base")
+            c_pr30 = _commit(clone_dir, {"src/a.h": "int a();\nint b();\n"}, "PR 30")
+            c_pr35 = _commit(clone_dir, {"src/c.h": "int c();\n"}, "PR 35")
+            c_up_base = _commit(clone_dir, {"doc/up.md": "up\n"}, "Up base")
+            c_blocked_a = _commit(clone_dir, {"src/a.cpp": "int x() { return b(); }\n"}, "Blocked A")
+            c_blocked_b = _commit(clone_dir, {"src/b.cpp": "int y() { return b(); }\n"}, "Blocked B")
+            c_desc = _commit(clone_dir, {"src/a.cpp": "int x() { return 2; }\n"}, "Future PR 40")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_up_base], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            cfg = dc_replace(
+                base_cfg,
+                pipeline=dc_replace(
+                    base_cfg.pipeline,
+                    conflict_auditor="agy_cli",
+                    conflict_audit_max_per_cycle=1,
+                ),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+            state: dict[str, Any] = {
+                "pending_conflicts": {
+                    c_blocked_a: {
+                        "upstream_base_sha": c_up_base,
+                        "pr_title": "Blocked A",
+                        "conflict_files": ["src/a.h"],
+                        "reason": "missing b",
+                        "recorded_at": "2026-12-18T00:00:00Z",
+                    },
+                    c_blocked_b: {
+                        "upstream_base_sha": c_up_base,
+                        "pr_title": "Blocked B",
+                        "conflict_files": ["src/a.h"],
+                        "reason": "missing b",
+                        "recorded_at": "2026-12-18T00:01:00Z",
+                    },
+                }
+            }
+            save_direct_sync_state(st_path, state)
+
+            open_pr_index: dict[int, dict[str, Any]] = {
+                30: {
+                    "number": 30,
+                    "title": "Prereq #30",
+                    "draft": False,
+                    "upstream_sha": c_pr30,
+                    "files": frozenset({"src/a.h"}),
+                }
+            }
+            auditor = _FakeAuditor()
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                # 1. Cycle 1: max_per_cycle=1 -> audits c_blocked_a only; c_blocked_b keeps blocker_analyzed_at unset
+                changed1 = _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertTrue(changed1)
+                self.assertEqual(len(auditor.calls), 1)
+                st1 = load_direct_sync_state(st_path)
+                self.assertEqual(st1["pending_conflicts"][c_blocked_a]["blocking_prs"], [30])
+                self.assertEqual(st1["pending_conflicts"][c_blocked_a]["analyzed_ancestor_prs"], [30])
+                self.assertNotIn("blocker_analyzed_at", st1["pending_conflicts"][c_blocked_b])
+
+                # 2. Cycle 2: audits deferred c_blocked_b; does not re-audit c_blocked_a
+                changed2 = _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertTrue(changed2)
+                self.assertEqual(len(auditor.calls), 2)
+                self.assertIn("blocker_analyzed_at", state["pending_conflicts"][c_blocked_b])
+
+                # 3. Steady cycle + future descendant PR #40 opening -> 0 LLM calls
+                open_pr_index[40] = {
+                    "number": 40,
+                    "title": "Future descendant PR #40",
+                    "draft": False,
+                    "upstream_sha": c_desc,
+                    "files": frozenset({"src/a.h"}),
+                }
+                changed3 = _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertFalse(changed3)
+                self.assertEqual(len(auditor.calls), 2)
+
+                # 4. Listed blocker #30 closes -> triggers re-audit (1 entry per cycle cap)
+                open_pr_index.pop(30)
+                auditor.next_prs = []
+                _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertEqual(len(auditor.calls), 3)
+                self.assertEqual(state["pending_conflicts"][c_blocked_a]["blocking_prs"], [])
+                self.assertEqual(state["pending_conflicts"][c_blocked_a]["analyzed_ancestor_prs"], [])
+
+                # Run once more so c_blocked_b also clears #30
+                _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertEqual(len(auditor.calls), 4)
+
+                # 5. Trigger 3: blocking_prs is empty and new ancestor PR #35 appears -> re-audits c_blocked_a
+                open_pr_index[35] = {
+                    "number": 35,
+                    "title": "New ancestor PR #35",
+                    "draft": False,
+                    "upstream_sha": c_pr35,
+                    "files": frozenset({"src/c.h"}),
+                }
+                auditor.next_prs = [35]
+                _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertEqual(len(auditor.calls), 5)
+                self.assertEqual(state["pending_conflicts"][c_blocked_a]["blocking_prs"], [35])
+
+                # 6. Fallback cooldown: check_credits fails on c_blocked_b -> fallback + 60m retry_after
+                auditor.credit_ok = False
+                _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertEqual(state["pending_conflicts"][c_blocked_b]["blocker_analysis_source"], "fallback")
+                self.assertIn("blocker_retry_after", state["pending_conflicts"][c_blocked_b])
+                credits_before_cooldown = auditor.credit_calls
+
+                # During cooldown, even a new ancestor PR (trigger 3) MUST NOT call check_credits/LLM
+                auditor.credit_ok = True
+                open_pr_index[36] = {
+                    "number": 36,
+                    "title": "Another ancestor PR #36",
+                    "draft": False,
+                    "upstream_sha": c_pr30,
+                    "files": frozenset({"src/a.h"}),
+                }
+                state["pending_conflicts"][c_blocked_b]["blocking_prs"] = []
+                _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertEqual(auditor.credit_calls, credits_before_cooldown)
+
+                # Once blocker_retry_after expires, trigger 4 runs LLM again
+                past_iso = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                state["pending_conflicts"][c_blocked_b]["blocker_retry_after"] = past_iso
+                auditor.next_prs = [35]
+                _audit_pending_conflicts(
+                    cfg,
+                    target_base_sha=c0,
+                    state=state,
+                    state_path=st_path,
+                    open_pr_index=open_pr_index,
+                    dry_run=False,
+                    secrets=(),
+                    auditor_backend_override=auditor,
+                )
+                self.assertEqual(auditor.credit_calls, credits_before_cooldown + 1)
+                self.assertEqual(state["pending_conflicts"][c_blocked_b]["blocker_analysis_source"], "llm")
+                self.assertNotIn("blocker_retry_after", state["pending_conflicts"][c_blocked_b])
+
+                # 7. run_direct_sync_cycle integration: idle upstream + same target_base still backfills & updates issue when not dry_run
+                cfg_idle = dc_replace(
+                    cfg,
+                    direct_sync=dc_replace(cfg.direct_sync, review_target_prs=False),
+                )
+                save_direct_sync_state(
+                    st_path,
+                    {
+                        "last_seen_sha": c_up_base,
+                        "last_target_base_sha": c0,
+                        "conflicts": [c_blocked_a],
+                        "pending_conflicts": {
+                            c_blocked_a: {
+                                "upstream_base_sha": c_up_base,
+                                "pr_title": "Blocked A",
+                                "conflict_files": ["src/a.h"],
+                                "reason": "missing b",
+                                "recorded_at": "2026-12-18T00:00:00Z",
+                            }
+                        },
+                    },
+                )
+                auditor_idle = _FakeAuditor()
+                auditor_idle.next_prs = [35]
+                issue_posts: list[dict[str, Any]] = []
+
+                def _idle_rest(method: str, path: str, token: str, **kw: Any) -> tuple[int, str]:
+                    if method == "GET" and "/pulls?" in path:
+                        return 200, json.dumps(
+                            [
+                                {
+                                    "number": 35,
+                                    "state": "open",
+                                    "draft": False,
+                                    "title": "New ancestor PR #35",
+                                    "base": {"ref": "master"},
+                                    "head": {"ref": "mirror/pr-35", "sha": "5" * 40},
+                                    "body": f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_pr35}",
+                                }
+                            ]
+                        )
+                    if method == "GET" and "/pulls/35/files" in path:
+                        return 200, json.dumps([{"filename": "src/c.h"}])
+                    if method == "GET" and "/issues?" in path:
+                        return 200, "[]"
+                    if method == "POST" and path.endswith("/issues"):
+                        issue_posts.append(dict(kw.get("payload") or {}))
+                        return 201, json.dumps({"number": 55, "user": {"id": 1, "type": "Bot"}})
+                    return 200, "[]"
+
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync.resolve_secret", return_value="ghp_test"),
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up_base, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                    mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                    mock.patch.object(GitHubClient, "_rest_request", side_effect=_idle_rest),
+                ):
+                    # dry_run=True exits early without auditing
+                    ok_dry = run_direct_sync_cycle(cfg_idle, dry_run=True, auditor_backend_override=auditor_idle)
+                    self.assertTrue(ok_dry)
+                    self.assertEqual(len(auditor_idle.calls), 0)
+                    self.assertEqual(len(issue_posts), 0)
+
+                    # dry_run=False runs _audit_pending_conflicts + _sync_conflict_tracking_issue
+                    ok_live = run_direct_sync_cycle(cfg_idle, dry_run=False, auditor_backend_override=auditor_idle)
+                    self.assertTrue(ok_live)
+                    self.assertEqual(len(auditor_idle.calls), 1)
+                    self.assertEqual(len(issue_posts), 1)
+                    self.assertIn("- Blocked by: #35", issue_posts[0]["body"])
+                    st_idle = load_direct_sync_state(st_path)
+                    self.assertEqual(st_idle["pending_conflicts"][c_blocked_a]["blocking_prs"], [35])
+                    self.assertTrue(st_idle["conflict_tracking_issue_hash"])
+
+    def test_conflict_tracking_issue_formatting_hash_dedup_and_discord_items(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            _compute_conflict_tracking_issue_hash,
+            _format_conflict_tracking_issue_body,
+            _format_rolling_issue_discord_items,
+            _sync_conflict_tracking_issue,
+        )
+
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        long_title = "Merge bitcoin/bitcoin#37999: " + ("very_long_component_name_" * 10)
+        pending_map = {
+            sha_a: {
+                "upstream_base_sha": "0" * 40,
+                "pr_title": long_title,
+                "conflict_files": ["src/bench/foo.cpp"],
+                "reason": "missing symbol",
+                "recorded_at": "2026-12-18T00:00:00Z",
+                "kind": "semantic_compile",
+                "blocking_prs": [30, 99],
+                "blocking_pending_shas": [sha_b],
+                "blocker_summary": "Needs #30 and bitcoin/bitcoin#36895 from @alice in src/net.h.",
+            },
+            sha_b: {
+                "upstream_base_sha": "0" * 40,
+                "pr_title": "Earlier pending PR #12",
+                "conflict_files": ["src/net.h"],
+                "reason": "textual conflict",
+                "recorded_at": "2026-12-18T00:00:00Z",
+                "blocking_prs": [],
+                "blocking_pending_shas": [],
+            },
+        }
+        open_pr_index = {
+            30: {
+                "number": 30,
+                "title": "Add `NetHelper` for #12",
+                "draft": False,
+                "files": frozenset({"src/net.h"}),
+            }
+        }
+
+        body_base1 = _format_conflict_tracking_issue_body(
+            pending_map,
+            target_repo="example-org/example-repo",
+            target_base="master",
+            target_base_sha="111111111111" + "0" * 28,
+            open_pr_index=open_pr_index,
+        )
+        body_base2 = _format_conflict_tracking_issue_body(
+            pending_map,
+            target_repo="example-org/example-repo",
+            target_base="master",
+            target_base_sha="222222222222" + "0" * 28,
+            open_pr_index=open_pr_index,
+        )
+        # Closed PR #99 must not appear; live #30 and pending sha_b appear with clickable local #30
+        self.assertIn(
+            "- Blocked by: #30 (`Add 'NetHelper' for '#12'`), pending conflict `bbbbbbbbbbbb` (`Earlier pending PR '#12'`)",
+            body_base1,
+        )
+        self.assertNotIn("#99", body_base1)
+        self.assertIn("- Analysis: Needs `#30` and `bitcoin/bitcoin#36895` from `@alice` in src/net.h.", body_base1)
+
+        # Semantic hash ignores volatile target_base_sha[:12] header line
+        h1 = _compute_conflict_tracking_issue_hash(body_base1, is_open=True)
+        h2 = _compute_conflict_tracking_issue_hash(body_base2, is_open=True)
+        self.assertEqual(h1, h2)
+        self.assertNotEqual(h1, _compute_conflict_tracking_issue_hash(body_base1, is_open=False))
+
+        # Discord rolling items: [blocked by ...] never clipped by 180-char slice
+        discord_items = _format_rolling_issue_discord_items(pending_map, open_pr_index)
+        self.assertEqual(len(discord_items), 2)
+        self.assertLessEqual(len(discord_items[0]), 180)
+        self.assertTrue(discord_items[0].endswith(f"[blocked by #30, pending {sha_b[:12]}]"))
+        self.assertEqual(discord_items[0].count("`") % 2, 0)
+        self.assertNotIn("#99", discord_items[0])
+
+        # _sync_conflict_tracking_issue skips redundant PATCH + Discord notification when hash matches
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = state_file_path(Path(tmp))
+            state: dict[str, Any] = {
+                "pending_conflicts": pending_map,
+                "conflict_tracking_issue_number": 55,
+                "conflict_tracking_issue_hash": "",
+            }
+            patch_calls: list[dict[str, Any]] = []
+            webhook_calls: list[tuple[str, dict[str, Any]]] = []
+
+            class _FakeRest:
+                def _rest_request(self, method: str, path: str, token: str, **kw: Any) -> tuple[int, str]:
+                    if method == "PATCH":
+                        patch_calls.append(dict(kw.get("payload") or {}))
+                        return 200, json.dumps({"number": 55})
+                    return 200, "{}"
+
+            notifier = DiscordWebhookNotifier(
+                "https://discord.com/api/webhooks/1/test",
+                http_post_fn=lambda url, body, **kw: (webhook_calls.append((url, json.loads(body.decode("utf-8")))), 204)[1],
+                sleep_fn=lambda _: None,
+            )
+            ds = DirectSyncConfig(
+                target_repo="example-org/example-repo",
+                app_client_id="Iv23liTest",
+                app_private_key_path=Path(tmp) / "app.pem",
+                fork_repo="example-user/fork",
+            )
+
+            _sync_conflict_tracking_issue(
+                ds,
+                read_token="ghp_tok",
+                get_app_token=lambda: "ghs_tok",
+                rest_client=_FakeRest(),  # type: ignore[arg-type]
+                state=state,
+                state_path=st_path,
+                target_base_sha="111111111111" + "0" * 28,
+                secrets=(),
+                notifier=notifier,
+                open_pr_index=open_pr_index,
+            )
+            self.assertEqual(len(patch_calls), 1)
+            self.assertEqual(len(webhook_calls), 1)
+            self.assertEqual(state["conflict_tracking_issue_hash"], h1)
+            desc = str(webhook_calls[0][1].get("content") or "")
+            self.assertIn(f"[blocked by #30, pending {sha_b[:12]}]", desc)
+
+            # Second call with different target_base_sha[:12] but identical semantic entries -> 0 PATCH, 0 webhook!
+            _sync_conflict_tracking_issue(
+                ds,
+                read_token="ghp_tok",
+                get_app_token=lambda: "ghs_tok",
+                rest_client=_FakeRest(),  # type: ignore[arg-type]
+                state=state,
+                state_path=st_path,
+                target_base_sha="222222222222" + "0" * 28,
+                secrets=(),
+                notifier=notifier,
+                open_pr_index=open_pr_index,
+            )
+            self.assertEqual(len(patch_calls), 1)
+            self.assertEqual(len(webhook_calls), 1)
+
+    def test_discord_leading_long_backtick_span_and_reason_truncation_backtick_balance(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            _format_conflict_tracking_issue_body,
+            _format_rolling_issue_discord_items,
+        )
+
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        long_leading_backtick_title = "`" + ("very_long_code_span_" * 10) + "`"
+        open_pr_index = {
+            n: {"number": n, "title": f"PR {n}", "draft": False, "files": frozenset({"src/a.h"})}
+            for n in (10, 20, 30, 40)
+        }
+        pending_map = {
+            sha_a: {
+                "upstream_base_sha": "0" * 40,
+                "pr_title": long_leading_backtick_title,
+                "conflict_files": ["src/a.cpp"],
+                "reason": ("x" * 440) + " `unclosed_backtick_in_reason_beyond_447` #36895",
+                "recorded_at": "2026-12-18T00:00:00Z",
+                "blocking_prs": [10, 20, 30, 40],
+                "blocking_pending_shas": [],
+            },
+            sha_b: {
+                "upstream_base_sha": "0" * 40,
+                "pr_title": "Ref check",
+                "conflict_files": ["src/b.cpp"],
+                "reason": ("x" * 410) + " #36895 " + ("y" * 20) + " `unclosed_backtick_in_reason_beyond_447`",
+                "recorded_at": "2026-12-18T00:00:00Z",
+                "blocking_prs": [],
+                "blocking_pending_shas": [],
+            },
+        }
+
+        items = _format_rolling_issue_discord_items({sha_a: pending_map[sha_a]}, open_pr_index)
+        self.assertEqual(len(items), 1)
+        self.assertLessEqual(len(items[0]), 180)
+        self.assertTrue(items[0].endswith("[blocked by #10, #20, #30]"))
+        self.assertEqual(items[0].count("`") % 2, 0)
+
+        body = _format_conflict_tracking_issue_body(
+            pending_map,
+            target_repo="example-org/example-repo",
+            target_base="master",
+            target_base_sha="1" * 40,
+            open_pr_index=open_pr_index,
+        )
+        reason_lines = [ln for ln in body.splitlines() if ln.startswith("- Reason: ")]
+        self.assertEqual(len(reason_lines), 2)
+        for rline in reason_lines:
+            self.assertEqual(rline.count("`") % 2, 0, msg=f"Unbalanced backticks in {rline!r}")
+        self.assertIn("`#36895`", reason_lines[1])
+
 
 if __name__ == "__main__":
     unittest.main()

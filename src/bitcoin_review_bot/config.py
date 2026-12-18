@@ -48,6 +48,11 @@ _PIPELINE_KEYS = frozenset(
         "test_auditor",
         "test_max_rounds",
         "conflict_resolver",
+        "conflict_auditor",
+        "conflict_audit_max_rounds",
+        "conflict_audit_soft_timeout_s",
+        "conflict_audit_hard_timeout_s",
+        "conflict_audit_max_per_cycle",
         "fallback_on_failure",
         "max_rounds_src",
         "max_rounds_other",
@@ -217,6 +222,11 @@ class PipelineConfig:
     test_soft_timeout_s: float = 180.0
     test_hard_timeout_s: float = 240.0
     conflict_resolver: str = ""
+    conflict_auditor: str = ""
+    conflict_audit_max_rounds: int = 4
+    conflict_audit_soft_timeout_s: float = 90.0
+    conflict_audit_hard_timeout_s: float = 150.0
+    conflict_audit_max_per_cycle: int = 3
     post_review_auditor: str = ""
     post_review_max_rounds: int = 6
     post_review_soft_timeout_s: float = 150.0
@@ -776,6 +786,32 @@ def load_config(path: Path) -> BotConfig:
         raise ConfigError(
             f"pipeline.conflict_resolver references unknown backend {conflict_resolver!r} (available: {sorted(backends)})."
         )
+    conflict_auditor = _as_str(pipe_tbl.get("conflict_auditor", ""), "pipeline.conflict_auditor")
+    if conflict_auditor and conflict_auditor not in backends:
+        raise ConfigError(
+            f"pipeline.conflict_auditor references unknown backend {conflict_auditor!r} (available: {sorted(backends)})."
+        )
+    conflict_audit_max_rounds = _as_positive_int(
+        pipe_tbl.get("conflict_audit_max_rounds", 4),
+        "pipeline.conflict_audit_max_rounds",
+    )
+    conflict_audit_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("conflict_audit_soft_timeout_s", 90.0),
+        "pipeline.conflict_audit_soft_timeout_s",
+    )
+    conflict_audit_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("conflict_audit_hard_timeout_s", 150.0),
+        "pipeline.conflict_audit_hard_timeout_s",
+    )
+    if conflict_audit_hard_timeout_s < conflict_audit_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.conflict_audit_hard_timeout_s ({conflict_audit_hard_timeout_s}) must be >= "
+            f"pipeline.conflict_audit_soft_timeout_s ({conflict_audit_soft_timeout_s})."
+        )
+    conflict_audit_max_per_cycle = _as_positive_int(
+        pipe_tbl.get("conflict_audit_max_per_cycle", 3),
+        "pipeline.conflict_audit_max_per_cycle",
+    )
     test_max_rounds = _as_positive_int(
         pipe_tbl.get("test_max_rounds", 8),
         "pipeline.test_max_rounds",
@@ -923,6 +959,11 @@ def load_config(path: Path) -> BotConfig:
         test_soft_timeout_s=test_soft_timeout_s,
         test_hard_timeout_s=test_hard_timeout_s,
         conflict_resolver=conflict_resolver,
+        conflict_auditor=conflict_auditor,
+        conflict_audit_max_rounds=conflict_audit_max_rounds,
+        conflict_audit_soft_timeout_s=conflict_audit_soft_timeout_s,
+        conflict_audit_hard_timeout_s=conflict_audit_hard_timeout_s,
+        conflict_audit_max_per_cycle=conflict_audit_max_per_cycle,
         post_review_auditor=post_review_auditor,
         post_review_max_rounds=post_review_max_rounds,
         post_review_soft_timeout_s=post_review_soft_timeout_s,

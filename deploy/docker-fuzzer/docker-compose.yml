@@ -11,11 +11,14 @@ services:
     init: true
     cap_drop:
       - ALL
+    # PID 1 tini (UID 0) needs KILL to forward SIGTERM to UID 1000 children; gosu clears
+    # all capabilities before execing the app process.
     cap_add:
       - SETUID
       - SETGID
       - CHOWN
       - FOWNER
+      - KILL
     security_opt:
       - no-new-privileges:true
     pids_limit: 512

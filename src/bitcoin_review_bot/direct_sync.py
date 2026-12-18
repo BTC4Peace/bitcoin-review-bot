@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import inspect
 import json
 import os
@@ -26,6 +27,12 @@ from bitcoin_review_bot.config import (
     resolve_post_review_webhook_url,
     resolve_secret,
     resolve_webhook_url,
+)
+from bitcoin_review_bot.conflict_auditor import (
+    extract_compiler_diagnostic_files,
+    extract_upstream_sha_from_pr,
+    find_upstream_ancestor_prs,
+    run_conflict_audit,
 )
 from bitcoin_review_bot.conflict_resolver import (
     ConflictResolution,
@@ -812,6 +819,8 @@ def _normalize_auto_resolved_prs(raw_map: Any) -> dict[str, dict[str, Any]]:
 _CONFLICT_TRACKER_MARKER = "<!-- review-bot-conflict-tracker -->"
 _CONFLICT_TRACKER_TITLE = "[Sync] Upstream merges awaiting manual rebase"
 _MAX_DRAFT_PATCH_BYTES = 1_048_576
+_CONFLICT_AUDIT_FALLBACK_COOLDOWN_S = 3600
+_MAX_DISCORD_ROLLING_LINE_CHARS = 180
 
 
 def _resolve_worker_client(
@@ -1087,6 +1096,22 @@ def _summarize_semantic_compile_error(
     return reason[:800], sorted(affected)
 
 
+def _normalize_repo_rel_paths(raw_paths: Any, *, max_items: int = 20) -> list[str]:
+    if not isinstance(raw_paths, list):
+        return []
+    found: set[str] = set()
+    for item in raw_paths:
+        if not isinstance(item, str):
+            continue
+        norm = item.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm.startswith("/") or ".." in norm.split("/"):
+            continue
+        found.add(norm)
+    return sorted(found)[:max_items]
+
+
 def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
     cleaned: dict[str, dict[str, Any]] = {}
     if not isinstance(raw_map, Mapping):
@@ -1094,7 +1119,7 @@ def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
     for sha, val in raw_map.items():
         if not isinstance(sha, str) or not _SHA40_RE.fullmatch(sha.strip()) or not isinstance(val, Mapping):
             continue
-        norm_sha = sha.strip()
+        norm_sha = sha.strip().lower()
         up_base = str(val.get("upstream_base_sha") or "").strip()
         if not _SHA40_RE.fullmatch(up_base):
             continue
@@ -1119,6 +1144,62 @@ def _normalize_pending_conflicts(raw_map: Any) -> dict[str, dict[str, Any]]:
             entry["last_attempted_base_sha"] = last_att
         if bool(val.get("subtree_checked", False)):
             entry["subtree_checked"] = True
+
+        compile_error_files = _normalize_repo_rel_paths(val.get("compile_error_files"), max_items=20)
+        if compile_error_files:
+            entry["compile_error_files"] = compile_error_files
+
+        if isinstance(val.get("blocking_prs"), list):
+            bprs = sorted(
+                {
+                    item
+                    for item in val["blocking_prs"]
+                    if isinstance(item, int) and not isinstance(item, bool) and item > 0
+                }
+            )[:10]
+            entry["blocking_prs"] = bprs
+
+        if isinstance(val.get("blocking_pending_shas"), list):
+            bps = sorted(
+                {
+                    str(item).strip().lower()
+                    for item in val["blocking_pending_shas"]
+                    if isinstance(item, str) and _SHA40_RE.fullmatch(item.strip())
+                }
+            )[:10]
+            entry["blocking_pending_shas"] = bps
+
+        bsum = str(val.get("blocker_summary") or "").strip()[:300]
+        if bsum:
+            entry["blocker_summary"] = bsum
+
+        bconf = str(val.get("blocker_confidence") or "").strip().lower()
+        if bconf in ("high", "medium", "low"):
+            entry["blocker_confidence"] = bconf
+
+        bat_dt = _parse_github_iso_utc(val.get("blocker_analyzed_at"))
+        if bat_dt is not None:
+            entry["blocker_analyzed_at"] = bat_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        bsrc = str(val.get("blocker_analysis_source") or "").strip().lower()
+        if bsrc in ("llm", "deterministic", "fallback"):
+            entry["blocker_analysis_source"] = bsrc
+
+        if entry.get("blocker_analysis_source") == "fallback":
+            bra_dt = _parse_github_iso_utc(val.get("blocker_retry_after"))
+            if bra_dt is not None:
+                entry["blocker_retry_after"] = bra_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        if isinstance(val.get("analyzed_ancestor_prs"), list):
+            anc_prs = sorted(
+                {
+                    item
+                    for item in val["analyzed_ancestor_prs"]
+                    if isinstance(item, int) and not isinstance(item, bool) and item > 0
+                }
+            )
+            entry["analyzed_ancestor_prs"] = anc_prs
+
         cleaned[norm_sha] = entry
     return cleaned
 
@@ -1180,6 +1261,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
             "auto_resolved_prs": {},
             "pending_conflicts": {},
             "conflict_tracking_issue_number": None,
+            "conflict_tracking_issue_hash": "",
             "webhook_quota_alert_active": False,
             "webhook_last_detected_ref": "",
             "held_security_reviews": [],
@@ -1210,6 +1292,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         "conflict_tracking_issue_number": _normalize_issue_number(
             raw.get("conflict_tracking_issue_number")
         ),
+        "conflict_tracking_issue_hash": str(raw.get("conflict_tracking_issue_hash") or "").strip(),
         "webhook_quota_alert_active": bool(raw.get("webhook_quota_alert_active", False)),
         "webhook_last_detected_ref": str(raw.get("webhook_last_detected_ref") or "").strip(),
         "held_security_reviews": _normalize_held_security_reviews(raw.get("held_security_reviews")),
@@ -1240,6 +1323,7 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         "conflict_tracking_issue_number": _normalize_issue_number(
             state.get("conflict_tracking_issue_number")
         ),
+        "conflict_tracking_issue_hash": str(state.get("conflict_tracking_issue_hash") or "").strip(),
         "webhook_quota_alert_active": bool(state.get("webhook_quota_alert_active", False)),
         "webhook_last_detected_ref": str(state.get("webhook_last_detected_ref") or "").strip(),
         "held_security_reviews": _normalize_held_security_reviews(state.get("held_security_reviews")),
@@ -1834,8 +1918,9 @@ def _refresh_open_pr_files_cache(
     open_prs: Sequence[Mapping[str, Any]],
     *,
     dry_run: bool = False,
+    clone_dir: Path | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Maintain a head_sha-keyed cache of changed files per open PR on target_repo."""
+    """Maintain a head_sha-keyed cache of changed files and upstream SHA per open PR on target_repo."""
     cache_path = Path(work_dir) / _OPEN_PR_FILES_CACHE_FILE
     cached_raw: dict[str, dict[str, Any]] = {}
     try:
@@ -1870,17 +1955,27 @@ def _refresh_open_pr_files_cache(
             continue
         title = str(pr.get("title") or "").strip()
         is_draft = bool(pr.get("draft", False))
+        extracted_up_sha = extract_upstream_sha_from_pr(pr, clone_dir)
 
         pr_key = str(pr_num)
         prev = cached_raw.get(pr_key)
         files: list[str] | None = None
+        effective_up_sha = extracted_up_sha
         if (
             isinstance(prev, dict)
             and str(prev.get("head_sha") or "").strip().lower() == head_sha
             and isinstance(prev.get("files"), list)
         ):
             files = [str(f).strip() for f in prev["files"] if isinstance(f, str) and str(f).strip()]
-            if prev.get("title") != title or bool(prev.get("draft", False)) != is_draft:
+            prev_up_sha = str(prev.get("upstream_sha") or "").strip().lower()
+            if not effective_up_sha and _SHA40_RE.fullmatch(prev_up_sha):
+                effective_up_sha = prev_up_sha
+            if (
+                prev.get("title") != title
+                or bool(prev.get("draft", False)) != is_draft
+                or "upstream_sha" not in prev
+                or (effective_up_sha and prev_up_sha != effective_up_sha)
+            ):
                 dirty = True
         elif not dry_run:
             try:
@@ -1910,6 +2005,7 @@ def _refresh_open_pr_files_cache(
             "head_sha": head_sha,
             "title": title[:256],
             "draft": is_draft,
+            "upstream_sha": effective_up_sha,
             "files": files,
         }
         next_cache[pr_key] = rec
@@ -1919,6 +2015,7 @@ def _refresh_open_pr_files_cache(
                 "head_sha": head_sha,
                 "title": rec["title"],
                 "draft": is_draft,
+                "upstream_sha": effective_up_sha,
                 "files": frozenset(files),
             }
 
@@ -1959,49 +2056,129 @@ def _format_overlapping_open_prs(
     exclude_pr_number: int | None = None,
     max_prs: int = 10,
     max_bytes: int = 4_096,
+    clone_dir: Path | None = None,
+    upstream_base_sha: str = "",
+    blocked_sha: str = "",
+    max_ancestor_prs: int = 6,
 ) -> str:
-    """Format open PRs on target_repo touching overlapping files (Ready PRs & src/ overlaps first)."""
-    if not open_pr_index or not changed_files:
+    """Format open PRs on target_repo touching overlapping files and recent upstream-ancestor PRs."""
+    if not open_pr_index:
         return ""
     norm_changed = {
         str(f).strip().replace("\\", "/").lstrip("./")
         for f in changed_files
         if isinstance(f, str) and str(f).strip()
     }
-    if not norm_changed:
+    has_ancestor_lookup = clone_dir is not None and bool(str(upstream_base_sha or "").strip())
+    if not norm_changed and not has_ancestor_lookup:
         return ""
 
     matches: list[tuple[int, int, int, int, str, bool, list[str]]] = []
-    for pr_num, meta in open_pr_index.items():
-        if exclude_pr_number is not None and pr_num == exclude_pr_number:
-            continue
-        raw_files = meta.get("files")
-        if not raw_files:
-            continue
-        pr_files = set(raw_files)
-        overlap = sorted(norm_changed & pr_files)
-        if not overlap:
-            continue
-        src_overlap = sum(1 for f in overlap if f.startswith("src/"))
-        is_draft = bool(meta.get("draft", False))
-        title = str(meta.get("title") or "").strip()
-        matches.append((1 if is_draft else 0, -src_overlap, -len(overlap), pr_num, title, is_draft, overlap))
-
-    if not matches:
-        return ""
+    if norm_changed:
+        for pr_num, meta in open_pr_index.items():
+            if exclude_pr_number is not None and pr_num == exclude_pr_number:
+                continue
+            raw_files = meta.get("files")
+            if not raw_files:
+                continue
+            pr_files = set(raw_files)
+            overlap = sorted(norm_changed & pr_files)
+            if not overlap:
+                continue
+            src_overlap = sum(1 for f in overlap if f.startswith("src/"))
+            is_draft = bool(meta.get("draft", False))
+            title = str(meta.get("title") or "").strip()
+            matches.append((1 if is_draft else 0, -src_overlap, -len(overlap), pr_num, title, is_draft, overlap))
 
     matches.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
-    lines: list[str] = [
-        "Open PRs on the target branch touching overlapping files (possible unmerged prerequisites):"
-    ]
-    for _, _, _, pr_num, title, is_draft, overlap in matches[:max_prs]:
-        state_tag = "Draft" if is_draft else "Ready"
-        clean_title = neutralize_github_refs(" ".join(title.split()))[:140]
-        shown = ", ".join(f"`{f}`" for f in overlap[:8])
-        extra = f", +{len(overlap) - 8} more" if len(overlap) > 8 else ""
-        lines.append(
-            f"- PR #{pr_num} [{state_tag}]: {clean_title} — overlapping files ({len(overlap)}): {shown}{extra}"
+    shown_matches = matches[:max_prs]
+    shown_pr_nums = {row[3] for row in shown_matches}
+
+    ancestor_rows: list[tuple[int, int, int, int, str, bool, list[str]]] = []
+    if has_ancestor_lookup and max_ancestor_prs > 0:
+        assert clone_dir is not None
+        ancestor_pairs = find_upstream_ancestor_prs(
+            clone_dir,
+            upstream_base_sha,
+            open_pr_index,
+            blocked_sha=blocked_sha,
         )
+        for pr_num, distance in ancestor_pairs:
+            if exclude_pr_number is not None and pr_num == exclude_pr_number:
+                continue
+            if pr_num in shown_pr_nums:
+                continue
+            meta = open_pr_index.get(pr_num)
+            if not isinstance(meta, Mapping):
+                continue
+            pr_files = sorted(
+                {
+                    str(f).strip().replace("\\", "/").lstrip("./")
+                    for f in (meta.get("files") or ())
+                    if isinstance(f, str) and str(f).strip()
+                }
+            )
+            touches_src_header = any(
+                f.startswith("src/") and f.endswith((".h", ".hh", ".hpp", ".hxx"))
+                for f in pr_files
+            )
+            is_draft = bool(meta.get("draft", False))
+            title = str(meta.get("title") or "").strip()
+            ancestor_rows.append(
+                (
+                    1 if is_draft else 0,
+                    0 if touches_src_header else 1,
+                    distance,
+                    pr_num,
+                    title,
+                    is_draft,
+                    pr_files,
+                )
+            )
+        ancestor_rows.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
+        ancestor_rows = ancestor_rows[:max_ancestor_prs]
+
+    if not shown_matches and not ancestor_rows:
+        return ""
+
+    lines: list[str] = []
+    if shown_matches:
+        lines.append(
+            "Open PRs on the target branch touching overlapping files (possible unmerged prerequisites):"
+        )
+        for _, _, _, pr_num, title, is_draft, overlap in shown_matches:
+            state_tag = "Draft" if is_draft else "Ready"
+            clean_title = neutralize_github_refs(" ".join(title.split()))[:140]
+            shown = ", ".join(f"`{f}`" for f in overlap[:8])
+            extra = f", +{len(overlap) - 8} more" if len(overlap) > 8 else ""
+            lines.append(
+                f"- PR #{pr_num} [{state_tag}]: {clean_title} — overlapping files ({len(overlap)}): {shown}{extra}"
+            )
+
+    if ancestor_rows:
+        if lines:
+            lines.append("")
+            lines.append("Recent open upstream-ancestor PRs (possible header/API prerequisites):")
+        else:
+            lines.append(
+                "Recent open upstream-ancestor PRs on the target branch (possible header/API prerequisites):"
+            )
+        for _, _, distance, pr_num, title, is_draft, pr_files in ancestor_rows:
+            state_tag = "Draft" if is_draft else "Ready"
+            clean_title = neutralize_github_refs(" ".join(title.split()))[:140]
+            key_files = sorted(
+                pr_files,
+                key=lambda f: (0 if (f.startswith("src/") and f.endswith((".h", ".hh", ".hpp", ".hxx"))) else 1, f),
+            )
+            if key_files:
+                shown = ", ".join(f"`{f}`" for f in key_files[:6])
+                extra = f", +{len(key_files) - 6} more" if len(key_files) > 6 else ""
+                files_note = f" — files ({len(key_files)}): {shown}{extra}"
+            else:
+                files_note = ""
+            lines.append(
+                f"- PR #{pr_num} [{state_tag}] (upstream distance={distance}): {clean_title}{files_note}"
+            )
 
     text = "\n".join(lines)
     encoded = text.encode("utf-8", errors="replace")
@@ -4359,6 +4536,9 @@ def _reconcile_auto_resolved_prs(
                 open_pr_index,
                 auto_drop_files or _changed_files_in_range(cfg.repository.clone_dir, target_base_sha, clean_push_sha),
                 exclude_pr_number=pr_num,
+                clone_dir=cfg.repository.clone_dir,
+                upstream_base_sha=up_base,
+                blocked_sha=up_head,
             )
             dyn_target_kw: dict[str, Any] = (
                 {
@@ -4587,12 +4767,40 @@ def _reconcile_auto_resolved_prs(
     return daily_count, processed_new, preflight_blocked, deferred
 
 
+def _truncate_with_balanced_backticks(text: str, max_chars: int) -> str:
+    """Truncate text to at most max_chars without leaving an unclosed inline backtick span."""
+    if max_chars <= 0 or not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        raw = text[:max_chars]
+        if raw.count("`") % 2 == 1:
+            raw = raw.replace("`", "'")
+        return raw
+
+    clipped = text[: max_chars - 3].rstrip()
+    if clipped.count("`") % 2 == 1:
+        last_tick = clipped.rfind("`")
+        trimmed = clipped[:last_tick].rstrip() if last_tick >= 0 else ""
+        if trimmed:
+            clipped = trimmed
+        else:
+            if max_chars >= 5:
+                inner = text[: max_chars - 4].rstrip()
+                if len(inner) > 1 and inner.count("`") % 2 == 1:
+                    return f"{inner}`..."
+            clipped = clipped.replace("`", "'")
+    return f"{clipped}..."
+
+
 def _format_conflict_tracking_issue_body(
     pending_map: Mapping[str, Mapping[str, Any]],
     *,
     target_repo: str,
     target_base: str,
     target_base_sha: str,
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> str:
     """Render the single rolling GitHub Issue body listing skipped upstream conflicts."""
     lines: list[str] = [_CONFLICT_TRACKER_MARKER, ""]
@@ -4620,7 +4828,7 @@ def _format_conflict_tracking_issue_body(
         files_md = ", ".join(f"`{f}`" for f in cfiles[:8]) if cfiles else "*(unknown)*"
         reason_raw = str(entry.get("reason") or "Cherry-pick conflict (manual rebase needed).").strip()
         if len(reason_raw) > 450:
-            reason_raw = reason_raw[:447].rstrip() + "..."
+            reason_raw = _truncate_with_balanced_backticks(reason_raw, 450)
         safe_reason = neutralize_github_refs(reason_raw, neutralize_bare_refs=True)
         is_semantic = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
         lines.append(f"### `{sha[:12]}` — {safe_title}")
@@ -4631,8 +4839,315 @@ def _format_conflict_tracking_issue_body(
         else:
             lines.append(f"- Conflicted files: {files_md}")
         lines.append(f"- Reason: {safe_reason}")
+
+        raw_b_prs = entry.get("blocking_prs") or []
+        if open_pr_index is not None:
+            display_prs = [
+                n
+                for n in raw_b_prs
+                if isinstance(n, int) and not isinstance(n, bool) and n > 0 and n in open_pr_index
+            ]
+        else:
+            display_prs = [
+                n
+                for n in raw_b_prs
+                if isinstance(n, int) and not isinstance(n, bool) and n > 0
+            ]
+        raw_b_pending = entry.get("blocking_pending_shas") or []
+        display_pending = [
+            s.lower()
+            for s in raw_b_pending
+            if isinstance(s, str) and s.lower() in pending_map
+        ]
+
+        blocker_parts: list[str] = []
+        for n in display_prs:
+            pr_meta = open_pr_index.get(n) if open_pr_index is not None else None
+            pr_title_raw = " ".join(str(pr_meta.get("title") or "").split()) if isinstance(pr_meta, Mapping) else ""
+            if pr_title_raw:
+                if len(pr_title_raw) > 160:
+                    pr_title_raw = pr_title_raw[:157].rstrip() + "..."
+                safe_pr_title = neutralize_github_refs(pr_title_raw, neutralize_bare_refs=True).replace("`", "'")
+                blocker_parts.append(f"#{n} (`{safe_pr_title}`)")
+            else:
+                blocker_parts.append(f"#{n}")
+
+        for s in display_pending:
+            pend_meta = pending_map.get(s) or {}
+            pend_title_raw = " ".join(str(pend_meta.get("pr_title") or "").split())
+            if pend_title_raw:
+                if len(pend_title_raw) > 120:
+                    pend_title_raw = pend_title_raw[:117].rstrip() + "..."
+                safe_pend_title = neutralize_github_refs(pend_title_raw, neutralize_bare_refs=True).replace("`", "'")
+                blocker_parts.append(f"pending conflict `{s[:12]}` (`{safe_pend_title}`)")
+            else:
+                blocker_parts.append(f"pending conflict `{s[:12]}`")
+
+        if blocker_parts:
+            lines.append(f"- Blocked by: {', '.join(blocker_parts)}")
+
+        raw_analysis = " ".join(str(entry.get("blocker_summary") or "").split())
+        if raw_analysis:
+            safe_analysis = neutralize_github_refs(raw_analysis, neutralize_bare_refs=True)
+            lines.append(f"- Analysis: {safe_analysis}")
+
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _compute_conflict_tracking_issue_hash(body: str, *, is_open: bool) -> str:
+    """Hash rendered entries section + open/closed state, excluding volatile target_base_sha[:12] header."""
+    if not is_open:
+        semantic_payload = "closed\n"
+    else:
+        idx = body.find("\n### ")
+        entries_section = body[idx + 1 :] if idx != -1 else body
+        semantic_payload = f"open\n{entries_section}"
+    return hashlib.sha256(semantic_payload.encode("utf-8")).hexdigest()
+
+
+def _format_rolling_issue_discord_items(
+    pending_map: Mapping[str, Mapping[str, Any]],
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
+) -> list[str]:
+    """Format rolling-issue Discord items with live [blocked by ...] tags never clipped at 180 chars."""
+    items: list[str] = []
+    for sha, entry in pending_map.items():
+        raw_title = " ".join(str(entry.get("pr_title") or sha[:12]).split())
+        safe_title = neutralize_github_refs(raw_title, neutralize_bare_refs=True)
+
+        raw_prs = entry.get("blocking_prs") or []
+        if open_pr_index is not None:
+            live_prs = [
+                n
+                for n in raw_prs
+                if isinstance(n, int) and not isinstance(n, bool) and n > 0 and n in open_pr_index
+            ]
+        else:
+            live_prs = [
+                n
+                for n in raw_prs
+                if isinstance(n, int) and not isinstance(n, bool) and n > 0
+            ]
+        live_pending = [
+            s.lower()
+            for s in (entry.get("blocking_pending_shas") or [])
+            if isinstance(s, str) and s.lower() in pending_map
+        ]
+
+        tags: list[str] = [f"#{n}" for n in live_prs[:3]]
+        if len(tags) < 3:
+            for s in live_pending[: 3 - len(tags)]:
+                tags.append(f"pending {s[:12]}")
+        suffix = f" [blocked by {', '.join(tags)}]" if tags else ""
+
+        if len(suffix) >= _MAX_DISCORD_ROLLING_LINE_CHARS:
+            items.append(suffix[:_MAX_DISCORD_ROLLING_LINE_CHARS])
+            continue
+
+        max_title_len = _MAX_DISCORD_ROLLING_LINE_CHARS - len(suffix)
+        if len(safe_title) > max_title_len:
+            safe_title = _truncate_with_balanced_backticks(safe_title, max_title_len)
+        items.append(f"{safe_title}{suffix}")
+    return items
+
+
+def _audit_pending_conflicts(
+    cfg: BotConfig,
+    *,
+    target_base_sha: str,
+    state: dict[str, Any],
+    state_path: Path,
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None,
+    dry_run: bool,
+    secrets: Sequence[str],
+    auditor_backend_override: ReviewerBackend | None = None,
+) -> bool:
+    """Run capped end-of-cycle Conflict Auditor attribution/backfill on pending_conflicts."""
+    if dry_run:
+        return False
+    pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
+    state["pending_conflicts"] = pending_map
+    if not pending_map:
+        return False
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_llm_per_cycle = max(1, int(getattr(cfg.pipeline, "conflict_audit_max_per_cycle", 3) or 3))
+    auditor_name = str(getattr(cfg.pipeline, "conflict_auditor", "") or "").strip()
+    llm_configured = (auditor_backend_override is not None) or (
+        bool(auditor_name) and auditor_name in cfg.backends
+    )
+    llm_budget_remaining = max_llm_per_cycle
+    checked_out_target = False
+    attribution_changed = False
+    state_dirty = False
+    clone_dir = cfg.repository.clone_dir
+    has_git = (clone_dir / ".git").exists()
+
+    for sha, entry in pending_map.items():
+        up_base = str(entry.get("upstream_base_sha") or "").strip()
+        cfiles = list(entry.get("conflict_files") or [])
+        efiles = list(entry.get("compile_error_files") or [])
+        listed_prs = [
+            n
+            for n in (entry.get("blocking_prs") or [])
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0
+        ]
+        listed_pending = [
+            s.lower()
+            for s in (entry.get("blocking_pending_shas") or [])
+            if isinstance(s, str) and s.strip()
+        ]
+
+        if open_pr_index and has_git and _SHA40_RE.fullmatch(up_base):
+            anc_pairs = find_upstream_ancestor_prs(
+                clone_dir,
+                up_base,
+                open_pr_index,
+                blocked_sha=sha,
+            )
+            current_ancestor_prs = sorted({pr_num for pr_num, _dist in anc_pairs if pr_num > 0})
+        else:
+            current_ancestor_prs = []
+
+        never_analyzed = not str(entry.get("blocker_analyzed_at") or "").strip()
+        pr_missing = (open_pr_index is not None) and any(n not in open_pr_index for n in listed_prs)
+        pending_missing = any(s not in pending_map for s in listed_pending)
+        blocker_cleared = pr_missing or pending_missing
+
+        prev_source = str(entry.get("blocker_analysis_source") or "").strip().lower()
+        retry_after_dt = _parse_github_iso_utc(entry.get("blocker_retry_after"))
+        in_fallback_cooldown = (
+            prev_source == "fallback"
+            and retry_after_dt is not None
+            and now_utc < retry_after_dt
+        )
+
+        prev_ancestors = {
+            n
+            for n in (entry.get("analyzed_ancestor_prs") or [])
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0
+        }
+        has_new_ancestors = (not listed_prs) and bool(set(current_ancestor_prs) - prev_ancestors)
+        trigger_3 = has_new_ancestors and not in_fallback_cooldown
+        trigger_4 = (
+            prev_source == "fallback"
+            and llm_configured
+            and (retry_after_dt is None or now_utc >= retry_after_dt)
+        )
+
+        if not (never_analyzed or blocker_cleared or trigger_3 or trigger_4):
+            continue
+
+        if llm_configured and llm_budget_remaining <= 0:
+            _log_info(
+                f"[Conflict Auditor] Reached conflict_audit_max_per_cycle={max_llm_per_cycle}; "
+                f"deferring audit for {sha[:12]} to next cycle.",
+                secrets,
+            )
+            continue
+
+        if llm_configured:
+            if not checked_out_target and has_git and _SHA40_RE.fullmatch(target_base_sha):
+                run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
+                run_git(["clean", "-fdx"], cwd=clone_dir)
+                checked_out_target = True
+            llm_budget_remaining -= 1
+
+        try:
+            audit_result = run_conflict_audit(
+                cfg,
+                blocked_sha=sha,
+                upstream_base_sha=up_base,
+                target_base_sha=target_base_sha,
+                pr_title=str(entry.get("pr_title") or ""),
+                conflict_files=cfiles,
+                compile_error_files=efiles,
+                reason=str(entry.get("reason") or ""),
+                kind=str(entry.get("kind") or "textual"),
+                open_pr_index=open_pr_index,
+                pending_conflicts=pending_map,
+                backend_override=auditor_backend_override,
+                compile_error="",
+            )
+        except Exception as exc:
+            _log_err(
+                f"[Conflict Auditor] Unexpected error analyzing {sha[:12]}: {_format_exc(exc)}",
+                secrets,
+            )
+            continue
+
+        old_snapshot = (
+            list(entry.get("blocking_prs") or []),
+            list(entry.get("blocking_pending_shas") or []),
+            str(entry.get("blocker_summary") or ""),
+        )
+        new_blocking_prs = sorted(
+            {
+                n
+                for n in audit_result.blocking_prs
+                if isinstance(n, int) and not isinstance(n, bool) and n > 0
+            }
+        )[:10]
+        new_blocking_pending = sorted(
+            {
+                s.strip().lower()
+                for s in audit_result.blocking_pending_shas
+                if isinstance(s, str) and _SHA40_RE.fullmatch(s.strip())
+            }
+        )[:10]
+        new_summary = str(audit_result.summary or "").strip()[:300]
+        new_confidence = (
+            audit_result.confidence
+            if audit_result.confidence in ("high", "medium", "low")
+            else "low"
+        )
+        new_source = (
+            audit_result.source
+            if audit_result.source in ("llm", "deterministic", "fallback")
+            else "deterministic"
+        )
+
+        entry["blocking_prs"] = new_blocking_prs
+        entry["blocking_pending_shas"] = new_blocking_pending
+        if new_summary:
+            entry["blocker_summary"] = new_summary
+        else:
+            entry.pop("blocker_summary", None)
+        entry["blocker_confidence"] = new_confidence
+        entry["blocker_analyzed_at"] = now_iso
+        entry["blocker_analysis_source"] = new_source
+        entry["analyzed_ancestor_prs"] = current_ancestor_prs
+        if new_source == "fallback":
+            retry_dt = now_utc + timedelta(seconds=_CONFLICT_AUDIT_FALLBACK_COOLDOWN_S)
+            entry["blocker_retry_after"] = retry_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            entry.pop("blocker_retry_after", None)
+
+        state_dirty = True
+        new_snapshot = (new_blocking_prs, new_blocking_pending, new_summary)
+        if new_snapshot != old_snapshot:
+            attribution_changed = True
+
+        blockers_desc = (
+            ", ".join(
+                [f"#{n}" for n in new_blocking_prs]
+                + [f"pending {s[:12]}" for s in new_blocking_pending]
+            )
+            or "none"
+        )
+        err_note = f" ({audit_result.error})" if audit_result.error else ""
+        _log_info(
+            f"[Conflict Auditor] {sha[:12]}: source={new_source}, confidence={new_confidence}, "
+            f"blockers={blockers_desc}{err_note}",
+            secrets,
+        )
+
+    if state_dirty:
+        save_direct_sync_state(state_path, state)
+
+    return attribution_changed
 
 
 def _sync_conflict_tracking_issue(
@@ -4646,6 +5161,7 @@ def _sync_conflict_tracking_issue(
     target_base_sha: str,
     secrets: Sequence[str],
     notifier: DiscordWebhookNotifier | None = None,
+    open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> None:
     """Create, update, or auto-close the single rolling GitHub tracking issue for pending conflicts."""
     pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
@@ -4690,7 +5206,12 @@ def _sync_conflict_tracking_issue(
             target_repo=ds.target_repo,
             target_base=ds.target_base,
             target_base_sha=target_base_sha,
+            open_pr_index=open_pr_index,
         )
+        semantic_hash = _compute_conflict_tracking_issue_hash(body, is_open=bool(pending_map))
+        if issue_num is not None and semantic_hash == str(state.get("conflict_tracking_issue_hash") or "").strip():
+            return
+
         tok = get_app_token()
 
         if issue_num is not None:
@@ -4708,12 +5229,10 @@ def _sync_conflict_tracking_issue(
                 accept_statuses=frozenset({200, 404}),
             )
             if p_status == 200:
+                state["conflict_tracking_issue_hash"] = semantic_hash
                 save_direct_sync_state(state_path, state)
                 if notifier is not None:
-                    recent_titles = [
-                        str(item.get("pr_title") or sha[:12])
-                        for sha, item in pending_map.items()
-                    ]
+                    recent_titles = _format_rolling_issue_discord_items(pending_map, open_pr_index)
                     notifier.notify_rolling_issue(
                         target_repo=ds.target_repo,
                         issue_number=issue_num,
@@ -4724,10 +5243,12 @@ def _sync_conflict_tracking_issue(
                 return
             if not pending_map:
                 state["conflict_tracking_issue_number"] = None
+                state["conflict_tracking_issue_hash"] = ""
                 save_direct_sync_state(state_path, state)
                 return
             issue_num = None
             state["conflict_tracking_issue_number"] = None
+            state["conflict_tracking_issue_hash"] = ""
 
         if pending_map:
             c_status, c_raw = rest_client._rest_request(
@@ -4744,6 +5265,7 @@ def _sync_conflict_tracking_issue(
                     new_num = _normalize_issue_number(created.get("number"))
                     if new_num is not None:
                         state["conflict_tracking_issue_number"] = new_num
+                        state["conflict_tracking_issue_hash"] = semantic_hash
                         save_direct_sync_state(state_path, state)
                         _log_info(
                             f"Created rolling conflict tracking issue #{new_num} on {ds.target_repo} "
@@ -4751,10 +5273,7 @@ def _sync_conflict_tracking_issue(
                             secrets,
                         )
                         if notifier is not None:
-                            recent_titles = [
-                                str(item.get("pr_title") or sha[:12])
-                                for sha, item in pending_map.items()
-                            ]
+                            recent_titles = _format_rolling_issue_discord_items(pending_map, open_pr_index)
                             notifier.notify_rolling_issue(
                                 target_repo=ds.target_repo,
                                 issue_number=new_num,
@@ -4910,13 +5429,63 @@ def _reconcile_pending_conflicts(
             continue
 
         is_semantic_entry = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
+        listed_prs = [
+            n
+            for n in (entry.get("blocking_prs") or [])
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0
+        ]
+        listed_pending = [
+            s.lower()
+            for s in (entry.get("blocking_pending_shas") or [])
+            if isinstance(s, str) and s.strip()
+        ]
+        if open_pr_index is not None:
+            live_prs = [n for n in listed_prs if n in open_pr_index]
+            pr_cleared = len(live_prs) < len(listed_prs)
+        else:
+            live_prs = list(listed_prs)
+            pr_cleared = False
+        live_pending = [s for s in listed_pending if s in pending_map]
+        pending_cleared = len(live_pending) < len(listed_pending)
+        blocker_cleared = pr_cleared or pending_cleared
+
+        watch_files: set[str] = set(cfiles) | {
+            str(f).strip()
+            for f in (entry.get("compile_error_files") or [])
+            if isinstance(f, str) and str(f).strip()
+        }
+        if open_pr_index is not None:
+            for pr_n in live_prs:
+                pr_meta = open_pr_index.get(pr_n)
+                if isinstance(pr_meta, Mapping):
+                    for pf in pr_meta.get("files") or ():
+                        if isinstance(pf, str) and pf.strip():
+                            watch_files.add(pf.strip())
+
         if not subtree_retry:
-            if is_semantic_entry:
+            if blocker_cleared and not same_base:
+                _log_info(
+                    f"[Pending conflict] Commit {short_sha}: listed blocker cleared; retrying on {target_base_sha[:12]}.",
+                    secrets,
+                )
+            elif (live_prs or live_pending) and changed_on_master and not (changed_on_master & watch_files):
+                blocker_labels = [f"#{n}" for n in live_prs] + [f"pending {s[:12]}" for s in live_pending]
+                _log_info(
+                    f"[Pending conflict] Commit {short_sha}: skipping retry on {target_base_sha[:12]} "
+                    f"(active blocker(s) {', '.join(blocker_labels)} still open and master did not touch watched files).",
+                    secrets,
+                )
+                continue
+            elif is_semantic_entry:
                 if entry.get("last_attempted_base_sha", "").lower() == target_base_sha.lower():
                     continue
-                if changed_on_master and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master):
+                if (
+                    changed_on_master
+                    and not (changed_on_master & watch_files)
+                    and not any(_CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master)
+                ):
                     continue
-            elif changed_on_master and cfiles and not (changed_on_master & cfiles):
+            elif changed_on_master and watch_files and not (changed_on_master & watch_files):
                 continue
 
         if subtree_retry and not dry_run:
@@ -5012,6 +5581,9 @@ def _reconcile_pending_conflicts(
             pending_overlap_resolve = _format_overlapping_open_prs(
                 open_pr_index,
                 _changed_files_in_range(cfg.repository.clone_dir, up_base, sha),
+                clone_dir=cfg.repository.clone_dir,
+                upstream_base_sha=up_base,
+                blocked_sha=sha,
             )
             resolution, dyn_res_override = _resolve_and_compile_check(
                 cfg,
@@ -5033,6 +5605,13 @@ def _reconcile_pending_conflicts(
                 entry["last_attempted_base_sha"] = target_base_sha
                 if resolution.conflict_files:
                     entry["conflict_files"] = list(resolution.conflict_files)
+                retry_diag_src = (
+                    (dyn_res_override.compile_error if dyn_res_override is not None else "")
+                    or resolution.error
+                )
+                retry_diag_files = extract_compiler_diagnostic_files(retry_diag_src)
+                if retry_diag_files:
+                    entry["compile_error_files"] = retry_diag_files
                 conflicts_changed = True
                 save_direct_sync_state(state_path, state)
                 continue
@@ -5122,6 +5701,9 @@ def _reconcile_pending_conflicts(
         pending_overlap_audit = _format_overlapping_open_prs(
             open_pr_index,
             target_changed_files or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head),
+            clone_dir=cfg.repository.clone_dir,
+            upstream_base_sha=up_base,
+            blocked_sha=sha,
         )
         try:
             extra_worker_kw: dict[str, Any] = (
@@ -5177,10 +5759,12 @@ def _reconcile_pending_conflicts(
             continue
 
         if audit_res.target_compile_failed:
+            raw_compile_err = audit_res.target_compile_error or audit_res.error
             sem_reason, affected_files = _summarize_semantic_compile_error(
-                audit_res.target_compile_error or audit_res.error,
+                raw_compile_err,
                 target_changed_files,
             )
+            diag_files = extract_compiler_diagnostic_files(raw_compile_err)
             _log_info(
                 f"[Pending conflict] Commit {short_sha}: clean cherry-pick still fails to compile on "
                 f"{ds.target_repo}:{ds.target_base} ({target_base_sha[:12]}); keeping on conflict tracker (0 LLM tokens).",
@@ -5188,6 +5772,10 @@ def _reconcile_pending_conflicts(
             )
             entry["kind"] = "semantic_compile"
             entry["conflict_files"] = affected_files
+            if diag_files:
+                entry["compile_error_files"] = diag_files
+            else:
+                entry.pop("compile_error_files", None)
             entry["reason"] = sem_reason
             entry["last_attempted_base_sha"] = target_base_sha
             conflicts_changed = True
@@ -5359,6 +5947,7 @@ def run_direct_sync_cycle(
     secrets: Sequence[str] = (),
     pipeline_runner: Callable[..., PipelineResult] = run_review_pipeline,
     resolver_backend_override: ReviewerBackend | None = None,
+    auditor_backend_override: ReviewerBackend | None = None,
     worker_client: AuditWorkerClient | None = None,
     webhook_notifier: DiscordWebhookNotifier | None = None,
 ) -> bool:
@@ -5474,6 +6063,7 @@ def run_direct_sync_cycle(
         and not has_pending_conflicts_to_check
         and not manual_requests
         and not publish_held_requests
+        and (not pending_conflicts_map or dry_run)
     ):
         if not dry_run and state.get("last_target_base_sha") != target_base_sha:
             state["last_target_base_sha"] = target_base_sha
@@ -5557,6 +6147,7 @@ def run_direct_sync_cycle(
         ds.target_base,
         open_target_prs,
         dry_run=dry_run,
+        clone_dir=cfg.repository.clone_dir,
     )
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
@@ -6323,6 +6914,9 @@ def run_direct_sync_cycle(
                     p1_overlap_resolve = _format_overlapping_open_prs(
                         open_pr_index,
                         _changed_files_in_range(cfg.repository.clone_dir, base_sha, sha),
+                        clone_dir=cfg.repository.clone_dir,
+                        upstream_base_sha=base_sha,
+                        blocked_sha=sha,
                     )
                     resolution, dyn_res_override = _resolve_and_compile_check(
                         cfg,
@@ -6358,7 +6952,7 @@ def run_direct_sync_cycle(
                             if resolution.conflict_files
                             else sorted({ln.strip() for ln in cherry_msg.splitlines() if ln.strip()})
                         )
-                        state.setdefault("pending_conflicts", {})[sha] = {
+                        p1_bail_entry: dict[str, Any] = {
                             "upstream_base_sha": base_sha,
                             "pr_title": raw_title[:300],
                             "conflict_files": cfiles_bail,
@@ -6367,6 +6961,13 @@ def run_direct_sync_cycle(
                             "last_attempted_base_sha": target_base_sha,
                             "subtree_checked": True,
                         }
+                        p1_bail_diag = extract_compiler_diagnostic_files(
+                            (dyn_res_override.compile_error if dyn_res_override is not None else "")
+                            or resolution.error
+                        )
+                        if p1_bail_diag:
+                            p1_bail_entry["compile_error_files"] = p1_bail_diag
+                        state.setdefault("pending_conflicts", {})[sha] = p1_bail_entry
                         conflicts_changed = True
                         state["last_seen_sha"] = sha
                         save_direct_sync_state(state_path, state)
@@ -6471,6 +7072,9 @@ def run_direct_sync_cycle(
                     open_pr_index,
                     target_changed_files
                     or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head),
+                    clone_dir=cfg.repository.clone_dir,
+                    upstream_base_sha=base_sha,
+                    blocked_sha=sha,
                 )
                 try:
                     extra_worker_kw = (
@@ -6526,10 +7130,12 @@ def run_direct_sync_cycle(
                     break
 
                 if result.target_compile_failed:
+                    raw_compile_err = result.target_compile_error or result.error
                     sem_reason, affected_files = _summarize_semantic_compile_error(
-                        result.target_compile_error or result.error,
+                        raw_compile_err,
                         target_changed_files,
                     )
+                    diag_files = extract_compiler_diagnostic_files(raw_compile_err)
                     _log_info(
                         f"[P1 upstream] Commit {short_sha}: semantic conflict — clean cherry-pick failed to compile "
                         f"on {ds.target_repo}:{ds.target_base}; parking on conflict tracking issue (0 LLM tokens spent).",
@@ -6538,7 +7144,7 @@ def run_direct_sync_cycle(
                     _delete_pending_audit(cache_path)
                     if sha not in state["conflicts"]:
                         state["conflicts"].append(sha)
-                    state.setdefault("pending_conflicts", {})[sha] = {
+                    sem_entry: dict[str, Any] = {
                         "kind": "semantic_compile",
                         "upstream_base_sha": base_sha,
                         "pr_title": raw_title[:300],
@@ -6548,6 +7154,9 @@ def run_direct_sync_cycle(
                         "last_attempted_base_sha": target_base_sha,
                         "subtree_checked": True,
                     }
+                    if diag_files:
+                        sem_entry["compile_error_files"] = diag_files
+                    state.setdefault("pending_conflicts", {})[sha] = sem_entry
                     conflicts_changed = True
                     state["last_seen_sha"] = sha
                     save_direct_sync_state(state_path, state)
@@ -7138,13 +7747,21 @@ def run_direct_sync_cycle(
                     secrets=all_secrets,
                 )
 
-        if not dry_run and (
-            conflicts_changed
-            or (
-                bool(state.get("pending_conflicts"))
-                and _normalize_issue_number(state.get("conflict_tracking_issue_number")) is None
+        if not dry_run and state.get("pending_conflicts"):
+            audit_changed = _audit_pending_conflicts(
+                cfg,
+                target_base_sha=target_base_sha,
+                state=state,
+                state_path=state_path,
+                open_pr_index=open_pr_index,
+                dry_run=dry_run,
+                secrets=all_secrets,
+                auditor_backend_override=auditor_backend_override,
             )
-        ):
+            if audit_changed:
+                conflicts_changed = True
+
+        if not dry_run and (conflicts_changed or bool(state.get("pending_conflicts"))):
             _sync_conflict_tracking_issue(
                 ds,
                 read_token=read_token,
@@ -7155,6 +7772,7 @@ def run_direct_sync_cycle(
                 target_base_sha=target_base_sha,
                 secrets=all_secrets,
                 notifier=effective_notifier,
+                open_pr_index=open_pr_index,
             )
 
         _maybe_run_fork_branch_cleanup(

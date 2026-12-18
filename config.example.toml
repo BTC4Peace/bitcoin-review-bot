@@ -48,6 +48,13 @@ test_max_rounds = 8
 # Optional AI backend for hunk-only diff3 cherry-pick conflict resolution when
 # [direct_sync].auto_resolve_conflicts = true. Set conflict_resolver = "" to disable.
 conflict_resolver = "agy_cli"
+# Optional AI backend for Conflict Auditor (identifies blocking open PRs/pending conflicts
+# for parked upstream merges; set conflict_auditor = "agy_cli" to enable, or "" for deterministic fallback).
+conflict_auditor = ""
+conflict_audit_max_rounds = 4
+conflict_audit_soft_timeout_s = 90.0
+conflict_audit_hard_timeout_s = 150.0
+conflict_audit_max_per_cycle = 3
 fallback_on_failure = false
 max_rounds_src = 16
 max_rounds_other = 10
