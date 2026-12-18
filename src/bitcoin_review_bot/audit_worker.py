@@ -478,7 +478,8 @@ def format_dynamic_verification(
                 _append_tail(f"`{tname}` failure tail", item.get("failure_tail"))
         if (not fl_ok or fl_to) and flake.get("failure_tail"):
             _append_tail("flake_stress failure tail", flake.get("failure_tail"))
-        summary_bits.append(f"flake {fl_runs}x ({len(fl_list)} scripts)" + (" (TIMEOUT)" if fl_to else ""))
+        script_word = "script" if len(fl_list) == 1 else "scripts"
+        summary_bits.append(f"flake {fl_runs}x ({len(fl_list)} {script_word})" + (" (TIMEOUT)" if fl_to else ""))
 
     fuzz = suites_map.get("fuzz_smoke") if isinstance(suites_map.get("fuzz_smoke"), Mapping) else None
     if fuzz and bool(fuzz.get("ran", False)):

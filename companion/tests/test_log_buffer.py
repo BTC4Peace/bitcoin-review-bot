@@ -212,6 +212,47 @@ class TestWorkerLogRingBuffer(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(buf.current_seq(), 400)
 
+    def test_pre_job_excludes_prior_job_warnings_and_benign_hf_offline_warning(self) -> None:
+        buf = WorkerLogRingBuffer(maxlen=200, pre_job_cap=20)
+        buf.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
+
+        # Benign HF offline-cache startup warning must be filtered out
+        buf.emit(
+            _make_record(
+                "Could not reach the Hub (Cannot reach https://huggingface.co/api/models/BAAI/bge-base-en-v1.5: "
+                "offline mode is enabled. To disable it, please unset the `HF_HUB_OFFLINE` environment variable.). "
+                "Using cached commit hash for 'BAAI/bge-base-en-v1.5'.",
+                level=logging.WARNING,
+                logger_name="huggingface_hub.hf_api",
+            )
+        )
+        # Real HF error must still be preserved
+        buf.emit(
+            _make_record(
+                "Failed to load cached model weights",
+                level=logging.ERROR,
+                logger_name="huggingface_hub.hf_api",
+            )
+        )
+        # Prior job's warning/error must NOT leak into a later job's pre_job context
+        buf.emit(_make_record("[job prev1234] fuzz_smoke TIMEOUT tail", level=logging.WARNING))
+        buf.emit(_make_record("[job prev1234] build failed", level=logging.ERROR))
+        # Untagged daemon/warmup warning must still be preserved
+        buf.emit(_make_record("[warmup] Stage 1/3: primary DONE"))
+        buf.emit(_make_record("[OOM-GUARD] Host MemAvailable low", level=logging.WARNING))
+
+        start_seq = buf.current_seq()
+        buf.emit(_make_record("[job curr5678] START head=deadbeef"))
+        buf.emit(_make_record("[job curr5678] DONE status=completed all_passed=True elapsed=2.0s/3600s"))
+
+        snap = buf.snapshot_for_job(start_seq, "curr5678")
+        self.assertNotIn("offline mode is enabled", snap)
+        self.assertNotIn("[job prev1234]", snap)
+        self.assertIn("Failed to load cached model weights", snap)
+        self.assertIn("[warmup] Stage 1/3: primary DONE", snap)
+        self.assertIn("[OOM-GUARD] Host MemAvailable low", snap)
+        self.assertIn("[job curr5678] START head=deadbeef", snap)
+
 
 if __name__ == "__main__":
     unittest.main()

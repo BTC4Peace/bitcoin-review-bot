@@ -1388,6 +1388,42 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertNotIn("new-seeds-only", md_leg)
         self.assertNotIn("new seeds", sum_leg)
 
+    def test_flake_stress_summary_pluralizes_script_count(self) -> None:
+        one_job = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 50.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 10.0},
+            "suites": {
+                "flake_stress": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "runs_per_file": 10,
+                    "elapsed_s": 40.0,
+                    "results": [{"test": "p2p_orphan_handling.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0}],
+                }
+            },
+        }
+        _, sum_one = format_dynamic_verification(one_job, max_bytes=16_000)
+        self.assertIn("flake 10x (1 script)", sum_one)
+        self.assertNotIn("1 scripts", sum_one)
+
+        two_job = {
+            **one_job,
+            "suites": {
+                "flake_stress": {
+                    **one_job["suites"]["flake_stress"],
+                    "results": [
+                        {"test": "a.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0},
+                        {"test": "b.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0},
+                    ],
+                }
+            },
+        }
+        _, sum_two = format_dynamic_verification(two_job, max_bytes=16_000)
+        self.assertIn("flake 10x (2 scripts)", sum_two)
+
 
 if __name__ == "__main__":
     unittest.main()

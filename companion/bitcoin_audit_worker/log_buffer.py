@@ -25,6 +25,12 @@ _PRESERVE_TOKEN_RE = re.compile(
 _TRUNCATION_NOTICE = "[... earlier log lines truncated ...]\n"
 
 
+def _is_benign_startup_warning(levelno: int, logger_name: str, text: str) -> bool:
+    if levelno != logging.WARNING or logger_name != "huggingface_hub.hf_api":
+        return False
+    return "offline mode is enabled" in text and "Using cached commit hash" in text
+
+
 def _is_collapsible_tick(levelno: int, logger_name: str, text: str) -> bool:
     if levelno >= logging.WARNING:
         return False
@@ -127,9 +133,14 @@ class WorkerLogRingBuffer(logging.Handler):
         job_window: list[tuple[int, int, str, str]] = []
 
         for item in entries:
-            seq, levelno, _logger_name, text = item
+            seq, levelno, logger_name, text = item
+            if _is_benign_startup_warning(levelno, logger_name, text):
+                continue
             if seq <= start_seq:
                 if "[warmup]" in text or levelno >= logging.WARNING:
+                    m = _JOB_TAG_RE.search(text)
+                    if m is not None and (not tag or m.group(1).strip() != tag):
+                        continue
                     pre_job.append(item)
             else:
                 if tag and f"[job {tag}]" not in text:
