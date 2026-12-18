@@ -416,7 +416,8 @@ def format_dynamic_verification(
             if ifail > 0 or not u_ok:
                 lines.append(f"  - `{sname}`: {ipass}/{iruns} passed, {ifail} failed")
                 _append_tail(f"`{sname}` failure tail", item.get("failure_tail"))
-        summary_bits.append(f"unit {u_runs}x ({len(u_list)} suites)" + (" (TIMEOUT)" if u_to else ""))
+        suite_word = "suite" if len(u_list) == 1 else "suites"
+        summary_bits.append(f"unit {u_runs}x ({len(u_list)} {suite_word})" + (" (TIMEOUT)" if u_to else ""))
 
     func_all = suites_map.get("functional_all") if isinstance(suites_map.get("functional_all"), Mapping) else None
     if func_all and bool(func_all.get("ran", False)):
@@ -556,7 +557,8 @@ def format_dynamic_verification(
                     lines.append(f"    - Base64 payload: `{rep_b64}`")
             if not tok:
                 _append_tail(f"`{tgt}` fuzz tail", item.get("failure_tail"))
-        summary_bits.append(f"fuzz {len(fz_list)} targets" + (" (TIMEOUT)" if fz_to else ""))
+        fuzz_word = "target" if len(fz_list) == 1 else "targets"
+        summary_bits.append(f"fuzz {len(fz_list)} {fuzz_word}" + (" (TIMEOUT)" if fz_to else ""))
     elif fuzz and str(fuzz.get("skip_reason") or "").strip():
         skip_reason = str(fuzz.get("skip_reason") or "").strip()
         raw_filtered = fuzz.get("filtered_out_targets")
@@ -655,10 +657,15 @@ def format_dynamic_verification(
             )
             if not tok:
                 _append_tail(f"`{tgt}` valgrind tail", item.get("failure_tail"))
+        vg_target_word = "target" if len(vg_list) == 1 else "targets"
         if vg_new_only:
-            summary_bits.append(f"valgrind {len(vg_list)} targets ({vg_seeds_total} new seeds)" + (" (TIMEOUT)" if vg_to else ""))
+            vg_seed_word = "seed" if vg_seeds_total == 1 else "seeds"
+            summary_bits.append(
+                f"valgrind {len(vg_list)} {vg_target_word} ({vg_seeds_total} new {vg_seed_word})"
+                + (" (TIMEOUT)" if vg_to else "")
+            )
         else:
-            summary_bits.append(f"valgrind {len(vg_list)} targets" + (" (TIMEOUT)" if vg_to else ""))
+            summary_bits.append(f"valgrind {len(vg_list)} {vg_target_word}" + (" (TIMEOUT)" if vg_to else ""))
     elif vg and str(vg.get("skip_reason") or "").strip():
         vg_skip_reason = str(vg.get("skip_reason") or "").strip()
         lines.append(f"- **valgrind_fuzz**: `SKIPPED` ({vg_skip_reason})")

@@ -328,6 +328,23 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(neutralize_github_refs(out), out)
         self.assertEqual(sanitize_markdown(sanitize_markdown(raw)), sanitize_markdown(raw))
 
+        # neutralize_bare_refs=True wraps bare #N and GH-N outside code/URLs/HTML entities
+        bare_raw = (
+            "Closes #37238. Fixes GH-42 and part of #36692.\n"
+            "Keep `Closes #42` and entity &#39; and https://example.com/doc#123 intact.\n"
+            "Cross ref bitcoin/bitcoin#36906 stays single-wrapped.\n"
+            "```cpp\n// #37238 GH-42\n```\n"
+        )
+        bare_out = neutralize_github_refs(bare_raw, neutralize_bare_refs=True)
+        self.assertIn("Closes `#37238`. Fixes `GH-42` and part of `#36692`.", bare_out)
+        self.assertIn("Keep `Closes #42` and entity &#39; and https://example.com/doc#123 intact.", bare_out)
+        self.assertIn("Cross ref `bitcoin/bitcoin#36906` stays single-wrapped.", bare_out)
+        self.assertIn("```cpp\n// #37238 GH-42\n```", bare_out)
+        # Default mode leaves bare #N intact for local target_repo PR references
+        self.assertIn("Closes #37238.", neutralize_github_refs(bare_raw))
+        # Idempotent under neutralize_bare_refs=True
+        self.assertEqual(neutralize_github_refs(bare_out, neutralize_bare_refs=True), bare_out)
+
     def test_detect_help_wanted(self) -> None:
         self.assertTrue(detect_help_wanted("6. Verdict\nTriage: help-wanted\n"))
         self.assertFalse(detect_help_wanted("6. Verdict\nTriage: routine\n"))

@@ -265,7 +265,7 @@ class DirectSyncTests(unittest.TestCase):
             pem.write_text("dummy", encoding="utf-8")
 
             c0 = _init_repo(clone_dir, {"src/foo.cpp": "int a = 1;\n"}, "Base")
-            c1 = _commit(clone_dir, {"src/foo.cpp": "int a = 2;\n"}, "Merge bitcoin/bitcoin#37001: Update foo")
+            c1 = _commit(clone_dir, {"src/foo.cpp": "int a = 2;\n"}, "Update foo")
             run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
             run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
 
@@ -410,17 +410,23 @@ class DirectSyncTests(unittest.TestCase):
             "Merge upstream PR 36961: ci: enable `readability-redundant-access-specifiers`",
         )
         self.assertEqual(
-            _sanitize_upstream_pr_title("Merge bitcoin/bitcoin#37000: Revert #36999 and bitcoin-core/gui#912"),
-            "Merge upstream PR 37000: Revert PR 36999 and bitcoin-core/gui PR 912",
+            _sanitize_upstream_pr_title(
+                "Merge bitcoin/bitcoin#37000: Revert #36999, GH-42, bitcoin-core/gui#912 and https://github.com/bitcoin-core/secp256k1/pull/123"
+            ),
+            "Merge upstream PR 37000: Revert PR 36999, PR 42, bitcoin-core/gui PR 912 and bitcoin-core/secp256k1 PR 123",
         )
         self.assertEqual(
             _sanitize_commit_message_refs(
                 "Follow-up to #36800 (see https://github.com/bitcoin/bitcoin/pull/36961/files?w=1)\n\n"
-                "Fixes #123 and bitcoin/bitcoin#36961 (#36962).\n"
+                "Fixes #123, Closes GH-42, bitcoin/bitcoin#36961 (#36962), and https://github.com/bitcoin-core/secp256k1/pull/123.\n"
+                "Thanks @maflcko and @bitcoin/core.\n"
+                "Co-authored-by: Alice <alice@example.com>\n"
                 "Note: item #1 stays untouched.\n"
             ),
             "Follow-up to PR 36800 (see upstream PR 36961)\n\n"
-            "Fixes PR 123 and upstream PR 36961 (PR 36962).\n"
+            "Fixes PR 123, Closes PR 42, upstream PR 36961 (PR 36962), and bitcoin-core/secp256k1 PR 123.\n"
+            "Thanks maflcko and bitcoin/core.\n"
+            "Co-authored-by: Alice <alice@example.com>\n"
             "Note: item #1 stays untouched.\n",
         )
 
@@ -458,6 +464,62 @@ class DirectSyncTests(unittest.TestCase):
             self.assertNotIn("https://github.com/bitcoin/bitcoin/", msg)
             self.assertIn("PR 36961", msg)
             self.assertIn("upstream PR 36962", msg)
+
+            # Verify Case 1 (fast_path) with a noisy merge commit + clean PR tip falls through to
+            # original_commits (avoiding pushing the noisy `Merge bitcoin/bitcoin#...` commit),
+            # whereas a noisy PR commit falls all the way through to cherry_picked and gets sanitized.
+            run_git(["checkout", "-b", "clean_pr_on_c0", c0], cwd=repo)
+            (repo / "clean.txt").write_text("clean\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                ["commit", "--author=Dave <dave@example.com>", "-m", "Clean PR commit"],
+                cwd=repo,
+            )
+            clean_pr_tip = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            run_git(["checkout", "--detach", c0], cwd=repo)
+            run_git(
+                ["merge", "--no-ff", "clean_pr_on_c0", "-m", "Merge bitcoin/bitcoin#37901: Clean"],
+                cwd=repo,
+            )
+            noisy_merge_clean_pr = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            mode_mc, tip_mc, _, _ = _prepare_mirror_commit(
+                repo, base_sha=c0, head_sha=noisy_merge_clean_pr, target_base_sha=c0
+            )
+            self.assertEqual(mode_mc, "original_commits")
+            self.assertEqual(tip_mc, clean_pr_tip)
+
+            # Noisy individual commit inside PR branch must bypass BOTH fast_path and original_commits
+            run_git(["checkout", "-b", "noisy_pr_on_c0", c0], cwd=repo)
+            (repo / "noisy2.txt").write_text("noisy2\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(
+                [
+                    "commit",
+                    "--author=Eve <eve@example.com>",
+                    "-m",
+                    "net: follow-up\n\nThanks @sipa, see https://github.com/bitcoin-core/secp256k1/pull/123 and Closes GH-42.",
+                ],
+                cwd=repo,
+            )
+            run_git(["checkout", "--detach", c0], cwd=repo)
+            run_git(
+                ["merge", "--no-ff", "noisy_pr_on_c0", "-m", "Merge bitcoin/bitcoin#37902: Noisy child"],
+                cwd=repo,
+            )
+            noisy_merge_noisy_pr = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            mode_mn, tip_mn, _, _ = _prepare_mirror_commit(
+                repo, base_sha=c0, head_sha=noisy_merge_noisy_pr, target_base_sha=c0
+            )
+            self.assertEqual(mode_mn, "cherry_picked")
+            msg_mn = run_git(["log", "-1", "--format=%B", tip_mn], cwd=repo).stdout
+            self.assertNotIn("@sipa", msg_mn)
+            self.assertNotIn("https://github.com/bitcoin-core/secp256k1/pull/123", msg_mn)
+            self.assertNotIn("GH-42", msg_mn)
+            self.assertIn("Thanks sipa", msg_mn)
+            self.assertIn("bitcoin-core/secp256k1 PR 123", msg_mn)
+            self.assertIn("Closes PR 42", msg_mn)
             self.assertIn("(cherry picked from commit ", msg)
 
     def test_direct_sync_sanitizes_pr_body_and_cached_comments_preserving_commit_dedup(self) -> None:

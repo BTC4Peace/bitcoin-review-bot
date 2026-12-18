@@ -75,17 +75,24 @@ _MERGE_PR_RE = re.compile(r"^Merge\s+(?:bitcoin/bitcoin)?#(\d+)(?:[^0-9]|$)")
 _NEEDS_BACKPORT_RE = re.compile(r"^needs[ -]+backport", re.IGNORECASE)
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
 _UPSTREAM_GH_PR_URL_RE = re.compile(
-    r"https?://(?:www\.)?github\.com/bitcoin/bitcoin/(?:pull|issues|discussions)/(\d+)(?:[/?#][^\s)\]>\"']*)?",
+    r"https?://(?:www\.)?github\.com/bitcoin/bitcoin/(?:pull|issues|discussions)/(\d+)(?:[/?#][^\s<>)\]`\"']*)?",
+    re.IGNORECASE,
+)
+_OTHER_GH_PR_URL_RE = re.compile(
+    r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues|discussions)/(\d+)(?:[/?#][^\s<>)\]`\"']*)?",
     re.IGNORECASE,
 )
 _BITCOIN_CROSS_REF_RE = re.compile(r"\bbitcoin/bitcoin#(\d+)\b", re.IGNORECASE)
 _OTHER_CROSS_REF_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
-_BARE_TITLE_REF_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d+)\b")
+_BARE_TITLE_REF_RE = re.compile(r"(?<![A-Za-z0-9_/&])(?:#|GH-)(\d+)\b", re.IGNORECASE)
 _KEYWORD_PR_REF_RE = re.compile(
-    r"(?i)\b(merge|fixes|fix|closes|close|resolves|resolve|reverts|revert|follow-up to|followup to|pr|issue)(\s+)#(\d+)\b"
+    r"(?i)\b(merge|fixes|fix|closes|close|resolves|resolve|reverts|revert|follow-up to|followup to|pr|issue)(\s+)(?:#|GH-)(\d+)\b"
 )
-_PAREN_PR_REF_RE = re.compile(r"\(\s*#(\d+)\s*\)")
-_LARGE_BARE_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_/])#(\d{4,})\b")
+_PAREN_PR_REF_RE = re.compile(r"\(\s*(?:#|GH-)(\d+)\s*\)", re.IGNORECASE)
+_LARGE_BARE_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_/&])(?:#|GH-)(\d{4,})\b", re.IGNORECASE)
+_COMMIT_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.%+:/-@])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:/[A-Za-z0-9_-]+(?:[._-][A-Za-z0-9_-]+)*)?)(?![A-Za-z0-9_-])"
+)
 _REVIEW_MARKER_RE = re.compile(
     r"<!--\s*[a-z0-9_-]+-review\s+pr=(\d+)\s+head=([0-9a-fA-F]{7,40})\s*-->"
 )
@@ -230,6 +237,7 @@ def _call_pipeline_runner(
 def _sanitize_upstream_pr_title(raw_title: str) -> str:
     """Neutralize GitHub PR/issue autolinks in PR titles to avoid upstream timeline noise."""
     text = _UPSTREAM_GH_PR_URL_RE.sub(r"upstream PR \1", raw_title)
+    text = _OTHER_GH_PR_URL_RE.sub(r"\1 PR \2", text)
     text = _BITCOIN_CROSS_REF_RE.sub(r"upstream PR \1", text)
     text = _OTHER_CROSS_REF_RE.sub(r"\1 PR \2", text)
     text = _BARE_TITLE_REF_RE.sub(r"PR \1", text)
@@ -237,14 +245,25 @@ def _sanitize_upstream_pr_title(raw_title: str) -> str:
 
 
 def _sanitize_commit_message_refs(msg: str) -> str:
-    """Neutralize GitHub PR/issue references in cherry-picked commit messages."""
+    """Neutralize GitHub PR/issue references and @mentions in pushed commit messages."""
     text = _UPSTREAM_GH_PR_URL_RE.sub(r"upstream PR \1", msg)
+    text = _OTHER_GH_PR_URL_RE.sub(r"\1 PR \2", text)
     text = _BITCOIN_CROSS_REF_RE.sub(r"upstream PR \1", text)
     text = _OTHER_CROSS_REF_RE.sub(r"\1 PR \2", text)
     text = _KEYWORD_PR_REF_RE.sub(r"\1\2PR \3", text)
     text = _PAREN_PR_REF_RE.sub(r"(PR \1)", text)
     text = _LARGE_BARE_PR_REF_RE.sub(r"PR \1", text)
+    text = _COMMIT_MENTION_RE.sub(r"\1", text)
     return text
+
+
+def _commits_need_ref_sanitization(clone_dir: Path, base_sha: str, tip_sha: str) -> bool:
+    """Return True if any commit in base_sha..tip_sha has GitHub refs/mentions that require rewriting."""
+    raw = run_git(["log", "--format=%B%x00", f"{base_sha}..{tip_sha}"], cwd=clone_dir).stdout
+    for msg in raw.split("\x00"):
+        if msg and _sanitize_commit_message_refs(msg) != msg:
+            return True
+    return False
 
 _DEFAULT_LABEL_STYLES: dict[str, tuple[str, str]] = {
     "help wanted": ("008672", "AI audit flagged a bug, risk, or concrete follow-up fix"),
@@ -1310,7 +1329,7 @@ def _prepare_mirror_commit(
     - "empty": changes already present on target_base_sha
     - "conflict": merge conflict against target_base_sha
     """
-    if target_base_sha == base_sha:
+    if target_base_sha == base_sha and not _commits_need_ref_sanitization(clone_dir, base_sha, head_sha):
         return "fast_path", head_sha, "", ""
 
     parents_line = run_git(["rev-list", "--parents", "-n", "1", head_sha], cwd=clone_dir).stdout.strip()
@@ -1377,7 +1396,9 @@ def _prepare_mirror_commit(
                             cwd=clone_dir,
                         ).stdout.strip()
                     )
-                    if not (tip_differs_workflows and not pr_touches_workflows):
+                    if not (tip_differs_workflows and not pr_touches_workflows) and not _commits_need_ref_sanitization(
+                        clone_dir, target_base_sha, pr_tip_sha
+                    ):
                         return "original_commits", pr_tip_sha, "", ""
                 else:
                     run_git(["merge", "--abort"], cwd=clone_dir, check=False)
@@ -4594,13 +4615,13 @@ def _format_conflict_tracking_issue_body(
     lines.append("")
     for sha, entry in pending_map.items():
         raw_title = str(entry.get("pr_title") or sha[:12]).strip()
-        safe_title = neutralize_github_refs(raw_title)
+        safe_title = neutralize_github_refs(raw_title, neutralize_bare_refs=True)
         cfiles = entry.get("conflict_files") or []
         files_md = ", ".join(f"`{f}`" for f in cfiles[:8]) if cfiles else "*(unknown)*"
         reason_raw = str(entry.get("reason") or "Cherry-pick conflict (manual rebase needed).").strip()
         if len(reason_raw) > 450:
             reason_raw = reason_raw[:447].rstrip() + "..."
-        safe_reason = neutralize_github_refs(reason_raw)
+        safe_reason = neutralize_github_refs(reason_raw, neutralize_bare_refs=True)
         is_semantic = str(entry.get("kind") or "").strip().lower() == "semantic_compile"
         lines.append(f"### `{sha[:12]}` — {safe_title}")
         lines.append(f"- Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}")
@@ -5052,7 +5073,10 @@ def _reconcile_pending_conflicts(
         pr_title = f"[Review] {safe_title}"
         if len(pr_title) > 256:
             pr_title = pr_title[:253] + "..."
-        pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{neutralize_github_refs(raw_body)}"
+        pr_body = (
+            f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n"
+            f"{neutralize_github_refs(raw_body, neutralize_bare_refs=True)}"
+        )
         if conflict_pr_body_note:
             pr_body = f"{conflict_pr_body_note}\n\n{pr_body}"
         if len(pr_body) > 65000:
@@ -6003,7 +6027,7 @@ def run_direct_sync_cycle(
             pr_title = f"[Review] {safe_title}"
             if len(pr_title) > 256:
                 pr_title = pr_title[:253] + "..."
-            safe_body = neutralize_github_refs(raw_body)
+            safe_body = neutralize_github_refs(raw_body, neutralize_bare_refs=True)
             pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{safe_body}"
             if len(pr_body) > 65000:
                 cut = pr_body.rfind("\n", 0, 64950)

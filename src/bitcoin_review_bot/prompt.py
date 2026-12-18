@@ -445,6 +445,16 @@ _PROSE_TOKEN_RE = re.compile(
     r"|(?P<mention>(?<![A-Za-z0-9_.%+:/-])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:/[A-Za-z0-9_-]+(?:[._-][A-Za-z0-9_-]+)*)?(?![A-Za-z0-9_-]))",
     re.IGNORECASE,
 )
+_PROSE_TOKEN_WITH_BARE_RE = re.compile(
+    r"(?P<html_a><a\b[^>]*\bhref\s*=\s*(?:\"(?P<href_dq>[^\"]+)\"|'(?P<href_sq>[^']+)'|(?P<href_uq>[^\s>]+))[^>]*>(?P<html_inner>.*?)</a>)"
+    rf"|(?P<angle_gh><(?P<angle_url>{_GH_ISSUE_PR_URL_PATTERN})>)"
+    rf"|(?P<bare_gh>{_GH_ISSUE_PR_URL_PATTERN})"
+    r"|(?P<other_url>https?://[^\s<>)\]`\"']+)"
+    r"|(?P<cross_ref>(?<![A-Za-z0-9_./-])[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+\b)"
+    r"|(?P<bare_ref>(?<![A-Za-z0-9_/&])(?:#|GH-)\d+\b)"
+    r"|(?P<mention>(?<![A-Za-z0-9_.%+:/-])@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:/[A-Za-z0-9_-]+(?:[._-][A-Za-z0-9_-]+)*)?(?![A-Za-z0-9_-]))",
+    re.IGNORECASE,
+)
 _TRAILING_URL_PUNCT = ".,;:!?"
 
 
@@ -566,15 +576,25 @@ def _try_parse_md_link(text: str, start: int) -> tuple[str, str, str, int] | Non
     return label, dest, text[paren_start:end_idx], end_idx
 
 
-def _neutralize_prose_chunk(chunk: str, *, avoid_tick_lens: frozenset[int] = frozenset()) -> str:
-    """Neutralize GitHub issue/PR URLs, cross-repo #refs, and @mentions in a prose chunk."""
+def _neutralize_prose_chunk(
+    chunk: str,
+    *,
+    avoid_tick_lens: frozenset[int] = frozenset(),
+    neutralize_bare_refs: bool = False,
+) -> str:
+    """Neutralize GitHub issue/PR URLs, cross-repo #refs, @mentions, and optional bare #N/GH-N refs."""
+    pattern = _PROSE_TOKEN_WITH_BARE_RE if neutralize_bare_refs else _PROSE_TOKEN_RE
 
     def _repl(match: re.Match[str]) -> str:
         if match.group("html_a") is not None:
             href = (match.group("href_dq") or match.group("href_sq") or match.group("href_uq") or "").strip()
             inner = match.group("html_inner") or ""
             if _GH_ISSUE_PR_URL_FULL_RE.match(href):
-                clean_inner = _neutralize_inline(inner, avoid_tick_lens=avoid_tick_lens).strip()
+                clean_inner = _neutralize_inline(
+                    inner,
+                    avoid_tick_lens=avoid_tick_lens,
+                    neutralize_bare_refs=neutralize_bare_refs,
+                ).strip()
                 stripped_inner = inner.strip().strip("`").strip()
                 wrapped_href = _wrap_inline_code(href, avoid_tick_lens=avoid_tick_lens)
                 if not clean_inner or stripped_inner.lower() == href.lower():
@@ -584,7 +604,11 @@ def _neutralize_prose_chunk(chunk: str, *, avoid_tick_lens: frozenset[int] = fro
             close_pos = full_tag.lower().rfind("</a>")
             open_end = full_tag.find(">")
             if open_end != -1 and close_pos > open_end:
-                clean_inner = _neutralize_inline(inner, avoid_tick_lens=avoid_tick_lens)
+                clean_inner = _neutralize_inline(
+                    inner,
+                    avoid_tick_lens=avoid_tick_lens,
+                    neutralize_bare_refs=neutralize_bare_refs,
+                )
                 return full_tag[: open_end + 1] + clean_inner + full_tag[close_pos:]
             return full_tag
 
@@ -604,15 +628,23 @@ def _neutralize_prose_chunk(chunk: str, *, avoid_tick_lens: frozenset[int] = fro
         if match.group("cross_ref") is not None:
             return _wrap_inline_code(match.group("cross_ref"), avoid_tick_lens=avoid_tick_lens)
 
+        if neutralize_bare_refs and match.group("bare_ref") is not None:
+            return _wrap_inline_code(match.group("bare_ref"), avoid_tick_lens=avoid_tick_lens)
+
         if match.group("mention") is not None:
             return _wrap_inline_code(match.group("mention"), avoid_tick_lens=avoid_tick_lens)
 
         return match.group(0)
 
-    return _PROSE_TOKEN_RE.sub(_repl, chunk)
+    return pattern.sub(_repl, chunk)
 
 
-def _neutralize_inline(text: str, *, avoid_tick_lens: frozenset[int] = frozenset()) -> str:
+def _neutralize_inline(
+    text: str,
+    *,
+    avoid_tick_lens: frozenset[int] = frozenset(),
+    neutralize_bare_refs: bool = False,
+) -> str:
     """Scan a single non-fenced Markdown line left-to-right, preserving inline code spans."""
     n = len(text)
     i = 0
@@ -622,7 +654,13 @@ def _neutralize_inline(text: str, *, avoid_tick_lens: frozenset[int] = frozenset
 
     def _flush_prose(end: int) -> None:
         if end > prose_start:
-            out.append(_neutralize_prose_chunk(text[prose_start:end], avoid_tick_lens=frozenset(seen_unclosed)))
+            out.append(
+                _neutralize_prose_chunk(
+                    text[prose_start:end],
+                    avoid_tick_lens=frozenset(seen_unclosed),
+                    neutralize_bare_refs=neutralize_bare_refs,
+                )
+            )
 
     while i < n:
         ch = text[i]
@@ -649,7 +687,11 @@ def _neutralize_inline(text: str, *, avoid_tick_lens: frozenset[int] = frozenset
                 label, dest, raw_parens, end_idx = parsed
                 _flush_prose(i)
                 avoid = frozenset(seen_unclosed)
-                clean_label = _neutralize_inline(label, avoid_tick_lens=avoid)
+                clean_label = _neutralize_inline(
+                    label,
+                    avoid_tick_lens=avoid,
+                    neutralize_bare_refs=neutralize_bare_refs,
+                )
                 if _GH_ISSUE_PR_URL_FULL_RE.match(dest):
                     stripped_label = label.strip().strip("`").strip()
                     wrapped_dest = _wrap_inline_code(dest, avoid_tick_lens=avoid)
@@ -667,9 +709,12 @@ def _neutralize_inline(text: str, *, avoid_tick_lens: frozenset[int] = frozenset
     return "".join(out)
 
 
-def neutralize_github_refs(text: str) -> str:
+def neutralize_github_refs(text: str, *, neutralize_bare_refs: bool = False) -> str:
     """Wrap cross-repo GitHub issue/PR/discussion URLs, owner/repo#N refs, and @mentions in backticks.
 
+    When `neutralize_bare_refs=True`, also wraps bare `#N` and `GH-N` tokens outside code
+    blocks, inline code spans, and URLs (preventing mirrored upstream descriptions like
+    `Closes #42` from cross-referencing or auto-closing unrelated PRs/issues in target_repo).
     Leaves fenced code blocks, inline code spans, and non-issue URLs (including /commit/<sha>)
     intact, and is strictly idempotent.
     """
@@ -723,11 +768,11 @@ def neutralize_github_refs(text: str) -> str:
         m_ref = _MD_REF_DEF_GH_RE.match(line)
         if m_ref:
             prefix, ref_id, url, eol = m_ref.group(1), m_ref.group(2), m_ref.group(3), m_ref.group(4)
-            clean_id = _neutralize_inline(ref_id)
+            clean_id = _neutralize_inline(ref_id, neutralize_bare_refs=neutralize_bare_refs)
             out_lines.append(f"{prefix}[{clean_id}] ({_wrap_inline_code(url)}){eol}")
             continue
 
-        out_lines.append(_neutralize_inline(line))
+        out_lines.append(_neutralize_inline(line, neutralize_bare_refs=neutralize_bare_refs))
 
     return "".join(out_lines)
 

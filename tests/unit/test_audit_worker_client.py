@@ -1384,7 +1384,8 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("- **functional_all**: `PASS` (505/506 passed, 1 skipped, 0 failed, 50.0s)", md_leg)
         self.assertIn("func 505/506 (1 skipped)", sum_leg)
         self.assertIn("- **valgrind_fuzz**: `PASS` (1 target(s), 20.0s)", md_leg)
-        self.assertIn("valgrind 1 targets", sum_leg)
+        self.assertIn("valgrind 1 target", sum_leg)
+        self.assertNotIn("1 targets", sum_leg)
         self.assertNotIn("new-seeds-only", md_leg)
         self.assertNotIn("new seeds", sum_leg)
 
@@ -1423,6 +1424,46 @@ class AuditWorkerClientTests(unittest.TestCase):
         }
         _, sum_two = format_dynamic_verification(two_job, max_bytes=16_000)
         self.assertIn("flake 10x (2 scripts)", sum_two)
+
+        unit_fuzz_one = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 40.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 5.0},
+            "suites": {
+                "unit_stress": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "runs_per_suite": 5,
+                    "elapsed_s": 10.0,
+                    "results": [{"suite": "miniminer_tests", "runs": 5, "passed": 5, "failed": 0}],
+                },
+                "fuzz_smoke": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "seconds_per_target": 60,
+                    "elapsed_s": 15.0,
+                    "results": [{"target": "tx_pool", "ok": True, "runs": 100, "elapsed_s": 15.0}],
+                },
+                "valgrind_fuzz": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "new_seeds_only": True,
+                    "elapsed_s": 10.0,
+                    "results": [{"target": "tx_pool", "ok": True, "seeds_checked": 1, "elapsed_s": 10.0}],
+                },
+            },
+        }
+        _, sum_uf_one = format_dynamic_verification(unit_fuzz_one, max_bytes=16_000)
+        self.assertIn("unit 5x (1 suite)", sum_uf_one)
+        self.assertNotIn("1 suites", sum_uf_one)
+        self.assertIn("fuzz 1 target", sum_uf_one)
+        self.assertNotIn("1 targets", sum_uf_one)
+        self.assertIn("valgrind 1 target (1 new seed)", sum_uf_one)
+        self.assertNotIn("1 new seeds", sum_uf_one)
 
     def test_repro_verify_supported_and_run_repro_verification_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
