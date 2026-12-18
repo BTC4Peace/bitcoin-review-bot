@@ -67,6 +67,10 @@ class TestMutationRunner(unittest.TestCase):
         self.assertTrue(is_high_risk_cpp_path("src/script/interpreter.cpp"))
         self.assertTrue(is_high_risk_cpp_path("src/validation.cpp"))
         self.assertTrue(is_high_risk_cpp_path("src/txmempool.cpp"))
+        self.assertTrue(is_high_risk_cpp_path("src/cluster_linearize.h"))
+        self.assertTrue(is_high_risk_cpp_path("src/cluster_linearize.cpp"))
+        self.assertTrue(is_high_risk_cpp_path("src/txgraph.cpp"))
+        self.assertTrue(is_high_risk_cpp_path("src/txgraph.h"))
         self.assertTrue(is_high_risk_cpp_path("src/policy/fees.cpp"))
         self.assertTrue(is_high_risk_cpp_path("src/net_processing.cpp"))
         self.assertTrue(is_high_risk_cpp_path("src/wallet/spend.cpp"))
@@ -83,6 +87,8 @@ class TestMutationRunner(unittest.TestCase):
         self.assertFalse(is_production_cpp_path("src/kernel/test/chain_tests.cpp"))
         self.assertFalse(is_production_cpp_path("src/wallet/test/coinselector_tests.cpp"))
         self.assertFalse(is_high_risk_cpp_path("src/wallet/test/coinselector_tests.cpp"))
+        self.assertFalse(is_high_risk_cpp_path("src/test/txgraph_tests.cpp"))
+        self.assertFalse(is_high_risk_cpp_path("src/test/cluster_linearize_tests.cpp"))
 
     def test_extract_diff_changed_lines_and_lcov_writer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

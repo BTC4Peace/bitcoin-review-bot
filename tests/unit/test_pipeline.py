@@ -30,6 +30,7 @@ from bitcoin_review_bot.models import (
     PullRequestInfo,
     TokenUsage,
     WorkerAnalysisResult,
+    WorkerReproResult,
 )
 from bitcoin_review_bot.pipeline import (
     format_credit_report,
@@ -41,6 +42,7 @@ from bitcoin_review_bot.pipeline import (
 from bitcoin_review_bot.prompt import (
     AUDIT_A_LENS,
     AUDIT_B_LENS,
+    PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
@@ -2155,6 +2157,430 @@ class PipelineTests(unittest.TestCase):
             self.assertNotIn("Checking diff hunks", judge_req.user_content)
             self.assertNotIn("Waiting for the codebase grep survey", judge_req.user_content)
             self.assertNotIn("Now checking test files", judge_req.user_content)
+
+    def test_preflight_checks_repro_verifier_isolated_and_listed_in_credit_report(self) -> None:
+        class _CreditStub(ReviewerBackend):
+            def __init__(self, name: str, preflight: PreflightResult) -> None:
+                super().__init__(name)
+                self._preflight = preflight
+                self.calls = 0
+
+            def check_credits(self, *, force: bool = False) -> PreflightResult:
+                self.calls += 1
+                return self._preflight
+
+            def run_stage(self, request: StageRequest) -> StageResult:
+                raise AssertionError("not used")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = BotConfig(
+                repository=RepositoryConfig(
+                    owner_repo="o/r",
+                    clone_dir=root / "clone",
+                    work_dir=root / "work",
+                ),
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    fallback_on_failure=False,
+                    repro_verifier="repro_agy",
+                ),
+                backends={
+                    "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
+                    "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gem"),
+                    "repro_agy": BackendConfig(name="repro_agy", kind="agy_cli", model="gem-repro"),
+                },
+            )
+            overrides = {
+                "deepseek_api": _CreditStub("deepseek_api", PreflightResult("deepseek_api", True, summary="ok")),
+                "agy_cli": _CreditStub("agy_cli", PreflightResult("agy_cli", True, summary="ok")),
+                "repro_agy": _CreditStub("repro_agy", PreflightResult("repro_agy", False, reason="quota low")),
+            }
+            overall_ok, results = run_preflight_checks(cfg, backend_overrides=overrides)
+            self.assertTrue(overall_ok)
+            self.assertEqual([r.backend_name for r in results], ["deepseek_api", "agy_cli", "repro_agy"])
+            report = format_credit_report(cfg, results, overall_ok)
+            self.assertIn("Repro Verifier", report)
+            self.assertIn("repro_agy", report)
+
+            # Deduplicated when sharing backend with judge
+            cfg_shared = BotConfig(
+                repository=cfg.repository,
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    repro_verifier="agy_cli",
+                ),
+                backends=cfg.backends,
+            )
+            shared_agy = _CreditStub("agy_cli", PreflightResult("agy_cli", True, summary="ok"))
+            shared_ok, shared_res = run_preflight_checks(
+                cfg_shared,
+                backend_overrides={
+                    "deepseek_api": _CreditStub("deepseek_api", PreflightResult("deepseek_api", True, summary="ok")),
+                    "agy_cli": shared_agy,
+                },
+            )
+            self.assertTrue(shared_ok)
+            self.assertEqual(shared_agy.calls, 1)
+            self.assertEqual([r.backend_name for r in shared_res], ["deepseek_api", "agy_cli"])
+            shared_report = format_credit_report(cfg_shared, shared_res, shared_ok)
+            self.assertIn("Repro Verifier", shared_report)
+
+    def test_phase3b_routine_fast_path_and_help_wanted_repro_matrix(self) -> None:
+        class _ReproWorker:
+            def __init__(
+                self,
+                *,
+                repro_supported: bool | None = True,
+                repro_outcomes: list[WorkerReproResult] | None = None,
+            ) -> None:
+                self._repro_supported = repro_supported
+                self._repro_outcomes = list(repro_outcomes or [])
+                self.repro_calls: list[dict[str, object]] = []
+
+            def check_health(self) -> PreflightResult:
+                return PreflightResult("audit_worker", True, summary="ready")
+
+            def repro_verify_supported(self) -> bool | None:
+                return self._repro_supported
+
+            def analyze(self, repo_url: str, base_sha: str, head_sha: str, **_kw: object) -> WorkerAnalysisResult:
+                return WorkerAnalysisResult(
+                    ok=True,
+                    static_markdown="static ok",
+                    has_prod_cpp_changes=True,
+                    changed_prod_functions_count=1,
+                    analysis_complete=True,
+                )
+
+            def run_dynamic_job(self, repo_url: str, base_sha: str, head_sha: str, **_kw: object) -> DynamicVerificationResult:
+                return DynamicVerificationResult(
+                    ok=True,
+                    ran=True,
+                    all_passed=True,
+                    build_ok=True,
+                    summary_line="ctest 10/10 in 2.0s",
+                )
+
+            def run_repro_verification(self, repo_url: str, base_sha: str, head_sha: str, **kwargs: object) -> WorkerReproResult:
+                self.repro_calls.append({"repo_url": repo_url, "base_sha": base_sha, "head_sha": head_sha, **kwargs})
+                return self._repro_outcomes.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/txgraph.cpp": "int a = 1;\n"}, "init")
+            head_sha = _commit_files(clone_dir, {"src/txgraph.cpp": "int a = 2;\n"}, "update txgraph")
+            pr = PullRequestInfo(
+                number=301,
+                title="txgraph fix",
+                url="https://github.com/example/repo/pull/301",
+                base_ref="master",
+                head_ref="pr-301",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = BotConfig(
+                repository=RepositoryConfig(
+                    owner_repo="example/repo",
+                    clone_dir=clone_dir,
+                    work_dir=work_dir,
+                    clone_url="https://github.com/example/repo.git",
+                ),
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    repro_verifier="repro_backend",
+                    repro_max_findings=2,
+                    repro_max_retries=2,
+                ),
+                backends={
+                    "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
+                    "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gem"),
+                    "repro_backend": BackendConfig(name="repro_backend", kind="agy_cli", model="gem-repro"),
+                },
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+
+            # 1. Triage: routine -> 0 repro writer calls, 0 worker repro calls, 0 Judge Pass 2 calls
+            worker_routine = _ReproWorker(repro_supported=True)
+            repro_stub_routine = _StubBackend("repro_backend", [])
+            res_routine = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Judge", "agy_cli", "> **Risk:** Low | **Triage:** `routine`\n\n## Summary\nClean.\n\nTriage: routine"),
+                        ],
+                    ),
+                    "repro_backend": repro_stub_routine,
+                },
+                sync_clone=False,
+                worker_client=worker_routine,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_routine.ok)
+            self.assertFalse(res_routine.help_wanted)
+            self.assertIsNone(res_routine.repro_result)
+            self.assertEqual(len(repro_stub_routine.requests), 0)
+            self.assertEqual(len(worker_routine.repro_calls), 0)
+
+            # 2. help-wanted + compile retry + REPRODUCED_REGRESSION + Pass 2 promotion + dynamic callout + Verified Repro <details>
+            pass1_hw = (
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+                "> **Findings:** Potential off-by-one risk.\n\n"
+                "## Security, P2P & DoS\n"
+                "- **`[Risk]`** *(code-reading)* Off-by-one in `src/txgraph.cpp:1`.\n\n"
+                "Triage: help-wanted"
+            )
+            pass2_promoted = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n"
+                "> **Findings:** Verified off-by-one bug.\n\n"
+                "## Security, P2P & DoS\n"
+                "- **`[Bug]`** *(repro-verified)* Off-by-one in `src/txgraph.cpp:1`.\n\n"
+                "<details>\n<summary>Cross-Review Reconciliation</summary>\n\nConfirmed.\n</details>\n\n"
+                "Triage: help-wanted"
+            )
+            spec_bad = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_off_by_one",
+                    "test_code": "BOOST_CHECK(bad());",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            spec_good = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_off_by_one",
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            worker_hw = _ReproWorker(
+                repro_supported=True,
+                repro_outcomes=[
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="COMPILE_ERROR",
+                        mode="boost_unit",
+                        head_compile_ok=False,
+                        head_error_tail="undeclared identifier bad",
+                        elapsed_s=2.0,
+                    ),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_REGRESSION",
+                        mode="boost_unit",
+                        target_file="src/test/txgraph_tests.cpp",
+                        test_case_name="audit_repro_off_by_one",
+                        repro_command="bin/test_bitcoin --run_test=txgraph_tests/audit_repro_off_by_one",
+                        head_compile_ok=True,
+                        head_passed=False,
+                        base_ran=True,
+                        base_compile_ok=True,
+                        base_passed=True,
+                        elapsed_s=9.0,
+                    ),
+                ],
+            )
+            stub_judge_hw = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B"),
+                    _stage_ok("Judge", "agy_cli", pass1_hw, "gem", 2000),
+                    _stage_ok("Judge (Reconcile)", "agy_cli", pass2_promoted, "gem", 1500),
+                ],
+            )
+            def _writer_stage_ok(body: str) -> StageResult:
+                return _stage_ok("Repro Verifier", "repro_backend", body, "gem-repro", 500)
+
+            stub_repro_hw = _StubBackend(
+                "repro_backend",
+                [
+                    _writer_stage_ok(spec_bad),
+                    _writer_stage_ok(spec_good),
+                ],
+            )
+            res_hw = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": stub_judge_hw,
+                    "repro_backend": stub_repro_hw,
+                },
+                sync_clone=False,
+                synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+                worker_client=worker_hw,  # type: ignore[arg-type]
+                allow_dynamic=True,
+                dynamic_repo_url="https://github.com/custom/fork.git",
+                dynamic_base_sha=base_sha,
+                dynamic_head_sha=base_sha,
+                dynamic_patch_text="diff --git a/src/txgraph.cpp b/src/txgraph.cpp\n",
+            )
+            self.assertTrue(res_hw.ok)
+            self.assertTrue(res_hw.help_wanted)
+            self.assertFalse(res_hw.security_hold)
+            self.assertIsNone(res_hw.private_repro_path)
+            self.assertIsNotNone(res_hw.repro_result)
+            assert res_hw.repro_result is not None
+            self.assertTrue(res_hw.repro_result.ran)
+            self.assertEqual(res_hw.repro_result.verified_count, 1)
+            self.assertIn("*(repro-verified)*", res_hw.final_markdown)
+            self.assertIn("> **Dynamic:** ✅ ctest 10/10 in 2.0s", res_hw.final_markdown)
+            self.assertIn("<details>\n<summary>Verified Repro (1 finding)</summary>", res_hw.final_markdown)
+            self.assertIn("| Repro Verifier |", res_hw.stats_table)
+            self.assertIn("| Judge Reconcile |", res_hw.stats_table)
+            self.assertTrue(any(ev.startswith("repro:") for ev in res_hw.bot_cycle_events))
+            # Verify Phase 3a coordinates forwarded and pre-merge reconcile heading used
+            self.assertEqual(worker_hw.repro_calls[0]["repo_url"], "https://github.com/custom/fork.git")
+            self.assertEqual(worker_hw.repro_calls[0]["patch_text"], "diff --git a/src/txgraph.cpp b/src/txgraph.cpp\n")
+            self.assertEqual(worker_hw.repro_calls[0]["pr_number"], 301)
+            reconcile_req = stub_judge_hw.requests[2]
+            self.assertEqual(reconcile_req.stage_name, "Judge (Reconcile)")
+            self.assertIn("Cross-Review Reconciliation", reconcile_req.system_prompt)
+            self.assertIn("<judge_pass1>", reconcile_req.user_content)
+            self.assertIn("<repro_verification>", reconcile_req.user_content)
+
+            # 3. NOT_REPRODUCED -> Judge Pass 2 clears to Triage: routine, no Verified Repro <details>
+            worker_not_rep = _ReproWorker(
+                repro_supported=True,
+                repro_outcomes=[
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="NOT_REPRODUCED",
+                        mode="boost_unit",
+                        head_compile_ok=True,
+                        head_passed=True,
+                        elapsed_s=3.0,
+                    )
+                ],
+            )
+            pass2_cleared = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n- Claimed off-by-one did not reproduce.\n\n"
+                "<details>\n<summary>Cross-Review Reconciliation</summary>\n\nNOT_REPRODUCED.\n</details>\n\n"
+                "Triage: routine"
+            )
+            res_not_rep = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Judge", "agy_cli", pass1_hw),
+                            _stage_ok("Judge (Reconcile)", "agy_cli", pass2_cleared),
+                        ],
+                    ),
+                    "repro_backend": _StubBackend("repro_backend", [_writer_stage_ok(spec_good)]),
+                },
+                sync_clone=False,
+                synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+                worker_client=worker_not_rep,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_not_rep.ok)
+            self.assertFalse(res_not_rep.help_wanted)
+            self.assertNotIn("Verified Repro", res_not_rep.final_markdown)
+
+            # 4. Judge Pass 2 fails -> fail-open to Pass 1 draft while STILL enforcing security_hold
+            worker_sec_fail_reconcile = _ReproWorker(
+                repro_supported=True,
+                repro_outcomes=[
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_REGRESSION",
+                        mode="boost_unit",
+                        deterministic_security_sensitive=True,
+                        deterministic_security_reason="ASan heap overflow in src/txgraph.cpp",
+                        crash_signature="AddressSanitizer: heap-buffer-overflow",
+                        head_compile_ok=True,
+                        head_passed=False,
+                        base_ran=True,
+                        base_passed=True,
+                        elapsed_s=5.0,
+                    )
+                ],
+            )
+            res_fail_reconcile = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Judge", "agy_cli", pass1_hw),
+                            _stage_fail("Judge (Reconcile)", "agy_cli", "reconcile timeout"),
+                        ],
+                    ),
+                    "repro_backend": _StubBackend("repro_backend", [_writer_stage_ok(spec_good)]),
+                },
+                sync_clone=False,
+                worker_client=worker_sec_fail_reconcile,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_fail_reconcile.ok)
+            self.assertTrue(res_fail_reconcile.security_hold)
+            self.assertIn("ASan heap overflow", res_fail_reconcile.security_hold_reason)
+            self.assertIn("Potential off-by-one risk", res_fail_reconcile.final_markdown)
+            self.assertNotIn("Verified Repro", res_fail_reconcile.final_markdown)
+            self.assertIn("reconcile: failed (fail-open to Pass 1)", res_fail_reconcile.bot_cycle_events)
+            self.assertTrue(any(ev.startswith("security_hold: true") for ev in res_fail_reconcile.bot_cycle_events))
+
+            # 5. repro_verify_supported() == False skips Phase 3b with 0 calls
+            worker_unsupported = _ReproWorker(repro_supported=False)
+            repro_stub_unavail = _StubBackend("repro_backend", [])
+            res_unsup = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Judge", "agy_cli", pass1_hw),
+                        ],
+                    ),
+                    "repro_backend": repro_stub_unavail,
+                },
+                sync_clone=False,
+                worker_client=worker_unsupported,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_unsup.ok)
+            self.assertIsNone(res_unsup.repro_result)
+            self.assertEqual(len(repro_stub_unavail.requests), 0)
+            self.assertEqual(len(worker_unsupported.repro_calls), 0)
 
 
 if __name__ == "__main__":

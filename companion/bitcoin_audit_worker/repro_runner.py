@@ -1,0 +1,1442 @@
+"""Bounded, sandboxed PoC repro verification with head-vs-base calibration."""
+
+from __future__ import annotations
+
+import ast
+import logging
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from bitcoin_audit_worker.git_sync import (
+    GitCloneManager,
+    _remove_tree,
+    isolated_git_env,
+    run_git,
+    validate_repo_url,
+    validate_sha,
+)
+from bitcoin_audit_worker.mutation_runner import (
+    _HIGH_RISK_PREFIXES,
+    _normalize_rel_path,
+    is_high_risk_cpp_path,
+    is_production_cpp_path,
+)
+
+logger = logging.getLogger("bitcoin_audit_worker.repro")
+
+MAX_REPRO_CODE_BYTES = 32_768
+MAX_REPRO_INCLUDES = 16
+DEFAULT_REPRO_TIMEOUT_S = 180.0
+MAX_REPRO_TIMEOUT_S = 180.0
+MAX_TAIL_BYTES = 8_192
+_OOM_GUARD_RETURN_CODE = -9
+
+BOOST_TARGET_PATH_RE = re.compile(
+    r"^src/(?:[A-Za-z0-9_.-]+/)*test/[A-Za-z0-9_.-]+_tests\.cpp$"
+)
+TEST_CASE_NAME_RE = re.compile(r"^audit_repro_[a-z0-9_]{1,48}$")
+SAFE_INCLUDE_RE = re.compile(
+    r'^#include\s+(?:"[A-Za-z0-9_./-]+\.(?:h|hpp|hh)"|<[A-Za-z0-9_./-]+(?:\.(?:h|hpp))?>)$'
+)
+FUNCTIONAL_TMP_REL = "test/functional/audit_repro_tmp.py"
+
+_BOOST_SUITE_RE = re.compile(
+    r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
+)
+_BOOST_SUITE_MACRO_RE = re.compile(
+    r"\bBOOST_(?:AUTO_TEST_SUITE_END|FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\b"
+)
+_BOOST_SUITE_END_RE = re.compile(r"\bBOOST_AUTO_TEST_SUITE_END\s*\(\s*\)")
+_BOOST_CASE_DEF_RE = re.compile(
+    r"\bBOOST_(?:AUTO|FIXTURE)_TEST_CASE\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
+)
+_INCLUDE_LINE_RE = re.compile(r"^[ \t]*#\s*include\b[^\n]*", re.MULTILINE)
+
+_CPP_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("system() call", re.compile(r"\bsystem\s*\(")),
+    ("popen() call", re.compile(r"\bpopen\s*\(")),
+    ("exec*() call", re.compile(r"\bexec[lv][pe]?\s*\(")),
+    ("fork() call", re.compile(r"\bfork\s*\(")),
+    ("<sys/socket.h> include", re.compile(r'<\s*sys/socket\.h\s*>|"\s*sys/socket\.h\s*"', re.IGNORECASE)),
+    ("<netdb.h> include", re.compile(r'<\s*netdb\.h\s*>|"\s*netdb\.h\s*"', re.IGNORECASE)),
+    ("curl/curl.h include", re.compile(r"curl/curl\.h", re.IGNORECASE)),
+    ("absolute #include path", re.compile(r'#\s*include\s*["<]/')),
+    ("parent-traversal #include path", re.compile(r'#\s*include\s*["<][^">]*\.\.')),
+)
+
+_PY_BLOCKED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("urllib usage", re.compile(r"\burllib\b")),
+    ("http.client usage", re.compile(r"\bhttp\.client\b")),
+    ("requests usage", re.compile(r"\brequests\b")),
+    ("httpx usage", re.compile(r"\bhttpx\b")),
+    ("subprocess usage", re.compile(r"\bsubprocess\b")),
+    ("os.system usage", re.compile(r"\bos\.system\b")),
+    ("os.popen usage", re.compile(r"\bos\.popen\b")),
+    ("os.exec* usage", re.compile(r"\bos\.exec")),
+    ("pty usage", re.compile(r"\bpty\b")),
+    ("shutil.rmtree on absolute path", re.compile(r"""shutil\.rmtree\s*\(\s*["']/""")),
+    ("socket.create_connection usage", re.compile(r"\bsocket\.create_connection\b")),
+    ("socket.socket usage", re.compile(r"\bsocket\.socket\b")),
+    (
+        "direct socket import",
+        re.compile(r"(?:^|[;\n])\s*(?:import\s+[^\n]*\bsocket\b|from\s+socket\b)", re.MULTILINE),
+    ),
+    (
+        "from os import system/popen/exec*",
+        re.compile(
+            r"(?:^|[;\n])\s*from\s+os\s+import\s+[^\n]*\b(?:system|popen|exec[lv][pe]?)\b",
+            re.MULTILINE,
+        ),
+    ),
+)
+
+_PY_BLOCKED_MODULES = (
+    "urllib",
+    "http.client",
+    "requests",
+    "httpx",
+    "subprocess",
+    "pty",
+    "socket",
+)
+
+_CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"AddressSanitizer"),
+    re.compile(r"UndefinedBehaviorSanitizer"),
+    re.compile(r"LeakSanitizer"),
+    re.compile(r"runtime error:"),
+    re.compile(r"\bSIGSEGV\b"),
+    re.compile(r"\bSIGABRT\b"),
+    re.compile(r"Assertion .* failed"),
+    re.compile(r"Check failed"),
+    re.compile(r"stack-overflow"),
+    re.compile(r"heap-use-after-free"),
+    re.compile(r"heap-buffer-overflow"),
+)
+
+_NEW_API_PY_RE = re.compile(
+    r"(?:\bAttributeError\b|\bImportError\b|\bModuleNotFoundError\b|Method not found|-32601)",
+    re.IGNORECASE,
+)
+
+_CPP_OR_CMAKE_SUFFIXES = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".cmake",
+    ".in",
+)
+
+
+def _tail_utf8(text: str, max_bytes: int = MAX_TAIL_BYTES) -> str:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._tail_utf8(text, max_bytes)
+
+
+def _resolve_binary(base_path: Path) -> Path:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._resolve_binary(base_path)
+
+
+def _build_sanitizer_env(
+    worktree_dir: Path,
+    config: Any,
+    *,
+    detect_leaks: bool = False,
+) -> dict[str, str]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner.build_sanitizer_env(worktree_dir, config, detect_leaks=detect_leaks)
+
+
+def _build_primary_cmake_configure_cmd(
+    worktree_dir: Path,
+    build_dir: Path,
+    config: Any,
+) -> list[str]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner.build_primary_cmake_configure_cmd(worktree_dir, build_dir, config)
+
+
+def _exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = True,
+) -> tuple[int, str, bool, float]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner._run_subprocess(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _has_symlink_component(path: Path, root: Path) -> bool:
+    """Return True if path or any intermediate parent below root is a symlink."""
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _extract_include_inner(include_line: str) -> str:
+    m = re.match(r'^#include\s+(?:"([^"]+)"|<([^>]+)>)$', include_line.strip())
+    if not m:
+        return ""
+    return m.group(1) or m.group(2) or ""
+
+
+_RAW_STRING_PREFIXES = ("u8R\"", "uR\"", "UR\"", "LR\"", "R\"")
+
+
+def _match_raw_string_end(code: str, start: int) -> int | None:
+    """If code[start:] starts a C++ raw string literal, return the end index after closing quote."""
+    if start > 0 and (code[start - 1].isalnum() or code[start - 1] == "_"):
+        return None
+    prefix_len = 0
+    for pref in _RAW_STRING_PREFIXES:
+        if code.startswith(pref, start):
+            prefix_len = len(pref)
+            break
+    if prefix_len == 0:
+        return None
+
+    delim_start = start + prefix_len
+    n = len(code)
+    max_delim_end = min(n, delim_start + 17)
+    paren_idx = -1
+    for j in range(delim_start, max_delim_end):
+        ch = code[j]
+        if ch == "(":
+            paren_idx = j
+            break
+        if ch in (")", "\\") or ch.isspace():
+            return None
+    if paren_idx == -1:
+        return None
+
+    delim = code[delim_start:paren_idx]
+    closing = f"){delim}\""
+    close_idx = code.find(closing, paren_idx + 1)
+    if close_idx == -1:
+        return n
+    return close_idx + len(closing)
+
+
+def _strip_cpp_comments_and_literals(code: str) -> str:
+    """Strip C/C++ comments and mask string/char literal contents for macro scanning."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        raw_end = _match_raw_string_end(code, i)
+        if raw_end is not None:
+            out.append('"')
+            for ch_inner in code[i:raw_end]:
+                if ch_inner == "\n":
+                    out.append("\n")
+            out.append('"')
+            i = raw_end
+            continue
+        ch = code[i]
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = code[i]
+                i += 1
+                if c == "\\" and i < n:
+                    i += 1
+                elif c == quote:
+                    break
+            out.append(quote)
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = code[i + 1]
+            if nxt == "/":
+                out.append(" ")
+                i += 2
+                while i < n and code[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                out.append(" ")
+                i += 2
+                while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"):
+                    if code[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                i = min(n, i + 2)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _validate_boost_test_code_structure(test_code: str, test_case_name: str) -> bool:
+    """Validate Boost test_code against suite/macro spoofing.
+
+    Returns True if test_code already defines a complete single BOOST_*_TEST_CASE
+    matching test_case_name; False if test_code is a bare body to wrap.
+    Raises ValueError on any suite macro or test-case spoofing.
+    """
+    stripped = _strip_cpp_comments_and_literals(test_code)
+    if _BOOST_SUITE_MACRO_RE.search(stripped):
+        raise ValueError("test_code must not contain BOOST_*_TEST_SUITE or BOOST_AUTO_TEST_SUITE_END macros")
+
+    case_matches = list(_BOOST_CASE_DEF_RE.finditer(stripped))
+    if not case_matches:
+        return False
+    if len(case_matches) > 1:
+        raise ValueError("test_code must not define multiple BOOST_*_TEST_CASE blocks")
+
+    m_case = case_matches[0]
+    if m_case.group(1) != test_case_name:
+        raise ValueError(
+            f"Embedded BOOST_*_TEST_CASE name does not match {test_case_name!r}"
+        )
+    if stripped[: m_case.start()].strip():
+        raise ValueError("test_code must not contain statements before BOOST_*_TEST_CASE")
+
+    # Verify single balanced {...} body with no trailing statements at suite scope.
+    idx = m_case.end()
+    n = len(stripped)
+    while idx < n and stripped[idx] != "{":
+        idx += 1
+    if idx >= n:
+        raise ValueError("Embedded BOOST_*_TEST_CASE is missing opening '{'")
+    depth = 0
+    in_quote: str | None = None
+    while idx < n:
+        c = stripped[idx]
+        if in_quote is not None:
+            if c == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if c == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if c in ('"', "'"):
+            in_quote = c
+            idx += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                if stripped[idx + 1 :].strip():
+                    raise ValueError("test_code must not contain trailing code outside BOOST_*_TEST_CASE")
+                return True
+        idx += 1
+    raise ValueError("Embedded BOOST_*_TEST_CASE has unbalanced braces")
+
+
+def _is_blocked_py_module(name: str) -> bool:
+    clean = (name or "").strip()
+    return any(clean == mod or clean.startswith(f"{mod}.") for mod in _PY_BLOCKED_MODULES)
+
+
+def _validate_python_ast(test_code: str) -> None:
+    """AST-based validation blocking dangerous imports and calls regardless of formatting."""
+    try:
+        tree = ast.parse(test_code)
+    except SyntaxError:
+        return
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _is_blocked_py_module(alias.name):
+                    raise ValueError(f"Blocked Python import: {alias.name!r}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if _is_blocked_py_module(mod):
+                raise ValueError(f"Blocked Python import from {mod!r}")
+            if mod == "http":
+                for alias in node.names:
+                    if alias.name in ("client", "*"):
+                        raise ValueError("Blocked Python import from 'http'")
+            if mod == "os":
+                for alias in node.names:
+                    if alias.name in ("system", "popen", "*") or alias.name.startswith("exec"):
+                        raise ValueError(f"Blocked Python import from 'os': {alias.name!r}")
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "os" and (
+                node.attr in ("system", "popen") or node.attr.startswith("exec")
+            ):
+                raise ValueError(f"Blocked Python construct in test_code (os.{node.attr})")
+            if node.value.id == "socket" and node.attr in ("socket", "create_connection"):
+                raise ValueError(f"Blocked Python construct in test_code (socket.{node.attr})")
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "__import__"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and _is_blocked_py_module(node.args[0].value)
+            ):
+                raise ValueError(f"Blocked dynamic Python import: {node.args[0].value!r}")
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "shutil"
+                and node.func.attr == "rmtree"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and node.args[0].value.startswith("/")
+            ):
+                raise ValueError("Blocked Python construct in test_code (shutil.rmtree on absolute path)")
+
+
+def validate_repro_spec(
+    spec: Mapping[str, Any],
+    *,
+    worktree_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize a repro verification specification."""
+    if not isinstance(spec, Mapping):
+        raise ValueError("Repro specification must be an object")
+
+    mode = spec.get("mode")
+    if not isinstance(mode, str) or mode not in ("boost_unit", "functional_py"):
+        raise ValueError("mode must be 'boost_unit' or 'functional_py'")
+
+    test_code = spec.get("test_code")
+    if not isinstance(test_code, str) or not test_code.strip():
+        raise ValueError("test_code must be a non-empty string")
+    if "\x00" in test_code:
+        raise ValueError("test_code must not contain NUL bytes")
+    if len(test_code.encode("utf-8")) > MAX_REPRO_CODE_BYTES:
+        raise ValueError(f"test_code exceeds {MAX_REPRO_CODE_BYTES} byte limit")
+
+    raw_timeout = DEFAULT_REPRO_TIMEOUT_S if "timeout_s" not in spec else spec["timeout_s"]
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        raise ValueError("timeout_s must be a finite positive number")
+    timeout_val = float(raw_timeout)
+    if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+        raise ValueError("timeout_s must be a finite positive number")
+    timeout_val = max(1.0, min(MAX_REPRO_TIMEOUT_S, timeout_val))
+
+    raw_includes = spec.get("includes")
+    includes_list: list[str] = []
+    if raw_includes is not None:
+        if isinstance(raw_includes, (str, bytes)) or not isinstance(raw_includes, Sequence):
+            raise ValueError("includes must be a list of strings")
+        if len(raw_includes) > MAX_REPRO_INCLUDES:
+            raise ValueError(f"includes exceeds maximum of {MAX_REPRO_INCLUDES} entries")
+        for item in raw_includes:
+            if not isinstance(item, str):
+                raise ValueError("Every includes entry must be a string")
+            if "\x00" in item:
+                raise ValueError("includes entry must not contain NUL bytes")
+            line = item.strip()
+            if not line or not SAFE_INCLUDE_RE.fullmatch(line):
+                raise ValueError(f"Invalid #include directive: {item!r}")
+            inner = _extract_include_inner(line)
+            if not inner or ".." in inner or inner.startswith("/"):
+                raise ValueError(f"Unsafe #include path: {item!r}")
+            for label, pat in _CPP_BLOCKED_PATTERNS:
+                if pat.search(line):
+                    raise ValueError(f"Blocked C++ construct in include ({label}): {item!r}")
+            includes_list.append(line)
+
+    if mode == "boost_unit":
+        raw_target = spec.get("target_file")
+        if not isinstance(raw_target, str) or not raw_target.strip() or "\x00" in raw_target:
+            raise ValueError("target_file must be a non-empty string for boost_unit")
+        target_str = raw_target.strip()
+        if target_str.startswith(("/", "\\")) or ":" in target_str or "\\" in target_str:
+            raise ValueError(f"target_file must be a relative POSIX path: {raw_target!r}")
+        while target_str.startswith("./"):
+            target_str = target_str[2:]
+        if ".." in target_str.split("/") or not BOOST_TARGET_PATH_RE.fullmatch(target_str):
+            raise ValueError(
+                f"target_file must match src/**/test/*_tests.cpp: {raw_target!r}"
+            )
+
+        test_case_name = spec.get("test_case_name")
+        if not isinstance(test_case_name, str) or not TEST_CASE_NAME_RE.fullmatch(test_case_name):
+            raise ValueError(
+                "test_case_name must match ^audit_repro_[a-z0-9_]{1,48}$ for boost_unit"
+            )
+
+        for label, pat in _CPP_BLOCKED_PATTERNS:
+            if pat.search(test_code):
+                raise ValueError(f"Blocked C++ construct in test_code ({label})")
+        _validate_boost_test_code_structure(test_code, test_case_name)
+
+        if worktree_dir is not None:
+            wt_root = worktree_dir.resolve()
+            candidate = worktree_dir / target_str
+            if _has_symlink_component(candidate, worktree_dir):
+                raise ValueError(f"target_file or parent directory is a symlink: {target_str!r}")
+            resolved = candidate.resolve()
+            if resolved == wt_root or not resolved.is_relative_to(wt_root):
+                raise ValueError(f"target_file escapes worktree root: {target_str!r}")
+            if not resolved.is_file():
+                raise ValueError(f"target_file does not exist in worktree: {target_str!r}")
+            content = resolved.read_text(encoding="utf-8", errors="replace")
+            if not _BOOST_SUITE_END_RE.search(content):
+                raise ValueError(
+                    f"target_file does not contain BOOST_AUTO_TEST_SUITE_END(): {target_str!r}"
+                )
+
+        return {
+            "mode": "boost_unit",
+            "target_file": target_str,
+            "test_case_name": test_case_name,
+            "includes": includes_list,
+            "test_code": test_code,
+            "timeout_s": timeout_val,
+        }
+
+    # mode == "functional_py"
+    normalized_py = re.sub(r"\\\r?\n", " ", test_code)
+    for label, pat in _PY_BLOCKED_PATTERNS:
+        if pat.search(test_code) or pat.search(normalized_py):
+            raise ValueError(f"Blocked Python construct in test_code ({label})")
+    _validate_python_ast(test_code)
+
+    raw_case = spec.get("test_case_name")
+    case_name = raw_case.strip() if isinstance(raw_case, str) else ""
+    return {
+        "mode": "functional_py",
+        "target_file": FUNCTIONAL_TMP_REL,
+        "test_case_name": case_name,
+        "includes": includes_list,
+        "test_code": test_code,
+        "timeout_s": timeout_val,
+    }
+
+
+def _inject_boost_test_case(
+    file_path: Path,
+    *,
+    test_case_name: str,
+    test_code: str,
+    includes: Sequence[str] = (),
+) -> str:
+    """Inject a single BOOST_AUTO_TEST_CASE before the final BOOST_AUTO_TEST_SUITE_END()."""
+    text = file_path.read_text(encoding="utf-8", errors="replace")
+    if not _BOOST_SUITE_END_RE.search(text):
+        raise ValueError(f"No BOOST_AUTO_TEST_SUITE_END() found in {file_path}")
+
+    existing_lines = {ln.strip() for ln in text.splitlines()}
+    missing_includes = [inc.strip() for inc in includes if inc.strip() and inc.strip() not in existing_lines]
+    if missing_includes:
+        include_block = "\n".join(missing_includes)
+        inc_matches = list(_INCLUDE_LINE_RE.finditer(text))
+        if inc_matches:
+            pos = inc_matches[-1].end()
+            text = text[:pos] + "\n" + include_block + text[pos:]
+        else:
+            text = include_block + "\n" + text
+
+    end_matches = list(_BOOST_SUITE_END_RE.finditer(text))
+    if not end_matches:
+        raise ValueError(f"No BOOST_AUTO_TEST_SUITE_END() found in {file_path}")
+    final_end = end_matches[-1]
+
+    suite_matches = list(_BOOST_SUITE_RE.finditer(text, 0, final_end.start()))
+    if not suite_matches:
+        raise ValueError(f"No BOOST_*_TEST_SUITE found before BOOST_AUTO_TEST_SUITE_END() in {file_path}")
+    suite_name = suite_matches[-1].group(1)
+
+    is_full_case = _validate_boost_test_code_structure(test_code, test_case_name)
+    if is_full_case:
+        case_block = f"\n{test_code.strip()}\n\n"
+    else:
+        case_block = f"\nBOOST_AUTO_TEST_CASE({test_case_name})\n{{\n{test_code.rstrip()}\n}}\n\n"
+
+    updated = text[: final_end.start()] + case_block + text[final_end.start() :]
+    file_path.write_text(updated, encoding="utf-8")
+    return suite_name
+
+
+def _extract_crash_signature(text: str) -> str:
+    if not text:
+        return ""
+    for line in text.splitlines():
+        for pat in _CRASH_SIGNATURE_PATTERNS:
+            if pat.search(line):
+                return line.strip()[:300]
+    return ""
+
+
+def _is_prod_src_path(path: str) -> bool:
+    norm = _normalize_rel_path(path)
+    if not norm:
+        return False
+    if is_production_cpp_path(norm):
+        return True
+    if norm.startswith("src/"):
+        wrapped = f"/{norm.lower()}"
+        if not any(seg in wrapped for seg in ("/test/", "/tests/", "/fuzz/", "/bench/")):
+            return True
+    return False
+
+
+def _target_maps_to_high_risk(target_file: str) -> str:
+    norm = _normalize_rel_path(target_file)
+    if not norm.startswith("src/"):
+        return ""
+    if is_high_risk_cpp_path(norm):
+        return norm
+    if "/test/" in norm:
+        pkg_prefix = norm.split("/test/", 1)[0] + "/"
+        if pkg_prefix != "src/" and pkg_prefix.startswith(_HIGH_RISK_PREFIXES):
+            return pkg_prefix
+    m_stem = re.search(r"/test/([A-Za-z0-9_.-]+)_tests\.cpp$", norm)
+    if m_stem:
+        stem = m_stem.group(1)
+        cand = f"src/{stem}"
+        cand_slash = f"{cand}/"
+        if any(cand_slash.startswith(p) or cand.startswith(p) for p in _HIGH_RISK_PREFIXES):
+            return cand
+    return ""
+
+
+def classify_repro_security_floor(
+    outcome: str,
+    head_output: str = "",
+    base_output: str = "",
+    changed_files: Sequence[str] = (),
+    target_file: str = "",
+) -> tuple[bool, str, str]:
+    """Deterministically classify crash signatures and security-sensitive floor holds."""
+    crash_sig = _extract_crash_signature(head_output) or _extract_crash_signature(base_output)
+
+    if outcome == "PRE_EXISTING":
+        for raw_path in changed_files:
+            norm = _normalize_rel_path(raw_path)
+            if _is_prod_src_path(norm):
+                return (
+                    True,
+                    f"Pre-existing failure reproduced in production source {norm}",
+                    crash_sig,
+                )
+        if _is_prod_src_path(target_file):
+            norm_target = _normalize_rel_path(target_file)
+            return (
+                True,
+                f"Pre-existing failure reproduced in production source {norm_target}",
+                crash_sig,
+            )
+        return False, "", crash_sig
+
+    if outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API") and crash_sig:
+        for raw_path in changed_files:
+            norm = _normalize_rel_path(raw_path)
+            if is_high_risk_cpp_path(norm):
+                return (
+                    True,
+                    f"Crash/sanitizer signature in high-risk subsystem {norm}: {crash_sig[:120]}",
+                    crash_sig,
+                )
+        mapped = _target_maps_to_high_risk(target_file)
+        if mapped:
+            return (
+                True,
+                f"Crash/sanitizer signature in high-risk subsystem {mapped}: {crash_sig[:120]}",
+                crash_sig,
+            )
+
+    return False, "", crash_sig
+
+
+def _touches_cpp_or_cmake(paths: Sequence[str]) -> bool:
+    for raw in paths:
+        norm = _normalize_rel_path(raw).lower()
+        if not norm:
+            continue
+        name = norm.rsplit("/", 1)[-1]
+        if name in ("cmakelists.txt", "cmakepresets.json") or norm.startswith("cmake/"):
+            return True
+        if norm.endswith(_CPP_OR_CMAKE_SUFFIXES):
+            return True
+    return False
+
+
+def _empty_phase_result() -> dict[str, Any]:
+    return {
+        "ran": False,
+        "compile_ok": True,
+        "passed": False,
+        "timed_out": False,
+        "returncode": 0,
+        "output_tail": "",
+        "error_tail": "",
+        "elapsed_s": 0.0,
+    }
+
+
+def _is_oom_guard(rc: int, out: str) -> bool:
+    return rc == _OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (out or "")
+
+
+def _ensure_configured_and_built(
+    *,
+    wt: Path,
+    build_dir: Path,
+    targets: Sequence[str],
+    config: Any,
+    env: Mapping[str, str],
+    deadline: float,
+) -> tuple[bool, bool, bool, str, float]:
+    """Configure build_dir if needed and build requested targets.
+
+    Returns (ok, timed_out, oom_guarded, error_tail, elapsed_s).
+    """
+    started = time.monotonic()
+    needs_configure = not ((build_dir / "build.ninja").exists() or (build_dir / "CMakeCache.txt").exists())
+    if needs_configure:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, True, False, "overall repro job deadline exceeded before configure", 0.0
+        build_dir.mkdir(parents=True, exist_ok=True)
+        cfg_cmd = _build_primary_cmake_configure_cmd(wt, build_dir, config)
+        rc, cfg_out, cfg_to, _ = _exec_subproc(
+            cfg_cmd,
+            cwd=wt,
+            env=env,
+            timeout_s=min(600.0, max(1.0, rem)),
+            low_priority=True,
+        )
+        if _is_oom_guard(rc, cfg_out):
+            return False, False, True, _tail_utf8(cfg_out), round(time.monotonic() - started, 3)
+        if cfg_to or rc != 0:
+            return False, cfg_to, False, _tail_utf8(cfg_out), round(time.monotonic() - started, 3)
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return False, True, False, "overall repro job deadline exceeded before build", round(time.monotonic() - started, 3)
+
+    build_jobs = max(1, int(getattr(config, "build_jobs", 4)))
+    build_cmd = [
+        "cmake",
+        "--build",
+        str(build_dir),
+        "--target",
+        *targets,
+        "-j",
+        str(build_jobs),
+    ]
+    rc, build_out, build_to, _ = _exec_subproc(
+        build_cmd,
+        cwd=wt,
+        env=env,
+        timeout_s=min(600.0, max(1.0, rem)),
+        low_priority=True,
+    )
+    elapsed = round(time.monotonic() - started, 3)
+    if _is_oom_guard(rc, build_out):
+        return False, False, True, _tail_utf8(build_out), elapsed
+    if build_to or rc != 0:
+        return False, build_to, False, _tail_utf8(build_out), elapsed
+    return True, False, False, "", elapsed
+
+
+def _build_functional_env(wt: Path, build_dir: Path, base_env: Mapping[str, str]) -> dict[str, str]:
+    env = dict(base_env)
+    func_pp = str(wt / "test" / "functional")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{func_pp}{os.pathsep}{existing_pp}" if existing_pp else func_pp
+    env["BUILD_DIR"] = str(build_dir)
+    return env
+
+
+def _build_repro_job_record(
+    *,
+    job_id: str,
+    status: str,
+    repo_url: str,
+    base_sha: str,
+    head_sha: str,
+    patch_applied: bool,
+    elapsed_s: float,
+    error: str,
+    repro_result: dict[str, Any] | None,
+) -> dict[str, Any]:
+    failure_summary = ""
+    if status != "completed":
+        failure_summary = error.splitlines()[0][:200] if error else f"verify_repro {status}"
+    return {
+        "job_id": job_id,
+        "job_type": "verify_repro",
+        "priority": "high",
+        "status": status,
+        "all_passed": False,
+        "failure_summary": failure_summary,
+        "repo_url": repo_url,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "suites_requested": [],
+        "patch_applied": patch_applied,
+        "elapsed_s": round(elapsed_s, 3),
+        "error": error,
+        "repro_result": repro_result,
+    }
+
+
+def run_repro_verification(
+    *,
+    job_id: str,
+    repo_url: str,
+    base_sha: str,
+    head_sha: str,
+    pr_number: int | None = None,
+    patch_text: str = "",
+    mode: str,
+    target_file: str = "",
+    test_case_name: str = "",
+    includes: Sequence[str] = (),
+    test_code: str,
+    changed_files: Sequence[str] = (),
+    timeout_s: float = DEFAULT_REPRO_TIMEOUT_S,
+    config: Any,
+    git_manager: GitCloneManager,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Execute bounded head-first then base-calibrated PoC repro verification."""
+    started = time.monotonic()
+    validated_url = validate_repo_url(repo_url, allow_local_repos=git_manager.allow_local_repos)
+    validated_base = validate_sha(base_sha, "base_sha")
+    validated_head = validate_sha(head_sha, "head_sha")
+    if pr_number is not None and (isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0):
+        raise ValueError(f"pr_number must be a positive integer or None, got {pr_number!r}")
+
+    spec = {
+        "mode": mode,
+        "target_file": target_file,
+        "test_case_name": test_case_name,
+        "includes": list(includes),
+        "test_code": test_code,
+        "timeout_s": timeout_s,
+    }
+    validated = validate_repro_spec(spec)
+    single_timeout_s = validated["timeout_s"]
+
+    overall_budget = max(60.0, float(getattr(config, "overall_timeout_s", 3600.0)))
+    eff_deadline = deadline if deadline is not None else (started + overall_budget)
+
+    wt = Path(config.worktree_dir)
+    build_dir = Path(config.build_dir)
+    tmp_root = Path(config.tmp_dir)
+    repro_cache_dir = tmp_root / "repro_cache"
+    job_tmp_dir = tmp_root / f"{job_id}_repro"
+    repro_cache_dir.mkdir(parents=True, exist_ok=True)
+    job_tmp_dir.mkdir(parents=True, exist_ok=True)
+    Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
+
+    head_result = _empty_phase_result()
+    base_result = _empty_phase_result()
+    patch_applied = False
+    base_checked_out = False
+    rebuilt_at_base = False
+    repro_command = ""
+
+    def _finish_normal(
+        outcome: str,
+        *,
+        head_out_full: str = "",
+        base_out_full: str = "",
+        effective_changed: Sequence[str] = (),
+        top_status: str = "completed",
+        top_error: str = "",
+    ) -> dict[str, Any]:
+        total_elapsed = round(time.monotonic() - started, 3)
+        det_sec, det_reason, crash_sig = classify_repro_security_floor(
+            outcome=outcome,
+            head_output=head_out_full,
+            base_output=base_out_full,
+            changed_files=effective_changed,
+            target_file=validated["target_file"],
+        )
+        repro_payload = {
+            "mode": validated["mode"],
+            "target_file": validated["target_file"],
+            "test_case_name": validated["test_case_name"],
+            "outcome": outcome,
+            "repro_command": repro_command,
+            "crash_signature": crash_sig,
+            "deterministic_security_sensitive": det_sec,
+            "deterministic_security_reason": det_reason,
+            "elapsed_s": total_elapsed,
+            "head_result": head_result,
+            "base_result": base_result,
+        }
+        return _build_repro_job_record(
+            job_id=job_id,
+            status=top_status,
+            repo_url=validated_url,
+            base_sha=validated_base,
+            head_sha=validated_head,
+            patch_applied=patch_applied,
+            elapsed_s=total_elapsed,
+            error=top_error,
+            repro_result=repro_payload,
+        )
+
+    try:
+        try:
+            wt = git_manager.prepare_worktree(
+                validated_url,
+                validated_base,
+                validated_head,
+                wt,
+                pr_number=pr_number,
+            )
+        except Exception as exc:
+            return _build_repro_job_record(
+                job_id=job_id,
+                status="failed",
+                repo_url=validated_url,
+                base_sha=validated_base,
+                head_sha=validated_head,
+                patch_applied=False,
+                elapsed_s=time.monotonic() - started,
+                error=f"Worktree preparation failed: {exc}",
+                repro_result=None,
+            )
+
+        effective_head = validated_head
+        if patch_text:
+            try:
+                apply_proc = subprocess.run(
+                    [
+                        "git",
+                        "-c", "core.fsmonitor=false",
+                        "-c", "core.hooksPath=/dev/null",
+                        "apply",
+                        "--index",
+                        "--whitespace=nowarn",
+                        "-",
+                    ],
+                    cwd=str(wt),
+                    input=patch_text,
+                    env=isolated_git_env(),
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60.0,
+                    check=False,
+                )
+            except subprocess.SubprocessError as exc:
+                return _build_repro_job_record(
+                    job_id=job_id,
+                    status="failed",
+                    repo_url=validated_url,
+                    base_sha=validated_base,
+                    head_sha=validated_head,
+                    patch_applied=False,
+                    elapsed_s=time.monotonic() - started,
+                    error=f"Patch apply failed: {exc}",
+                    repro_result=None,
+                )
+            if apply_proc.returncode != 0:
+                detail = (apply_proc.stderr or apply_proc.stdout or "git apply failed").strip()
+                return _build_repro_job_record(
+                    job_id=job_id,
+                    status="failed",
+                    repo_url=validated_url,
+                    base_sha=validated_base,
+                    head_sha=validated_head,
+                    patch_applied=False,
+                    elapsed_s=time.monotonic() - started,
+                    error=f"Patch failed to apply cleanly: {detail[:500]}",
+                    repro_result=None,
+                )
+            run_git(
+                [
+                    "-c", "user.name=bitcoin-audit-worker",
+                    "-c", "user.email=worker@local",
+                    "commit",
+                    "--no-gpg-sign",
+                    "--no-verify",
+                    "--allow-empty",
+                    "-m", "repro_head",
+                ],
+                cwd=wt,
+                timeout_s=60.0,
+            )
+            effective_head = run_git(["rev-parse", "HEAD"], cwd=wt, timeout_s=30.0).stdout.strip().lower()
+            patch_applied = True
+
+        # Re-validate against actual checked-out worktree (target existence, no symlinks, suite end)
+        try:
+            validated = validate_repro_spec(spec, worktree_dir=wt)
+        except ValueError as exc:
+            head_result["compile_ok"] = False
+            head_result["error_tail"] = _tail_utf8(str(exc))
+            return _finish_normal("COMPILE_ERROR")
+
+        effective_changed = [
+            _normalize_rel_path(p)
+            for p in (changed_files or ())
+            if _normalize_rel_path(p)
+        ]
+        if (not effective_changed or patch_applied) and validated_base != effective_head:
+            diff_proc = run_git(
+                ["diff", "--name-only", f"{validated_base}..{effective_head}"],
+                cwd=wt,
+                timeout_s=60.0,
+                check=False,
+            )
+            if diff_proc.returncode == 0 and diff_proc.stdout:
+                effective_changed = [
+                    _normalize_rel_path(ln)
+                    for ln in diff_proc.stdout.splitlines()
+                    if _normalize_rel_path(ln)
+                ]
+
+        env = _build_sanitizer_env(wt, config)
+
+        # ------------------------------------------------------------------
+        # Step 1: Head Run
+        # ------------------------------------------------------------------
+        head_started = time.monotonic()
+        if validated["mode"] == "boost_unit":
+            try:
+                suite_name = _inject_boost_test_case(
+                    wt / validated["target_file"],
+                    test_case_name=validated["test_case_name"],
+                    test_code=validated["test_code"],
+                    includes=validated["includes"],
+                )
+            except ValueError as exc:
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = _tail_utf8(str(exc))
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal("COMPILE_ERROR", effective_changed=effective_changed)
+
+            repro_command = (
+                f"bin/test_bitcoin --run_test={suite_name}/{validated['test_case_name']} "
+                "--log_level=test_suite"
+            )
+            b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
+                wt=wt,
+                build_dir=build_dir,
+                targets=("test_bitcoin",),
+                config=config,
+                env=env,
+                deadline=eff_deadline,
+            )
+            if b_oom:
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = b_err
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    effective_changed=effective_changed,
+                    top_status="failed",
+                    top_error=b_err,
+                )
+            if b_to and eff_deadline - time.monotonic() <= 0:
+                head_result["compile_ok"] = False
+                head_result["timed_out"] = True
+                head_result["error_tail"] = b_err
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "TIMEOUT",
+                    effective_changed=effective_changed,
+                    top_status="timed_out",
+                    top_error=b_err or "overall repro job deadline exceeded",
+                )
+            if not b_ok:
+                head_result["compile_ok"] = False
+                head_result["timed_out"] = b_to
+                head_result["error_tail"] = b_err
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "TIMEOUT" if b_to else "COMPILE_ERROR",
+                    effective_changed=effective_changed,
+                )
+
+            test_bin = _resolve_binary(build_dir / "bin" / "test_bitcoin")
+            head_cmd = [
+                str(test_bin),
+                f"--run_test={suite_name}/{validated['test_case_name']}",
+                "--log_level=test_suite",
+            ]
+            head_env = env
+        else:
+            repro_command = f"python3 {FUNCTIONAL_TMP_REL}"
+            # Always incrementally build bitcoind/bitcoin-cli at head so stale base binaries are never tested
+            b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
+                wt=wt,
+                build_dir=build_dir,
+                targets=("bitcoind", "bitcoin-cli"),
+                config=config,
+                env=env,
+                deadline=eff_deadline,
+            )
+            if b_oom:
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = b_err
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    effective_changed=effective_changed,
+                    top_status="failed",
+                    top_error=b_err,
+                )
+            if b_to and eff_deadline - time.monotonic() <= 0:
+                head_result["compile_ok"] = False
+                head_result["timed_out"] = True
+                head_result["error_tail"] = b_err
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "TIMEOUT",
+                    effective_changed=effective_changed,
+                    top_status="timed_out",
+                    top_error=b_err or "overall repro job deadline exceeded",
+                )
+            if not b_ok:
+                head_result["compile_ok"] = False
+                head_result["timed_out"] = b_to
+                head_result["error_tail"] = b_err
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "TIMEOUT" if b_to else "COMPILE_ERROR",
+                    effective_changed=effective_changed,
+                )
+
+            script_path = wt / FUNCTIONAL_TMP_REL
+            script_path.parent.mkdir(parents=True, exist_ok=True)
+            script_path.write_text(validated["test_code"], encoding="utf-8")
+            head_tmp = job_tmp_dir / "head"
+            head_tmp.mkdir(parents=True, exist_ok=True)
+            head_cmd = [
+                sys.executable,
+                str(script_path),
+                f"--cachedir={repro_cache_dir}",
+                f"--tmpdir={head_tmp}",
+            ]
+            cfg_ini = build_dir / "test" / "config.ini"
+            if cfg_ini.is_file():
+                head_cmd.append(f"--configfile={cfg_ini}")
+            head_env = _build_functional_env(wt, build_dir, env)
+
+        rem = eff_deadline - time.monotonic()
+        if rem <= 0:
+            head_result["timed_out"] = True
+            head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+            return _finish_normal(
+                "TIMEOUT",
+                effective_changed=effective_changed,
+                top_status="timed_out",
+                top_error="overall repro job deadline exceeded before head test run",
+            )
+
+        rc, head_out, timed_out, _ = _exec_subproc(
+            head_cmd,
+            cwd=wt,
+            env=head_env,
+            timeout_s=min(single_timeout_s, max(1.0, rem)),
+            low_priority=True,
+        )
+        head_crash = _extract_crash_signature(head_out)
+        head_result["ran"] = True
+        head_result["compile_ok"] = True
+        head_result["timed_out"] = bool(timed_out)
+        head_result["returncode"] = int(rc)
+        head_result["output_tail"] = _tail_utf8(head_out)
+        head_result["passed"] = (not timed_out) and (rc == 0) and (not head_crash)
+        head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+
+        if _is_oom_guard(rc, head_out):
+            return _finish_normal(
+                "INCONCLUSIVE",
+                head_out_full=head_out,
+                effective_changed=effective_changed,
+                top_status="failed",
+                top_error=_tail_utf8(head_out),
+            )
+        if timed_out:
+            return _finish_normal(
+                "TIMEOUT",
+                head_out_full=head_out,
+                effective_changed=effective_changed,
+            )
+        if head_result["passed"]:
+            return _finish_normal(
+                "NOT_REPRODUCED",
+                head_out_full=head_out,
+                effective_changed=effective_changed,
+            )
+
+        # ------------------------------------------------------------------
+        # Step 2: Base Calibration Run (Head reproduced failure/crash)
+        # ------------------------------------------------------------------
+        base_started = time.monotonic()
+        rem = eff_deadline - time.monotonic()
+        if rem <= 0:
+            return _finish_normal(
+                "INCONCLUSIVE",
+                head_out_full=head_out,
+                effective_changed=effective_changed,
+                top_status="timed_out",
+                top_error="overall repro job deadline exceeded before base calibration",
+            )
+
+        func_tmp_path = wt / FUNCTIONAL_TMP_REL
+        if func_tmp_path.exists():
+            func_tmp_path.unlink(missing_ok=True)
+        run_git(["reset", "--hard", "--quiet"], cwd=wt, timeout_s=60.0)
+        run_git(["clean", "-fd"], cwd=wt, timeout_s=60.0)
+        run_git(["checkout", "--force", "--detach", validated_base], cwd=wt, timeout_s=120.0)
+        base_checked_out = True
+
+        base_env = _build_sanitizer_env(wt, config)
+        if validated["mode"] == "boost_unit":
+            base_target_path = wt / validated["target_file"]
+            if not base_target_path.is_file():
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = (
+                    f"Target file {validated['target_file']} does not exist at base_sha {validated_base[:12]}"
+                )
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "REPRODUCED_NEW_API",
+                    head_out_full=head_out,
+                    effective_changed=effective_changed,
+                )
+            try:
+                base_suite = _inject_boost_test_case(
+                    base_target_path,
+                    test_case_name=validated["test_case_name"],
+                    test_code=validated["test_code"],
+                    includes=validated["includes"],
+                )
+            except ValueError as exc:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = _tail_utf8(str(exc))
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "REPRODUCED_NEW_API",
+                    head_out_full=head_out,
+                    effective_changed=effective_changed,
+                )
+
+            rebuilt_at_base = True
+            b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
+                wt=wt,
+                build_dir=build_dir,
+                targets=("test_bitcoin",),
+                config=config,
+                env=base_env,
+                deadline=eff_deadline,
+            )
+            if b_oom:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = b_err
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out,
+                    effective_changed=effective_changed,
+                    top_status="failed",
+                    top_error=b_err,
+                )
+            if b_to:
+                base_result["compile_ok"] = False
+                base_result["timed_out"] = True
+                base_result["error_tail"] = b_err
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out,
+                    effective_changed=effective_changed,
+                )
+            if not b_ok:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = b_err
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "REPRODUCED_NEW_API",
+                    head_out_full=head_out,
+                    effective_changed=effective_changed,
+                )
+
+            test_bin = _resolve_binary(build_dir / "bin" / "test_bitcoin")
+            base_cmd = [
+                str(test_bin),
+                f"--run_test={base_suite}/{validated['test_case_name']}",
+                "--log_level=test_suite",
+            ]
+            base_run_env = base_env
+        else:
+            func_tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            func_tmp_path.write_text(validated["test_code"], encoding="utf-8")
+            should_rebuild_daemon = (not effective_changed) or _touches_cpp_or_cmake(effective_changed)
+            if should_rebuild_daemon:
+                rebuilt_at_base = True
+                b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
+                    wt=wt,
+                    build_dir=build_dir,
+                    targets=("bitcoind", "bitcoin-cli"),
+                    config=config,
+                    env=base_env,
+                    deadline=eff_deadline,
+                )
+                if b_oom:
+                    base_result["compile_ok"] = False
+                    base_result["error_tail"] = b_err
+                    base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        head_out_full=head_out,
+                        effective_changed=effective_changed,
+                        top_status="failed",
+                        top_error=b_err,
+                    )
+                if b_to:
+                    base_result["compile_ok"] = False
+                    base_result["timed_out"] = True
+                    base_result["error_tail"] = b_err
+                    base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        head_out_full=head_out,
+                        effective_changed=effective_changed,
+                    )
+                if not b_ok:
+                    base_result["compile_ok"] = False
+                    base_result["error_tail"] = b_err
+                    base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                    return _finish_normal(
+                        "REPRODUCED_NEW_API",
+                        head_out_full=head_out,
+                        effective_changed=effective_changed,
+                    )
+
+            base_tmp = job_tmp_dir / "base"
+            base_tmp.mkdir(parents=True, exist_ok=True)
+            base_cmd = [
+                sys.executable,
+                str(func_tmp_path),
+                f"--cachedir={repro_cache_dir}",
+                f"--tmpdir={base_tmp}",
+            ]
+            cfg_ini = build_dir / "test" / "config.ini"
+            if cfg_ini.is_file():
+                base_cmd.append(f"--configfile={cfg_ini}")
+            base_run_env = _build_functional_env(wt, build_dir, base_env)
+
+        rem = eff_deadline - time.monotonic()
+        if rem <= 0:
+            base_result["timed_out"] = True
+            base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+            return _finish_normal(
+                "INCONCLUSIVE",
+                head_out_full=head_out,
+                effective_changed=effective_changed,
+                top_status="timed_out",
+                top_error="overall repro job deadline exceeded before base test run",
+            )
+
+        b_rc, base_out, b_timed_out, _ = _exec_subproc(
+            base_cmd,
+            cwd=wt,
+            env=base_run_env,
+            timeout_s=min(single_timeout_s, max(1.0, rem)),
+            low_priority=True,
+        )
+        base_crash = _extract_crash_signature(base_out)
+        base_result["ran"] = True
+        base_result["compile_ok"] = True
+        base_result["timed_out"] = bool(b_timed_out)
+        base_result["returncode"] = int(b_rc)
+        base_result["output_tail"] = _tail_utf8(base_out)
+        base_result["passed"] = (not b_timed_out) and (b_rc == 0) and (not base_crash)
+        base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+
+        if _is_oom_guard(b_rc, base_out):
+            return _finish_normal(
+                "INCONCLUSIVE",
+                head_out_full=head_out,
+                base_out_full=base_out,
+                effective_changed=effective_changed,
+                top_status="failed",
+                top_error=_tail_utf8(base_out),
+            )
+        if b_timed_out:
+            return _finish_normal(
+                "INCONCLUSIVE",
+                head_out_full=head_out,
+                base_out_full=base_out,
+                effective_changed=effective_changed,
+            )
+        if base_result["passed"]:
+            return _finish_normal(
+                "REPRODUCED_REGRESSION",
+                head_out_full=head_out,
+                base_out_full=base_out,
+                effective_changed=effective_changed,
+            )
+        if validated["mode"] == "functional_py" and _NEW_API_PY_RE.search(base_out):
+            return _finish_normal(
+                "REPRODUCED_NEW_API",
+                head_out_full=head_out,
+                base_out_full=base_out,
+                effective_changed=effective_changed,
+            )
+        return _finish_normal(
+            "PRE_EXISTING",
+            head_out_full=head_out,
+            base_out_full=base_out,
+            effective_changed=effective_changed,
+        )
+    finally:
+        if rebuilt_at_base:
+            try:
+                (build_dir / ".built_cpp_tree_sha").unlink(missing_ok=True)
+            except OSError:
+                pass
+        if wt.exists() and (wt / ".git").exists():
+            try:
+                (wt / FUNCTIONAL_TMP_REL).unlink(missing_ok=True)
+            except OSError:
+                pass
+            run_git(["reset", "--hard", "--quiet"], cwd=wt, timeout_s=60.0, check=False)
+            run_git(["clean", "-fd"], cwd=wt, timeout_s=60.0, check=False)
+            if base_checked_out:
+                run_git(
+                    ["checkout", "--force", "--detach", validated_head],
+                    cwd=wt,
+                    timeout_s=60.0,
+                    check=False,
+                )
+        _remove_tree(job_tmp_dir)

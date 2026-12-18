@@ -14,7 +14,7 @@ from bitcoin_review_bot.models import DiffPayload
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats)\b)",
+    r"<(/?(commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats)\b)",
     re.IGNORECASE,
 )
 MAX_PR_BODY_BYTES = 16_000

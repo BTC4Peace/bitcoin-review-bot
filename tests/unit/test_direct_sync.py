@@ -4591,6 +4591,547 @@ class DirectSyncTests(unittest.TestCase):
                 self.assertEqual(p2_cached_call["head_sha"], "2" * 40)
                 self.assertIsNone(p2_cached_call["pipeline_result"])
 
+    def test_security_hold_across_all_five_publish_paths_and_publish_held_overrides(self) -> None:
+        from dataclasses import replace as dc_replace
+        from bitcoin_review_bot.direct_sync import (
+            _normalize_pr_reviews,
+            _select_target_pr_queue,
+            enqueue_manual_rereview,
+            enqueue_publish_held,
+            load_manual_rereview_queue,
+            load_publish_held_queue,
+            publish_held_queue_path,
+        )
+        from bitcoin_review_bot.models import ReproFindingResult, ReproVerificationSummary
+        from bitcoin_review_bot.repro_verify import load_private_repro_bundle
+
+        def _make_held_result(pr_num: int, title_label: str) -> PipelineResult:
+            repro = ReproVerificationSummary(
+                ran=True,
+                verified_count=1,
+                security_hold=True,
+                security_hold_reasons=("ASan heap-buffer-overflow in src/cluster_linearize.h",),
+                results=(
+                    ReproFindingResult(
+                        finding_title=f"Overflow in {title_label}",
+                        severity="Bug",
+                        mode="boost_unit",
+                        target_file="src/test/cluster_linearize_tests.cpp",
+                        test_case_name="audit_repro_overflow",
+                        test_code="BOOST_CHECK(false);",
+                        repro_command="bin/test_bitcoin --run_test=cluster_linearize_tests/audit_repro_overflow",
+                        outcome="REPRODUCED_REGRESSION",
+                        attempts=1,
+                        crash_signature="AddressSanitizer: heap-buffer-overflow",
+                        security_sensitive=True,
+                        security_reason="ASan heap-buffer-overflow in src/cluster_linearize.h",
+                    ),
+                ),
+            )
+            body = (
+                f"> **Risk:** High | **Triage:** `help-wanted`\n\n"
+                f"## Summary\nFound critical bug in {title_label}.\n\n"
+                "Triage: help-wanted\n\n---\n"
+                "<details>\n<summary>📊 Token Usage & Review Stats</summary>\n\n| Stage | Model |\n</details>\n"
+            )
+            return PipelineResult(
+                pr_number=pr_num,
+                final_markdown=body,
+                help_wanted=True,
+                ok=True,
+                repro_result=repro,
+                security_hold=True,
+                security_hold_reason="ASan heap-buffer-overflow in src/cluster_linearize.h",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() {\n    return 0;\n}\n"}, "Base")
+            c_prereq = _commit(clone_dir, {"src/a.cpp": "int f() {\n    int g = 1;\n    return 0;\n}\n"}, "Prereq")
+            run_git(["checkout", "-b", "pr_c", c_prereq], cwd=clone_dir)
+            _commit(clone_dir, {"src/a.cpp": "int f() {\n    int g = 1;\n    return 2;\n}\n"}, "Feat")
+            run_git(["checkout", "master"], cwd=clone_dir)
+            run_git(["merge", "--no-ff", "pr_c", "-m", "Merge bitcoin/bitcoin#41001: feat"], cwd=clone_dir)
+            c_conflict = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+            c_p1 = _commit(clone_dir, {"src/cluster_linearize.h": "// changed\n"}, "Merge bitcoin/bitcoin#41002: p1 sec")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_p1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+
+            post_review_webhook = "https://discord.com/api/webhooks/888/sec-hold-secret-url"
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="audited", help_wanted_label="help wanted"),
+                pipeline=dc_replace(base_cfg.pipeline, post_review_auditor="agy_cli", max_comment_chars=60000),
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    auto_resolve_conflicts=True,
+                    review_target_prs=True,
+                    trusted_authors=("trusted_dev",),
+                    cleanup_fork_branches=False,
+                    max_reviews_per_day=50,
+                ),
+                webhook=WebhookConfig(
+                    url="",
+                    url_env="UNSET_PRIMARY_WEBHOOK",
+                    post_review_url=post_review_webhook,
+                ),
+            )
+            env = {
+                "GH_TOKEN": "ghp_fork_sec_tok",
+                "UNSET_PRIMARY_WEBHOOK": "",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            st_path = state_file_path(cfg.repository.work_dir)
+
+            embed_posts: list[tuple[str, dict[str, Any]]] = []
+
+            def _fake_http_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+                embed_posts.append((url, json.loads(body.decode("utf-8"))))
+                return 204
+
+            notifier = DiscordWebhookNotifier(
+                "",
+                http_post_fn=_fake_http_post,
+                sleep_fn=lambda _: None,
+            )
+
+            # Verify _normalize_pr_reviews omits security_hold unless True
+            self.assertEqual(
+                _normalize_pr_reviews({"10": {"count": 1, "last_head_sha": "a" * 40, "security_hold": False}}),
+                {"10": {"count": 1, "last_head_sha": "a" * 40}},
+            )
+            self.assertEqual(
+                _normalize_pr_reviews({"10": {"count": 1, "last_head_sha": "a" * 40, "security_hold": True}}),
+                {"10": {"count": 1, "last_head_sha": "a" * 40, "security_hold": True}},
+            )
+
+            real_run_git = run_git
+            git_pushes: list[list[str]] = []
+
+            def _spy_run_git(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    git_pushes.append(list(args))
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_spy_run_git),
+                mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit") as mock_post_review,
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                # --- Path 5: auto_drop under security_hold ---
+                auto_state = {
+                    "auto_resolved_prs": {
+                        "77": {
+                            "upstream_base_sha": c_prereq,
+                            "upstream_head_sha": c_conflict,
+                            "mirror_branch": "mirror/pr-77",
+                            "bot_pushed_sha": "9" * 40,
+                            "conflict_files": ["src/a.cpp"],
+                            "pr_title": "Auto PR 77",
+                        }
+                    }
+                }
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._post_upstream_pr_comment_and_labels") as m_auto_comment,
+                    mock.patch("bitcoin_review_bot.direct_sync._promote_draft_pr_to_ready") as m_auto_promote,
+                ):
+                    dc_auto, pn_auto, _, _ = _reconcile_auto_resolved_prs(
+                        cfg,
+                        cfg.direct_sync,
+                        prev_target_base_sha=c0,
+                        target_base_sha=c_prereq,
+                        fork_token="ghp_fork_sec_tok",
+                        read_token="ghp_fork_sec_tok",
+                        get_app_token=lambda: "ghs_app_tok",
+                        rest_client=mock.MagicMock(
+                            _rest_request=mock.MagicMock(
+                                return_value=(
+                                    200,
+                                    json.dumps({"state": "open", "draft": True, "node_id": "NODE_77", "head": {"sha": "9" * 40}}),
+                                )
+                            )
+                        ),
+                        state=auto_state,
+                        state_path=st_path,
+                        daily_count=0,
+                        processed_new=0,
+                        limit=5,
+                        dry_run=False,
+                        secrets=(),
+                        pipeline_runner=lambda c, p, **kw: _make_held_result(p.number, "auto_drop"),
+                        notifier=notifier,
+                    )
+                self.assertEqual(dc_auto, 1)
+                self.assertEqual(pn_auto, 1)
+                self.assertEqual(git_pushes, [])
+                m_auto_comment.assert_not_called()
+                m_auto_promote.assert_not_called()
+                mock_post_review.assert_not_called()
+                st_auto = load_direct_sync_state(st_path)
+                self.assertEqual(st_auto["auto_resolved_prs"], {})
+                self.assertEqual(len(st_auto["held_security_reviews"]), 1)
+                hold_id_auto = st_auto["held_security_reviews"][0]["hold_id"]
+                self.assertEqual(st_auto["held_security_reviews"][0]["source_kind"], "auto_drop")
+                self.assertFalse(st_auto["held_security_reviews"][0]["published"])
+
+                # --- Path 4: pending_conflict under security_hold ---
+                pending_state = {
+                    "conflicts": [c_conflict],
+                    "pending_conflicts": {
+                        c_conflict: {
+                            "upstream_base_sha": c_prereq,
+                            "pr_title": "Pending PR 88",
+                            "conflict_files": ["src/a.cpp"],
+                            "reason": "prior conflict",
+                            "recorded_at": "2026-12-01T00:00:00Z",
+                        }
+                    },
+                }
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._find_existing_target_pr", return_value=""),
+                    mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr") as m_pend_pub,
+                ):
+                    dc_p, pn_p, _, _, p_changed = _reconcile_pending_conflicts(
+                        cfg,
+                        cfg.direct_sync,
+                        prev_target_base_sha=c0,
+                        target_base_sha=c_prereq,
+                        fork_token="ghp_fork_sec_tok",
+                        read_token="ghp_fork_sec_tok",
+                        get_app_token=lambda: "ghs_app_tok",
+                        rest_client=mock.MagicMock(),
+                        recent_target_prs=[],
+                        fork_owner="example-user",
+                        state=pending_state,
+                        state_path=st_path,
+                        daily_count=0,
+                        processed_new=0,
+                        limit=5,
+                        dry_run=False,
+                        secrets=(),
+                        pipeline_runner=lambda c, p, **kw: _make_held_result(0, "pending_conflict"),
+                        notifier=notifier,
+                    )
+                self.assertTrue(p_changed)
+                self.assertEqual(dc_p, 1)
+                self.assertEqual(pn_p, 1)
+                m_pend_pub.assert_not_called()
+                st_pend = load_direct_sync_state(st_path)
+                self.assertEqual(st_pend["pending_conflicts"], {})
+                self.assertEqual(st_pend["conflicts"], [])
+                self.assertEqual(len(st_pend["held_security_reviews"]), 1)
+                hold_id_pend = st_pend["held_security_reviews"][0]["hold_id"]
+                self.assertEqual(st_pend["held_security_reviews"][0]["source_kind"], "pending_conflict")
+
+                # --- Paths 1 (p1_upstream), 2 (p2_target_pr), and 3 (p0_manual_rereview) ---
+                save_direct_sync_state(st_path, {"last_seen_sha": c_conflict, "last_target_base_sha": c0})
+                enqueue_manual_rereview(cfg.repository.work_dir, 11, allow_security_publish=False)
+
+                pr11 = {
+                    "number": 11,
+                    "state": "open",
+                    "draft": False,
+                    "title": "P0 Held PR 11",
+                    "html_url": "https://github.com/example-org/example-repo/pull/11",
+                    "user": {"login": "contributor", "type": "User"},
+                    "labels": [{"name": "needs-audit"}],
+                    "head": {"ref": "b11", "sha": "1" * 40, "user": {"login": "contributor"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                }
+                pr21 = {
+                    "number": 21,
+                    "state": "open",
+                    "draft": False,
+                    "title": "P2 Held PR 21",
+                    "html_url": "https://github.com/example-org/example-repo/pull/21",
+                    "user": {"login": "trusted_dev", "type": "User"},
+                    "labels": [{"name": "needs-audit"}],
+                    "head": {"ref": "b21", "sha": "2" * 40, "user": {"login": "trusted_dev"}},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                }
+
+                pipeline_calls: list[int] = []
+
+                def _sec_pipeline(c, pr_arg, **kw):  # noqa: ANN001
+                    pipeline_calls.append(pr_arg.number)
+                    return _make_held_result(pr_arg.number, f"pr-{pr_arg.number}")
+
+                embed_posts.clear()
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_p1, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                    mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                    mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[pr11, pr21]),
+                    mock.patch("bitcoin_review_bot.direct_sync._fetch_target_pr_by_number", return_value=pr11),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                    mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"])),
+                    mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr") as m_pub_pr,
+                    mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels") as m_post_pr,
+                ):
+                    ok1 = run_direct_sync_cycle(
+                        cfg,
+                        max_prs=10,
+                        pipeline_runner=_sec_pipeline,
+                        webhook_notifier=notifier,
+                    )
+                self.assertTrue(ok1)
+                self.assertEqual(pipeline_calls, [11, 0, 21])
+                m_pub_pr.assert_not_called()
+                m_post_pr.assert_not_called()
+                mock_post_review.assert_not_called()
+                self.assertEqual(list(pending_audits_dir(cfg.repository.work_dir).glob("*.json")), [])
+                self.assertEqual(load_manual_rereview_queue(cfg.repository.work_dir), [])
+
+                st_held = load_direct_sync_state(st_path)
+                self.assertEqual(st_held["last_seen_sha"], c_p1)
+                self.assertEqual(st_held["daily_reviews"]["count"], 3)
+                self.assertTrue(st_held["pr_reviews"]["11"]["security_hold"])
+                self.assertEqual(st_held["pr_reviews"]["11"]["last_head_sha"], "1" * 40)
+                self.assertTrue(st_held["pr_reviews"]["21"]["security_hold"])
+                self.assertEqual(st_held["pr_reviews"]["21"]["last_head_sha"], "2" * 40)
+
+                held_items = st_held["held_security_reviews"]
+                self.assertEqual([h["source_kind"] for h in held_items], ["p0_manual_rereview", "p1_upstream", "p2_target_pr"])
+                hold_id_p0 = held_items[0]["hold_id"]
+                hold_id_p1 = held_items[1]["hold_id"]
+                hold_id_p2 = held_items[2]["hold_id"]
+                self.assertEqual(len(embed_posts), 3)
+                for url_sent, payload_sent in embed_posts:
+                    self.assertEqual(url_sent, post_review_webhook)
+                    embed_obj = payload_sent["embeds"][0]
+                    self.assertEqual(embed_obj["title"], "[SECURITY HOLD] PR / Commit Held From Public GitHub")
+                    self.assertIn("queue-publish-held", json.dumps(embed_obj))
+
+                # Bundle files exist and contain release commands + metadata
+                p1_bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id_p1)
+                self.assertFalse(p1_bundle["published"])
+                self.assertIn(f"queue-publish-held {hold_id_p1}", Path(held_items[1]["private_repro_path"]).read_text(encoding="utf-8"))
+                if os.name == "posix":
+                    self.assertEqual(Path(held_items[1]["private_repro_path"]).stat().st_mode & 0o777, 0o600)
+
+                # --- Next cycle skips held P1 commit and held P2/P0 PRs at same head_sha ---
+                pipeline_calls.clear()
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_p1, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[pr11, pr21]),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                ):
+                    ok2 = run_direct_sync_cycle(
+                        cfg,
+                        max_prs=10,
+                        pipeline_runner=_sec_pipeline,
+                        webhook_notifier=notifier,
+                    )
+                self.assertTrue(ok2)
+                self.assertEqual(pipeline_calls, [])
+
+                # New head_sha on held PR #21 IS selected by _select_target_pr_queue
+                pr21_new = dict(pr21)
+                pr21_new["head"] = {"ref": "b21", "sha": "9" * 40, "user": {"login": "trusted_dev"}}
+                selected_new = _select_target_pr_queue(cfg, cfg.direct_sync, [pr21_new], st_held["pr_reviews"])
+                self.assertEqual([p[2]["number"] for p in selected_new], [21])
+
+                # --- queue-publish-held: dry-run, daily-cap bypass, default vs --include-repro, all 5 kinds, idempotency ---
+                # 1. Dry-run does not mutate bundle, queue, or GitHub
+                enqueue_publish_held(cfg.repository.work_dir, hold_id_p1, include_repro=False)
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_p1, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                    mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr") as m_dry_pub,
+                ):
+                    ok_dry = run_direct_sync_cycle(cfg, dry_run=True, webhook_notifier=notifier)
+                self.assertTrue(ok_dry)
+                m_dry_pub.assert_not_called()
+                self.assertFalse(load_private_repro_bundle(cfg.repository.work_dir, hold_id_p1)["published"])
+                self.assertEqual(len(load_publish_held_queue(cfg.repository.work_dir)), 1)
+
+                # 2. Enqueue P1 (default include_repro=False) + P2 (--include-repro) + P0 (--include-repro)
+                #    + auto_drop + pending_conflict AT DAILY CAP & WITH NO NEW UPSTREAM COMMITS!
+                enqueue_publish_held(cfg.repository.work_dir, hold_id_p2, include_repro=True)
+                enqueue_publish_held(cfg.repository.work_dir, hold_id_p0, include_repro=True)
+                enqueue_publish_held(cfg.repository.work_dir, hold_id_auto, include_repro=False)
+                enqueue_publish_held(cfg.repository.work_dir, hold_id_pend, include_repro=True)
+
+                cfg_at_cap = dc_replace(
+                    cfg,
+                    direct_sync=dc_replace(
+                        cfg.direct_sync,
+                        max_reviews_per_day=3,  # already at 3/3!
+                        review_target_prs=False,  # idle cycle!
+                    ),
+                )
+                published_branches: list[dict[str, Any]] = []
+                posted_pr_reviews: list[dict[str, Any]] = []
+                posted_auto_comments: list[dict[str, Any]] = []
+                promoted_prs: list[int] = []
+
+                def _cap_publish_pr(cfg_a, ds_a, **kw):  # noqa: ANN001
+                    published_branches.append(kw)
+                    if kw.get("on_pr_created"):
+                        kw["on_pr_created"](300 + len(published_branches), f"https://github.com/o/r/pull/{300 + len(published_branches)}")
+                    return f"https://github.com/o/r/pull/{300 + len(published_branches)}"
+
+                def _cap_post_pr(cfg_a, ds_a, **kw):  # noqa: ANN001
+                    posted_pr_reviews.append(kw)
+                    return 700 + len(posted_pr_reviews)
+
+                def _cap_auto_comment(cfg_a, ds_a, **kw):  # noqa: ANN001
+                    posted_auto_comments.append(kw)
+                    return 801
+
+                def _cap_promote(rest_c, tok, node_id, *, pr_num, secrets=()):  # noqa: ANN001
+                    promoted_prs.append(pr_num)
+                    return True
+
+                post_review_calls: list[dict[str, Any]] = []
+
+                def _rec_post_review(cfg_a, **kw):  # noqa: ANN001
+                    post_review_calls.append(kw)
+                    return PostReviewReport(ok=True, verdict="good", summary_markdown="GOOD", backend_name="agy_cli")
+
+                embed_posts.clear()
+                git_pushes.clear()
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_p1, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                    mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                    mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                    mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                    mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr", side_effect=_cap_publish_pr),
+                    mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", side_effect=_cap_post_pr),
+                    mock.patch("bitcoin_review_bot.direct_sync._post_upstream_pr_comment_and_labels", side_effect=_cap_auto_comment),
+                    mock.patch("bitcoin_review_bot.direct_sync._promote_draft_pr_to_ready", side_effect=_cap_promote),
+                    mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit", side_effect=_rec_post_review),
+                ):
+                    ok_rel = run_direct_sync_cycle(
+                        cfg_at_cap,
+                        pipeline_runner=lambda *a, **k: self.fail("publish-held must spend 0 pipeline calls"),
+                        webhook_notifier=notifier,
+                    )
+                self.assertTrue(ok_rel)
+                self.assertEqual(load_publish_held_queue(cfg.repository.work_dir), [])
+                self.assertFalse(publish_held_queue_path(cfg.repository.work_dir).exists())
+
+                # P1 (include_repro=False) & pending_conflict (include_repro=True)
+                self.assertEqual(len(published_branches), 2)
+                p1_md = str(published_branches[0]["audit_markdown"])
+                pend_md = str(published_branches[1]["audit_markdown"])
+                self.assertNotIn("<summary>Verified Repro", p1_md)
+                self.assertIn("<summary>Verified Repro", pend_md)
+                # Verified Repro placed immediately BEFORE stats footer
+                self.assertLess(
+                    pend_md.index("<summary>Verified Repro"),
+                    pend_md.index("<summary>📊 Token Usage & Review Stats</summary>"),
+                )
+
+                # P2 (update_labels=True) & P0 (update_labels=False), both with include_repro=True
+                self.assertEqual(len(posted_pr_reviews), 2)
+                self.assertTrue(posted_pr_reviews[0]["update_labels"])
+                self.assertFalse(posted_pr_reviews[1]["update_labels"])
+                self.assertIn("<summary>Verified Repro", posted_pr_reviews[0]["audit_markdown"])
+                self.assertLess(
+                    posted_pr_reviews[0]["audit_markdown"].index("<summary>Verified Repro"),
+                    posted_pr_reviews[0]["audit_markdown"].index("<summary>📊 Token Usage & Review Stats</summary>"),
+                )
+
+                # auto_drop force-pushed, commented, promoted Draft -> Ready
+                self.assertEqual(len(git_pushes), 1)
+                self.assertEqual(len(posted_auto_comments), 1)
+                self.assertEqual(promoted_prs, [77])
+
+                # Post-review called with pipeline_result=None for all 5 releases
+                self.assertEqual(len(post_review_calls), 5)
+                self.assertTrue(all(call["pipeline_result"] is None for call in post_review_calls))
+
+                # Bundles & state marked published, security_hold cleared from pr_reviews
+                st_after_rel = load_direct_sync_state(st_path)
+                self.assertNotIn("security_hold", st_after_rel["pr_reviews"]["11"])
+                self.assertNotIn("security_hold", st_after_rel["pr_reviews"]["21"])
+                self.assertTrue(all(h["published"] for h in st_after_rel["held_security_reviews"]))
+                self.assertTrue(load_private_repro_bundle(cfg.repository.work_dir, hold_id_p1)["published"])
+
+                # 3. Idempotency: re-queueing an already-published hold_id drops without re-posting
+                enqueue_publish_held(cfg.repository.work_dir, hold_id_p1, include_repro=False)
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_p1, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                    mock.patch("bitcoin_review_bot.direct_sync._publish_branch_and_pr") as m_idem_pub,
+                ):
+                    ok_idem = run_direct_sync_cycle(cfg_at_cap, webhook_notifier=notifier)
+                self.assertTrue(ok_idem)
+                m_idem_pub.assert_not_called()
+                self.assertEqual(load_publish_held_queue(cfg.repository.work_dir), [])
+
+                # --- 4. --allow-security-publish override on P0 manual rereview ---
+                enqueue_manual_rereview(cfg.repository.work_dir, 11, allow_security_publish=True)
+                p0_override_posts: list[dict[str, Any]] = []
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_p1, c0)),
+                    mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                    mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                    mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[pr11]),
+                    mock.patch("bitcoin_review_bot.direct_sync._fetch_target_pr_by_number", return_value=pr11),
+                    mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                    mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", side_effect=lambda *a, **k: (k["base_sha"], k["head_sha"])),
+                    mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", side_effect=lambda *a, **kw: (p0_override_posts.append(kw), 999)[1]),
+                    mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit", side_effect=_rec_post_review),
+                ):
+                    ok_ovr = run_direct_sync_cycle(
+                        cfg_at_cap,
+                        pipeline_runner=_sec_pipeline,
+                        webhook_notifier=notifier,
+                    )
+                self.assertTrue(ok_ovr)
+                self.assertEqual(len(p0_override_posts), 1)
+                self.assertFalse(p0_override_posts[0]["update_labels"])
+                self.assertNotIn("security_hold", load_direct_sync_state(st_path)["pr_reviews"]["11"])
+
+    def test_compose_held_publish_markdown_preserves_balanced_details_and_fence_on_truncation(self) -> None:
+        from bitcoin_review_bot.direct_sync import _compose_held_publish_markdown
+
+        audit_body = (
+            "## Summary\n"
+            + ("A" * 1900)
+            + "\n\n---\n<details>\n<summary>📊 Token Usage & Review Stats</summary>\n\n| Stage | Model |\n</details>"
+        )
+        repro_block = (
+            "<details>\n<summary>Verified Repro (1 finding)</summary>\n\n"
+            "```cpp\n"
+            + ("x = 1;\n" * 50)
+            + "```\n</details>"
+        )
+        composed = _compose_held_publish_markdown(
+            audit_body,
+            repro_block,
+            include_repro=True,
+            max_comment_chars=2100,
+        )
+        self.assertLessEqual(len(composed), 2100)
+        self.assertEqual(composed.lower().count("<details>"), composed.lower().count("</details>"))
+        self.assertEqual(composed.count("```") % 2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

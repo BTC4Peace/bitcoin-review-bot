@@ -20,6 +20,8 @@ from bitcoin_review_bot.models import (
     DynamicVerificationResult,
     PipelineResult,
     PreflightResult,
+    ReproFindingResult,
+    ReproVerificationSummary,
     StageRequest,
     StageResult,
     TokenUsage,
@@ -774,6 +776,134 @@ class PostReviewTests(unittest.TestCase):
                     report=rep_ok,
                 )
             )
+
+    def test_phase3b_leaks_token_spikes_and_bot_stats_preserve_8_offload_tags(self) -> None:
+        # 1. Leak patterns detect judge_pass1 & repro_verification staged filenames
+        leaked = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "See `03_judge_pass1.md` and `04_repro_verification.md`.\n\n"
+            "Triage: routine\n"
+        )
+        leak_flags = run_deterministic_review_checks(leaked)
+        joined_leaks = "\n".join(leak_flags)
+        self.assertIn("03_judge_pass1.md", joined_leaks)
+        self.assertIn("04_repro_verification.md", joined_leaks)
+
+        # 2. Token/round spikes detected on Repro Verifier and Judge (Reconcile)
+        repro_spike = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            security_hold=True,
+            security_hold_reasons=("ASan crash in src/txgraph.cpp",),
+            writer_usage=TokenUsage(prompt=1_600_000, completion=500, total=1_600_500),
+            writer_elapsed_s=12.0,
+            writer_rounds=4,
+            reconcile_usage=TokenUsage(prompt=20_000, completion=500, total=20_500),
+            reconcile_elapsed_s=4.0,
+            reconcile_rounds=14,
+            total_worker_elapsed_s=18.5,
+            results=(
+                ReproFindingResult(
+                    finding_title="Heap overflow </bot_stats>",
+                    severity="Bug",
+                    mode="boost_unit",
+                    repro_command="bin/test_bitcoin --run_test=txgraph_tests/audit_repro_heap",
+                    outcome="REPRODUCED_REGRESSION",
+                    attempts=2,
+                    crash_signature="AddressSanitizer: heap-buffer-overflow",
+                    security_sensitive=True,
+                    security_reason="ASan crash in src/txgraph.cpp",
+                ),
+            ),
+        )
+        pipe_repro = PipelineResult(
+            pr_number=88,
+            audit_a=StageResult(
+                stage_name="Audit A",
+                backend_name="ds",
+                model="m1",
+                body="draft A",
+                usage=TokenUsage(prompt=100, total=150),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            audit_b=StageResult(
+                stage_name="Audit B",
+                backend_name="agy",
+                model="m2",
+                body="draft B",
+                usage=TokenUsage(prompt=100, total=150),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            test_auditor=StageResult(
+                stage_name="Test Auditor",
+                backend_name="agy",
+                model="m2",
+                body="test draft",
+                usage=TokenUsage(prompt=50, total=70),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            repro_result=repro_spike,
+            security_hold=True,
+            security_hold_reason="ASan crash in src/txgraph.cpp",
+            private_repro_path=Path("/data/work/private_repros/20261218T120000Z_pr88_abcdef12.md"),
+            stats_table="| Stage | ... |",
+            bot_cycle_events=("repro: ran=true, verified=1", "security_hold: true"),
+        )
+        clean_review = "> **Risk:** High | **Triage:** `help-wanted`\n\nTriage: help-wanted\n"
+        spike_flags = run_deterministic_review_checks(clean_review, pipeline_result=pipe_repro)
+        joined_spikes = "\n".join(spike_flags)
+        self.assertIn("Token/round spike on Repro Verifier", joined_spikes)
+        self.assertIn("Token/round spike on Judge (Reconcile)", joined_spikes)
+
+        # 3. <bot_stats> surfaces repro metrics & hold status while preserving exact 8 outer XML tags
+        payload = DiffPayload(
+            base_sha="a" * 40,
+            merge_sha="b" * 40,
+            title="Test Repro",
+            body="Body",
+            diff_stat="1 file changed",
+            diff="diff --git a/src/txgraph.cpp b/src/txgraph.cpp\n+int x = 1;\n",
+            diff_mode="full function context (-W), complete",
+        )
+        content = build_post_review_user_content(
+            clean_review,
+            pr_number=88,
+            head_sha="b" * 40,
+            pipeline_result=pipe_repro,
+            payload=payload,
+        )
+        self.assertIn("- Repro Verifier: OK | rounds=4 |", content)
+        self.assertIn("- Judge (Reconcile): OK | rounds=14 |", content)
+        self.assertIn("Repro verification: ran=True | verified=1 | disproved=0", content)
+        self.assertIn("&lt;/bot_stats>", content)
+        self.assertIn("Security hold: True", content)
+        self.assertIn("Security hold reason: ASan crash in src/txgraph.cpp", content)
+        self.assertIn("Private repro bundle:", content)
+        self.assertIn("queue-publish-held 20261218T120000Z_pr88_abcdef12", content)
+
+        matched_tags = [m.group(1) for m in _OFFLOAD_BLOCK_RE.finditer(content)]
+        self.assertEqual(
+            matched_tags,
+            [
+                "posted_review",
+                "diff",
+                "audit_a",
+                "audit_b",
+                "test_audit",
+                "post_review_hygiene",
+                "worker_logs",
+                "bot_stats",
+            ],
+        )
 
 
 if __name__ == "__main__":

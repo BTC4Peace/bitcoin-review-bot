@@ -67,6 +67,17 @@ post_review_max_rounds = 6
 post_review_soft_timeout_s = 150.0
 post_review_hard_timeout_s = 210.0
 post_review_retain_reports = 100
+# Optional Phase 3b Bounded PoC Repro Verifier (runs only on Triage: help-wanted PRs when
+# [audit_worker].dynamic_enabled = true; set repro_verifier = "agy_cli" to enable, or "" to disable).
+repro_verifier = ""
+repro_max_findings = 2
+repro_max_retries = 2
+repro_max_rounds = 6
+repro_soft_timeout_s = 150.0
+repro_hard_timeout_s = 210.0
+repro_total_budget_s = 600.0
+repro_single_run_timeout_s = 180.0
+repro_reconcile_max_rounds = 4
 
 [backends.deepseek_api]
 kind = "deepseek_api"

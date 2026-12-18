@@ -15,7 +15,12 @@ from typing import Any
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import AuditWorkerConfig, resolve_secret
 from bitcoin_review_bot.http_client import get_json, post_json
-from bitcoin_review_bot.models import DynamicVerificationResult, PreflightResult, WorkerAnalysisResult
+from bitcoin_review_bot.models import (
+    DynamicVerificationResult,
+    PreflightResult,
+    WorkerAnalysisResult,
+    WorkerReproResult,
+)
 
 ADVISORY_DYNAMIC_SUITES: frozenset[str] = frozenset(
     {"mutation_test", "fuzz_coverage", "clang_tidy"}
@@ -984,6 +989,7 @@ class AuditWorkerClient:
         self._health_lock = threading.Lock()
         self._suites_available: tuple[str, ...] | None = None
         self._capabilities: frozenset[str] | None = None
+        self._repro_verify_enabled: bool | None = None
 
     def supports_analyze_patch(self) -> bool | None:
         """Return whether the worker advertised 'analyze_patch', or None if unknown."""
@@ -991,6 +997,11 @@ class AuditWorkerClient:
             if self._capabilities is None:
                 return None
             return "analyze_patch" in self._capabilities
+
+    def repro_verify_supported(self) -> bool | None:
+        """Return whether the worker advertised repro verification, or None if unknown."""
+        with self._health_lock:
+            return self._repro_verify_enabled
 
     def resolve_token(self) -> str:
         """Resolve Bearer token from token_file (JSON apiKey or plain text) or token_env."""
@@ -1116,12 +1127,25 @@ class AuditWorkerClient:
 
         suites_avail = _as_str_list(data.get("suites_available"))
         caps_raw = _as_str_list(data.get("capabilities"))
+        caps_norm = frozenset(c.strip().lower() for c in caps_raw if c.strip())
+        raw_repro_enabled = data.get("repro_verify_enabled")
+        if not isinstance(raw_repro_enabled, bool):
+            dyn_obj = data.get("dynamic")
+            if isinstance(dyn_obj, Mapping):
+                raw_repro_enabled = dyn_obj.get("repro_verify_enabled")
+        if isinstance(raw_repro_enabled, bool):
+            repro_enabled_val: bool | None = raw_repro_enabled
+        elif "verify_repro" in caps_norm:
+            repro_enabled_val = True
+        else:
+            repro_enabled_val = None
         with self._health_lock:
             if suites_avail:
                 norm_avail = tuple(s.strip().lower() for s in suites_avail if s.strip())
                 if norm_avail:
                     self._suites_available = norm_avail
-            self._capabilities = frozenset(c.strip().lower() for c in caps_raw if c.strip())
+            self._capabilities = caps_norm
+            self._repro_verify_enabled = repro_enabled_val
 
         if ready:
             dyn_raw = data.get("dynamic")
@@ -1714,4 +1738,350 @@ class AuditWorkerClient:
             timed_out=(status == "timed_out"),
             worker_log_summary=worker_log_summary,
             telemetry_summary=telemetry_summary,
+        )
+
+    def run_repro_verification(
+        self,
+        repo_url: str,
+        base_sha: str,
+        head_sha: str,
+        *,
+        pr_number: int | None = None,
+        patch_text: str = "",
+        mode: str,
+        target_file: str = "",
+        test_case_name: str = "",
+        includes: Sequence[str] = (),
+        test_code: str,
+        changed_files: Sequence[str] | None = None,
+        timeout_s: float = 180.0,
+        budget_s: float | None = None,
+    ) -> WorkerReproResult:
+        """Submit POST /v1/dynamic/verify-repro and poll GET /v1/dynamic/jobs/<job_id>."""
+        extra_auth = getattr(self, "auth_token", "")
+
+        def _secrets(tok: str) -> list[str]:
+            return [s for s in (tok, extra_auth) if isinstance(s, str) and s]
+
+        if not self.config.url:
+            return WorkerReproResult(
+                ok=False,
+                ran=False,
+                outcome="INCONCLUSIVE",
+                mode=mode,
+                target_file=target_file,
+                test_case_name=test_case_name,
+                error="audit_worker.url is not configured.",
+            )
+
+        if budget_s is not None:
+            try:
+                budget_val = float(budget_s)
+            except (TypeError, ValueError):
+                budget_val = 0.0
+            if not math.isfinite(budget_val) or budget_val <= 0.0:
+                return WorkerReproResult(
+                    ok=False,
+                    ran=False,
+                    outcome="INCONCLUSIVE",
+                    mode=mode,
+                    target_file=target_file,
+                    test_case_name=test_case_name,
+                    error="Repro verification budget exhausted.",
+                )
+        else:
+            budget_val = None
+
+        token = ""
+        try:
+            post_headers, token = self._resolve_auth_headers(
+                base_headers={"Content-Type": "application/json", "Accept": "application/json"}
+            )
+            poll_headers, _ = self._resolve_auth_headers(
+                base_headers={"Accept": "application/json"}
+            )
+        except Exception as exc:
+            return WorkerReproResult(
+                ok=False,
+                ran=False,
+                outcome="INCONCLUSIVE",
+                mode=mode,
+                target_file=target_file,
+                test_case_name=test_case_name,
+                error=redact_secrets(str(exc), _secrets(token)),
+            )
+
+        secrets = _secrets(token)
+        normalized_pr_number = (
+            pr_number
+            if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
+            else None
+        )
+        try:
+            eff_timeout_s = float(timeout_s)
+        except (TypeError, ValueError):
+            eff_timeout_s = 180.0
+        if not math.isfinite(eff_timeout_s) or eff_timeout_s <= 0.0:
+            eff_timeout_s = 180.0
+        eff_timeout_s = min(eff_timeout_s, 180.0)
+
+        payload: dict[str, Any] = {
+            "repo_url": repo_url,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "pr_number": normalized_pr_number,
+            "patch_text": patch_text,
+            "mode": mode,
+            "target_file": target_file,
+            "test_case_name": test_case_name,
+            "includes": list(includes),
+            "test_code": test_code,
+            "changed_files": list(changed_files) if changed_files is not None else [],
+            "timeout_s": eff_timeout_s,
+        }
+
+        base_url = self.config.url.rstrip("/")
+        submitted_at = time.monotonic()
+        budget_deadline = (submitted_at + budget_val) if budget_val is not None else None
+        queue_wait_cap_s = float(self.config.dynamic_queue_wait_timeout_s)
+        queue_deadline = submitted_at + queue_wait_cap_s
+        if budget_deadline is not None:
+            queue_deadline = min(queue_deadline, budget_deadline)
+        exec_budget_s = max(eff_timeout_s * 2.5 + 120.0, 300.0)
+        submit_deadline = submitted_at + 30.0
+        if budget_deadline is not None:
+            submit_deadline = min(submit_deadline, budget_deadline)
+
+        try:
+            submit_resp = post_json(
+                f"{base_url}/v1/dynamic/verify-repro",
+                post_headers,
+                payload,
+                provider_label="audit_worker",
+                timeout=min(30.0, max(1.0, submit_deadline - submitted_at)),
+                max_attempts=1,
+                deadline_monotonic=submit_deadline,
+                allow_local_http=True,
+            )
+        except Exception as exc:
+            err_text = redact_secrets(str(exc), secrets)
+            m = _HTTP_CODE_RE.match(err_text)
+            if m and int(m.group(1)) == 400:
+                body = m.group(2).strip()
+                detail = body or err_text
+                if body.startswith("{"):
+                    try:
+                        parsed_400 = json.loads(body)
+                    except json.JSONDecodeError:
+                        parsed_400 = None
+                    if isinstance(parsed_400, Mapping) and parsed_400.get("error"):
+                        detail = str(parsed_400["error"]).strip()
+                return WorkerReproResult(
+                    ok=True,
+                    ran=False,
+                    outcome="COMPILE_ERROR",
+                    mode=mode,
+                    target_file=target_file,
+                    test_case_name=test_case_name,
+                    head_compile_ok=False,
+                    head_error_tail=redact_secrets(detail, secrets),
+                    error="",
+                )
+            return WorkerReproResult(
+                ok=False,
+                ran=False,
+                outcome="INCONCLUSIVE",
+                mode=mode,
+                target_file=target_file,
+                test_case_name=test_case_name,
+                error=err_text,
+            )
+
+        job_id = str(submit_resp.get("job_id") or "").strip()
+        if not job_id:
+            return WorkerReproResult(
+                ok=False,
+                ran=False,
+                outcome="INCONCLUSIVE",
+                mode=mode,
+                target_file=target_file,
+                test_case_name=test_case_name,
+                error="Audit worker /v1/dynamic/verify-repro response missing job_id.",
+            )
+
+        poll_url = f"{base_url}/v1/dynamic/jobs/{job_id}"
+        poll_interval = max(0.01, float(self.config.dynamic_poll_interval_s))
+        submit_status = str(submit_resp.get("status") or "").strip().lower()
+        run_deadline: float | None = None
+        if submit_status == "running":
+            run_deadline = submitted_at + exec_budget_s
+            if budget_deadline is not None:
+                run_deadline = min(run_deadline, budget_deadline)
+
+        def _deadline_result(now_ts: float, *, running: bool) -> WorkerReproResult:
+            elapsed = max(0.0, now_ts - submitted_at)
+            if running:
+                return WorkerReproResult(
+                    ok=False,
+                    ran=True,
+                    outcome="TIMEOUT",
+                    mode=mode,
+                    target_file=target_file,
+                    test_case_name=test_case_name,
+                    head_timed_out=True,
+                    elapsed_s=elapsed,
+                    error=redact_secrets(
+                        f"Repro verification execution/budget deadline exceeded for job {job_id}.",
+                        secrets,
+                    ),
+                )
+            return WorkerReproResult(
+                ok=False,
+                ran=False,
+                outcome="INCONCLUSIVE",
+                mode=mode,
+                target_file=target_file,
+                test_case_name=test_case_name,
+                elapsed_s=elapsed,
+                error=redact_secrets(
+                    f"Repro verification queue/budget deadline exceeded for job {job_id}.",
+                    secrets,
+                ),
+            )
+
+        while True:
+            now = time.monotonic()
+            active_deadline = run_deadline if run_deadline is not None else queue_deadline
+            remaining = active_deadline - now
+            if remaining <= 0:
+                return _deadline_result(now, running=(run_deadline is not None))
+
+            try:
+                job_data = get_json(
+                    poll_url,
+                    poll_headers,
+                    provider_label="audit_worker",
+                    timeout=min(30.0, max(1.0, remaining)),
+                    max_attempts=1,
+                    deadline_monotonic=active_deadline,
+                    allow_local_http=True,
+                )
+            except TimeoutError:
+                now_err = time.monotonic()
+                if run_deadline is not None and now_err >= active_deadline:
+                    return _deadline_result(now_err, running=True)
+                return WorkerReproResult(
+                    ok=False,
+                    ran=False,
+                    outcome="INCONCLUSIVE",
+                    mode=mode,
+                    target_file=target_file,
+                    test_case_name=test_case_name,
+                    elapsed_s=max(0.0, now_err - submitted_at),
+                    error=redact_secrets(
+                        f"Repro verification polling timed out for job {job_id}.",
+                        secrets,
+                    ),
+                )
+            except Exception as exc:
+                err_text = redact_secrets(str(exc), secrets)
+                now_err = time.monotonic()
+                if run_deadline is not None and now_err >= active_deadline:
+                    return WorkerReproResult(
+                        ok=False,
+                        ran=True,
+                        outcome="TIMEOUT",
+                        mode=mode,
+                        target_file=target_file,
+                        test_case_name=test_case_name,
+                        head_timed_out=True,
+                        elapsed_s=max(0.0, now_err - submitted_at),
+                        error=err_text,
+                    )
+                return WorkerReproResult(
+                    ok=False,
+                    ran=False,
+                    outcome="INCONCLUSIVE",
+                    mode=mode,
+                    target_file=target_file,
+                    test_case_name=test_case_name,
+                    elapsed_s=max(0.0, now_err - submitted_at),
+                    error=err_text,
+                )
+
+            status = str(job_data.get("status") or "").strip().lower()
+            if status in ("completed", "failed", "timed_out"):
+                break
+
+            now_after = time.monotonic()
+            if status in _WAITING_JOB_STATUSES and run_deadline is None:
+                active_deadline = queue_deadline
+            else:
+                if run_deadline is None:
+                    run_deadline = now_after + exec_budget_s
+                    if budget_deadline is not None:
+                        run_deadline = min(run_deadline, budget_deadline)
+                active_deadline = run_deadline
+
+            remaining_after = active_deadline - now_after
+            if remaining_after <= 0:
+                return _deadline_result(now_after, running=(run_deadline is not None))
+            time.sleep(min(poll_interval, remaining_after))
+
+        repro_raw = job_data.get("repro_result")
+        if status in ("failed", "timed_out") or not isinstance(repro_raw, Mapping):
+            raw_err = str(
+                job_data.get("error")
+                or job_data.get("failure_summary")
+                or (
+                    f"Repro verification job {status}."
+                    if status in ("failed", "timed_out")
+                    else "Audit worker completed verify_repro job without repro_result."
+                )
+            ).strip()
+            return WorkerReproResult(
+                ok=False,
+                ran=True,
+                outcome="TIMEOUT" if status == "timed_out" else "INCONCLUSIVE",
+                mode=mode,
+                target_file=target_file,
+                test_case_name=test_case_name,
+                head_timed_out=(status == "timed_out"),
+                elapsed_s=_safe_float(job_data.get("elapsed_s", 0.0)),
+                error=redact_secrets(raw_err, secrets),
+            )
+
+        head_raw = repro_raw.get("head_result") if isinstance(repro_raw.get("head_result"), Mapping) else {}
+        base_raw = repro_raw.get("base_result") if isinstance(repro_raw.get("base_result"), Mapping) else {}
+
+        return WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome=redact_secrets(str(repro_raw.get("outcome") or "INCONCLUSIVE").strip(), secrets),
+            mode=redact_secrets(str(repro_raw.get("mode") or mode).strip(), secrets),
+            target_file=redact_secrets(str(repro_raw.get("target_file") or target_file).strip(), secrets),
+            test_case_name=redact_secrets(
+                str(repro_raw.get("test_case_name") or test_case_name).strip(), secrets
+            ),
+            repro_command=redact_secrets(str(repro_raw.get("repro_command") or "").strip(), secrets),
+            crash_signature=redact_secrets(str(repro_raw.get("crash_signature") or "").strip(), secrets),
+            deterministic_security_sensitive=bool(
+                repro_raw.get("deterministic_security_sensitive", False)
+            ),
+            deterministic_security_reason=redact_secrets(
+                str(repro_raw.get("deterministic_security_reason") or "").strip(), secrets
+            ),
+            head_compile_ok=bool(head_raw.get("compile_ok", True)),
+            head_passed=bool(head_raw.get("passed", False)),
+            head_timed_out=bool(head_raw.get("timed_out", False)),
+            head_output_tail=redact_secrets(str(head_raw.get("output_tail") or "").strip(), secrets),
+            head_error_tail=redact_secrets(str(head_raw.get("error_tail") or "").strip(), secrets),
+            base_ran=bool(base_raw.get("ran", False)),
+            base_compile_ok=bool(base_raw.get("compile_ok", True)),
+            base_passed=bool(base_raw.get("passed", False)),
+            base_timed_out=bool(base_raw.get("timed_out", False)),
+            base_output_tail=redact_secrets(str(base_raw.get("output_tail") or "").strip(), secrets),
+            base_error_tail=redact_secrets(str(base_raw.get("error_tail") or "").strip(), secrets),
+            elapsed_s=_safe_float(repro_raw.get("elapsed_s", job_data.get("elapsed_s", 0.0))),
+            error=redact_secrets(str(job_data.get("error") or "").strip(), secrets),
         )

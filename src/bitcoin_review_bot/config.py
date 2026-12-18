@@ -65,6 +65,15 @@ _PIPELINE_KEYS = frozenset(
         "post_review_soft_timeout_s",
         "post_review_hard_timeout_s",
         "post_review_retain_reports",
+        "repro_verifier",
+        "repro_max_findings",
+        "repro_max_retries",
+        "repro_max_rounds",
+        "repro_soft_timeout_s",
+        "repro_hard_timeout_s",
+        "repro_total_budget_s",
+        "repro_single_run_timeout_s",
+        "repro_reconcile_max_rounds",
     }
 )
 _BACKEND_KEYS = frozenset(
@@ -213,6 +222,15 @@ class PipelineConfig:
     post_review_soft_timeout_s: float = 150.0
     post_review_hard_timeout_s: float = 210.0
     post_review_retain_reports: int = 100
+    repro_verifier: str = ""
+    repro_max_findings: int = 2
+    repro_max_retries: int = 2
+    repro_max_rounds: int = 6
+    repro_soft_timeout_s: float = 150.0
+    repro_hard_timeout_s: float = 210.0
+    repro_total_budget_s: float = 600.0
+    repro_single_run_timeout_s: float = 180.0
+    repro_reconcile_max_rounds: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -824,6 +842,49 @@ def load_config(path: Path) -> BotConfig:
         pipe_tbl.get("post_review_retain_reports", 100),
         "pipeline.post_review_retain_reports",
     )
+    repro_verifier = _as_str(pipe_tbl.get("repro_verifier", ""), "pipeline.repro_verifier")
+    if repro_verifier and repro_verifier not in backends:
+        raise ConfigError(
+            f"pipeline.repro_verifier references unknown backend {repro_verifier!r} "
+            f"(available: {sorted(backends)})."
+        )
+    repro_max_findings = _as_positive_int(
+        pipe_tbl.get("repro_max_findings", 2),
+        "pipeline.repro_max_findings",
+    )
+    repro_max_retries = _as_nonneg_int(
+        pipe_tbl.get("repro_max_retries", 2),
+        "pipeline.repro_max_retries",
+    )
+    repro_max_rounds = _as_positive_int(
+        pipe_tbl.get("repro_max_rounds", 6),
+        "pipeline.repro_max_rounds",
+    )
+    repro_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("repro_soft_timeout_s", 150.0),
+        "pipeline.repro_soft_timeout_s",
+    )
+    repro_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("repro_hard_timeout_s", 210.0),
+        "pipeline.repro_hard_timeout_s",
+    )
+    if repro_hard_timeout_s < repro_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.repro_hard_timeout_s ({repro_hard_timeout_s}) must be >= "
+            f"pipeline.repro_soft_timeout_s ({repro_soft_timeout_s})."
+        )
+    repro_total_budget_s = _as_positive_float(
+        pipe_tbl.get("repro_total_budget_s", 600.0),
+        "pipeline.repro_total_budget_s",
+    )
+    repro_single_run_timeout_s = _as_positive_float(
+        pipe_tbl.get("repro_single_run_timeout_s", 180.0),
+        "pipeline.repro_single_run_timeout_s",
+    )
+    repro_reconcile_max_rounds = _as_positive_int(
+        pipe_tbl.get("repro_reconcile_max_rounds", 4),
+        "pipeline.repro_reconcile_max_rounds",
+    )
 
     pipeline = PipelineConfig(
         audit_a=audit_a,
@@ -849,6 +910,15 @@ def load_config(path: Path) -> BotConfig:
         post_review_soft_timeout_s=post_review_soft_timeout_s,
         post_review_hard_timeout_s=post_review_hard_timeout_s,
         post_review_retain_reports=post_review_retain_reports,
+        repro_verifier=repro_verifier,
+        repro_max_findings=repro_max_findings,
+        repro_max_retries=repro_max_retries,
+        repro_max_rounds=repro_max_rounds,
+        repro_soft_timeout_s=repro_soft_timeout_s,
+        repro_hard_timeout_s=repro_hard_timeout_s,
+        repro_total_budget_s=repro_total_budget_s,
+        repro_single_run_timeout_s=repro_single_run_timeout_s,
+        repro_reconcile_max_rounds=repro_reconcile_max_rounds,
     )
 
     direct_sync: DirectSyncConfig | None = None

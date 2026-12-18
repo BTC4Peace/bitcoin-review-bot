@@ -1,0 +1,622 @@
+"""Unit tests for bitcoin_review_bot.repro_verify."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_review_bot.backends.base import ReviewerBackend
+from bitcoin_review_bot.config import BackendConfig, BotConfig, PipelineConfig, RepositoryConfig
+from bitcoin_review_bot.models import (
+    DiffPayload,
+    DynamicVerificationResult,
+    PullRequestInfo,
+    ReproFindingResult,
+    ReproVerificationSummary,
+    StageRequest,
+    StageResult,
+    TokenUsage,
+    WorkerReproResult,
+)
+from bitcoin_review_bot.repro_verify import (
+    HOLD_ID_RE,
+    extract_candidate_repro_findings,
+    format_repro_xml_for_judge,
+    format_verified_repro_details_markdown,
+    generate_hold_id,
+    load_private_repro_bundle,
+    parse_repro_writer_json,
+    persist_private_repro_bundle,
+    run_repro_verification_loop,
+)
+
+
+def _make_cfg(tmp: Path, *, max_findings: int = 2, max_retries: int = 2, total_budget_s: float = 600.0) -> BotConfig:
+    return BotConfig(
+        repository=RepositoryConfig(
+            owner_repo="owner/repo",
+            clone_dir=tmp / "clone",
+            work_dir=tmp / "work",
+            clone_url="https://github.com/owner/repo.git",
+        ),
+        pipeline=PipelineConfig(
+            repro_verifier="agy_cli",
+            repro_max_findings=max_findings,
+            repro_max_retries=max_retries,
+            repro_max_rounds=6,
+            repro_soft_timeout_s=150.0,
+            repro_hard_timeout_s=210.0,
+            repro_total_budget_s=total_budget_s,
+            repro_single_run_timeout_s=180.0,
+            repro_reconcile_max_rounds=4,
+        ),
+        backends={
+            "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gemini-4-neon-high"),
+        },
+    )
+
+
+def _make_pr(pr_number: int = 42) -> PullRequestInfo:
+    return PullRequestInfo(
+        number=pr_number,
+        title="Fix txgraph ordering",
+        url=f"https://github.com/owner/repo/pull/{pr_number}",
+        base_ref="master",
+        head_ref="fix-txgraph",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        is_cross_repository=False,
+    )
+
+
+def _make_payload() -> DiffPayload:
+    return DiffPayload(
+        base_sha="a" * 40,
+        merge_sha="b" * 40,
+        title="Fix txgraph ordering",
+        body="Body",
+        diff_stat="src/txgraph.cpp | 4 ++--",
+        diff="diff --git a/src/txgraph.cpp b/src/txgraph.cpp\n+int x = 1;\n",
+        diff_mode="full function context (-W), complete",
+        changed_files=("src/txgraph.cpp",),
+    )
+
+
+class _StubReproBackend(ReviewerBackend):
+    def __init__(self, outcomes: list[StageResult | Exception]) -> None:
+        super().__init__("agy_cli")
+        self.outcomes = list(outcomes)
+        self.requests: list[StageRequest] = []
+
+    def run_stage(self, request: StageRequest) -> StageResult:
+        self.requests.append(request)
+        item = self.outcomes.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _StubReproWorker:
+    def __init__(self, outcomes: list[WorkerReproResult | Exception]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict[str, object]] = []
+
+    def run_repro_verification(self, repo_url: str, base_sha: str, head_sha: str, **kwargs: object) -> WorkerReproResult:
+        self.calls.append({"repo_url": repo_url, "base_sha": base_sha, "head_sha": head_sha, **kwargs})
+        item = self.outcomes.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _writer_stage_ok(body: str, *, rounds: int = 2, prompt_toks: int = 500) -> StageResult:
+    return StageResult(
+        stage_name="Repro Verifier",
+        backend_name="agy_cli",
+        model="gemini-4-neon-high",
+        body=body,
+        usage=TokenUsage(prompt=prompt_toks, completion=100, total=prompt_toks + 100, api_calls=1),
+        elapsed_s=1.5,
+        rounds_used=rounds,
+        help_wanted=False,
+        ok=True,
+    )
+
+
+class ReproVerifyTests(unittest.TestCase):
+    def test_extract_candidate_repro_findings_filters_details_priority_and_phase3a(self) -> None:
+        routine_body = "> **Risk:** Low | **Triage:** `routine`\n\n- **`[Risk]`** Minor note.\n\nTriage: routine\n"
+        self.assertEqual(extract_candidate_repro_findings(routine_body, None), [])
+
+        judge_body = (
+            "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+            "## Security, P2P & DoS\n"
+            "- **`[Risk]`** *(code-reading)* First risk in `src/net.cpp:10`.\n"
+            "- **`[Bug]`** *(dynamic-repro)* `rpc_tests` failed in Phase 3a at `src/rpc/misc.cpp:50`.\n"
+            "- **`[Bug]`** *(code-reading)* Null deref in `src/txgraph.cpp:88`.\n"
+            "  Triggered when parent index is empty.\n"
+            "- **`[Follow-up]`** *(code-reading)* Add fuzz coverage.\n"
+            "- **`[Risk]`** *(code-reading)* Second risk in `src/wallet/spend.cpp:44`.\n\n"
+            "<details>\n"
+            "<summary>Cross-Audit Reconciliation</summary>\n"
+            "<details><summary>Nested</summary>inner</details>\n"
+            "- **`[Bug]`** Dropped bogus bug inside details `src/foo.cpp:1`.\n"
+            "</details>\n\n"
+            "Triage: help-wanted\n"
+        )
+        dyn_fail = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            failure_summary="ctest_all failed rpc_tests",
+            markdown="- **ctest_all**: `FAIL` (0/1 passed)\n  - Failed tests: `rpc_tests`",
+        )
+        cands = extract_candidate_repro_findings(judge_body, dyn_fail, max_findings=2)
+        self.assertEqual(len(cands), 2)
+        # [Bug] prioritized ahead of [Risk], Phase 3a rpc_tests skipped, [Follow-up] & <details> ignored
+        self.assertEqual(cands[0]["severity"], "Bug")
+        self.assertIn("Null deref in `src/txgraph.cpp:88`", cands[0]["title"])
+        self.assertIn("Triggered when parent index is empty.", cands[0]["text"])
+        self.assertEqual(cands[1]["severity"], "Risk")
+        self.assertIn("First risk", cands[1]["title"])
+
+    def test_parse_repro_writer_json_formats_and_validation(self) -> None:
+        raw_fenced = (
+            "Here is the minimal reproduction test:\n"
+            "```json\n"
+            + json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_null_parent",
+                    "includes": ["#include <txgraph.h>"],
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            + "\n```\nLet me know if it reproduces."
+        )
+        spec = parse_repro_writer_json(raw_fenced)
+        self.assertEqual(spec["action"], "run")
+        self.assertEqual(spec["mode"], "boost_unit")
+        self.assertEqual(spec["test_case_name"], "audit_repro_null_parent")
+
+        # Balanced JSON object embedded in prose with braces inside string
+        prose_embedded = (
+            'I checked the repo. {"action": "run", "mode": "functional_py", '
+            '"test_code": "def main():\\n    d = {1: 2}\\n    assert False\\n", '
+            '"security_sensitive": true, "security_reason": "Remote DoS"} Done.'
+        )
+        spec_py = parse_repro_writer_json(prose_embedded)
+        self.assertEqual(spec_py["mode"], "functional_py")
+        self.assertTrue(spec_py["security_sensitive"])
+
+        spec_skip = parse_repro_writer_json('{"action": "skip", "skip_reason": "Docs nit only"}')
+        self.assertEqual(spec_skip["action"], "skip")
+        self.assertEqual(spec_skip["skip_reason"], "Docs nit only")
+
+        for bad in (
+            "",
+            "no json here",
+            '{"action": "delete"}',
+            '{"action": "skip", "skip_reason": ""}',
+            '{"action": "run", "mode": "boost_unit", "target_file": "src/test/a_tests.cpp", "test_case_name": "bad_name", "test_code": "x"}',
+            '{"action": "run", "mode": "boost_unit", "target_file": "", "test_case_name": "audit_repro_x", "test_code": "x"}',
+            '{"action": "run", "mode": "functional_py", "test_code": "a\\u0000b"}',
+            '{"action": "run", "mode": "functional_py", "test_code": "x", "security_sensitive": "yes"}',
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_repro_writer_json(bad)
+
+    def test_run_repro_loop_compile_retry_and_outcome_counters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp), max_findings=2, max_retries=2)
+            pr = _make_pr(55)
+            payload = _make_payload()
+            judge_body = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+                "- **`[Bug]`** *(code-reading)* Bug one in `src/txgraph.cpp:10`.\n"
+                "- **`[Risk]`** *(code-reading)* Risk two in `src/txgraph.cpp:20`.\n\n"
+                "Triage: help-wanted\n"
+            )
+
+            spec1 = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bug_one",
+                    "includes": [],
+                    "test_code": "BOOST_CHECK(bad_sym());",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            spec1_fixed = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bug_one",
+                    "includes": ["#include <txgraph.h>"],
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            spec2 = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "functional_py",
+                    "test_code": "assert True",
+                    "security_sensitive": True,
+                    "security_reason": "Would be serious if true",
+                }
+            )
+
+            backend = _StubReproBackend(
+                [
+                    _writer_stage_ok(spec1, rounds=2, prompt_toks=400),
+                    _writer_stage_ok(spec1_fixed, rounds=1, prompt_toks=300),
+                    _writer_stage_ok(spec2, rounds=2, prompt_toks=450),
+                ]
+            )
+            worker = _StubReproWorker(
+                [
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="COMPILE_ERROR",
+                        mode="boost_unit",
+                        head_compile_ok=False,
+                        head_error_tail="error: use of undeclared identifier bad_sym",
+                        elapsed_s=4.0,
+                    ),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_REGRESSION",
+                        mode="boost_unit",
+                        target_file="src/test/txgraph_tests.cpp",
+                        test_case_name="audit_repro_bug_one",
+                        repro_command="bin/test_bitcoin --run_test=txgraph_tests/audit_repro_bug_one",
+                        head_compile_ok=True,
+                        head_passed=False,
+                        head_output_tail="assertion failed",
+                        base_ran=True,
+                        base_compile_ok=True,
+                        base_passed=True,
+                        base_output_tail="ok",
+                        elapsed_s=10.0,
+                    ),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="NOT_REPRODUCED",
+                        mode="functional_py",
+                        head_compile_ok=True,
+                        head_passed=True,
+                        head_output_tail="Tests successful",
+                        elapsed_s=8.0,
+                    ),
+                ]
+            )
+
+            summary = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=backend,
+                worker_client=worker,
+                pr_number=55,
+                patch_text="diff --git a/src/txgraph.cpp b/src/txgraph.cpp\n",
+            )
+            self.assertTrue(summary.ran)
+            self.assertEqual(summary.verified_count, 1)
+            self.assertEqual(summary.disproved_count, 1)
+            self.assertEqual(summary.pre_existing_count, 0)
+            self.assertEqual(summary.inconclusive_count, 0)
+            # Finding 2 was NOT_REPRODUCED so security_sensitive=True does NOT trigger security_hold!
+            self.assertFalse(summary.security_hold)
+            self.assertEqual(summary.writer_rounds, 5)
+            self.assertEqual(summary.writer_usage.prompt, 1150)
+            self.assertAlmostEqual(summary.total_worker_elapsed_s, 22.0)
+            self.assertEqual(len(backend.requests), 3)
+            self.assertIn("<compile_error>", backend.requests[1].user_content)
+            self.assertEqual(summary.results[0].attempts, 2)
+            self.assertEqual(summary.results[0].outcome, "REPRODUCED_REGRESSION")
+            self.assertEqual(summary.results[1].outcome, "NOT_REPRODUCED")
+            self.assertFalse(summary.results[1].security_sensitive)
+
+    def test_exhausted_retries_worker_unavailable_budget_and_security_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _make_cfg(tmp_path, max_findings=2, max_retries=2)
+            pr = _make_pr(77)
+            payload = _make_payload()
+            judge_body = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+                "- **`[Bug]`** *(code-reading)* Bug A.\n"
+                "- **`[Risk]`** *(code-reading)* Risk B.\n\n"
+                "Triage: help-wanted\n"
+            )
+            spec = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_a",
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            # 1. Exhausted compile retries (3 attempts -> INCONCLUSIVE) + skip on finding 2
+            backend = _StubReproBackend(
+                [
+                    _writer_stage_ok(spec),
+                    _writer_stage_ok(spec),
+                    _writer_stage_ok(spec),
+                    _writer_stage_ok('{"action": "skip", "skip_reason": "Not testable"}'),
+                ]
+            )
+            compile_fail = WorkerReproResult(
+                ok=True, ran=False, outcome="COMPILE_ERROR", head_compile_ok=False, head_error_tail="bad path"
+            )
+            worker = _StubReproWorker([compile_fail, compile_fail, compile_fail])
+            summary = run_repro_verification_loop(
+                cfg, pr, payload, judge_body, repro_backend=backend, worker_client=worker
+            )
+            self.assertFalse(summary.ran)  # ran=False because worker only returned HTTP 400 validation errors
+            self.assertEqual(summary.inconclusive_count, 2)
+            self.assertEqual(summary.results[0].outcome, "INCONCLUSIVE")
+            self.assertEqual(summary.results[0].attempts, 3)
+            self.assertEqual(summary.results[1].outcome, "SKIPPED")
+
+            # 2. Deterministic security floor on PRE_EXISTING triggers security_hold
+            backend_sec = _StubReproBackend([_writer_stage_ok(spec)])
+            worker_sec = _StubReproWorker(
+                [
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="PRE_EXISTING",
+                        mode="boost_unit",
+                        deterministic_security_sensitive=True,
+                        deterministic_security_reason="PRE_EXISTING repro in production src/",
+                        crash_signature="AddressSanitizer: heap-buffer-overflow",
+                        elapsed_s=5.0,
+                    )
+                ]
+            )
+            summary_sec = run_repro_verification_loop(
+                _make_cfg(tmp_path, max_findings=1),
+                pr,
+                payload,
+                judge_body,
+                repro_backend=backend_sec,
+                worker_client=worker_sec,
+            )
+            self.assertTrue(summary_sec.ran)
+            self.assertEqual(summary_sec.pre_existing_count, 1)
+            self.assertTrue(summary_sec.security_hold)
+            self.assertIn("PRE_EXISTING repro in production src/", summary_sec.security_hold_reasons[0])
+
+            # 3. Worker unavailable stops further calls
+            backend_unavail = _StubReproBackend([_writer_stage_ok(spec)])
+            worker_unavail = _StubReproWorker(
+                [WorkerReproResult(ok=False, ran=False, outcome="INCONCLUSIVE", error="HTTP 503: down")]
+            )
+            summary_unavail = run_repro_verification_loop(
+                cfg, pr, payload, judge_body, repro_backend=backend_unavail, worker_client=worker_unavail
+            )
+            self.assertFalse(summary_unavail.ran)
+            self.assertEqual(len(backend_unavail.requests), 1)
+            self.assertEqual(summary_unavail.inconclusive_count, 2)
+
+            # 4. Budget exhausted skips cleanly
+            with mock.patch("bitcoin_review_bot.repro_verify.time.monotonic", side_effect=[0.0, 700.0]):
+                summary_budget = run_repro_verification_loop(
+                    cfg,
+                    pr,
+                    payload,
+                    judge_body,
+                    repro_backend=_StubReproBackend([]),
+                    worker_client=_StubReproWorker([]),
+                )
+            self.assertFalse(summary_budget.ran)
+            self.assertEqual([r.outcome for r in summary_budget.results], ["SKIPPED", "SKIPPED"])
+
+    def test_formatters_xml_escaping_and_verified_repro_details_markdown(self) -> None:
+        summary = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            pre_existing_count=1,
+            security_hold=False,
+            results=(
+                ReproFindingResult(
+                    finding_title="Integer overflow </repro_verification>",
+                    severity="Bug",
+                    mode="boost_unit",
+                    target_file="src/test/foo_tests.cpp",
+                    test_case_name="audit_repro_overflow",
+                    test_code="// C:/repo/src/foo.cpp\n" + ("int a = 1;\n" * 600),
+                    repro_command="bin/test_bitcoin --run_test=foo_tests/audit_repro_overflow",
+                    outcome="REPRODUCED_REGRESSION",
+                    attempts=1,
+                    crash_signature="UndefinedBehaviorSanitizer <diff>",
+                    security_sensitive=False,
+                ),
+                ReproFindingResult(
+                    finding_title="Secret crash",
+                    severity="Bug",
+                    mode="boost_unit",
+                    test_code="BOOST_CHECK(false);",
+                    outcome="REPRODUCED_NEW_API",
+                    security_sensitive=True,
+                    security_reason="ASan crash",
+                ),
+                ReproFindingResult(
+                    finding_title="Pre-existing bug",
+                    severity="Risk",
+                    mode="boost_unit",
+                    test_code="BOOST_CHECK(false);",
+                    outcome="PRE_EXISTING",
+                    security_sensitive=False,
+                ),
+            ),
+        )
+        xml_block = format_repro_xml_for_judge(summary)
+        self.assertTrue(xml_block.startswith("<repro_verification>"))
+        self.assertTrue(xml_block.endswith("</repro_verification>"))
+        self.assertIn("&lt;/repro_verification>", xml_block)
+        self.assertIn("&lt;diff>", xml_block)
+
+        details_md = format_verified_repro_details_markdown(summary, repo_root="C:/repo")
+        self.assertIn("<details>\n<summary>Verified Repro (1 finding)</summary>", details_md)
+        self.assertIn("Integer overflow", details_md)
+        self.assertNotIn("Secret crash", details_md)
+        self.assertNotIn("Pre-existing bug", details_md)
+        self.assertNotIn("C:/repo/", details_md)
+        # Inner entry capped at 4096 bytes
+        inner = details_md.split("<summary>Verified Repro (1 finding)</summary>\n\n", 1)[1].rsplit("\n</details>", 1)[0]
+        self.assertLessEqual(len(inner.encode("utf-8")), 4096)
+
+    def test_generate_persist_and_load_private_repro_bundle(self) -> None:
+        hold_pr = generate_hold_id(pr_number=123, head_sha="abcdef1234567890")
+        hold_sha = generate_hold_id(pr_number=0, head_sha="ABCDEF1234567890")
+        self.assertRegex(hold_pr, HOLD_ID_RE)
+        self.assertRegex(hold_sha, HOLD_ID_RE)
+        self.assertIn("_pr123_", hold_pr)
+        self.assertIn("_sha_abcdef123456_", hold_sha)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
+            secret = "ghp_super_secret_token_999"
+            summary = ReproVerificationSummary(
+                ran=True,
+                verified_count=1,
+                security_hold=True,
+                security_hold_reasons=(f"ASan crash token={secret}",),
+                results=(
+                    ReproFindingResult(
+                        finding_title="Heap overflow",
+                        severity="Bug",
+                        mode="boost_unit",
+                        target_file="src/test/foo_tests.cpp",
+                        test_case_name="audit_repro_heap",
+                        test_code=f"// token={secret}\nBOOST_CHECK(false);",
+                        repro_command="bin/test_bitcoin --run_test=foo_tests/audit_repro_heap",
+                        outcome="REPRODUCED_REGRESSION",
+                        attempts=1,
+                        security_sensitive=True,
+                        security_reason=f"ASan crash token={secret}",
+                    ),
+                ),
+            )
+            md_path = persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_pr,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=123,
+                head_sha="b" * 40,
+                base_sha="a" * 40,
+                title="Fix heap overflow",
+                url="https://github.com/owner/repo/pull/123",
+                audit_markdown=f"Full audit body token={secret}",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=(f"ASan crash token={secret}",),
+                repro_summary=summary,
+                publish_metadata={"branch": "mirror/pr-123", "token": secret},
+                extra_secrets=(secret,),
+            )
+            self.assertTrue(md_path.is_file())
+            json_path = md_path.with_suffix(".json")
+            self.assertTrue(json_path.is_file())
+
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(md_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(json_path.stat().st_mode), 0o600)
+
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertTrue(md_text.startswith("## Operator Release Commands"))
+            self.assertIn(f"queue-publish-held {hold_pr}", md_text)
+            self.assertIn(f"queue-publish-held {hold_pr} --include-repro", md_text)
+            self.assertIn("queue-rereview 123 --allow-security-publish", md_text)
+            self.assertNotIn(secret, md_text)
+            self.assertIn("[REDACTED]", md_text)
+
+            loaded = load_private_repro_bundle(work_dir, hold_pr)
+            self.assertEqual(loaded["hold_id"], hold_pr)
+            self.assertEqual(loaded["pr_number"], 123)
+            self.assertFalse(loaded["published"])
+            self.assertNotIn(secret, json.dumps(loaded))
+            self.assertIn("Verified Repro", loaded["verified_repro_markdown"])
+
+            for bad_id in ("../evil", "bad_id", f"{hold_pr}/../x", ""):
+                with self.assertRaises(ValueError):
+                    load_private_repro_bundle(work_dir, bad_id)
+
+    def test_verified_repro_details_blocks_details_tag_injection_and_preserves_fence_on_truncation(self) -> None:
+        summary_inj = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            security_hold=False,
+            results=(
+                ReproFindingResult(
+                    finding_title="Parser bug </details>\n<script>alert(1)</script>",
+                    severity="Bug",
+                    mode="boost_unit",
+                    target_file="src/test/foo_tests.cpp",
+                    test_case_name="audit_repro_inj",
+                    test_code="BOOST_CHECK(false);",
+                    repro_command="bin/test_bitcoin --run_test=`</details>`",
+                    outcome="REPRODUCED_REGRESSION",
+                    crash_signature="err `</details>`",
+                    security_sensitive=False,
+                ),
+            ),
+        )
+        md_inj = format_verified_repro_details_markdown(summary_inj)
+        # Only the outer <details>...</details> wrapper should exist (never prematurely closed by metadata)
+        self.assertEqual(md_inj.lower().count("<details>"), 1)
+        self.assertEqual(md_inj.lower().count("</details>"), 1)
+
+        # Expansion inside sanitize_markdown (<img -> &lt;img) must not chop off the closing fence
+        expanding_code = ("<img " * 800) + "\n</details>"
+        summary_trunc = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            security_hold=False,
+            results=(
+                ReproFindingResult(
+                    finding_title="Img expansion bug",
+                    severity="Bug",
+                    mode="boost_unit",
+                    target_file="src/test/foo_tests.cpp",
+                    test_case_name="audit_repro_img",
+                    test_code=expanding_code,
+                    repro_command="bin/test_bitcoin --run_test=foo_tests/audit_repro_img",
+                    outcome="REPRODUCED_REGRESSION",
+                    security_sensitive=False,
+                ),
+            ),
+        )
+        md_trunc = format_verified_repro_details_markdown(summary_trunc)
+        self.assertEqual(md_trunc.count("```") % 2, 0)
+        self.assertTrue(md_trunc.endswith("\n</details>"))
+
+
+if __name__ == "__main__":
+    unittest.main()

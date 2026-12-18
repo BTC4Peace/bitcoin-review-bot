@@ -786,6 +786,273 @@ app_private_key_path = "{pem.as_posix()}"
             self.assertNotIn("post-review-secret-tok", stderr_failopen.getvalue())
             self.assertIn("[REDACTED]", stderr_failopen.getvalue())
 
+    def test_security_hold_cli_review_pr_poll_once_skip_and_override_subcommands(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            load_manual_rereview_queue,
+            load_publish_held_queue,
+        )
+        from bitcoin_review_bot.models import ReproFindingResult, ReproVerificationSummary
+        from bitcoin_review_bot.repro_verify import (
+            generate_hold_id,
+            load_private_repro_bundle,
+            persist_private_repro_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            # 1. _validate_active_backend_kinds rejects unsupported repro_verifier kind
+            bad_repro_cfg = root / "bad_repro.toml"
+            bad_repro_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").replace(
+                    'github_token_env = "GH_TOKEN"',
+                    'github_token_env = "GH_TOKEN"\n\n[pipeline]\nrepro_verifier = "future_repro_ai"',
+                )
+                + '\n[backends.future_repro_ai]\nkind = "grok_cli"\nmodel = "grok-3"\n',
+                encoding="utf-8",
+            )
+            env = {
+                "GH_TOKEN": "ghp_cli_sec_secret_1234",
+                "WEBHOOK_URL": "",
+                "POST_REVIEW_WEBHOOK_URL": "https://discord.com/api/webhooks/333/cli-sec-webhook-tok",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stderr_bad = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("sys.stderr", stderr_bad),
+            ):
+                rc_bad = main(["--config", str(bad_repro_cfg), "check-credits"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("pipeline.repro_verifier", stderr_bad.getvalue())
+            self.assertIn("unsupported kind", stderr_bad.getvalue().lower())
+
+            # 2. review-pr under security_hold refuses public GitHub writes, persists private bundle + cli_held_reviews.json,
+            #    dispatches notify_security_hold, and exits 0; subsequent poll-once skips matching head_sha.
+            wh_cfg = root / "wh_sec_cfg.toml"
+            wh_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                + '\n[pipeline]\npost_review_auditor = "agy_cli"\nrepro_verifier = "agy_cli"\n'
+                + '\n[webhook]\nurl_env = "WEBHOOK_URL"\npost_review_url_env = "POST_REVIEW_WEBHOOK_URL"\n'
+                + f'\n[direct_sync]\ntarget_repo = "example-org/example-repo"\napp_client_id = "Iv23liCliTest"\napp_private_key_path = "{pem.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            loaded_cfg = load_config(wh_cfg)
+            pr_held = _make_pr(91, labels=("needs-audit",), base_sha="1" * 40, head_sha="2" * 40)
+            repro_sum = ReproVerificationSummary(
+                ran=True,
+                verified_count=1,
+                security_hold=True,
+                security_hold_reasons=("ASan crash in src/net_processing.cpp",),
+                results=(
+                    ReproFindingResult(
+                        finding_title="P2P OOB read",
+                        severity="Bug",
+                        mode="boost_unit",
+                        target_file="src/test/net_tests.cpp",
+                        test_case_name="audit_repro_oob",
+                        test_code="BOOST_CHECK(false);",
+                        repro_command="bin/test_bitcoin --run_test=net_tests/audit_repro_oob",
+                        outcome="REPRODUCED_REGRESSION",
+                        attempts=1,
+                        crash_signature="AddressSanitizer: heap-buffer-overflow",
+                        security_sensitive=True,
+                        security_reason="ASan crash in src/net_processing.cpp",
+                    ),
+                ),
+            )
+            held_res = PipelineResult(
+                pr_number=91,
+                final_markdown="## Summary\nSecret leak ghp_cli_sec_secret_1234\nTriage: help-wanted",
+                help_wanted=True,
+                ok=True,
+                repro_result=repro_sum,
+                security_hold=True,
+                security_hold_reason="ASan crash in src/net_processing.cpp",
+            )
+            hold_alerts: list[dict[str, object]] = []
+
+            def _capture_hold_alert(self_notifier, **kwargs):  # noqa: ANN001
+                hold_alerts.append(kwargs)
+                return True
+
+            stdout_hold = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_held),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=held_res) as m_pipe_hold,
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment") as m_comment,
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels") as m_labels,
+                mock.patch("bitcoin_review_bot.cli.run_post_review_audit") as m_post_rev,
+                mock.patch(
+                    "bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_security_hold",
+                    autospec=True,
+                    side_effect=_capture_hold_alert,
+                ),
+                mock.patch("sys.stdout", stdout_hold),
+            ):
+                rc_hold = main(["--config", str(wh_cfg), "review-pr", "91"])
+
+            self.assertEqual(rc_hold, 0)
+            # Test seam invariant: strictly 2 positional args, 0 kwargs
+            m_pipe_hold.assert_called_once_with(mock.ANY, pr_held)
+            self.assertEqual(m_pipe_hold.call_args.kwargs, {})
+            m_comment.assert_not_called()
+            m_labels.assert_not_called()
+            m_post_rev.assert_not_called()
+            self.assertEqual(len(hold_alerts), 1)
+            hold_id_cli = str(hold_alerts[0]["hold_id"])
+            self.assertEqual(
+                hold_alerts[0]["webhook_url_override"],
+                "https://discord.com/api/webhooks/333/cli-sec-webhook-tok",
+            )
+            self.assertIn("ghp_cli_sec_secret_1234", hold_alerts[0]["extra_secrets"])  # type: ignore[operator]
+            bundle_json = load_private_repro_bundle(loaded_cfg.repository.work_dir, hold_id_cli)
+            self.assertNotIn("ghp_cli_sec_secret_1234", bundle_json["audit_markdown"])
+            self.assertIn("[REDACTED]", bundle_json["audit_markdown"])
+            cli_held_file = loaded_cfg.repository.work_dir / "cli_held_reviews.json"
+            self.assertTrue(cli_held_file.is_file())
+
+            # 3. poll-once skips held PR #91 at same head_sha (0 pipeline calls)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[pr_held]),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline") as m_poll_pipe,
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc_poll_skip = main(["--config", str(wh_cfg), "poll-once"])
+            self.assertEqual(rc_poll_skip, 0)
+            m_poll_pipe.assert_not_called()
+
+            # 3b. poll-once DOES audit PR #91 when a new commit head_sha is pushed
+            pr_new_head = _make_pr(91, labels=("needs-audit",), base_sha="1" * 40, head_sha="3" * 40)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.list_pending_prs", return_value=[pr_new_head]),
+                mock.patch(
+                    "bitcoin_review_bot.cli.run_review_pipeline",
+                    return_value=PipelineResult(pr_number=91, final_markdown="Clean new head", ok=True),
+                ) as m_poll_new,
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment") as m_poll_comment,
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels") as m_poll_labels,
+                mock.patch(
+                    "bitcoin_review_bot.cli.run_post_review_audit",
+                    return_value=PostReviewReport(ok=True, verdict="good", summary_markdown="OK"),
+                ),
+                mock.patch("bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_post_review_report", return_value=True),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc_poll_new = main(["--config", str(wh_cfg), "poll-once"])
+            self.assertEqual(rc_poll_new, 0)
+            m_poll_new.assert_called_once()
+            m_poll_comment.assert_called_once()
+            m_poll_labels.assert_called_once()
+
+            # Re-record hold so step 4 tests --allow-security-publish clearing cli_held_reviews.json
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_held),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=held_res),
+                mock.patch("bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_security_hold", return_value=True),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                main(["--config", str(wh_cfg), "review-pr", "91"])
+            self.assertTrue(cli_held_file.is_file())
+
+            # 4. review-pr --allow-security-publish publishes and clears cli_held_reviews.json
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_held),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=held_res),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment") as m_pub_comment,
+                mock.patch("bitcoin_review_bot.cli.update_pr_labels") as m_pub_labels,
+                mock.patch(
+                    "bitcoin_review_bot.cli.run_post_review_audit",
+                    return_value=PostReviewReport(ok=True, verdict="good", summary_markdown="OK"),
+                ),
+                mock.patch("bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_post_review_report", return_value=True),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc_override = main(["--config", str(wh_cfg), "review-pr", "91", "--allow-security-publish"])
+            self.assertEqual(rc_override, 0)
+            m_pub_comment.assert_called_once()
+            m_pub_labels.assert_called_once()
+            self.assertFalse(cli_held_file.exists())
+
+            # 5. queue-publish-held, queue-rereview --allow-security-publish, and sync-upstream --publish-held / --allow-security-publish
+            stderr_inv = io.StringIO()
+            with mock.patch("sys.stderr", stderr_inv):
+                rc_bad_hid = main(["--config", str(wh_cfg), "queue-publish-held", "../escape"])
+            self.assertEqual(rc_bad_hid, 2)
+
+            missing_hid = generate_hold_id(pr_number=555, head_sha="a" * 40)
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_missing_hid = main(["--config", str(wh_cfg), "queue-publish-held", missing_hid])
+            self.assertEqual(rc_missing_hid, 2)
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_qph = main(["--config", str(wh_cfg), "queue-publish-held", hold_id_cli, "--include-repro"])
+            self.assertEqual(rc_qph, 0)
+            ph_q = load_publish_held_queue(loaded_cfg.repository.work_dir)
+            self.assertEqual([(q["hold_id"], q["include_repro"]) for q in ph_q], [(hold_id_cli, True)])
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc_qrr = main(["--config", str(wh_cfg), "queue-rereview", "91", "--allow-security-publish"])
+            self.assertEqual(rc_qrr, 0)
+            rr_q = load_manual_rereview_queue(loaded_cfg.repository.work_dir)
+            self.assertEqual([(q["pr_number"], q["allow_security_publish"]) for q in rr_q], [(91, True)])
+
+            # sync-upstream --publish-held & --rereview-pr --allow-security-publish
+            other_hid = generate_hold_id(pr_number=None, head_sha="b" * 40)
+            persist_private_repro_bundle(
+                loaded_cfg.repository.work_dir,
+                hold_id=other_hid,
+                target_repo="example-org/example-repo",
+                source_kind="p1_upstream",
+                pr_number=None,
+                head_sha="b" * 40,
+                base_sha="a" * 40,
+                title="Held P1",
+                url="https://github.com/bitcoin/bitcoin/commit/" + ("b" * 40),
+                audit_markdown="Body",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=("sec",),
+                repro_summary=None,
+                publish_metadata={},
+            )
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.run_direct_sync_cycle", return_value=True) as m_sync_cycle,
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc_sync_flags = main(
+                    [
+                        "--config",
+                        str(wh_cfg),
+                        "sync-upstream",
+                        "--publish-held",
+                        other_hid,
+                        "--rereview-pr",
+                        "92",
+                        "--allow-security-publish",
+                    ]
+                )
+            self.assertEqual(rc_sync_flags, 0)
+            m_sync_cycle.assert_called_once()
+            self.assertIn(
+                (other_hid, False),
+                [(q["hold_id"], q["include_repro"]) for q in load_publish_held_queue(loaded_cfg.repository.work_dir)],
+            )
+            self.assertIn(
+                (92, True),
+                [(q["pr_number"], q["allow_security_publish"]) for q in load_manual_rereview_queue(loaded_cfg.repository.work_dir)],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

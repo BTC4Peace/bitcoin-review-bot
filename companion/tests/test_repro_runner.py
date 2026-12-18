@@ -1,0 +1,1223 @@
+"""Black-box acceptance and unit tests for repro_runner, sanitizer env scrubbing, and /v1/dynamic/verify-repro."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import math
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bitcoin_audit_worker.dynamic_runner import (
+    DynamicConfig,
+    DynamicDisabledError,
+    DynamicJobManager,
+    build_sanitizer_env,
+)
+from bitcoin_audit_worker.git_sync import GitCloneManager, run_git
+from bitcoin_audit_worker.rag_engine import RagEngine
+from bitcoin_audit_worker.repro_runner import (
+    FUNCTIONAL_TMP_REL,
+    MAX_REPRO_CODE_BYTES,
+    MAX_REPRO_INCLUDES,
+    MAX_REPRO_TIMEOUT_S,
+    _inject_boost_test_case,
+    classify_repro_security_floor,
+    run_repro_verification,
+    validate_repro_spec,
+)
+from bitcoin_audit_worker.server import (
+    WorkerConfig,
+    build_server,
+    parse_args,
+    serve_until_stopped,
+)
+
+try:
+    from test_git_sync import _sandbox_safe_file_transport
+    from test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+except ImportError:
+    from tests.test_git_sync import _sandbox_safe_file_transport
+    from tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+
+
+def _http_call(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+    try:
+        req_headers = dict(headers or {})
+        if body is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return run_git(list(args), cwd=cwd, check=True).stdout.strip()
+
+
+def _create_repro_repo(root: Path) -> tuple[Path, str, str, str]:
+    """Create a local upstream Bitcoin-like repo with unit & functional test skeletons."""
+    upstream = root / "upstream"
+    upstream.mkdir(parents=True, exist_ok=True)
+    _git(upstream, "init", "-b", "main")
+    _git(upstream, "config", "user.email", "test@example.com")
+    _git(upstream, "config", "user.name", "Test User")
+
+    (upstream / "src" / "test").mkdir(parents=True, exist_ok=True)
+    (upstream / "src" / "wallet" / "test").mkdir(parents=True, exist_ok=True)
+    (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+
+    (upstream / "src" / "validation.cpp").write_text(
+        "int ConnectBlock() { return 1; }\n",
+        encoding="utf-8",
+    )
+    (upstream / "src" / "test" / "validation_tests.cpp").write_text(
+        "\n".join(
+            [
+                "#include <boost/test/unit_test.hpp>",
+                "",
+                "BOOST_FIXTURE_TEST_SUITE(validation_tests, TestingSetup)",
+                "",
+                "BOOST_AUTO_TEST_CASE(existing_test)",
+                "{",
+                "    BOOST_CHECK(true);",
+                "}",
+                "",
+                "BOOST_AUTO_TEST_SUITE_END()",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (upstream / "src" / "wallet" / "test" / "spend_tests.cpp").write_text(
+        "\n".join(
+            [
+                "#include <boost/test/unit_test.hpp>",
+                "",
+                "BOOST_AUTO_TEST_SUITE(spend_tests)",
+                "",
+                "BOOST_AUTO_TEST_CASE(existing_wallet_test)",
+                "{",
+                "    BOOST_CHECK(true);",
+                "}",
+                "",
+                "BOOST_AUTO_TEST_SUITE_END()",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (upstream / "test" / "functional" / "mempool_limit.py").write_text(
+        "print('base')\n",
+        encoding="utf-8",
+    )
+
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "base")
+    base_sha = _git(upstream, "rev-parse", "HEAD")
+
+    (upstream / "src" / "validation.cpp").write_text(
+        "int ConnectBlock() { return 2; }\n",
+        encoding="utf-8",
+    )
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "head")
+    head_sha = _git(upstream, "rev-parse", "HEAD")
+
+    # Detached PR commit only advertised under refs/pull/42/head (matches _sandbox_safe_file_transport)
+    _git(upstream, "checkout", "--detach", base_sha)
+    (upstream / "src" / "validation.cpp").write_text(
+        "int ConnectBlock() { return 42; }\n",
+        encoding="utf-8",
+    )
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-m", "pr 42")
+    pr_sha = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "update-ref", "refs/pull/42/head", pr_sha)
+    _git(upstream, "checkout", "main")
+
+    return upstream, base_sha, head_sha, pr_sha
+
+
+def _make_config(root: Path, **overrides: object) -> DynamicConfig:
+    defaults: dict[str, object] = {
+        "enabled": True,
+        "repro_verify_enabled": True,
+        "worktree_dir": root / "worktree",
+        "build_dir": root / "build",
+        "ccache_dir": root / "ccache",
+        "tmp_dir": root / "tmp",
+        "build_jobs": 2,
+        "overall_timeout_s": 600.0,
+    }
+    defaults.update(overrides)
+    return DynamicConfig(**defaults)  # type: ignore[arg-type]
+
+
+class TestValidateReproSpec(unittest.TestCase):
+    def test_accepts_valid_boost_unit_and_functional_py(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            target = wt / "src" / "wallet" / "test" / "spend_tests.cpp"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                "#include <boost/test/unit_test.hpp>\n"
+                "BOOST_AUTO_TEST_SUITE(spend_tests)\n"
+                "BOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+
+            norm_boost = validate_repro_spec(
+                {
+                    "mode": "boost_unit",
+                    "target_file": "./src/wallet/test/spend_tests.cpp",
+                    "test_case_name": "audit_repro_overflow_1",
+                    "includes": ['#include "wallet/spend.h"', "#include <cstdint>"],
+                    "test_code": "BOOST_CHECK_EQUAL(1, 1);",
+                    "timeout_s": 500.0,
+                },
+                worktree_dir=wt,
+            )
+            self.assertEqual(norm_boost["mode"], "boost_unit")
+            self.assertEqual(norm_boost["target_file"], "src/wallet/test/spend_tests.cpp")
+            self.assertEqual(norm_boost["test_case_name"], "audit_repro_overflow_1")
+            self.assertEqual(norm_boost["timeout_s"], MAX_REPRO_TIMEOUT_S)
+            self.assertEqual(
+                norm_boost["includes"],
+                ['#include "wallet/spend.h"', "#include <cstdint>"],
+            )
+
+        norm_func = validate_repro_spec(
+            {
+                "mode": "functional_py",
+                "target_file": "ignored/custom_path.py",
+                "test_code": "from test_framework.test_framework import BitcoinTestFramework\n",
+                "timeout_s": 0.25,
+            }
+        )
+        self.assertEqual(norm_func["mode"], "functional_py")
+        self.assertEqual(norm_func["target_file"], FUNCTIONAL_TMP_REL)
+        self.assertEqual(norm_func["timeout_s"], 1.0)
+
+    def test_rejects_disallowed_paths_traversal_symlinks_and_missing_suite_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            (wt / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.22)\n", encoding="utf-8")
+            (wt / "src" / "test").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "validation.cpp").write_text("int f() { return 0; }\n", encoding="utf-8")
+            (wt / "src" / "test" / "no_end_tests.cpp").write_text(
+                "BOOST_AUTO_TEST_SUITE(no_end_tests)\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "good_tests.cpp").write_text(
+                "BOOST_AUTO_TEST_SUITE(good_tests)\nBOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+
+            bad_targets = [
+                "CMakeLists.txt",
+                "src/validation.cpp",
+                "src/test/../validation.cpp",
+                "src/../src/test/good_tests.cpp",
+                "/src/test/good_tests.cpp",
+                "src\\test\\good_tests.cpp",
+                "src/test/not_a_boost_test.cpp",
+                "src/test/missing_tests.cpp",
+                "src/test/no_end_tests.cpp",
+            ]
+            for bad_target in bad_targets:
+                with self.subTest(target=bad_target):
+                    with self.assertRaises(ValueError):
+                        validate_repro_spec(
+                            {
+                                "mode": "boost_unit",
+                                "target_file": bad_target,
+                                "test_case_name": "audit_repro_case",
+                                "test_code": "BOOST_CHECK(true);",
+                            },
+                            worktree_dir=wt,
+                        )
+
+            # Symlink target (real symlink when permitted by OS, else mock Path.is_symlink)
+            sym_path = wt / "src" / "test" / "sym_tests.cpp"
+            real_target = wt / "src" / "test" / "good_tests.cpp"
+            try:
+                sym_path.symlink_to(real_target)
+                created_real_symlink = True
+            except (OSError, NotImplementedError):
+                created_real_symlink = False
+
+            if created_real_symlink:
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    validate_repro_spec(
+                        {
+                            "mode": "boost_unit",
+                            "target_file": "src/test/sym_tests.cpp",
+                            "test_case_name": "audit_repro_sym",
+                            "test_code": "BOOST_CHECK(true);",
+                        },
+                        worktree_dir=wt,
+                    )
+            else:
+                orig_is_symlink = Path.is_symlink
+
+                def fake_is_symlink(self_path: Path) -> bool:
+                    if self_path.name == "good_tests.cpp":
+                        return True
+                    return orig_is_symlink(self_path)
+
+                with mock.patch.object(Path, "is_symlink", fake_is_symlink):
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        validate_repro_spec(
+                            {
+                                "mode": "boost_unit",
+                                "target_file": "src/test/good_tests.cpp",
+                                "test_case_name": "audit_repro_sym",
+                                "test_code": "BOOST_CHECK(true);",
+                            },
+                            worktree_dir=wt,
+                        )
+
+    def test_rejects_nul_oversize_bad_timeout_bad_includes_and_bad_mode_or_name(self) -> None:
+        base_boost = {
+            "mode": "boost_unit",
+            "target_file": "src/test/foo_tests.cpp",
+            "test_case_name": "audit_repro_ok",
+            "test_code": "BOOST_CHECK(true);",
+        }
+
+        with self.assertRaises(ValueError):
+            validate_repro_spec({**base_boost, "mode": "fuzz"})
+
+        with self.assertRaises(ValueError):
+            validate_repro_spec({**base_boost, "test_case_name": "not_audit_repro"})
+
+        with self.assertRaises(ValueError):
+            validate_repro_spec({**base_boost, "test_code": "BOOST_CHECK(true);\x00"})
+
+        with self.assertRaises(ValueError):
+            validate_repro_spec({**base_boost, "target_file": "src/test/foo_tests.cpp\x00"})
+
+        with self.assertRaises(ValueError):
+            validate_repro_spec({**base_boost, "test_code": "a" * (MAX_REPRO_CODE_BYTES + 1)})
+
+        for bad_timeout in (True, False, 0, -5, math.nan, math.inf, -math.inf, "10"):
+            with self.subTest(timeout_s=bad_timeout):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec({**base_boost, "timeout_s": bad_timeout})
+
+        for bad_inc in (
+            ['#include "/etc/passwd"'],
+            ['#include "../secret.h"'],
+            ['#include <sys/socket.h>'],
+            ["#include <a.h>\x00"],
+            [f"#include <h{i}.h>" for i in range(MAX_REPRO_INCLUDES + 1)],
+        ):
+            with self.subTest(includes=bad_inc):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec({**base_boost, "includes": bad_inc})
+
+    def test_rejects_blocked_cpp_and_python_constructs(self) -> None:
+        blocked_cpp = [
+            'std::system("id");',
+            'system("id");',
+            'FILE* f = popen("ls", "r");',
+            'execve("/bin/sh", nullptr, nullptr);',
+            "fork();",
+            "#include <sys/socket.h>\nint x = 0;",
+            "#include <netdb.h>\nint x = 0;",
+            "#include <curl/curl.h>\nint x = 0;",
+        ]
+        for snippet in blocked_cpp:
+            with self.subTest(cpp=snippet):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec(
+                        {
+                            "mode": "boost_unit",
+                            "target_file": "src/test/foo_tests.cpp",
+                            "test_case_name": "audit_repro_blocked",
+                            "test_code": snippet,
+                        }
+                    )
+
+        blocked_py = [
+            "import urllib.request\n",
+            "import subprocess\n",
+            "import requests\n",
+            "import socket\n",
+            "from socket import socket\n",
+            "import os\nos.system('id')\n",
+            "import http.client\n",
+            "import shutil\nshutil.rmtree('/tmp/x')\n",
+        ]
+        for snippet in blocked_py:
+            with self.subTest(py=snippet):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec(
+                        {
+                            "mode": "functional_py",
+                            "test_code": snippet,
+                        }
+                    )
+
+
+class TestBoostTestInjectionAndWorktreeCleanup(unittest.TestCase):
+    def test_inject_auto_and_fixture_and_multi_suite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. BOOST_AUTO_TEST_SUITE
+            f_auto = root / "auto_tests.cpp"
+            f_auto.write_text(
+                "#include <boost/test/unit_test.hpp>\n\n"
+                "BOOST_AUTO_TEST_SUITE(alpha_tests)\n"
+                "BOOST_AUTO_TEST_CASE(base_case) {}\n"
+                "BOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            suite = _inject_boost_test_case(
+                f_auto,
+                test_case_name="audit_repro_alpha",
+                test_code="BOOST_CHECK_EQUAL(2 + 2, 4);",
+                includes=['#include <boost/test/unit_test.hpp>', '#include "uint256.h"'],
+            )
+            self.assertEqual(suite, "alpha_tests")
+            text_auto = f_auto.read_text(encoding="utf-8")
+            self.assertEqual(text_auto.count("#include <boost/test/unit_test.hpp>"), 1)
+            self.assertIn('#include "uint256.h"', text_auto)
+            self.assertLess(
+                text_auto.index("BOOST_AUTO_TEST_CASE(audit_repro_alpha)"),
+                text_auto.index("BOOST_AUTO_TEST_SUITE_END()"),
+            )
+
+            # 2. BOOST_FIXTURE_TEST_SUITE
+            f_fix = root / "fixture_tests.cpp"
+            f_fix.write_text(
+                "#include <test/util/setup_common.h>\n"
+                "BOOST_FIXTURE_TEST_SUITE(wallet_fix_tests, TestingSetup)\n"
+                "BOOST_AUTO_TEST_CASE(existing) {}\n"
+                "BOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            suite_fix = _inject_boost_test_case(
+                f_fix,
+                test_case_name="audit_repro_fix",
+                test_code="BOOST_CHECK(true);",
+            )
+            self.assertEqual(suite_fix, "wallet_fix_tests")
+
+            # 3. Multi-suite file resolves last suite before final BOOST_AUTO_TEST_SUITE_END()
+            f_multi = root / "multi_tests.cpp"
+            f_multi.write_text(
+                "\n".join(
+                    [
+                        "#include <boost/test/unit_test.hpp>",
+                        "BOOST_FIXTURE_TEST_SUITE(first_suite, BasicTestingSetup)",
+                        "BOOST_AUTO_TEST_CASE(c1) {}",
+                        "BOOST_AUTO_TEST_SUITE_END()",
+                        "",
+                        "BOOST_AUTO_TEST_SUITE(second_final_suite)",
+                        "BOOST_AUTO_TEST_CASE(c2) {}",
+                        "BOOST_AUTO_TEST_SUITE_END()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            suite_multi = _inject_boost_test_case(
+                f_multi,
+                test_case_name="audit_repro_multi",
+                test_code="BOOST_CHECK(false);",
+            )
+            self.assertEqual(suite_multi, "second_final_suite")
+            multi_text = f_multi.read_text(encoding="utf-8")
+            self.assertGreater(
+                multi_text.index("BOOST_AUTO_TEST_CASE(audit_repro_multi)"),
+                multi_text.index("BOOST_AUTO_TEST_SUITE(second_final_suite)"),
+            )
+            self.assertLess(
+                multi_text.index("BOOST_AUTO_TEST_CASE(audit_repro_multi)"),
+                multi_text.rindex("BOOST_AUTO_TEST_SUITE_END()"),
+            )
+
+    def test_run_repro_verification_restores_worktree_in_finally_on_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                        return_value=(True, False, False, "", 0.1),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        side_effect=[
+                            # Head fails -> triggers Step 2 base checkout & injection
+                            (1, "head failed", False, 0.1),
+                            # Base run raises unexpected runtime exception
+                            RuntimeError("boom during base execution"),
+                        ],
+                    ),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "boom during base execution"):
+                        run_repro_verification(
+                            job_id="jobcleanup1",
+                            repo_url=upstream.as_uri(),
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                            mode="boost_unit",
+                            target_file="src/test/validation_tests.cpp",
+                            test_case_name="audit_repro_cleanup",
+                            test_code="BOOST_CHECK(false);",
+                            config=cfg,
+                            git_manager=gm,
+                        )
+
+            # Worktree must be restored to head_sha and completely clean; job tmp dir removed.
+            self.assertEqual(_git(cfg.worktree_dir, "rev-parse", "HEAD").lower(), head_sha.lower())
+            self.assertEqual(_git(cfg.worktree_dir, "status", "--porcelain"), "")
+            self.assertNotIn(
+                "audit_repro_cleanup",
+                (cfg.worktree_dir / "src" / "test" / "validation_tests.cpp").read_text(encoding="utf-8"),
+            )
+            self.assertFalse((cfg.tmp_dir / "jobcleanup1_repro").exists())
+
+
+class TestReproCalibrationMatrix(unittest.TestCase):
+    def _run_matrix_case(
+        self,
+        *,
+        mode: str = "boost_unit",
+        target_file: str = "src/test/validation_tests.cpp",
+        test_case_name: str = "audit_repro_matrix",
+        test_code: str = "BOOST_CHECK(false);",
+        changed_files: list[str] | tuple[str, ...] = ("src/validation.cpp",),
+        pr_number: int | None = None,
+        use_pr_head: bool = False,
+        patch_text: str = "",
+        build_side_effect: list[tuple[bool, bool, bool, str, float]] | None = None,
+        exec_side_effect: list[tuple[int, str, bool, float]] | None = None,
+    ) -> tuple[dict, mock.MagicMock, mock.MagicMock]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            eff_head = pr_sha if use_pr_head else (base_sha if patch_text else head_sha)
+
+            if build_side_effect is None:
+                build_side_effect = [(True, False, False, "", 0.1), (True, False, False, "", 0.1)]
+            if exec_side_effect is None:
+                exec_side_effect = [(1, "failure", False, 0.1), (0, "ok", False, 0.1)]
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch.object(gm, "prepare_worktree", wraps=gm.prepare_worktree) as spy_prep,
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                        side_effect=build_side_effect,
+                    ) as mock_build,
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        side_effect=exec_side_effect,
+                    ) as mock_exec,
+                ):
+                    result = run_repro_verification(
+                        job_id="jobmatrix1",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=eff_head,
+                        pr_number=pr_number,
+                        patch_text=patch_text,
+                        mode=mode,
+                        target_file=target_file,
+                        test_case_name=test_case_name,
+                        test_code=test_code,
+                        changed_files=changed_files,
+                        config=cfg,
+                        git_manager=gm,
+                    )
+                self.assertEqual(_git(cfg.worktree_dir, "status", "--porcelain"), "")
+                self.assertFalse((cfg.worktree_dir / FUNCTIONAL_TMP_REL).exists())
+                return result, mock_build, mock_exec, spy_prep
+
+    def test_reproduced_regression_head_fail_base_pass(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            exec_side_effect=[
+                (1, "AddressSanitizer: heap-buffer-overflow on address 0x123", False, 0.2),
+                (0, "*** No errors detected", False, 0.2),
+            ],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        self.assertEqual(res["job_type"], "verify_repro")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "REPRODUCED_REGRESSION")
+        self.assertTrue(rr["head_result"]["ran"])
+        self.assertFalse(rr["head_result"]["passed"])
+        self.assertTrue(rr["base_result"]["ran"])
+        self.assertTrue(rr["base_result"]["passed"])
+        self.assertTrue(rr["deterministic_security_sensitive"])
+        self.assertIn("heap-buffer-overflow", rr["crash_signature"])
+        self.assertEqual(
+            rr["repro_command"],
+            "bin/test_bitcoin --run_test=validation_tests/audit_repro_matrix --log_level=test_suite",
+        )
+        self.assertEqual(mock_build.call_count, 2)
+        self.assertEqual(mock_exec.call_count, 2)
+
+    def test_reproduced_new_api_boost_base_compile_error(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            build_side_effect=[
+                (True, False, False, "", 0.1),
+                (False, False, False, "error: 'NewFunc' was not declared in this scope", 0.1),
+            ],
+            exec_side_effect=[(1, "error: check failed", False, 0.1)],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "REPRODUCED_NEW_API")
+        self.assertFalse(rr["base_result"]["compile_ok"])
+        self.assertFalse(rr["base_result"]["ran"])
+        self.assertIn("NewFunc", rr["base_result"]["error_tail"])
+        self.assertEqual(mock_build.call_count, 2)
+        self.assertEqual(mock_exec.call_count, 1)
+
+    def test_reproduced_new_api_functional_py_method_not_found_and_attribute_error(self) -> None:
+        for base_err_output in (
+            "test_framework.authproxy.JSONRPCException: Method not found (-32601)",
+            "AttributeError: 'TestNode' object has no attribute 'new_rpc_helper'",
+        ):
+            with self.subTest(base_out=base_err_output):
+                res, mock_build, mock_exec, spy_prep = self._run_matrix_case(
+                    mode="functional_py",
+                    target_file="",
+                    test_case_name="",
+                    test_code="print('run repro')\n",
+                    changed_files=("src/rpc/misc.cpp",),
+                    pr_number=42,
+                    use_pr_head=True,
+                    build_side_effect=[
+                        (True, False, False, "", 0.1),
+                        (True, False, False, "", 0.1),
+                    ],
+                    exec_side_effect=[
+                        (1, "AssertionError: buggy new RPC output", False, 0.2),
+                        (1, base_err_output, False, 0.2),
+                    ],
+                )
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["error"], "")
+                rr = res["repro_result"]
+                self.assertEqual(rr["outcome"], "REPRODUCED_NEW_API")
+                self.assertEqual(rr["mode"], "functional_py")
+                # Step 1 MUST incrementally build bitcoind & bitcoin-cli at head
+                self.assertEqual(mock_build.call_args_list[0].kwargs["targets"], ("bitcoind", "bitcoin-cli"))
+                self.assertEqual(mock_build.call_args_list[1].kwargs["targets"], ("bitcoind", "bitcoin-cli"))
+                # pr_number forwarded to git_manager.prepare_worktree
+                self.assertEqual(spy_prep.call_args.kwargs["pr_number"], 42)
+                self.assertEqual(mock_exec.call_count, 2)
+
+    def test_functional_py_skips_base_rebuild_for_python_only_pr(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            mode="functional_py",
+            target_file="",
+            test_case_name="",
+            test_code="print('py only')\n",
+            changed_files=("test/functional/mempool_limit.py",),
+            build_side_effect=[(True, False, False, "", 0.1)],
+            exec_side_effect=[
+                (1, "AssertionError: head failed", False, 0.1),
+                (0, "ok", False, 0.1),
+            ],
+        )
+        self.assertEqual(res["repro_result"]["outcome"], "REPRODUCED_REGRESSION")
+        # Step 1 still builds bitcoind/bitcoin-cli at head; Step 2 skips rebuild for Python-only PR
+        self.assertEqual(mock_build.call_count, 1)
+        self.assertEqual(mock_build.call_args.kwargs["targets"], ("bitcoind", "bitcoin-cli"))
+        self.assertEqual(mock_exec.call_count, 2)
+
+    def test_pre_existing_head_fail_base_fail(self) -> None:
+        res, _, mock_exec, _ = self._run_matrix_case(
+            exec_side_effect=[
+                (1, "error: check failed at head", False, 0.1),
+                (1, "error: check failed at base", False, 0.1),
+            ],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "PRE_EXISTING")
+        self.assertTrue(rr["deterministic_security_sensitive"])
+        self.assertEqual(mock_exec.call_count, 2)
+
+    def test_not_reproduced_head_pass_skips_base_run(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            build_side_effect=[(True, False, False, "", 0.1)],
+            exec_side_effect=[(0, "*** No errors detected", False, 0.1)],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "NOT_REPRODUCED")
+        self.assertTrue(rr["head_result"]["passed"])
+        self.assertFalse(rr["base_result"]["ran"])
+        self.assertEqual(mock_build.call_count, 1)
+        self.assertEqual(mock_exec.call_count, 1)
+
+    def test_compile_error_head_skips_base_and_reports_completed_no_error(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            build_side_effect=[(False, False, False, "fatal error: bad.h: No such file", 0.1)],
+            exec_side_effect=[],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "COMPILE_ERROR")
+        self.assertFalse(rr["head_result"]["compile_ok"])
+        self.assertIn("bad.h", rr["head_result"]["error_tail"])
+        self.assertFalse(rr["base_result"]["ran"])
+        self.assertEqual(mock_build.call_count, 1)
+        self.assertEqual(mock_exec.call_count, 0)
+
+    def test_timeout_head_skips_base_and_reports_completed_no_error(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            build_side_effect=[(True, False, False, "", 0.1)],
+            exec_side_effect=[(124, "hung forever", True, 180.0)],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "TIMEOUT")
+        self.assertTrue(rr["head_result"]["timed_out"])
+        self.assertFalse(rr["base_result"]["ran"])
+        self.assertEqual(mock_build.call_count, 1)
+        self.assertEqual(mock_exec.call_count, 1)
+
+    def test_inconclusive_head_fail_base_timeout(self) -> None:
+        res, mock_build, mock_exec, _ = self._run_matrix_case(
+            exec_side_effect=[
+                (1, "head crash", False, 0.2),
+                (124, "base hung", True, 180.0),
+            ],
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["error"], "")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "INCONCLUSIVE")
+        self.assertTrue(rr["base_result"]["timed_out"])
+        self.assertEqual(mock_build.call_count, 2)
+        self.assertEqual(mock_exec.call_count, 2)
+
+    def test_patch_text_applied_and_oom_guard_alerts_infra(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            patch_text = subprocess.run(
+                ["git", "diff", f"{base_sha}..{head_sha}"],
+                cwd=str(upstream),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                        return_value=(True, False, False, "", 0.1),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        return_value=(-9, "[OOM-GUARD] Terminated subprocess group", False, 1.0),
+                    ),
+                ):
+                    res = run_repro_verification(
+                        job_id="joboom1",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=base_sha,
+                        patch_text=patch_text,
+                        mode="boost_unit",
+                        target_file="src/test/validation_tests.cpp",
+                        test_case_name="audit_repro_oom",
+                        test_code="BOOST_CHECK(false);",
+                        config=cfg,
+                        git_manager=gm,
+                    )
+            self.assertTrue(res["patch_applied"])
+            self.assertEqual(res["status"], "failed")
+            self.assertIn("[OOM-GUARD]", res["error"])
+            self.assertEqual(res["repro_result"]["outcome"], "INCONCLUSIVE")
+            detail = DynamicJobManager._extract_oom_guard_detail(res)
+            self.assertIn("[OOM-GUARD]", detail)
+
+
+class TestSecurityFloorAndSanitizerEnv(unittest.TestCase):
+    def test_classify_repro_security_floor_rules(self) -> None:
+        # 1. PRE_EXISTING in src/ -> True
+        sec, reason, sig = classify_repro_security_floor(
+            "PRE_EXISTING",
+            head_output="error: check false failed",
+            changed_files=["src/wallet/spend.cpp"],
+        )
+        self.assertTrue(sec)
+        self.assertIn("src/wallet/spend.cpp", reason)
+
+        # 2. ASan/UBSan crash in high-risk files -> True
+        for high_risk_file, crash_line in (
+            ("src/cluster_linearize.h", "AddressSanitizer: heap-buffer-overflow on address 0x01"),
+            ("src/txgraph.cpp", "runtime error: signed integer overflow: 2147483647 + 1"),
+            ("src/net_processing.cpp", "UndefinedBehaviorSanitizer:DEADLYSIGNAL SIGSEGV"),
+        ):
+            with self.subTest(file=high_risk_file):
+                sec_hr, reason_hr, sig_hr = classify_repro_security_floor(
+                    "REPRODUCED_REGRESSION",
+                    head_output=crash_line,
+                    changed_files=[high_risk_file],
+                )
+                self.assertTrue(sec_hr)
+                self.assertIn(high_risk_file, reason_hr)
+                self.assertTrue(bool(sig_hr))
+
+        # 3. Non-crash assertion in src/rpc/misc.cpp or test/functional/ -> False
+        sec_rpc, reason_rpc, sig_rpc = classify_repro_security_floor(
+            "REPRODUCED_REGRESSION",
+            head_output="error: in \"rpc_tests/audit_repro_x\": check false has failed",
+            changed_files=["src/rpc/misc.cpp"],
+            target_file="src/test/rpc_tests.cpp",
+        )
+        self.assertFalse(sec_rpc)
+        self.assertEqual(reason_rpc, "")
+        self.assertEqual(sig_rpc, "")
+
+        sec_func, reason_func, _ = classify_repro_security_floor(
+            "REPRODUCED_REGRESSION",
+            head_output="AssertionError: expected 1 got 2",
+            changed_files=["test/functional/rpc_misc.py"],
+            target_file=FUNCTIONAL_TMP_REL,
+        )
+        self.assertFalse(sec_func)
+        self.assertEqual(reason_func, "")
+
+        # Even if C++ Assertion failed appears, non-high-risk src/rpc/misc.cpp is False
+        sec_rpc_assert, _, _ = classify_repro_security_floor(
+            "REPRODUCED_REGRESSION",
+            head_output="Assertion `val > 0' failed.",
+            changed_files=["src/rpc/misc.cpp"],
+        )
+        self.assertFalse(sec_rpc_assert)
+
+    def test_build_sanitizer_env_scrubs_secrets_and_preserves_sanitizer_and_ccache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir(parents=True, exist_ok=True)
+            cfg = _make_config(root)
+            secret_vars = {
+                "WORKER_API_KEY": "super-secret-api-key",
+                "WORKER_WEBHOOK_URL": "https://discord.com/api/webhooks/123/abc",
+                "MY_SECRET": "top-secret",
+                "GH_TOKEN": "ghp_1234567890",
+                "DB_PASSWORD": "db-password-val",
+                "SSH_PRIVATE_KEY": "-----BEGIN PRIVATE KEY-----",
+                "SAFE_BUILD_FLAG": "keep-me",
+            }
+            with mock.patch.dict(os.environ, secret_vars, clear=False):
+                env = build_sanitizer_env(wt, cfg)
+
+            for scrubbed in (
+                "WORKER_API_KEY",
+                "WORKER_WEBHOOK_URL",
+                "MY_SECRET",
+                "GH_TOKEN",
+                "DB_PASSWORD",
+                "SSH_PRIVATE_KEY",
+            ):
+                self.assertNotIn(scrubbed, env)
+
+            self.assertEqual(env.get("SAFE_BUILD_FLAG"), "keep-me")
+            self.assertIn("abort_on_error=1", env.get("ASAN_OPTIONS", ""))
+            self.assertIn("halt_on_error=1", env.get("UBSAN_OPTIONS", ""))
+            self.assertEqual(env.get("CCACHE_DIR"), str(cfg.ccache_dir))
+
+
+class TestReproHTTPServer(unittest.TestCase):
+    def test_verify_repro_http_auth_validation_503_health_and_polling(self) -> None:
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            rag = RagEngine(
+                root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+
+            secret_token = "repro-http-secret-token-999"
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=secret_token,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                allow_local_repos=True,
+                dynamic_enabled=True,
+                repro_verify_enabled=True,
+                worktree_dir=root / "worktree",
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
+            server = build_server(
+                cfg,
+                git_manager=gm,
+                rag_engine=rag,
+                start_rag=False,
+                start_dynamic_warmup=False,
+            )
+            port = server.server_address[1]
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=serve_until_stopped,
+                args=(server,),
+                kwargs={"stop_event": stop, "install_signals": False},
+                daemon=True,
+            )
+            thread.start()
+            auth_hdr = {"Authorization": f"Bearer {secret_token}"}
+            valid_payload = {
+                "repo_url": upstream.as_uri(),
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "pr_number": 42,
+                "mode": "boost_unit",
+                "target_file": "src/test/validation_tests.cpp",
+                "test_case_name": "audit_repro_http",
+                "test_code": "BOOST_CHECK(false);",
+                "changed_files": ["src/validation.cpp"],
+            }
+            try:
+                # 1. Health advertises repro_verify_enabled + verify_repro capability
+                code, health = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
+                self.assertEqual(code, 200)
+                self.assertTrue(health["repro_verify_enabled"])
+                self.assertTrue(health["dynamic"]["repro_verify_enabled"])
+                self.assertIn("verify_repro", health["capabilities"])
+
+                # 2. Missing / wrong Bearer auth -> 401
+                code, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/verify-repro",
+                    body=json.dumps(valid_payload).encode("utf-8"),
+                )
+                self.assertEqual(code, 401)
+                code, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/verify-repro",
+                    headers={"Authorization": "Bearer wrong-token"},
+                    body=json.dumps(valid_payload).encode("utf-8"),
+                )
+                self.assertEqual(code, 401)
+
+                # 3. 400 on invalid path, blocked primitive, invalid pr_number, mismatched patch_text
+                bad_requests = [
+                    {**valid_payload, "target_file": "CMakeLists.txt"},
+                    {**valid_payload, "target_file": "src/validation.cpp"},
+                    {**valid_payload, "test_code": 'system("whoami");'},
+                    {**valid_payload, "mode": "functional_py", "test_code": "import subprocess\n"},
+                    {**valid_payload, "pr_number": 0},
+                    {**valid_payload, "pr_number": -3},
+                    {**valid_payload, "pr_number": True},
+                    {**valid_payload, "pr_number": "42"},
+                    {**valid_payload, "patch_text": "diff --git a/x b/x\n"},
+                ]
+                for bad_body in bad_requests:
+                    code, err = _http_call(
+                        port,
+                        "POST",
+                        "/v1/dynamic/verify-repro",
+                        headers=auth_hdr,
+                        body=json.dumps(bad_body).encode("utf-8"),
+                    )
+                    self.assertEqual(code, 400, msg=f"Expected 400 for {bad_body!r}, got {code}: {err}")
+
+                # 4. 202 Accepted + polling GET /v1/dynamic/jobs/<id>
+                with _sandbox_safe_file_transport(upstream, pr_sha):
+                    with (
+                        mock.patch(
+                            "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                            side_effect=[
+                                (True, False, False, "", 0.05),
+                                (True, False, False, "", 0.05),
+                            ],
+                        ),
+                        mock.patch(
+                            "bitcoin_audit_worker.repro_runner._exec_subproc",
+                            side_effect=[
+                                (1, "check false failed", False, 0.05),
+                                (0, "ok", False, 0.05),
+                            ],
+                        ),
+                    ):
+                        code, submitted = _http_call(
+                            port,
+                            "POST",
+                            "/v1/dynamic/verify-repro",
+                            headers=auth_hdr,
+                            body=json.dumps(valid_payload).encode("utf-8"),
+                        )
+                        self.assertEqual(code, 202)
+                        self.assertEqual(submitted["status"], "queued")
+                        self.assertEqual(submitted["priority"], "high")
+                        self.assertEqual(submitted["job_type"], "verify_repro")
+                        job_id = submitted["job_id"]
+
+                        job_data = {}
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            p_code, job_data = _http_call(
+                                port,
+                                "GET",
+                                f"/v1/dynamic/jobs/{job_id}",
+                                headers=auth_hdr,
+                            )
+                            self.assertEqual(p_code, 200)
+                            if job_data.get("status") in ("completed", "failed", "timed_out"):
+                                break
+                            time.sleep(0.05)
+
+                        self.assertEqual(job_data.get("status"), "completed")
+                        self.assertEqual(job_data.get("job_type"), "verify_repro")
+                        self.assertEqual(job_data["repro_result"]["outcome"], "REPRODUCED_REGRESSION")
+                        self.assertEqual(
+                            server.dynamic_manager.status()["last_completed_job"]["suite_timings"]["verify_repro"]["status"],
+                            "REPRODUCED_REGRESSION",
+                        )
+            finally:
+                stop.set()
+                thread.join(timeout=5.0)
+
+    def test_503_when_repro_verify_disabled_and_parse_args(self) -> None:
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            rag = RagEngine(
+                root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+
+            token = "disabled-repro-token"
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=token,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                dynamic_enabled=True,
+                repro_verify_enabled=False,
+                worktree_dir=root / "worktree",
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+            )
+            server = build_server(
+                cfg,
+                rag_engine=rag,
+                start_rag=False,
+                start_dynamic_warmup=False,
+            )
+            port = server.server_address[1]
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=serve_until_stopped,
+                args=(server,),
+                kwargs={"stop_event": stop, "install_signals": False},
+                daemon=True,
+            )
+            thread.start()
+            auth_hdr = {"Authorization": f"Bearer {token}"}
+            try:
+                code, health = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
+                self.assertEqual(code, 200)
+                self.assertFalse(health["repro_verify_enabled"])
+                self.assertFalse(health["dynamic"]["repro_verify_enabled"])
+                self.assertNotIn("verify_repro", health["capabilities"])
+
+                code, err = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/verify-repro",
+                    headers=auth_hdr,
+                    body=json.dumps({"head_sha": "a" * 40}).encode("utf-8"),
+                )
+                self.assertEqual(code, 503)
+                self.assertIn("disabled", err["error"].lower())
+
+                with self.assertRaises(DynamicDisabledError):
+                    server.dynamic_manager.submit_repro_job(
+                        {
+                            "repo_url": "https://github.com/bitcoin/bitcoin.git",
+                            "base_sha": "a" * 40,
+                            "head_sha": "b" * 40,
+                            "mode": "functional_py",
+                            "test_code": "print(1)",
+                        }
+                    )
+            finally:
+                stop.set()
+                thread.join(timeout=5.0)
+
+        with mock.patch.dict(os.environ, {"WORKER_REPRO_VERIFY_ENABLED": "false"}, clear=False):
+            self.assertFalse(parse_args([]).repro_verify_enabled)
+            self.assertTrue(parse_args(["--repro-verify-enabled"]).repro_verify_enabled)
+        self.assertFalse(parse_args(["--no-repro-verify-enabled"]).repro_verify_enabled)
+
+    def test_rejects_mixed_case_blocked_includes_and_boost_macro_spoofing(self) -> None:
+        for bad_inc in (
+            "#include <SYS/SOCKET.H>",
+            "#include <NetDB.h>",
+            "#include <CURL/CURL.H>",
+        ):
+            with self.subTest(test_code_include=bad_inc):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec(
+                        {
+                            "mode": "boost_unit",
+                            "target_file": "src/test/foo_tests.cpp",
+                            "test_case_name": "audit_repro_case_inc",
+                            "test_code": f"{bad_inc}\nBOOST_CHECK(true);",
+                        }
+                    )
+            with self.subTest(includes_entry=bad_inc):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec(
+                        {
+                            "mode": "boost_unit",
+                            "target_file": "src/test/foo_tests.cpp",
+                            "test_case_name": "audit_repro_case_inc2",
+                            "includes": [bad_inc],
+                            "test_code": "BOOST_CHECK(true);",
+                        }
+                    )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "foo_tests.cpp"
+            skeleton = (
+                "#include <boost/test/unit_test.hpp>\n"
+                "BOOST_AUTO_TEST_SUITE(foo_tests)\n"
+                "BOOST_AUTO_TEST_CASE(existing) { BOOST_CHECK(true); }\n"
+                "BOOST_AUTO_TEST_SUITE_END()\n"
+            )
+
+            # 1. Comment-spoofed BOOST_AUTO_TEST_CASE must not bypass wrapping or leave raw code at suite scope
+            target.write_text(skeleton, encoding="utf-8")
+            spoof = "// BOOST_AUTO_TEST_CASE(audit_repro_spoof)\nBOOST_CHECK(false);"
+            _inject_boost_test_case(
+                target, test_case_name="audit_repro_spoof", test_code=spoof
+            )
+            injected = target.read_text(encoding="utf-8")
+            self.assertRegex(
+                injected,
+                r"(?m)^\s*BOOST_AUTO_TEST_CASE\(audit_repro_spoof\)",
+            )
+
+            # 2. Multiple BOOST_AUTO_TEST_CASE definitions or BOOST_AUTO_TEST_SUITE_END() inside test_code must be rejected
+            for bad_code in (
+                "BOOST_AUTO_TEST_CASE(audit_repro_multi) { BOOST_CHECK(false); }\n"
+                "BOOST_AUTO_TEST_CASE(extra_evil_case) { BOOST_CHECK(false); }\n",
+                "BOOST_CHECK(false);\n}\nBOOST_AUTO_TEST_SUITE_END()\nBOOST_AUTO_TEST_SUITE(evil)\n",
+            ):
+                with self.subTest(bad_code=bad_code):
+                    target.write_text(skeleton, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        _inject_boost_test_case(
+                            target, test_case_name="audit_repro_multi", test_code=bad_code
+                        )
+
+    def test_raw_cpp_string_literals_and_python_semicolon_or_from_imports(self) -> None:
+        # 1. Valid C++ raw string containing inner '"' and suite macro text must be accepted
+        valid_raw = validate_repro_spec(
+            {
+                "mode": "boost_unit",
+                "target_file": "src/test/foo_tests.cpp",
+                "test_case_name": "audit_repro_raw_valid",
+                "test_code": 'std::string s = R"(foo " BOOST_AUTO_TEST_SUITE_END() )";\nBOOST_CHECK(true);',
+            }
+        )
+        self.assertEqual(valid_raw["test_case_name"], "audit_repro_raw_valid")
+
+        # 2. Odd '"' inside C++ raw string must not desynchronize literal scanning to hide suite/case macros
+        with self.assertRaises(ValueError):
+            validate_repro_spec(
+                {
+                    "mode": "boost_unit",
+                    "target_file": "src/test/foo_tests.cpp",
+                    "test_case_name": "audit_repro_raw_bypass",
+                    "test_code": (
+                        'const char* a = R"( " )";\n'
+                        "BOOST_AUTO_TEST_SUITE_END()\n"
+                        "BOOST_AUTO_TEST_CASE(evil_case) { }\n"
+                        'const char* b = " ";\n'
+                    ),
+                }
+            )
+
+        # 3. Semicolon / line-continuation socket imports and 'from os import system' must be blocked
+        for bad_py in (
+            "x = 1; import socket\n",
+            "x = 1; from socket import getaddrinfo\n",
+            "import \\\nsocket\n",
+            "from os import system\nsystem('id')\n",
+        ):
+            with self.subTest(py=bad_py):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec({"mode": "functional_py", "test_code": bad_py})
+
+
+if __name__ == "__main__":
+    unittest.main()

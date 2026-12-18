@@ -74,7 +74,8 @@ _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b\d{2}_(?:diff|ci_status|static_analysis|historical_bugs|conflict_resolution|"
         r"overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|"
-        r"audit_a|audit_b|test_audit|posted_review|post_review_hygiene|worker_logs|bot_stats)"
+        r"audit_a|audit_b|test_audit|judge_pass1|repro_verification|"
+        r"posted_review|post_review_hygiene|worker_logs|bot_stats)"
         r"\.(?:txt|md)\b",
         re.IGNORECASE,
     ),
@@ -463,6 +464,17 @@ def run_deterministic_review_checks(
                     f"Token/round spike on {label} (`{model_label}`): "
                     f"rounds={stage.rounds_used}, prompt_tokens={stage.usage.prompt:,}."
                 )
+        repro_res = pipeline_result.repro_result
+        if repro_res is not None:
+            for label, rounds_used, usage in (
+                ("Repro Verifier", repro_res.writer_rounds, repro_res.writer_usage),
+                ("Judge (Reconcile)", repro_res.reconcile_rounds, repro_res.reconcile_usage),
+            ):
+                if rounds_used >= _TOKEN_SPIKE_ROUNDS or usage.prompt >= _TOKEN_SPIKE_PROMPT:
+                    findings.append(
+                        f"Token/round spike on {label}: "
+                        f"rounds={rounds_used}, prompt_tokens={usage.prompt:,}."
+                    )
 
     if eff_dynamic is not None:
         if eff_dynamic.ran and (not eff_dynamic.all_passed or eff_dynamic.timed_out):
@@ -588,6 +600,24 @@ def _format_stage_stats_line(label: str, stage: StageResult | None) -> str:
         f"prompt={stage.usage.prompt:,} (cache_hit={stage.usage.cache_hit:,}) | "
         f"completion={stage.usage.completion:,} | total={stage.usage.total:,} | "
         f"elapsed={stage.elapsed_s:.1f}s"
+    )
+
+
+def _format_repro_stage_stats_line(
+    label: str,
+    *,
+    ran: bool,
+    rounds_used: int,
+    usage: TokenUsage,
+    elapsed_s: float,
+) -> str:
+    if not ran and rounds_used <= 0 and usage.total <= 0:
+        return f"- {label}: not run"
+    return (
+        f"- {label}: OK | rounds={rounds_used} | "
+        f"prompt={usage.prompt:,} (cache_hit={usage.cache_hit:,}) | "
+        f"completion={usage.completion:,} | total={usage.total:,} | "
+        f"elapsed={elapsed_s:.1f}s"
     )
 
 
@@ -722,6 +752,63 @@ def build_post_review_user_content(
         stats_lines.append(_format_stage_stats_line("Audit B", pipeline_result.audit_b))
         stats_lines.append(_format_stage_stats_line("Test Auditor", pipeline_result.test_auditor))
         stats_lines.append(_format_stage_stats_line("Judge", pipeline_result.judge))
+        repro_res = pipeline_result.repro_result
+        if repro_res is not None:
+            stats_lines.append(
+                _format_repro_stage_stats_line(
+                    "Repro Verifier",
+                    ran=repro_res.ran,
+                    rounds_used=repro_res.writer_rounds,
+                    usage=repro_res.writer_usage,
+                    elapsed_s=repro_res.writer_elapsed_s,
+                )
+            )
+            stats_lines.append(
+                _format_repro_stage_stats_line(
+                    "Judge (Reconcile)",
+                    ran=(repro_res.reconcile_rounds > 0 or repro_res.reconcile_usage.total > 0),
+                    rounds_used=repro_res.reconcile_rounds,
+                    usage=repro_res.reconcile_usage,
+                    elapsed_s=repro_res.reconcile_elapsed_s,
+                )
+            )
+            stats_lines.append(
+                f"Repro verification: ran={repro_res.ran} | verified={repro_res.verified_count} | "
+                f"disproved={repro_res.disproved_count} | pre_existing={repro_res.pre_existing_count} | "
+                f"inconclusive={repro_res.inconclusive_count} | security_hold={repro_res.security_hold} | "
+                f"worker_elapsed={repro_res.total_worker_elapsed_s:.1f}s"
+            )
+            if repro_res.error:
+                stats_lines.append(f"Repro error: {repro_res.error}")
+            for item in repro_res.results:
+                detail_bits = [
+                    f"outcome={item.outcome}",
+                    f"attempts={item.attempts}",
+                    f"mode={item.mode or 'none'}",
+                    f"security_sensitive={item.security_sensitive}",
+                ]
+                if item.repro_command:
+                    detail_bits.append(f"command={item.repro_command}")
+                if item.crash_signature:
+                    detail_bits.append(f"crash={item.crash_signature}")
+                stats_lines.append(
+                    f"- [{item.severity}] {item.finding_title}: {', '.join(detail_bits)}"
+                )
+        eff_hold = bool(pipeline_result.security_hold or (repro_res is not None and repro_res.security_hold))
+        if eff_hold:
+            stats_lines.append("Security hold: True")
+        hold_reason = (
+            pipeline_result.security_hold_reason
+            or ("; ".join(repro_res.security_hold_reasons) if repro_res is not None else "")
+        )
+        if hold_reason:
+            stats_lines.append(f"Security hold reason: {hold_reason}")
+        if pipeline_result.private_repro_path is not None:
+            stats_lines.append(f"Private repro bundle: {pipeline_result.private_repro_path}")
+            stats_lines.append(
+                "Release command: docker exec bitcoin-review-bot bitcoin-review-bot "
+                f"--config /data/config.toml queue-publish-held {pipeline_result.private_repro_path.stem}"
+            )
         if pipeline_result.stats_table:
             stats_lines.append(f"Stats table:\n{pipeline_result.stats_table}")
         if pipeline_result.bot_cycle_events:

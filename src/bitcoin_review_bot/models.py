@@ -111,6 +111,78 @@ class DynamicVerificationResult:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerReproResult:
+    """Outcome of running or polling a companion worker /v1/dynamic/verify-repro job."""
+
+    ok: bool = False
+    ran: bool = False
+    outcome: str = "INCONCLUSIVE"
+    mode: str = ""
+    target_file: str = ""
+    test_case_name: str = ""
+    repro_command: str = ""
+    crash_signature: str = ""
+    deterministic_security_sensitive: bool = False
+    deterministic_security_reason: str = ""
+    head_compile_ok: bool = True
+    head_passed: bool = False
+    head_timed_out: bool = False
+    head_output_tail: str = ""
+    head_error_tail: str = ""
+    base_ran: bool = False
+    base_compile_ok: bool = True
+    base_passed: bool = False
+    base_timed_out: bool = False
+    base_output_tail: str = ""
+    base_error_tail: str = ""
+    elapsed_s: float = 0.0
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReproFindingResult:
+    """Outcome of bounded PoC repro verification for a single candidate finding."""
+
+    finding_title: str
+    severity: str
+    mode: str = ""
+    target_file: str = ""
+    test_case_name: str = ""
+    test_code: str = ""
+    repro_command: str = ""
+    outcome: str = "SKIPPED"
+    attempts: int = 0
+    head_summary: str = ""
+    base_summary: str = ""
+    crash_signature: str = ""
+    security_sensitive: bool = False
+    security_reason: str = ""
+    elapsed_s: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ReproVerificationSummary:
+    """Aggregated Phase 3b repro verification outcome across candidate findings."""
+
+    ran: bool = False
+    results: tuple[ReproFindingResult, ...] = ()
+    verified_count: int = 0
+    disproved_count: int = 0
+    pre_existing_count: int = 0
+    inconclusive_count: int = 0
+    security_hold: bool = False
+    security_hold_reasons: tuple[str, ...] = ()
+    writer_usage: TokenUsage = field(default_factory=TokenUsage)
+    writer_elapsed_s: float = 0.0
+    writer_rounds: int = 0
+    reconcile_usage: TokenUsage = field(default_factory=TokenUsage)
+    reconcile_elapsed_s: float = 0.0
+    reconcile_rounds: int = 0
+    total_worker_elapsed_s: float = 0.0
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class StageRequest:
     """Execution request passed to a ReviewerBackend stage."""
 
@@ -193,6 +265,10 @@ class PipelineResult:
     worker_result: WorkerAnalysisResult | None = None
     dynamic_result: DynamicVerificationResult | None = None
     bot_cycle_events: tuple[str, ...] = ()
+    repro_result: ReproVerificationSummary | None = None
+    security_hold: bool = False
+    security_hold_reason: str = ""
+    private_repro_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)

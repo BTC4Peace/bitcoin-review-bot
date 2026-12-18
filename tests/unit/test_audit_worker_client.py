@@ -1424,6 +1424,226 @@ class AuditWorkerClientTests(unittest.TestCase):
         _, sum_two = format_dynamic_verification(two_job, max_bytes=16_000)
         self.assertIn("flake 10x (2 scripts)", sum_two)
 
+    def test_repro_verify_supported_and_run_repro_verification_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "repro-secret-token-4242"
+            tok_path.write_text(json.dumps({"apiKey": secret}), encoding="utf-8")
+            cfg = AuditWorkerConfig(
+                url="http://127.0.0.1:8787",
+                token_file=tok_path,
+                dynamic_enabled=True,
+                dynamic_poll_interval_s=0.01,
+            )
+
+            # 1. repro_verify_supported() across unknown / legacy / top-level / nested health payloads
+            c_unknown = AuditWorkerClient(cfg)
+            self.assertIsNone(c_unknown.repro_verify_supported())
+
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={"status": "ok", "ready": True, "rag": {"state": "ready", "records": 5}},
+            ):
+                c_unknown.check_health()
+            self.assertIsNone(c_unknown.repro_verify_supported())
+
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "status": "ok",
+                    "ready": True,
+                    "repro_verify_enabled": True,
+                    "capabilities": ["analyze_patch", "verify_repro"],
+                    "rag": {"state": "ready", "records": 5},
+                },
+            ):
+                c_unknown.check_health()
+            self.assertIs(c_unknown.repro_verify_supported(), True)
+
+            with mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "status": "ok",
+                    "ready": True,
+                    "dynamic": {"enabled": True, "repro_verify_enabled": False},
+                    "rag": {"state": "ready", "records": 5},
+                },
+            ):
+                c_unknown.check_health()
+            self.assertIs(c_unknown.repro_verify_supported(), False)
+
+            # 2. Disabled URL and exhausted budget
+            dis_res = AuditWorkerClient(AuditWorkerConfig(url="")).run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="boost_unit",
+                test_code="BOOST_CHECK(false);",
+            )
+            self.assertFalse(dis_res.ok)
+            self.assertFalse(dis_res.ran)
+            self.assertEqual(dis_res.outcome, "INCONCLUSIVE")
+
+            budget_res = c_unknown.run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="boost_unit",
+                test_code="BOOST_CHECK(false);",
+                budget_s=0.0,
+            )
+            self.assertFalse(budget_res.ok)
+            self.assertEqual(budget_res.outcome, "INCONCLUSIVE")
+
+            # 3. HTTP 400 validation error -> retryable COMPILE_ERROR with redaction
+            err_400 = RuntimeError(f'HTTP 400: {{"error": "invalid target_file {secret}"}}')
+            with mock.patch("bitcoin_review_bot.audit_worker.post_json", side_effect=err_400):
+                res_400 = c_unknown.run_repro_verification(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    mode="boost_unit",
+                    target_file="CMakeLists.txt",
+                    test_case_name="audit_repro_bad",
+                    test_code="BOOST_CHECK(false);",
+                )
+            self.assertTrue(res_400.ok)
+            self.assertFalse(res_400.ran)
+            self.assertEqual(res_400.outcome, "COMPILE_ERROR")
+            self.assertFalse(res_400.head_compile_ok)
+            self.assertEqual(res_400.error, "")
+            self.assertNotIn(secret, res_400.head_error_tail)
+            self.assertIn("[REDACTED]", res_400.head_error_tail)
+
+            # 4. HTTP 404 / 503 -> INCONCLUSIVE (ok=False, ran=False) with redaction
+            for code in (404, 503):
+                with mock.patch(
+                    "bitcoin_review_bot.audit_worker.post_json",
+                    side_effect=RuntimeError(f"HTTP {code}: unavailable {secret}"),
+                ):
+                    res_unavail = c_unknown.run_repro_verification(
+                        "https://github.com/bitcoin/bitcoin.git",
+                        "1" * 40,
+                        "2" * 40,
+                        mode="boost_unit",
+                        test_code="BOOST_CHECK(false);",
+                    )
+                self.assertFalse(res_unavail.ok)
+                self.assertFalse(res_unavail.ran)
+                self.assertEqual(res_unavail.outcome, "INCONCLUSIVE")
+                self.assertNotIn(secret, res_unavail.error)
+                self.assertIn("[REDACTED]", res_unavail.error)
+
+            # 5. Completed 202 + poll -> REPRODUCED_REGRESSION with pr_number, head/base & secret redaction
+            with (
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.post_json",
+                    return_value={"job_id": "rep-1", "status": "queued", "job_type": "verify_repro"},
+                ) as p_mock,
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    side_effect=[
+                        {"job_id": "rep-1", "status": "running"},
+                        {
+                            "job_id": "rep-1",
+                            "job_type": "verify_repro",
+                            "status": "completed",
+                            "elapsed_s": 18.4,
+                            "repro_result": {
+                                "mode": "boost_unit",
+                                "target_file": "src/test/foo_tests.cpp",
+                                "test_case_name": "audit_repro_overflow",
+                                "outcome": "REPRODUCED_REGRESSION",
+                                "repro_command": "bin/test_bitcoin --run_test=foo_tests/audit_repro_overflow",
+                                "crash_signature": f"AddressSanitizer: heap-buffer-overflow {secret}",
+                                "deterministic_security_sensitive": True,
+                                "deterministic_security_reason": f"ASan crash in high-risk subsystem {secret}",
+                                "elapsed_s": 18.4,
+                                "head_result": {
+                                    "ran": True,
+                                    "compile_ok": True,
+                                    "passed": False,
+                                    "timed_out": False,
+                                    "output_tail": f"head crash {secret}",
+                                    "error_tail": "",
+                                },
+                                "base_result": {
+                                    "ran": True,
+                                    "compile_ok": True,
+                                    "passed": True,
+                                    "timed_out": False,
+                                    "output_tail": "All tests passed",
+                                    "error_tail": "",
+                                },
+                            },
+                        },
+                    ],
+                ),
+            ):
+                res_ok = c_unknown.run_repro_verification(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    pr_number=321,
+                    patch_text="diff --git a/src/a.cpp b/src/a.cpp\n",
+                    mode="boost_unit",
+                    target_file="src/test/foo_tests.cpp",
+                    test_case_name="audit_repro_overflow",
+                    includes=["#include <test/util/setup_common.h>"],
+                    test_code="BOOST_CHECK(false);",
+                    changed_files=["src/txgraph.cpp"],
+                    timeout_s=120.0,
+                    budget_s=300.0,
+                )
+            sent = p_mock.call_args.args[2]
+            self.assertEqual(sent["pr_number"], 321)
+            self.assertEqual(sent["changed_files"], ["src/txgraph.cpp"])
+            self.assertEqual(sent["timeout_s"], 120.0)
+            self.assertTrue(res_ok.ok)
+            self.assertTrue(res_ok.ran)
+            self.assertEqual(res_ok.outcome, "REPRODUCED_REGRESSION")
+            self.assertTrue(res_ok.deterministic_security_sensitive)
+            self.assertTrue(res_ok.head_compile_ok)
+            self.assertFalse(res_ok.head_passed)
+            self.assertTrue(res_ok.base_ran)
+            self.assertTrue(res_ok.base_passed)
+            self.assertAlmostEqual(res_ok.elapsed_s, 18.4)
+            self.assertNotIn(secret, res_ok.crash_signature)
+            self.assertNotIn(secret, res_ok.deterministic_security_reason)
+            self.assertNotIn(secret, res_ok.head_output_tail)
+            self.assertIn("[REDACTED]", res_ok.head_output_tail)
+
+            # 6. Top-level job timed_out / failed -> ok=False, ran=True, TIMEOUT / INCONCLUSIVE
+            for top_status, expected_outcome in (("timed_out", "TIMEOUT"), ("failed", "INCONCLUSIVE")):
+                with (
+                    mock.patch(
+                        "bitcoin_review_bot.audit_worker.post_json",
+                        return_value={"job_id": "rep-fail", "status": "queued"},
+                    ),
+                    mock.patch(
+                        "bitcoin_review_bot.audit_worker.get_json",
+                        return_value={
+                            "job_id": "rep-fail",
+                            "status": top_status,
+                            "elapsed_s": 5.0,
+                            "error": f"worker {top_status} {secret}",
+                        },
+                    ),
+                ):
+                    res_top = c_unknown.run_repro_verification(
+                        "https://github.com/bitcoin/bitcoin.git",
+                        "1" * 40,
+                        "2" * 40,
+                        pr_number=0,
+                        mode="functional_py",
+                        test_code="assert False",
+                    )
+                self.assertFalse(res_top.ok)
+                self.assertTrue(res_top.ran)
+                self.assertEqual(res_top.outcome, expected_outcome)
+                self.assertNotIn(secret, res_top.error)
+                self.assertIn("[REDACTED]", res_top.error)
+
 
 if __name__ == "__main__":
     unittest.main()

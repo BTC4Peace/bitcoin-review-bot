@@ -845,6 +845,36 @@ child.wait()
             self.assertIn("<staged_context_files>", compact)
             self.assertLessEqual(len(compact.encode("utf-8")), 24_000)
 
+    def test_agy_cli_stages_repro_offload_tags(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import (
+            _OFFLOAD_SECTION_TAGS,
+            _stage_large_prompt_context,
+        )
+
+        for tag in ("judge_pass1", "repro_verification"):
+            self.assertIn(tag, _OFFLOAD_SECTION_TAGS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt_dir = Path(tmp) / "prompt"
+            prompt_dir.mkdir()
+            user_content = (
+                f"<judge_pass1>\n{'J' * 15000}\n</judge_pass1>\n\n"
+                f"<repro_verification>\n{'V' * 15000}\n</repro_verification>\n"
+            )
+            compact, ctx_dir = _stage_large_prompt_context("SYS", user_content, prompt_dir)
+            self.assertIsNotNone(ctx_dir)
+            assert ctx_dir is not None
+            staged_files = sorted(p.name for p in ctx_dir.iterdir() if p.is_file())
+            self.assertEqual(
+                staged_files,
+                [
+                    "01_judge_pass1.md",
+                    "02_repro_verification.md",
+                ],
+            )
+            self.assertIn("<staged_context_files>", compact)
+            self.assertLessEqual(len(compact.encode("utf-8")), 24_000)
+
 
 if __name__ == "__main__":
     unittest.main()

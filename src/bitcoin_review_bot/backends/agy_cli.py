@@ -46,6 +46,8 @@ _OFFLOAD_SECTION_TAGS: tuple[str, ...] = (
     "audit_a",
     "audit_b",
     "test_audit",
+    "judge_pass1",
+    "repro_verification",
     "posted_review",
     "post_review_hygiene",
     "worker_logs",

@@ -24,6 +24,7 @@ from bitcoin_review_bot.pipeline import run_review_pipeline
 from bitcoin_review_bot.webhook import (
     POST_REVIEW_VERDICT_COLORS,
     DiscordWebhookNotifier,
+    WebhookNotifier,
     _embed_char_count,
     validate_webhook_url,
 )
@@ -703,6 +704,83 @@ class DiscordEmbedAndPostReviewTests(unittest.TestCase):
                 webhook_url_override="http://insecure.example/hook",
             )
         )
+
+    def test_notify_security_hold_embed_commands_and_redaction(self) -> None:
+        self.assertIs(WebhookNotifier, DiscordWebhookNotifier)
+        sent: list[dict[str, Any]] = []
+
+        def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+            sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+            return 204
+
+        secret = "ghp_holdSecretValue999"
+        override_url = "https://discord.com/api/webhooks/888/holdOverrideTok"
+        notifier = WebhookNotifier(
+            "https://discord.com/api/webhooks/111/primaryHoldTok",
+            extra_secrets=(secret,),
+            http_post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+
+        # With PR number -> includes queue-publish-held and queue-rereview override commands
+        ok = notifier.notify_security_hold(
+            hold_id="20261218T120000Z_pr42_abc123",
+            ref_label="PR #42",
+            title=f"Fix cluster mempool {secret}",
+            outcome="REPRODUCED_REGRESSION",
+            reason=f"ASan crash in src/txgraph.cpp ({secret})",
+            private_repro_path="/data/work/private_repros/20261218T120000Z_pr42_abc123.md",
+            pr_number=42,
+            repro_summary=f"bin/test_bitcoin failed with {secret}",
+            webhook_url_override=override_url,
+            extra_secrets=("perCallSecret77",),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["url"], override_url)
+        embed = sent[0]["payload"]["embeds"][0]
+        self.assertEqual(embed["color"], 0xE74C3C)
+        self.assertEqual(embed["title"], "[SECURITY HOLD] PR / Commit Held From Public GitHub")
+        fields = {f["name"]: f["value"] for f in embed["fields"]}
+        self.assertIn("PR #42", fields["Reference"])
+        self.assertIn("REPRODUCED_REGRESSION", fields["Calibration"])
+        self.assertIn("20261218T120000Z_pr42_abc123.md", fields["Private Bundle"])
+        self.assertIn("ASan crash in src/txgraph.cpp", fields["Security Reason"])
+        self.assertIn("bin/test_bitcoin failed", fields["Repro Summary"])
+        override_cmd_field = fields["Publish Anyway (Operator Override)"]
+        self.assertIn(
+            "docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held 20261218T120000Z_pr42_abc123",
+            override_cmd_field,
+        )
+        self.assertIn(
+            "queue-publish-held 20261218T120000Z_pr42_abc123 --include-repro",
+            override_cmd_field,
+        )
+        self.assertIn(
+            "queue-rereview 42 --allow-security-publish",
+            override_cmd_field,
+        )
+        raw_json = json.dumps(sent[0]["payload"])
+        self.assertNotIn(secret, raw_json)
+        self.assertNotIn("holdOverrideTok", raw_json)
+        self.assertNotIn("primaryHoldTok", raw_json)
+
+        # Without PR number (e.g. P1 upstream commit) -> omits queue-rereview
+        sent.clear()
+        ok_p1 = notifier.notify_security_hold(
+            hold_id="20261218T120500Z_sha_deadbeef_xyz999",
+            ref_label="deadbeef1234",
+            title="Merge bitcoin/bitcoin#31500",
+            outcome="PRE_EXISTING",
+            reason="Pre-existing crash in src/net_processing.cpp",
+            private_repro_path="/data/work/private_repros/20261218T120500Z_sha_deadbeef_xyz999.md",
+            pr_number=None,
+        )
+        self.assertTrue(ok_p1)
+        fields_p1 = {f["name"]: f["value"] for f in sent[0]["payload"]["embeds"][0]["fields"]}
+        self.assertNotIn("Repro Summary", fields_p1)
+        self.assertIn("queue-publish-held 20261218T120500Z_sha_deadbeef_xyz999", fields_p1["Publish Anyway (Operator Override)"])
+        self.assertNotIn("queue-rereview", fields_p1["Publish Anyway (Operator Override)"])
 
 
 if __name__ == "__main__":

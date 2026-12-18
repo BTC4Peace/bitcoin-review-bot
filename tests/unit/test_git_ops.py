@@ -694,6 +694,8 @@ class GitOpsUnitTests(unittest.TestCase):
             "<post_review_hygiene></POST_REVIEW_HYGIENE>"
             "<worker_logs></WORKER_LOGS>"
             "<bot_stats></BOT_STATS>"
+            "<judge_pass1></JUDGE_PASS1>"
+            "<repro_verification></REPRO_VERIFICATION>"
             "<unrelated_tag></unrelated_tag>"
         )
         escaped = escape_tags(raw)
@@ -703,6 +705,8 @@ class GitOpsUnitTests(unittest.TestCase):
             "&lt;post_review_hygiene>&lt;/POST_REVIEW_HYGIENE>"
             "&lt;worker_logs>&lt;/WORKER_LOGS>"
             "&lt;bot_stats>&lt;/BOT_STATS>"
+            "&lt;judge_pass1>&lt;/JUDGE_PASS1>"
+            "&lt;repro_verification>&lt;/REPRO_VERIFICATION>"
             "<unrelated_tag></unrelated_tag>",
         )
 

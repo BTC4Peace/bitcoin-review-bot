@@ -26,10 +26,13 @@ from bitcoin_review_bot.models import (
     PipelineResult,
     PostReviewReport,
     PullRequestInfo,
+    ReproFindingResult,
+    ReproVerificationSummary,
     StageRequest,
     StageResult,
     TokenUsage,
     WorkerAnalysisResult,
+    WorkerReproResult,
 )
 
 
@@ -406,6 +409,63 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(report.error, "")
         with self.assertRaises(Exception):
             report.verdict = "flaw"  # type: ignore[misc]
+
+        worker_repro = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="REPRODUCED_REGRESSION",
+            mode="boost_unit",
+            target_file="src/test/foo_tests.cpp",
+            test_case_name="audit_repro_overflow",
+            repro_command="bin/test_bitcoin --run_test=foo_tests/audit_repro_overflow",
+            crash_signature="AddressSanitizer: heap-buffer-overflow",
+            deterministic_security_sensitive=True,
+            deterministic_security_reason="ASan crash in high-risk subsystem",
+            head_compile_ok=True,
+            head_passed=False,
+            base_ran=True,
+            base_compile_ok=True,
+            base_passed=True,
+            elapsed_s=12.5,
+        )
+        self.assertTrue(worker_repro.ok)
+        self.assertEqual(worker_repro.outcome, "REPRODUCED_REGRESSION")
+        with self.assertRaises(Exception):
+            worker_repro.outcome = "NOT_REPRODUCED"  # type: ignore[misc]
+
+        finding_res = ReproFindingResult(
+            finding_title="Buffer overflow",
+            severity="Bug",
+            mode="boost_unit",
+            outcome="REPRODUCED_REGRESSION",
+            attempts=1,
+            security_sensitive=True,
+            security_reason="ASan crash",
+        )
+        summary = ReproVerificationSummary(
+            ran=True,
+            results=(finding_res,),
+            verified_count=1,
+            security_hold=True,
+            security_hold_reasons=("ASan crash",),
+        )
+        self.assertTrue(summary.ran)
+        self.assertEqual(summary.verified_count, 1)
+        self.assertIsNone(pipe_res.repro_result)
+        self.assertFalse(pipe_res.security_hold)
+        self.assertEqual(pipe_res.security_hold_reason, "")
+        self.assertIsNone(pipe_res.private_repro_path)
+
+        held_pipe = PipelineResult(
+            pr_number=42,
+            repro_result=summary,
+            security_hold=True,
+            security_hold_reason="ASan crash",
+            private_repro_path=Path("/work/private_repros/hold.md"),
+        )
+        self.assertTrue(held_pipe.security_hold)
+        self.assertEqual(held_pipe.repro_result, summary)
+        self.assertEqual(held_pipe.private_repro_path, Path("/work/private_repros/hold.md"))
 
     def test_audit_worker_and_test_auditor_config_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -840,6 +900,66 @@ post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
             ),
             "https://discord.com/api/webhooks/primary-env",
         )
+
+    def test_repro_verifier_config_defaults_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "repro_def.toml"))
+            self.assertEqual(cfg_def.pipeline.repro_verifier, "")
+            self.assertEqual(cfg_def.pipeline.repro_max_findings, 2)
+            self.assertEqual(cfg_def.pipeline.repro_max_retries, 2)
+            self.assertEqual(cfg_def.pipeline.repro_max_rounds, 6)
+            self.assertEqual(cfg_def.pipeline.repro_soft_timeout_s, 150.0)
+            self.assertEqual(cfg_def.pipeline.repro_hard_timeout_s, 210.0)
+            self.assertEqual(cfg_def.pipeline.repro_total_budget_s, 600.0)
+            self.assertEqual(cfg_def.pipeline.repro_single_run_timeout_s, 180.0)
+            self.assertEqual(cfg_def.pipeline.repro_reconcile_max_rounds, 4)
+
+            valid_toml = _BASE_VALID_TOML.replace(
+                'judge = "agy_cli"',
+                'judge = "agy_cli"\n'
+                'repro_verifier = "agy_cli"\n'
+                "repro_max_findings = 3\n"
+                "repro_max_retries = 0\n"
+                "repro_max_rounds = 5\n"
+                "repro_soft_timeout_s = 120.0\n"
+                "repro_hard_timeout_s = 120.0\n"
+                "repro_total_budget_s = 450.0\n"
+                "repro_single_run_timeout_s = 150.0\n"
+                "repro_reconcile_max_rounds = 3",
+            )
+            cfg_ok = load_config(_write_toml(root, valid_toml, "repro_ok.toml"))
+            self.assertEqual(cfg_ok.pipeline.repro_verifier, "agy_cli")
+            self.assertEqual(cfg_ok.pipeline.repro_max_findings, 3)
+            self.assertEqual(cfg_ok.pipeline.repro_max_retries, 0)
+            self.assertEqual(cfg_ok.pipeline.repro_max_rounds, 5)
+            self.assertEqual(cfg_ok.pipeline.repro_soft_timeout_s, 120.0)
+            self.assertEqual(cfg_ok.pipeline.repro_hard_timeout_s, 120.0)
+            self.assertEqual(cfg_ok.pipeline.repro_total_budget_s, 450.0)
+            self.assertEqual(cfg_ok.pipeline.repro_single_run_timeout_s, 150.0)
+            self.assertEqual(cfg_ok.pipeline.repro_reconcile_max_rounds, 3)
+
+            bad_cases = [
+                ("unknown_repro_verifier", 'repro_verifier = "missing_backend"'),
+                ("zero_max_findings", "repro_max_findings = 0"),
+                ("bool_max_findings", "repro_max_findings = true"),
+                ("neg_max_retries", "repro_max_retries = -1"),
+                ("bool_max_retries", "repro_max_retries = false"),
+                ("zero_max_rounds", "repro_max_rounds = 0"),
+                ("hard_lt_soft", "repro_soft_timeout_s = 200.0\nrepro_hard_timeout_s = 150.0"),
+                ("zero_total_budget", "repro_total_budget_s = 0.0"),
+                ("zero_single_run", "repro_single_run_timeout_s = 0.0"),
+                ("zero_reconcile_rounds", "repro_reconcile_max_rounds = 0"),
+            ]
+            for label, injection in bad_cases:
+                with self.subTest(label=label):
+                    bad_toml = _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        f'judge = "agy_cli"\n{injection}',
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, bad_toml, f"repro_bad_{label}.toml"))
 
 
 if __name__ == "__main__":

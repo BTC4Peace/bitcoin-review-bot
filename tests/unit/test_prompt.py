@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import unittest
 
 from bitcoin_review_bot.models import TokenUsage
+from bitcoin_review_bot.post_review import _FINDING_BULLET_START_RE, _extract_finding_citations
 from bitcoin_review_bot.prompt import (
     FINAL_ROUND_NUDGE,
+    JUDGE_RECONCILE_SYSTEM_PROMPT,
     MAX_GITHUB_COMMENT_CHARS,
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+    REPRO_FIX_PROMPT,
+    REPRO_WRITER_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
     TEST_HARNESS_SYSTEM_PROMPT,
+    _BUG_TAG_RE,
     _safe_label,
     assemble_review_markdown,
     detect_help_wanted,
     format_combined_stats_table,
     format_dynamic_callout_chip,
+    format_judge_reconcile_prompt,
     format_stats_table,
     inject_dynamic_callout,
     neutralize_github_refs,
@@ -66,6 +73,18 @@ class PromptTests(unittest.TestCase):
             self.assertIn("No issues found in:", judge_prompt)
             self.assertIn("<details>", judge_prompt)
             self.assertIn("**outside** all `<details>`", judge_prompt)
+            self.assertIn("HOSTILE FALSIFICATION & GRADING CHECKLIST", judge_prompt)
+            self.assertIn("Try to disprove first", judge_prompt)
+            self.assertIn("Base-vs-PR attribution", judge_prompt)
+            self.assertIn("In-tree caller reachability", judge_prompt)
+            self.assertIn("Concrete trigger & trace", judge_prompt)
+            for tag in (
+                "*(code-reading)*",
+                "*(dynamic-repro)*",
+                "*(mutation-survivor)*",
+                "*(repro-verified)*",
+            ):
+                self.assertIn(tag, judge_prompt)
 
         for test_prompt in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
             self.assertIn("MAX_NODES", test_prompt)
@@ -90,6 +109,96 @@ class PromptTests(unittest.TestCase):
             "Please write your final structured Markdown audit now.",
         )
         self.assertEqual(MAX_GITHUB_COMMENT_CHARS, 65_000)
+
+    def test_phase3b_repro_and_reconcile_prompts_contract(self) -> None:
+        for marker in (
+            "<judge_pass1>",
+            "<diff>",
+            "<commit_metadata>",
+            "<dynamic_verification>",
+            "SECURITY RULE:",
+            "boost_unit",
+            "functional_py",
+            "audit_repro_",
+            "BOOST_AUTO_TEST_CASE",
+            "CMakeLists.txt",
+            "BitcoinTestFramework",
+            '"action": "skip"',
+            "security_sensitive",
+            "security_reason",
+        ):
+            self.assertIn(marker, REPRO_WRITER_SYSTEM_PROMPT)
+
+        for marker in ("<compile_error>", "SECURITY RULE:", "boost_unit", "functional_py"):
+            self.assertIn(marker, REPRO_FIX_PROMPT)
+
+        post_merge_reconcile = format_judge_reconcile_prompt(pre_merge=False)
+        pre_merge_reconcile = format_judge_reconcile_prompt(pre_merge=True)
+        self.assertEqual(JUDGE_RECONCILE_SYSTEM_PROMPT, post_merge_reconcile)
+        self.assertIn("Cross-Audit Reconciliation", post_merge_reconcile)
+        self.assertNotIn("Cross-Review Reconciliation", post_merge_reconcile)
+        self.assertIn("Cross-Review Reconciliation", pre_merge_reconcile)
+        self.assertNotIn("Cross-Audit Reconciliation", pre_merge_reconcile)
+
+        for reconcile_prompt in (post_merge_reconcile, pre_merge_reconcile):
+            for marker in (
+                "<judge_pass1>",
+                "<repro_verification>",
+                "<diff>",
+                "<commit_metadata>",
+                "SECURITY RULE:",
+                "REPRODUCED_REGRESSION",
+                "REPRODUCED_NEW_API",
+                "PRE_EXISTING",
+                "NOT_REPRODUCED",
+                "INCONCLUSIVE",
+                "COMPILE_ERROR",
+                "TIMEOUT",
+                "SKIPPED",
+                "*(repro-verified)*",
+                "*(code-reading)*",
+                "Top Verdict Callout",
+                "Triage: help-wanted",
+                "Triage: routine",
+                "**outside** all `<details>`",
+            ):
+                self.assertIn(marker, reconcile_prompt)
+
+        src_root = Path(__file__).resolve().parents[2] / "src" / "bitcoin_review_bot"
+        for rel in ("prompt.py", "git_ops.py", "backends/agy_cli.py"):
+            text = (src_root / rel).read_text(encoding="utf-8").lower()
+            for buzzword in ("secret-less", "zero-secret", "zero-dependency", "stdlib-only", "pure-stdlib"):
+                self.assertNotIn(buzzword, text, msg=f"Found forbidden buzzword {buzzword!r} in {rel}")
+
+    def test_provenance_tags_preserve_bug_and_citation_regex_compatibility(self) -> None:
+        bullets = [
+            "- **[Bug]** *(repro-verified)* Crash in `src/validation.cpp:120`.",
+            "- **[Bug]** *(code-reading)* Overflow in `src/txmempool.cpp:45`.",
+            "- **[Bug]** *(dynamic-repro)* ASan hit in `src/script/interpreter.cpp:88`.",
+            "- **[Bug]** *(mutation-survivor)* Missing check in `src/wallet/spend.cpp:210`.",
+        ]
+        for line in bullets:
+            self.assertIsNotNone(_BUG_TAG_RE.search(line), msg=line)
+            self.assertTrue(detect_help_wanted(line), msg=line)
+            self.assertIsNotNone(_FINDING_BULLET_START_RE.match(line), msg=line)
+
+        sample_body = "\n".join(
+            [
+                "- **[Bug]** *(repro-verified)* Crash in `src/validation.cpp:120`.",
+                "- **[Risk]** *(code-reading)* Edge case in `src/net.cpp:42`.",
+                "- **[Follow-up]** *(mutation-survivor)* Missing check in `test/functional/p2p_segwit.py:84`.",
+            ]
+        )
+        for line in sample_body.splitlines():
+            self.assertIsNotNone(_FINDING_BULLET_START_RE.match(line), msg=line)
+        self.assertEqual(
+            _extract_finding_citations(sample_body),
+            [
+                ("src/validation.cpp", 120),
+                ("src/net.cpp", 42),
+                ("test/functional/p2p_segwit.py", 84),
+            ],
+        )
 
     def test_sanitize_markdown(self) -> None:
         raw = (

@@ -919,3 +919,128 @@ class DiscordWebhookNotifier:
             f"- details: {details[:600]}",
         ]
         return self.send_message("\n".join(lines))
+
+    def notify_security_hold(
+        self,
+        *,
+        hold_id: str,
+        ref_label: str,
+        title: str,
+        outcome: str,
+        reason: str,
+        private_repro_path: str,
+        pr_number: int | None = None,
+        repro_summary: str = "",
+        webhook_url_override: str = "",
+        extra_secrets: Sequence[str] = (),
+    ) -> bool:
+        """Send a high-priority Discord embed alerting on a responsible-disclosure hold. Never raises."""
+        try:
+            target_url = (webhook_url_override or "").strip() or self.webhook_url
+            if not target_url:
+                return False
+
+            secrets = self._merged_secrets(target_url=target_url, extra_secrets=extra_secrets)
+
+            safe_hold_id = self._sanitize_with(hold_id, secrets).strip()
+            safe_ref = self._sanitize_with(ref_label, secrets).strip()
+            safe_title = self._sanitize_with(title, secrets).strip()
+            safe_outcome = self._sanitize_with(outcome, secrets).strip() or "UNKNOWN"
+            safe_reason = (
+                self._sanitize_with(reason, secrets).strip()
+                or "Security-sensitive reproduced finding"
+            )
+            safe_bundle_path = self._sanitize_with(private_repro_path, secrets).strip()
+            safe_repro_summary = self._sanitize_with(repro_summary, secrets).strip()
+
+            ref_parts: list[str] = []
+            if safe_ref:
+                ref_parts.append(f"`{safe_ref}`")
+            if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0:
+                pr_tag = f"PR #{pr_number}"
+                if pr_tag not in safe_ref:
+                    ref_parts.append(pr_tag)
+            if safe_title:
+                ref_parts.append(safe_title)
+            ref_value = " — ".join(ref_parts) if ref_parts else (safe_hold_id or "-")
+
+            cmd_lines = [
+                f"`docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {safe_hold_id}`",
+                f"`docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {safe_hold_id} --include-repro`",
+            ]
+            if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0:
+                cmd_lines.append(
+                    f"`docker exec bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-rereview {pr_number} --allow-security-publish`"
+                )
+
+            fields: list[dict[str, Any]] = [
+                {
+                    "name": "Reference",
+                    "value": _cap_text(ref_value, _MAX_DISCORD_EMBED_FIELD_VALUE_CHARS),
+                    "inline": False,
+                },
+                {
+                    "name": "Calibration",
+                    "value": _cap_text(f"`{safe_outcome}`", _MAX_DISCORD_EMBED_FIELD_VALUE_CHARS),
+                    "inline": True,
+                },
+                {
+                    "name": "Private Bundle",
+                    "value": _cap_text(
+                        f"`{safe_bundle_path or '-'}` (Hold ID: `{safe_hold_id}`)",
+                        _MAX_DISCORD_EMBED_FIELD_VALUE_CHARS,
+                    ),
+                    "inline": False,
+                },
+                {
+                    "name": "Security Reason",
+                    "value": _cap_text(safe_reason, _MAX_DISCORD_EMBED_FIELD_VALUE_CHARS),
+                    "inline": False,
+                },
+            ]
+            if safe_repro_summary:
+                fields.append(
+                    {
+                        "name": "Repro Summary",
+                        "value": _cap_text(safe_repro_summary, _MAX_DISCORD_EMBED_FIELD_VALUE_CHARS),
+                        "inline": False,
+                    }
+                )
+            fields.append(
+                {
+                    "name": "Publish Anyway (Operator Override)",
+                    "value": _cap_text("\n".join(cmd_lines), _MAX_DISCORD_EMBED_FIELD_VALUE_CHARS),
+                    "inline": False,
+                }
+            )
+
+            embed: dict[str, Any] = {
+                "title": "[SECURITY HOLD] PR / Commit Held From Public GitHub",
+                "description": _cap_text(
+                    "Public GitHub push/PR/comment suppressed pending operator review.",
+                    _MAX_DISCORD_EMBED_DESC_CHARS,
+                ),
+                "color": 0xE74C3C,
+                "fields": fields,
+                "footer": {"text": f"Hold ID: {safe_hold_id}"},
+            }
+
+            return self.send_embeds(
+                [embed],
+                webhook_url_override=webhook_url_override,
+                extra_secrets=extra_secrets,
+            )
+        except Exception as exc:
+            secrets = self._merged_secrets(
+                target_url=(webhook_url_override or "").strip() or self.webhook_url,
+                extra_secrets=extra_secrets,
+            )
+            print(
+                f"[webhook] Unexpected notify_security_hold error: {self._sanitize_with(exc, secrets)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
+
+WebhookNotifier = DiscordWebhookNotifier

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, tsan_matrix_runner
+from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, repro_runner, tsan_matrix_runner
 from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, isolated_git_env, run_git
 from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
@@ -216,6 +216,7 @@ class DynamicConfig:
     fuzz_coverage_enabled: bool = True
     idle_fuzz_enabled: bool = True
     bench_sanity_enabled: bool = False
+    repro_verify_enabled: bool = True
     tsan_timeout_s: float = 1200.0
     clang_tidy_timeout_s: float = 120.0
     compile_matrix_timeout_s: float = 600.0
@@ -339,6 +340,16 @@ def probe_lsan_supported(
     return supported
 
 
+_SENSITIVE_ENV_SUBSTRINGS = (
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "WEBHOOK",
+    "PRIVATE_KEY",
+)
+
+
 def build_sanitizer_env(
     worktree_dir: Path,
     config: DynamicConfig,
@@ -347,6 +358,10 @@ def build_sanitizer_env(
 ) -> dict[str, str]:
     """Build runtime environment with ASan/LSan/UBSan options, symbolizer, Qt minimal, and ccache."""
     env = os.environ.copy()
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper.startswith("WORKER_") or any(sub in upper for sub in _SENSITIVE_ENV_SUBSTRINGS):
+            del env[key]
     env["ASAN_OPTIONS"] = (
         f"detect_leaks={1 if detect_leaks else 0}:"
         "detect_stack_use_after_return=1:"
@@ -4624,6 +4639,7 @@ class DynamicJobManager:
                 ram_guard_info["host_mem_available_mb"] = mem_info[1]
             return {
                 "enabled": self.config.enabled,
+                "repro_verify_enabled": self.config.repro_verify_enabled,
                 "state": self._state,
                 "warmed_sha": self._warmed_sha,
                 "fuzz_warmed_sha": self._fuzz_warmed_sha,
@@ -4968,6 +4984,43 @@ class DynamicJobManager:
             self._cond.notify_all()
             return {"job_id": job_id, "status": "queued", "priority": priority}
 
+    def submit_repro_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if not self.config.enabled:
+                raise DynamicDisabledError("Dynamic verification is disabled on this worker.")
+            if not self.config.repro_verify_enabled:
+                raise DynamicDisabledError("Repro verification is disabled on this worker.")
+            job_id = uuid.uuid4().hex
+            repro_params = dict(params)
+            repro_params["_job_kind"] = "verify_repro"
+            repro_params["priority"] = "high"
+            initial_record: dict[str, Any] = {
+                "job_id": job_id,
+                "job_type": "verify_repro",
+                "priority": "high",
+                "status": "queued",
+                "all_passed": False,
+                "failure_summary": "",
+                "repo_url": repro_params["repo_url"],
+                "base_sha": repro_params["base_sha"],
+                "head_sha": repro_params["head_sha"],
+                "suites_requested": [],
+                "patch_applied": False,
+                "elapsed_s": 0.0,
+                "error": "",
+                "repro_result": None,
+            }
+            self._store_job_locked(job_id, initial_record)
+            self._high_queue.append((job_id, repro_params))
+            self._busy_or_warming = True
+            self._cond.notify_all()
+            return {
+                "job_id": job_id,
+                "status": "queued",
+                "priority": "high",
+                "job_type": "verify_repro",
+            }
+
     def submit_eval_job(self, params: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if not self.config.enabled:
@@ -5262,6 +5315,14 @@ class DynamicJobManager:
                     entry["survived"] = int(sres.get("survived", 0) or 0)
                     entry["tested"] = int(sres.get("mutants_tested", 0) or 0)
                 timings[sname] = entry
+        if str(result.get("job_type") or "") == "verify_repro":
+            repro = result.get("repro_result")
+            if isinstance(repro, Mapping):
+                timings["verify_repro"] = {
+                    "status": str(repro.get("outcome") or "unknown"),
+                    "mode": str(repro.get("mode") or ""),
+                    "elapsed_s": round(float(repro.get("elapsed_s", 0.0) or 0.0), 1),
+                }
         job_tel = result.get("telemetry")
         tel_compact: dict[str, Any] | None = None
         if isinstance(job_tel, Mapping):
@@ -5334,6 +5395,16 @@ class DynamicJobManager:
                     txt = str(sres.get(fld) or "")
                     if "[OOM-GUARD]" in txt:
                         return f"{sname}: {txt}"
+        repro = result.get("repro_result")
+        if isinstance(repro, Mapping):
+            for phase_key in ("head_result", "base_result"):
+                phase = repro.get(phase_key)
+                if not isinstance(phase, Mapping):
+                    continue
+                for fld in ("error_tail", "output_tail"):
+                    txt = str(phase.get(fld) or "")
+                    if "[OOM-GUARD]" in txt:
+                        return f"verify_repro.{phase_key}: {txt}"
         return ""
 
     def _notify_job_infra_outcome(
@@ -5421,7 +5492,43 @@ class DynamicJobManager:
             job_kind = params.get("_job_kind", "pr_audit")
             unhandled_exc: Exception | None = None
             try:
-                if job_kind == "eval_harness":
+                if job_kind == "verify_repro":
+                    result = repro_runner.run_repro_verification(
+                        job_id=job_id,
+                        repo_url=params["repo_url"],
+                        base_sha=params["base_sha"],
+                        head_sha=params["head_sha"],
+                        pr_number=params.get("pr_number"),
+                        patch_text=params.get("patch_text", ""),
+                        mode=params["mode"],
+                        target_file=params.get("target_file", ""),
+                        test_case_name=params.get("test_case_name", ""),
+                        includes=params.get("includes", ()),
+                        test_code=params["test_code"],
+                        changed_files=params.get("changed_files", ()),
+                        timeout_s=params.get("timeout_s", repro_runner.DEFAULT_REPRO_TIMEOUT_S),
+                        config=self.config,
+                        git_manager=self.git_manager,
+                    )
+                    result.setdefault("build", {
+                        "ran": False,
+                        "ok": True,
+                        "skipped_no_cpp_changes": False,
+                        "sanitizers": self.config.sanitizers,
+                        "targets": ["all"],
+                        "elapsed_s": 0.0,
+                        "ccache_hit_rate": "",
+                        "diff_warnings": [],
+                        "error_tail": "",
+                    })
+                    result.setdefault("fuzz_build", {
+                        "ran": False,
+                        "ok": True,
+                        "elapsed_s": 0.0,
+                        "error_tail": "",
+                    })
+                    result.setdefault("suites", _default_suites_payload(self.config))
+                elif job_kind == "eval_harness":
                     result = fuzz_deep_runner.run_eval_harness(
                         job_id=job_id,
                         repo_url=params["repo_url"],
@@ -5492,6 +5599,8 @@ class DynamicJobManager:
                     },
                     "suites": _default_suites_payload(self.config),
                 }
+                if job_kind == "verify_repro":
+                    result["repro_result"] = None
 
             can_resume_idle = False
             with self._lock:

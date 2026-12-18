@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from bitcoin_audit_worker import __version__, fuzz_deep_runner
+from bitcoin_audit_worker import __version__, fuzz_deep_runner, repro_runner
 from bitcoin_audit_worker.dynamic_runner import (
     DYNAMIC_SUITES,
     MAX_PATCH_BYTES,
@@ -175,6 +175,7 @@ class WorkerConfig:
     valgrind_fuzz_enabled: bool = True
     fuzz_coverage_enabled: bool = True
     idle_fuzz_enabled: bool = True
+    repro_verify_enabled: bool = True
     max_worker_ram_gb: int = 28
     min_host_free_ram_gb: int = 12
     startup_warmup_delay_s: float = 30.0
@@ -227,6 +228,7 @@ class WorkerConfig:
             valgrind_fuzz_enabled=self.valgrind_fuzz_enabled,
             fuzz_coverage_enabled=self.fuzz_coverage_enabled,
             idle_fuzz_enabled=self.idle_fuzz_enabled,
+            repro_verify_enabled=self.repro_verify_enabled,
             max_worker_ram_gb=self.max_worker_ram_gb,
             min_host_free_ram_gb=self.min_host_free_ram_gb,
             startup_warmup_delay_s=self.startup_warmup_delay_s,
@@ -486,17 +488,28 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             overall_status = "indexing"
             code = 503
 
-        dyn_status = self.server.dynamic_manager.status()
+        dyn_status = dict(self.server.dynamic_manager.status())
+        dyn_status.setdefault(
+            "repro_verify_enabled",
+            bool(self.server.config.repro_verify_enabled),
+        )
         suites_avail = list(SUPPORTED_SUITES)
         if dyn_status.get("enabled"):
             suites_avail.extend(DYNAMIC_SUITES)
+        repro_enabled = bool(
+            self.server.config.repro_verify_enabled and self.server.config.dynamic_enabled
+        )
+        capabilities = ["analyze_patch", "worker_log_summary"]
+        if repro_enabled:
+            capabilities.append("verify_repro")
 
         payload = {
             "status": overall_status,
             "ready": ready,
             "version": __version__,
             "suites_available": suites_avail,
-            "capabilities": ["analyze_patch", "worker_log_summary"],
+            "capabilities": capabilities,
+            "repro_verify_enabled": repro_enabled,
             "rag": rag_status,
             "clone": {
                 "present": self.server.git_manager.has_clone(),
@@ -539,6 +552,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/v1/dynamic/eval-harness":
             self._handle_submit_eval_harness()
+            return
+        if path == "/v1/dynamic/verify-repro":
+            self._handle_submit_repro_job()
             return
         self._send_json(404, {"error": "not found"})
 
@@ -690,6 +706,96 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             )
         except DynamicDisabledError as exc:
             self._send_json(503, {"error": redact_secret(str(exc), self.server.current_auth_token())})
+            return
+
+        self._send_json(202, queued)
+
+    def _handle_submit_repro_job(self) -> None:
+        if not self.server.config.dynamic_enabled:
+            self._send_json(503, {"error": "Dynamic verification is disabled on this worker."})
+            return
+        if not self.server.config.repro_verify_enabled:
+            self._send_json(503, {"error": "Repro verification is disabled on this worker."})
+            return
+
+        raw, err_code, err_body = self._read_bounded_body(
+            allow_empty=False,
+            max_bytes=MAX_DYNAMIC_REQUEST_BYTES,
+        )
+        if err_code is not None and err_body is not None:
+            self._send_json(err_code, err_body)
+            return
+        try:
+            body = json.loads((raw or b"").decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "Malformed JSON body"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "Request JSON must be an object"})
+            return
+
+        allow_local = self.server.config.allow_local_repos
+        raw_repo_url = body.get("repo_url")
+        if raw_repo_url is None:
+            raw_repo_url = self.server.config.default_repo_url
+        token = self.server.current_auth_token()
+        try:
+            repo_url = validate_repo_url(raw_repo_url, allow_local_repos=allow_local)
+            base_sha = validate_sha(body.get("base_sha", ""), "base_sha")
+            head_sha = validate_sha(body.get("head_sha", ""), "head_sha")
+        except ValueError as exc:
+            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            return
+
+        pr_number = body.get("pr_number")
+        if pr_number is not None:
+            if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+                self._send_json(400, {"error": "pr_number must be a positive integer or null"})
+                return
+
+        patch_text = body.get("patch_text", "")
+        if patch_text is None:
+            patch_text = ""
+        if not isinstance(patch_text, str):
+            self._send_json(400, {"error": "patch_text must be a string"})
+            return
+        if len(patch_text.encode("utf-8")) > MAX_PATCH_BYTES:
+            self._send_json(413, {"error": f"patch_text exceeds {MAX_PATCH_BYTES} byte limit"})
+            return
+        if patch_text and base_sha != head_sha:
+            self._send_json(400, {"error": "base_sha and head_sha must match when patch_text is non-empty"})
+            return
+
+        changed_files: list[str]
+        if "changed_files" not in body or body["changed_files"] is None:
+            changed_files = []
+        else:
+            raw_cf = body["changed_files"]
+            if not isinstance(raw_cf, list) or not all(isinstance(p, str) for p in raw_cf):
+                self._send_json(400, {"error": "changed_files must be a list of strings"})
+                return
+            changed_files = list(raw_cf)
+
+        try:
+            validated_spec = repro_runner.validate_repro_spec(body)
+        except ValueError as exc:
+            self._send_json(400, {"error": redact_secret(str(exc), token)})
+            return
+
+        try:
+            queued = self.server.dynamic_manager.submit_repro_job(
+                {
+                    "repo_url": repo_url,
+                    "base_sha": base_sha,
+                    "head_sha": head_sha,
+                    "pr_number": pr_number,
+                    "patch_text": patch_text,
+                    "changed_files": changed_files,
+                    **validated_spec,
+                }
+            )
+        except DynamicDisabledError as exc:
+            self._send_json(503, {"error": redact_secret(str(exc), token)})
             return
 
         self._send_json(202, queued)
@@ -1637,6 +1743,11 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         default=_env_bool("WORKER_IDLE_FUZZ_ENABLED", True),
     )
     parser.add_argument(
+        "--repro-verify-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WORKER_REPRO_VERIFY_ENABLED", True),
+    )
+    parser.add_argument(
         "--max-worker-ram-gb",
         type=int,
         default=int(os.environ.get("WORKER_MAX_RAM_GB", "28")),
@@ -1717,6 +1828,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         valgrind_fuzz_enabled=bool(ns.valgrind_fuzz_enabled),
         fuzz_coverage_enabled=bool(ns.fuzz_coverage_enabled),
         idle_fuzz_enabled=bool(ns.idle_fuzz_enabled),
+        repro_verify_enabled=bool(ns.repro_verify_enabled),
         max_worker_ram_gb=max(0, min(512, ns.max_worker_ram_gb)),
         min_host_free_ram_gb=max(0, min(256, ns.min_host_free_ram_gb)),
         startup_warmup_delay_s=max(0.0, min(600.0, ns.startup_warmup_delay_s)),

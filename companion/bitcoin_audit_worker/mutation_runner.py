@@ -45,6 +45,8 @@ _HIGH_RISK_PREFIXES = (
     "src/script/",
     "src/validation",
     "src/txmempool",
+    "src/cluster_linearize",
+    "src/txgraph",
     "src/policy/",
     "src/net",
     "src/wallet/",

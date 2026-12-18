@@ -36,6 +36,15 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.pipeline.post_review_soft_timeout_s, 150.0)
         self.assertEqual(cfg.pipeline.post_review_hard_timeout_s, 210.0)
         self.assertEqual(cfg.pipeline.post_review_retain_reports, 100)
+        self.assertEqual(cfg.pipeline.repro_verifier, "")
+        self.assertEqual(cfg.pipeline.repro_max_findings, 2)
+        self.assertEqual(cfg.pipeline.repro_max_retries, 2)
+        self.assertEqual(cfg.pipeline.repro_max_rounds, 6)
+        self.assertEqual(cfg.pipeline.repro_soft_timeout_s, 150.0)
+        self.assertEqual(cfg.pipeline.repro_hard_timeout_s, 210.0)
+        self.assertEqual(cfg.pipeline.repro_total_budget_s, 600.0)
+        self.assertEqual(cfg.pipeline.repro_single_run_timeout_s, 180.0)
+        self.assertEqual(cfg.pipeline.repro_reconcile_max_rounds, 4)
         self.assertIsNone(cfg.audit_worker)
         self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
 
@@ -47,6 +56,11 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(docker_cfg.pipeline.post_review_soft_timeout_s, 150.0)
         self.assertEqual(docker_cfg.pipeline.post_review_hard_timeout_s, 210.0)
         self.assertEqual(docker_cfg.pipeline.post_review_retain_reports, 100)
+        self.assertEqual(docker_cfg.pipeline.repro_verifier, "")
+        self.assertEqual(docker_cfg.pipeline.repro_max_findings, 2)
+        self.assertEqual(docker_cfg.pipeline.repro_max_retries, 2)
+        self.assertEqual(docker_cfg.pipeline.repro_total_budget_s, 600.0)
+        self.assertEqual(docker_cfg.pipeline.repro_single_run_timeout_s, 180.0)
         self.assertIsNotNone(docker_cfg.webhook)
         assert docker_cfg.webhook is not None
         self.assertEqual(docker_cfg.webhook.post_review_url_env, "POST_REVIEW_WEBHOOK_URL")
@@ -67,6 +81,7 @@ class DeployAndConfigTests(unittest.TestCase):
             'WORKER_VALGRIND_NEW_SEEDS_ONLY: "${WORKER_VALGRIND_NEW_SEEDS_ONLY:-true}"',
             'WORKER_TSAN_ENABLED: "${WORKER_TSAN_ENABLED:-false}"',
             'WORKER_COMPILE_MATRIX_ENABLED: "${WORKER_COMPILE_MATRIX_ENABLED:-false}"',
+            'WORKER_REPRO_VERIFY_ENABLED: "${WORKER_REPRO_VERIFY_ENABLED:-true}"',
         ):
             self.assertIn(compose_needle, docker_compose_txt)
         for env_needle in (
@@ -76,6 +91,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_VALGRIND_NEW_SEEDS_ONLY=true",
             "WORKER_TSAN_ENABLED=false",
             "WORKER_COMPILE_MATRIX_ENABLED=false",
+            "WORKER_REPRO_VERIFY_ENABLED=true",
         ):
             self.assertIn(env_needle, docker_env_example_txt)
 

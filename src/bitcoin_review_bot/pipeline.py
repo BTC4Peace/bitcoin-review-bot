@@ -17,6 +17,7 @@ from bitcoin_review_bot.config import BotConfig
 from bitcoin_review_bot.git_ops import (
     build_diff_context,
     ensure_detached_clone,
+    escape_tags,
     format_audit_user_content,
     format_synthesizer_user_content,
 )
@@ -25,12 +26,14 @@ from bitcoin_review_bot.models import (
     PipelineResult,
     PreflightResult,
     PullRequestInfo,
+    ReproVerificationSummary,
     TokenUsage,
     WorkerAnalysisResult,
 )
 from bitcoin_review_bot.prompt import (
     AUDIT_A_LENS,
     AUDIT_B_LENS,
+    PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
@@ -39,10 +42,16 @@ from bitcoin_review_bot.prompt import (
     detect_help_wanted,
     format_combined_stats_table,
     format_dynamic_callout_chip,
+    format_judge_reconcile_prompt,
     inject_dynamic_callout,
     sanitize_markdown,
     strip_leading_review_preamble,
     with_audit_lens,
+)
+from bitcoin_review_bot.repro_verify import (
+    format_repro_xml_for_judge,
+    format_verified_repro_details_markdown,
+    run_repro_verification_loop,
 )
 
 TEST_AUDITOR_MIN_UNCOVERED_LINES = 5
@@ -159,6 +168,8 @@ def run_preflight_checks(
             ordered_names.append(name)
     if cfg.pipeline.post_review_auditor and cfg.pipeline.post_review_auditor not in ordered_names:
         ordered_names.append(cfg.pipeline.post_review_auditor)
+    if cfg.pipeline.repro_verifier and cfg.pipeline.repro_verifier not in ordered_names:
+        ordered_names.append(cfg.pipeline.repro_verifier)
     if include_all_configured:
         for name in sorted(cfg.backends.keys()):
             if name not in ordered_names:
@@ -223,6 +234,8 @@ def format_credit_report(
         role_entries.append(("Conflict Resolver", cfg.pipeline.conflict_resolver))
     if cfg.pipeline.post_review_auditor:
         role_entries.append(("Post-Review Auditor", cfg.pipeline.post_review_auditor))
+    if cfg.pipeline.repro_verifier:
+        role_entries.append(("Repro Verifier", cfg.pipeline.repro_verifier))
     for role_label, bname in role_entries:
         role_map.setdefault(bname, []).append(role_label)
 
@@ -1064,6 +1077,141 @@ def run_review_pipeline(
         sanitize_markdown(chosen.body, repo_root=cfg.repository.clone_dir)
     ).strip()
     help_wanted = detect_help_wanted(clean_body)
+
+    repro_summary: ReproVerificationSummary | None = None
+    security_hold = False
+    security_hold_reason = ""
+    worker_supports_repro = (
+        getattr(effective_worker, "repro_verify_supported", lambda: None)() is not False
+        if effective_worker is not None
+        else False
+    )
+    if (
+        judge_res is not None
+        and judge_res.ok
+        and cfg.pipeline.repro_verifier
+        and effective_worker is not None
+        and hasattr(effective_worker, "run_repro_verification")
+        and worker_supports_repro
+        and (cfg.audit_worker is None or cfg.audit_worker.dynamic_enabled)
+        and allow_dynamic
+        and detect_help_wanted(clean_body)
+    ):
+        repro_repo_url = dynamic_repo_url or worker_repo_url or repo_url or cfg.repository.clone_url
+        repro_base = dynamic_base_sha or worker_base_sha or pr.base_sha
+        repro_head = dynamic_head_sha or worker_head_sha or pr.head_sha
+        repro_patch = dynamic_patch_text or worker_patch_text
+        repro_pr_number = (
+            pr.number
+            if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
+            else None
+        )
+        backend_repro = _resolve_backend(cfg.pipeline.repro_verifier, cfg, backend_overrides)
+        _log_pipeline(
+            f"PR #{pr.number}: running Phase 3b Repro Verifier ({cfg.pipeline.repro_verifier})..."
+        )
+        repro_summary = run_repro_verification_loop(
+            cfg,
+            pr,
+            payload,
+            clean_body,
+            repro_backend=backend_repro,
+            worker_client=effective_worker,
+            dyn_res=dyn_res,
+            repo_url=repro_repo_url,
+            base_sha=repro_base,
+            head_sha=repro_head,
+            patch_text=repro_patch,
+            pr_number=repro_pr_number,
+            changed_files=payload.changed_files,
+        )
+        if (
+            repro_summary.writer_rounds > 0
+            or repro_summary.writer_usage.total > 0
+            or repro_summary.ran
+        ):
+            repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
+            repro_model = (
+                repro_bcfg.model
+                if (repro_bcfg is not None and repro_bcfg.model)
+                else backend_repro.name
+            )
+            stages.append(
+                (
+                    "Repro Verifier",
+                    repro_model,
+                    repro_summary.writer_usage,
+                    repro_summary.writer_elapsed_s,
+                    repro_summary.writer_rounds,
+                )
+            )
+        if repro_summary.ran:
+            is_pre_merge = synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT
+            reconcile_prompt = format_judge_reconcile_prompt(pre_merge=is_pre_merge)
+            reconcile_user = (
+                f"{format_audit_user_content(payload)}\n"
+                f"<judge_pass1>\n{escape_tags(clean_body)}\n</judge_pass1>\n\n"
+                f"{format_repro_xml_for_judge(repro_summary)}\n"
+            )
+            req_reconcile = StageRequest(
+                stage_name="Judge (Reconcile)",
+                mode="synthesize",
+                system_prompt=reconcile_prompt,
+                user_content=reconcile_user,
+                repo_root=cfg.repository.clone_dir,
+                work_dir=cfg.repository.work_dir,
+                max_rounds=cfg.pipeline.repro_reconcile_max_rounds,
+                soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
+                hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
+            )
+            _log_pipeline(f"PR #{pr.number}: running Judge (Reconcile) ({cfg.pipeline.judge})...")
+            reconcile_res = _run_stage_safe(backend_judge, req_reconcile)
+            repro_summary = replace(
+                repro_summary,
+                reconcile_usage=reconcile_res.usage,
+                reconcile_elapsed_s=reconcile_res.elapsed_s,
+                reconcile_rounds=reconcile_res.rounds_used,
+            )
+            stages.append(
+                (
+                    "Judge (Reconcile)",
+                    reconcile_res.model or cfg.pipeline.judge,
+                    reconcile_res.usage,
+                    reconcile_res.elapsed_s,
+                    reconcile_res.rounds_used,
+                )
+            )
+            reconcile_clean = ""
+            if reconcile_res.ok:
+                reconcile_clean = strip_leading_review_preamble(
+                    sanitize_markdown(reconcile_res.body, repo_root=cfg.repository.clone_dir)
+                ).strip()
+            if reconcile_res.ok and reconcile_clean:
+                clean_body = reconcile_clean
+                help_wanted = detect_help_wanted(clean_body)
+                cycle_events.append(_format_stage_summary("Judge (Reconcile)", reconcile_res))
+                _log_pipeline(
+                    f"PR #{pr.number}: {_format_stage_summary('Judge (Reconcile)', reconcile_res)}"
+                )
+            else:
+                fail_msg = redact_secrets(reconcile_res.error or "empty response")
+                _log_pipeline(
+                    f"PR #{pr.number}: Judge (Reconcile) failed (fail-open to Pass 1): {fail_msg}"
+                )
+                cycle_events.append("reconcile: failed (fail-open to Pass 1)")
+
+        security_hold = bool(repro_summary.security_hold)
+        security_hold_reason = "; ".join(repro_summary.security_hold_reasons)
+        cycle_events.append(
+            f"repro: ran={str(repro_summary.ran).lower()}, "
+            f"verified={repro_summary.verified_count}, "
+            f"disproved={repro_summary.disproved_count}, "
+            f"pre_existing={repro_summary.pre_existing_count}, "
+            f"inconclusive={repro_summary.inconclusive_count}"
+        )
+        if security_hold:
+            cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason)})")
+
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
             unavailable_err = redact_secrets(dyn_res.error or "dynamic verification worker unreachable")
@@ -1086,6 +1234,14 @@ def run_review_pipeline(
             if dyn_chip:
                 clean_body = inject_dynamic_callout(clean_body, dyn_chip)
     banner = "\n".join(banners)
+
+    if repro_summary is not None and not security_hold:
+        verified_repro_md = format_verified_repro_details_markdown(
+            repro_summary,
+            repo_root=cfg.repository.clone_dir,
+        )
+        if verified_repro_md:
+            clean_body = f"{clean_body}\n\n{verified_repro_md}"
 
     summary_parts: list[str] = []
     if worker_res is not None:
@@ -1140,4 +1296,8 @@ def run_review_pipeline(
         worker_result=worker_res,
         dynamic_result=dyn_res,
         bot_cycle_events=tuple(cycle_events),
+        repro_result=repro_summary,
+        security_hold=security_hold,
+        security_hold_reason=security_hold_reason,
+        private_repro_path=None,
     )

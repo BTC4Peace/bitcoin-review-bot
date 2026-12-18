@@ -42,10 +42,17 @@ from bitcoin_review_bot.models import (
     PipelineResult,
     PostReviewReport,
     PullRequestInfo,
+    ReproVerificationSummary,
     TokenUsage,
 )
 from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipeline
 from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
+from bitcoin_review_bot.repro_verify import (
+    HOLD_ID_RE,
+    generate_hold_id,
+    load_private_repro_bundle,
+    persist_private_repro_bundle,
+)
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_SYNTHESIZER_PROMPT,
@@ -285,6 +292,10 @@ def manual_rereview_queue_path(work_dir: Path) -> Path:
     return Path(work_dir) / "manual_rereview_queue.json"
 
 
+def publish_held_queue_path(work_dir: Path) -> Path:
+    return Path(work_dir) / "publish_held_queue.json"
+
+
 def load_manual_rereview_queue(work_dir: Path) -> list[dict[str, Any]]:
     """Load manually queued PR re-review requests (resilient to missing/corrupt files)."""
     qpath = manual_rereview_queue_path(work_dir)
@@ -313,6 +324,7 @@ def load_manual_rereview_queue(work_dir: Path) -> list[dict[str, Any]]:
                 "pr_number": pr_num,
                 "allow_dynamic": bool(item.get("allow_dynamic", True)),
                 "collapse_prior": bool(item.get("collapse_prior", True)),
+                "allow_security_publish": bool(item.get("allow_security_publish", False)),
                 "requested_at": str(item.get("requested_at") or ""),
             }
         )
@@ -334,6 +346,7 @@ def save_manual_rereview_queue(work_dir: Path, requests: Sequence[Mapping[str, A
                 "pr_number": pr_num,
                 "allow_dynamic": bool(item.get("allow_dynamic", True)),
                 "collapse_prior": bool(item.get("collapse_prior", True)),
+                "allow_security_publish": bool(item.get("allow_security_publish", False)),
                 "requested_at": str(item.get("requested_at") or ""),
             }
         )
@@ -365,6 +378,7 @@ def enqueue_manual_rereview(
     *,
     allow_dynamic: bool = True,
     collapse_prior: bool = True,
+    allow_security_publish: bool = False,
 ) -> dict[str, Any]:
     """Queue a specific target-repo PR number for Priority-0 re-review without label changes."""
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -374,10 +388,106 @@ def enqueue_manual_rereview(
         "pr_number": pr_number,
         "allow_dynamic": bool(allow_dynamic),
         "collapse_prior": bool(collapse_prior),
+        "allow_security_publish": bool(allow_security_publish),
         "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     existing.append(entry)
     save_manual_rereview_queue(work_dir, existing)
+    return entry
+
+
+def load_publish_held_queue(work_dir: Path) -> list[dict[str, Any]]:
+    """Load Priority-0 operator requests to publish held security reviews."""
+    qpath = publish_held_queue_path(work_dir)
+    if not qpath.is_file():
+        return []
+    try:
+        raw = json.loads(qpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = raw.get("requests") if isinstance(raw, Mapping) else raw
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        hold_id = str(item.get("hold_id") or "").strip()
+        if not hold_id or not HOLD_ID_RE.fullmatch(hold_id) or hold_id in seen:
+            continue
+        seen.add(hold_id)
+        result.append(
+            {
+                "hold_id": hold_id,
+                "include_repro": bool(item.get("include_repro", False)),
+                "requested_at": str(item.get("requested_at") or ""),
+            }
+        )
+    return result
+
+
+def save_publish_held_queue(work_dir: Path, requests: Sequence[Mapping[str, Any]]) -> None:
+    """Atomically persist the Priority-0 publish-held queue (removing file when empty)."""
+    qpath = publish_held_queue_path(work_dir)
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in requests:
+        if not isinstance(item, Mapping):
+            continue
+        hold_id = str(item.get("hold_id") or "").strip()
+        if not hold_id or not HOLD_ID_RE.fullmatch(hold_id) or hold_id in seen:
+            continue
+        seen.add(hold_id)
+        normalized.append(
+            {
+                "hold_id": hold_id,
+                "include_repro": bool(item.get("include_repro", False)),
+                "requested_at": str(item.get("requested_at") or ""),
+            }
+        )
+    if not normalized:
+        try:
+            qpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"requests": normalized}, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(qpath.parent), prefix=".publish_held_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, qpath)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def enqueue_publish_held(
+    work_dir: Path,
+    hold_id: str,
+    *,
+    include_repro: bool = False,
+) -> dict[str, Any]:
+    """Validate `hold_id` and private bundle existence, then enqueue Priority-0 release."""
+    cleaned = str(hold_id or "").strip()
+    if not HOLD_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid hold_id {hold_id!r}.")
+    # Ensure the private repro bundle exists and is valid JSON before queueing.
+    load_private_repro_bundle(work_dir, cleaned)
+    existing = [req for req in load_publish_held_queue(work_dir) if req["hold_id"] != cleaned]
+    entry: dict[str, Any] = {
+        "hold_id": cleaned,
+        "include_repro": bool(include_repro),
+        "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    existing.append(entry)
+    save_publish_held_queue(work_dir, existing)
     return entry
 
 
@@ -605,7 +715,41 @@ def _normalize_pr_reviews(raw_prs: Any) -> dict[str, dict[str, Any]]:
         raw_cid = val.get("last_comment_id")
         if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
             entry["last_comment_id"] = raw_cid
+        if bool(val.get("security_hold", False)):
+            entry["security_hold"] = True
         cleaned[key] = entry
+    return cleaned
+
+
+def _normalize_held_security_reviews(raw_list: Any) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    if not isinstance(raw_list, list):
+        return cleaned
+    seen_ids: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, Mapping):
+            continue
+        hold_id = str(item.get("hold_id") or "").strip()
+        if not hold_id or not HOLD_ID_RE.fullmatch(hold_id) or hold_id in seen_ids:
+            continue
+        seen_ids.add(hold_id)
+        raw_pr = item.get("pr_number")
+        pr_num = raw_pr if (isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0) else None
+        cleaned.append(
+            {
+                "hold_id": hold_id,
+                "created_at_utc": str(item.get("created_at_utc") or "").strip(),
+                "source_kind": str(item.get("source_kind") or "").strip(),
+                "pr_number": pr_num,
+                "base_sha": str(item.get("base_sha") or "").strip(),
+                "head_sha": str(item.get("head_sha") or "").strip(),
+                "title": str(item.get("title") or "").strip()[:300],
+                "security_hold_reason": str(item.get("security_hold_reason") or "").strip()[:800],
+                "private_repro_path": str(item.get("private_repro_path") or "").strip(),
+                "published": bool(item.get("published", False)),
+                "published_at_utc": str(item.get("published_at_utc") or "").strip(),
+            }
+        )
     return cleaned
 
 
@@ -983,6 +1127,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
             "conflict_tracking_issue_number": None,
             "webhook_quota_alert_active": False,
             "webhook_last_detected_ref": "",
+            "held_security_reviews": [],
         }
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1012,6 +1157,7 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
         ),
         "webhook_quota_alert_active": bool(raw.get("webhook_quota_alert_active", False)),
         "webhook_last_detected_ref": str(raw.get("webhook_last_detected_ref") or "").strip(),
+        "held_security_reviews": _normalize_held_security_reviews(raw.get("held_security_reviews")),
     }
 
 
@@ -1035,6 +1181,7 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
         ),
         "webhook_quota_alert_active": bool(state.get("webhook_quota_alert_active", False)),
         "webhook_last_detected_ref": str(state.get("webhook_last_detected_ref") or "").strip(),
+        "held_security_reviews": _normalize_held_security_reviews(state.get("held_security_reviews")),
     }
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".direct_sync_", suffix=".tmp")
     tmp_path = Path(tmp_name)
@@ -1934,6 +2081,12 @@ def _select_target_pr_queue(
         is_trusted = is_trusted_author or is_trusted_assoc
         pr_rec = pr_reviews.get(str(pr_num))
         last_head_sha = str(pr_rec.get("last_head_sha") or "") if isinstance(pr_rec, Mapping) else ""
+        if (
+            isinstance(pr_rec, Mapping)
+            and bool(pr_rec.get("security_hold"))
+            and last_head_sha.lower() == head_sha.lower()
+        ):
+            continue
 
         if is_bot and has_needs_audit:
             candidates.append((2, pr_num, "bot-re-audit", dict(pr)))
@@ -3059,6 +3212,705 @@ def _run_post_review_after_publish(
         return None
 
 
+_STATS_FOOTER_MARKER = "\n\n---\n<details>\n<summary>📊 Token Usage & Review Stats</summary>"
+_STATS_FOOTER_ALT_MARKER = "---\n<details>\n<summary>📊 Token Usage & Review Stats</summary>"
+
+
+def _summarize_repro_for_hold_alert(
+    repro_summary: ReproVerificationSummary | None,
+    secrets: Sequence[str],
+) -> tuple[str, str]:
+    if repro_summary is None or not repro_summary.results:
+        return "SECURITY_HOLD", ""
+    sec_results = [r for r in repro_summary.results if r.security_sensitive]
+    chosen = sec_results or [
+        r
+        for r in repro_summary.results
+        if r.outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API", "PRE_EXISTING")
+    ] or list(repro_summary.results)
+    outcomes = list(dict.fromkeys(r.outcome for r in chosen if r.outcome))
+    outcome_str = ", ".join(outcomes) if outcomes else "SECURITY_HOLD"
+    summary_parts: list[str] = []
+    for r in chosen[:2]:
+        detail = r.repro_command or r.target_file or r.mode
+        bit = f"[{r.severity}] {r.finding_title}: {r.outcome}"
+        if detail:
+            bit += f" ({detail})"
+        summary_parts.append(bit)
+    return redact_secrets(outcome_str, secrets), redact_secrets("; ".join(summary_parts), secrets)
+
+
+def _handle_security_hold(
+    cfg: BotConfig,
+    *,
+    source_kind: str,
+    pr_number: int | None,
+    base_sha: str,
+    head_sha: str,
+    title: str,
+    url: str,
+    ref_label: str,
+    result: PipelineResult,
+    publish_metadata: Mapping[str, Any],
+    state: dict[str, Any],
+    state_path: Path,
+    daily_count: int,
+    processed_new: int,
+    notifier: DiscordWebhookNotifier | None,
+    secrets: Sequence[str],
+    target_repo: str = "",
+) -> tuple[int, int, str, Path]:
+    """Fail-closed responsible-disclosure hold: persist private bundle, record state, alert Discord."""
+    hold_id = generate_hold_id(pr_number=pr_number, head_sha=head_sha)
+    effective_secrets = _collect_post_review_secrets(cfg, secrets, notifier=notifier)
+
+    reasons: list[str] = []
+    if result.repro_result is not None:
+        for item in result.repro_result.security_hold_reasons:
+            cleaned = str(item or "").strip()
+            if cleaned and cleaned not in reasons:
+                reasons.append(cleaned)
+    if result.security_hold_reason and result.security_hold_reason.strip():
+        for part in result.security_hold_reason.split("; "):
+            cleaned = part.strip()
+            if cleaned and cleaned not in reasons:
+                reasons.append(cleaned)
+
+    eff_target_repo = target_repo or (
+        cfg.direct_sync.target_repo if cfg.direct_sync is not None else cfg.repository.owner_repo
+    )
+    eff_pr = (
+        pr_number
+        if (isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0)
+        else None
+    )
+    bundle_md_path = persist_private_repro_bundle(
+        cfg.repository.work_dir,
+        hold_id=hold_id,
+        target_repo=eff_target_repo,
+        source_kind=source_kind,
+        pr_number=eff_pr,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        title=title,
+        url=url,
+        audit_markdown=result.final_markdown,
+        help_wanted=bool(result.help_wanted),
+        degraded=bool(result.degraded),
+        security_hold_reasons=reasons,
+        repro_summary=result.repro_result,
+        publish_metadata=publish_metadata,
+        extra_secrets=effective_secrets,
+    )
+
+    reason_summary = redact_secrets(
+        "; ".join(reasons) or result.security_hold_reason or "Security-sensitive reproduced finding",
+        effective_secrets,
+    )
+    held_list = list(state.get("held_security_reviews") or [])
+    held_list.append(
+        {
+            "hold_id": hold_id,
+            "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source_kind": source_kind,
+            "pr_number": eff_pr,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "title": redact_secrets(title, effective_secrets)[:300],
+            "security_hold_reason": reason_summary[:800],
+            "private_repro_path": str(bundle_md_path),
+            "published": False,
+            "published_at_utc": "",
+        }
+    )
+    state["held_security_reviews"] = held_list
+    daily_count = _increment_daily_review_count(state)
+    processed_new += 1
+    save_direct_sync_state(state_path, state)
+
+    _log_info(
+        f"[SECURITY HOLD] Held {source_kind} ({ref_label}) from public GitHub: {reason_summary}. "
+        f"Saved private bundle to {bundle_md_path}. "
+        f"Release via: queue-publish-held {hold_id}",
+        effective_secrets,
+    )
+
+    try:
+        override_url = resolve_post_review_webhook_url(cfg.webhook)
+    except ConfigError:
+        override_url = ""
+    target_notifier = (
+        notifier
+        if notifier is not None
+        else DiscordWebhookNotifier(cfg.webhook, extra_secrets=effective_secrets)
+    )
+    outcome_str, repro_summary_str = _summarize_repro_for_hold_alert(
+        result.repro_result, effective_secrets
+    )
+    target_notifier.notify_security_hold(
+        hold_id=hold_id,
+        ref_label=ref_label,
+        title=title,
+        outcome=outcome_str,
+        reason=reason_summary,
+        private_repro_path=str(bundle_md_path),
+        pr_number=eff_pr,
+        repro_summary=repro_summary_str,
+        webhook_url_override=override_url,
+        extra_secrets=effective_secrets,
+    )
+    return daily_count, processed_new, hold_id, bundle_md_path
+
+
+def _truncate_markdown_balanced(text: str, max_len: int, *, notice: str = "") -> str:
+    """Truncate Markdown within `max_len` while closing any open code fences or <details> blocks."""
+    if max_len <= 0 or not text:
+        return ""
+    if len(text) <= max_len:
+        return text
+    eff_notice = notice if len(notice) < max_len else ""
+    budget = max(0, max_len - len(eff_notice))
+    for _ in range(8):
+        if budget <= 0:
+            break
+        slice_part = text[:budget]
+        cut = slice_part.rfind("\n")
+        if cut >= budget // 2:
+            slice_part = slice_part[:cut]
+        else:
+            sp = slice_part.rfind(" ")
+            if sp >= budget // 2:
+                slice_part = slice_part[:sp]
+        balanced = _balance_details_tags(slice_part.rstrip())
+        candidate = f"{balanced}{eff_notice}" if balanced else eff_notice.lstrip()
+        if len(candidate) <= max_len:
+            return candidate
+        excess = len(candidate) - max_len
+        budget = max(0, budget - excess - 16)
+    return eff_notice.lstrip()[:max_len]
+
+
+def _compose_held_publish_markdown(
+    audit_markdown: str,
+    verified_repro_markdown: str,
+    *,
+    include_repro: bool,
+    max_comment_chars: int,
+) -> str:
+    body = str(audit_markdown or "")
+    if max_comment_chars <= 0:
+        return ""
+    repro_block = str(verified_repro_markdown or "").strip() if include_repro else ""
+
+    prefix = body
+    suffix = ""
+    if _STATS_FOOTER_MARKER in body:
+        idx = body.find(_STATS_FOOTER_MARKER)
+        prefix = body[:idx].rstrip()
+        suffix = body[idx:]
+    elif _STATS_FOOTER_ALT_MARKER in body:
+        idx = body.find(_STATS_FOOTER_ALT_MARKER)
+        prefix = body[:idx].rstrip()
+        suffix = "\n\n" + body[idx:]
+
+    notice = "\n\n... [review truncated to fit GitHub comment limit]"
+    if not repro_block:
+        if len(body) <= max_comment_chars:
+            return body
+        if suffix and len(suffix) + len(notice) < max_comment_chars:
+            trimmed_prefix = _truncate_markdown_balanced(
+                prefix, max_comment_chars - len(suffix), notice=notice
+            )
+            candidate = f"{trimmed_prefix}{suffix}"
+            if len(candidate) <= max_comment_chars:
+                return candidate
+        return _truncate_markdown_balanced(body, max_comment_chars, notice=notice)
+
+    combined_main = f"{prefix.rstrip()}\n\n{repro_block}" if prefix.strip() else repro_block
+    full = f"{combined_main}{suffix}"
+    if len(full) <= max_comment_chars:
+        return full
+
+    # Reserve space for repro_block + stats footer intact first, truncating audit body prefix cleanly.
+    tail = (f"\n\n{repro_block}" if prefix.strip() else repro_block) + suffix
+    if prefix.strip() and len(tail) + len(notice) < max_comment_chars:
+        trimmed_prefix = _truncate_markdown_balanced(
+            prefix, max_comment_chars - len(tail), notice=notice
+        )
+        if trimmed_prefix:
+            candidate = f"{trimmed_prefix}{tail}"
+            if len(candidate) <= max_comment_chars:
+                return candidate
+
+    # If repro_block + footer leaves no room for the audit prefix (or exceeds max_comment_chars),
+    # keep the stats footer intact and fit balanced prefix (omitting repro_block) or balanced repro_block.
+    if suffix and len(suffix) < max_comment_chars:
+        rem_budget = max_comment_chars - len(suffix)
+        if prefix.strip():
+            omit_note = "\n\n... [review truncated; verified repro omitted to fit GitHub comment limit]"
+            if len(omit_note) >= rem_budget:
+                omit_note = notice
+            trimmed_prefix = _truncate_markdown_balanced(prefix, rem_budget, notice=omit_note)
+            candidate = f"{trimmed_prefix}{suffix}"
+            if len(candidate) <= max_comment_chars:
+                return candidate
+        trimmed_repro = _truncate_markdown_balanced(repro_block, rem_budget, notice=notice)
+        candidate = f"{trimmed_repro}{suffix}"
+        if len(candidate) <= max_comment_chars:
+            return candidate
+
+    return _truncate_markdown_balanced(full, max_comment_chars, notice=notice)
+
+
+def _mark_private_repro_bundle_published(
+    work_dir: Path,
+    hold_id: str,
+    published_at_utc: str,
+) -> None:
+    bundle = load_private_repro_bundle(work_dir, hold_id)
+    bundle["published"] = True
+    bundle["published_at_utc"] = published_at_utc
+    out_dir = Path(work_dir) / "private_repros"
+    json_path = out_dir / f"{hold_id}.json"
+    if json_path.is_symlink():
+        raise ValueError(f"Refusing symlink private repro bundle: {json_path}")
+    payload = json.dumps(bundle, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{json_path.name}.", suffix=".tmp", dir=str(out_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, json_path)
+        if os.name == "posix":
+            os.chmod(json_path, 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _clear_cli_held_review_if_present(work_dir: Path, pr_number: int) -> None:
+    cli_held_path = Path(work_dir) / "cli_held_reviews.json"
+    if not cli_held_path.is_file() or cli_held_path.is_symlink():
+        return
+    try:
+        raw = json.loads(cli_held_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(raw, dict) or str(pr_number) not in raw:
+        return
+    raw.pop(str(pr_number), None)
+    if not raw:
+        try:
+            cli_held_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    fd, tmp_name = tempfile.mkstemp(dir=str(cli_held_path.parent), prefix=".cli_held_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, cli_held_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _execute_publish_held_queue(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    publish_held_requests: Sequence[Mapping[str, Any]],
+    target_base_sha: str,
+    fork_token: str,
+    read_token: str,
+    get_app_token: Callable[[], str],
+    rest_client: GitHubClient,
+    state: dict[str, Any],
+    state_path: Path,
+    dry_run: bool,
+    secrets: Sequence[str],
+    notifier: DiscordWebhookNotifier,
+) -> tuple[bool, bool]:
+    """Process Priority-0 queued operator releases for held security reviews.
+
+    Returns (all_ok, conflicts_changed).
+    """
+    all_ok = True
+    conflicts_changed = False
+    completed_or_dropped: set[str] = set()
+
+    for req in publish_held_requests:
+        hold_id = str(req.get("hold_id") or "").strip()
+        include_repro = bool(req.get("include_repro", False))
+        try:
+            bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
+        except FileNotFoundError:
+            _log_err(
+                f"[P0 publish-held] Held bundle {hold_id} not found; dropping from queue.",
+                secrets,
+            )
+            completed_or_dropped.add(hold_id)
+            all_ok = False
+            continue
+        except Exception as exc:
+            _log_err(
+                f"[P0 publish-held] Failed to load held bundle {hold_id}: {_format_exc(exc)}",
+                secrets,
+            )
+            all_ok = False
+            continue
+
+        if dry_run:
+            _log_info(
+                f"[dry-run] [P0 publish-held] Would publish {hold_id} "
+                f"(source_kind={bundle.get('source_kind')}, include_repro={include_repro}, "
+                f"already_published={bool(bundle.get('published', False))}).",
+                secrets,
+            )
+            continue
+
+        if bool(bundle.get("published", False)):
+            _log_info(
+                f"[P0 publish-held] Held bundle {hold_id} was already published "
+                f"({bundle.get('published_at_utc') or 'earlier'}); skipping and dropping from queue.",
+                secrets,
+            )
+            completed_or_dropped.add(hold_id)
+            continue
+
+        source_kind = str(bundle.get("source_kind") or "").strip()
+        meta = bundle.get("publish_metadata") if isinstance(bundle.get("publish_metadata"), Mapping) else {}
+        help_wanted = bool(bundle.get("help_wanted", False))
+        degraded = bool(bundle.get("degraded", False))
+        title_str = str(bundle.get("title") or meta.get("pr_title") or hold_id)
+        publish_body = _compose_held_publish_markdown(
+            str(bundle.get("audit_markdown") or ""),
+            str(bundle.get("verified_repro_markdown") or ""),
+            include_repro=include_repro,
+            max_comment_chars=cfg.pipeline.max_comment_chars,
+        )
+
+        published_pr_num: int | None = None
+        published_pr_url = str(bundle.get("url") or "")
+        published_is_draft = False
+        published_action = "opened"
+        published_mode = "publish-held"
+        published_head_sha = str(bundle.get("head_sha") or "")
+        post_review_body = publish_body
+
+        try:
+            if source_kind in ("p1_upstream", "pending_conflict"):
+                sha = str(meta.get("head_sha") or bundle.get("head_sha") or "").strip()
+                up_base = str(meta.get("base_sha") or bundle.get("base_sha") or "").strip()
+                stored_target_base = str(meta.get("target_base_sha") or target_base_sha).strip() or target_base_sha
+                mode = str(meta.get("mode") or "fast_path").strip()
+                mirror_branch = str(meta.get("mirror_branch") or f"{ds.branch_prefix}{sha[:12]}").strip()
+                cherry_commit_sha = str(meta.get("cherry_commit_sha") or "").strip()
+                cherry_tree_sha = str(meta.get("cherry_tree_sha") or "").strip()
+                cherry_msg = str(meta.get("cherry_msg") or "")
+                pr_title = str(meta.get("pr_title") or title_str)
+                pr_body = str(
+                    meta.get("pr_body") or f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}"
+                )
+                draft_pr = bool(meta.get("draft", False))
+                auto_resolved = bool(meta.get("auto_resolved", False))
+                resolved_head_sha = str(meta.get("resolved_head_sha") or "").strip()
+                if auto_resolved and resolved_head_sha and not cherry_commit_sha:
+                    cherry_commit_sha = resolved_head_sha
+                raw_cfiles = meta.get("conflict_files")
+                conflict_files_list = (
+                    [str(f) for f in raw_cfiles if isinstance(f, str)]
+                    if isinstance(raw_cfiles, list)
+                    else []
+                )
+                raw_title = str(meta.get("raw_title") or pr_title)
+
+                if mode in ("cherry_picked", "original_commits"):
+                    need_prepare = not cherry_commit_sha
+                    if cherry_commit_sha:
+                        probe = run_git(
+                            ["cat-file", "-e", f"{cherry_commit_sha}^{{commit}}"],
+                            cwd=cfg.repository.clone_dir,
+                            check=False,
+                        )
+                        need_prepare = probe.returncode != 0
+                    if need_prepare and up_base and sha:
+                        prep_mode, prep_sha, prep_tree, prep_msg = _prepare_mirror_commit(
+                            cfg.repository.clone_dir,
+                            base_sha=up_base,
+                            head_sha=sha,
+                            target_base_sha=target_base_sha,
+                        )
+                        if prep_mode in ("fast_path", "original_commits", "cherry_picked"):
+                            mode = prep_mode
+                            cherry_commit_sha = "" if prep_mode == "fast_path" else prep_sha
+                            cherry_tree_sha = prep_tree
+                            cherry_msg = prep_msg
+                        else:
+                            raise RuntimeError(
+                                f"Cannot restore commit for held {source_kind} {hold_id}: _prepare_mirror_commit returned {prep_mode}"
+                            )
+
+                tok = get_app_token()
+                upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
+                created_pr_num_holder: list[int] = []
+                posted_comment_id_holder: list[int | None] = []
+
+                def _on_created_held(created_num: int, _created_url: str) -> None:
+                    created_pr_num_holder.append(created_num)
+
+                def _on_comment_held(_num: int, cid: int | None) -> None:
+                    posted_comment_id_holder.append(cid)
+
+                published_pr_url = _publish_branch_and_pr(
+                    cfg,
+                    ds,
+                    fork_token=fork_token,
+                    app_token=tok,
+                    rest_client=rest_client,
+                    mode=mode,
+                    head_sha=sha,
+                    target_base_sha=stored_target_base,
+                    mirror_branch=mirror_branch,
+                    cherry_commit_sha=cherry_commit_sha,
+                    cherry_tree_sha=cherry_tree_sha,
+                    cherry_msg="" if draft_pr else cherry_msg,
+                    pr_title=pr_title,
+                    pr_body=pr_body,
+                    audit_markdown=publish_body,
+                    help_wanted=help_wanted,
+                    upstream_labels=upstream_labels,
+                    on_pr_created=_on_created_held,
+                    draft=draft_pr,
+                    marker_head_sha=cherry_commit_sha if auto_resolved else "",
+                    on_comment_posted=_on_comment_held,
+                )
+                published_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
+                published_is_draft = draft_pr
+                published_action = "opened (unblocked conflict)" if source_kind == "pending_conflict" else "opened"
+                published_mode = mode
+                published_head_sha = str(meta.get("effective_audit_head") or cherry_commit_sha or sha)
+
+                if draft_pr and auto_resolved and published_pr_num is not None and cherry_commit_sha:
+                    auto_entry: dict[str, Any] = {
+                        "upstream_base_sha": up_base,
+                        "upstream_head_sha": sha,
+                        "mirror_branch": mirror_branch,
+                        "bot_pushed_sha": cherry_commit_sha,
+                        "conflict_files": conflict_files_list,
+                        "pr_title": pr_title,
+                    }
+                    if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
+                        auto_entry["last_comment_id"] = posted_comment_id_holder[0]
+                    state.setdefault("auto_resolved_prs", {})[str(published_pr_num)] = auto_entry
+                    state["last_target_base_sha"] = target_base_sha
+
+                pending_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
+                if sha in pending_map or sha in state.get("conflicts", []):
+                    pending_map.pop(sha, None)
+                    state["pending_conflicts"] = pending_map
+                    state["conflicts"] = [c for c in state.get("conflicts", []) if c != sha]
+                    conflicts_changed = True
+
+            elif source_kind == "auto_drop":
+                pr_num = int(meta.get("pr_number") or bundle.get("pr_number") or 0)
+                mirror_branch = str(meta.get("mirror_branch") or "").strip()
+                clean_push_sha = str(meta.get("clean_push_sha") or bundle.get("head_sha") or "").strip()
+                clean_mode = str(meta.get("clean_mode") or "cherry_picked").strip()
+                prior_comment_id = meta.get("prior_comment_id")
+                is_draft = bool(meta.get("is_draft", True))
+                node_id = str(meta.get("node_id") or "").strip()
+                drop_banner = str(meta.get("drop_banner") or "")
+                published_pr_url = str(
+                    meta.get("pr_url") or bundle.get("url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
+                )
+
+                fork_url = f"https://github.com/{ds.fork_repo}.git"
+                push_env = _git_auth_env_for_url(fork_url, fork_token)
+                run_git(
+                    ["push", "--force", "--", fork_url, f"{clean_push_sha}:refs/heads/{mirror_branch}"],
+                    cwd=cfg.repository.clone_dir,
+                    env=push_env,
+                    timeout_s=180.0,
+                )
+
+                comment_body = (
+                    drop_banner + publish_body
+                    if (drop_banner and not publish_body.startswith(drop_banner))
+                    else publish_body
+                )
+                tok = get_app_token()
+                _post_upstream_pr_comment_and_labels(
+                    cfg,
+                    ds,
+                    app_token=tok,
+                    rest_client=rest_client,
+                    pr_num=pr_num,
+                    audit_markdown=comment_body,
+                    help_wanted=help_wanted,
+                    upstream_labels=(),
+                    marker_head_sha=clean_push_sha,
+                    prior_comment_id=(
+                        prior_comment_id
+                        if isinstance(prior_comment_id, int) and not isinstance(prior_comment_id, bool)
+                        else None
+                    ),
+                    collapse_prior=True,
+                    secrets=secrets,
+                )
+
+                promoted = False
+                if is_draft:
+                    if not node_id:
+                        live_pr = _fetch_target_pr_by_number(rest_client, read_token, ds.target_repo, pr_num)
+                        if live_pr:
+                            node_id = str(live_pr.get("node_id") or "").strip()
+                    promoted = _promote_draft_pr_to_ready(
+                        rest_client,
+                        tok,
+                        node_id,
+                        pr_num=pr_num,
+                        secrets=secrets,
+                    )
+
+                auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
+                auto_map.pop(str(pr_num), None)
+                state["auto_resolved_prs"] = auto_map
+
+                published_pr_num = pr_num
+                published_is_draft = bool(is_draft and not promoted)
+                published_action = "promoted Draft -> Ready" if promoted else "updated"
+                published_mode = clean_mode
+                published_head_sha = clean_push_sha
+                post_review_body = comment_body
+
+            elif source_kind in ("p2_target_pr", "p0_manual_rereview", "cli_review_pr"):
+                pr_num = int(meta.get("pr_number") or bundle.get("pr_number") or 0)
+                head_sha = str(meta.get("head_sha") or bundle.get("head_sha") or "").strip()
+                update_labels = (
+                    False
+                    if source_kind == "p0_manual_rereview"
+                    else bool(meta.get("update_labels", True))
+                )
+                remove_queue_label = (
+                    False
+                    if source_kind == "p0_manual_rereview"
+                    else bool(meta.get("remove_queue_label", True))
+                )
+                prior_comment_id = meta.get("prior_comment_id")
+                collapse_prior = bool(meta.get("collapse_prior", True))
+                published_pr_url = str(
+                    bundle.get("url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
+                )
+
+                tok = get_app_token()
+                posted_cid = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token=tok,
+                    rest_client=rest_client,
+                    pr_number=pr_num,
+                    audit_markdown=publish_body,
+                    help_wanted=help_wanted,
+                    remove_queue_label=remove_queue_label,
+                    head_sha=head_sha,
+                    prior_comment_id=(
+                        prior_comment_id
+                        if isinstance(prior_comment_id, int)
+                        and not isinstance(prior_comment_id, bool)
+                        and prior_comment_id > 0
+                        else None
+                    ),
+                    collapse_prior=collapse_prior,
+                    update_labels=update_labels,
+                    secrets=secrets,
+                )
+
+                pr_reviews_map = _normalize_pr_reviews(state.get("pr_reviews"))
+                pr_key = str(pr_num)
+                existing_rec = dict(pr_reviews_map.get(pr_key) or {"count": 1, "last_head_sha": head_sha})
+                existing_rec.pop("security_hold", None)
+                if head_sha:
+                    existing_rec["last_head_sha"] = head_sha
+                if isinstance(posted_cid, int) and not isinstance(posted_cid, bool) and posted_cid > 0:
+                    existing_rec["last_comment_id"] = posted_cid
+                pr_reviews_map[pr_key] = existing_rec
+                state["pr_reviews"] = pr_reviews_map
+                _clear_cli_held_review_if_present(cfg.repository.work_dir, pr_num)
+
+                published_pr_num = pr_num
+                published_is_draft = bool(meta.get("is_draft", False))
+                published_action = "reviewed"
+                published_mode = "publish-held"
+                published_head_sha = head_sha
+            else:
+                raise ValueError(f"Unsupported held bundle source_kind: {source_kind!r}")
+        except Exception as exc:
+            _log_err(
+                f"[P0 publish-held] Failed to publish held bundle {hold_id} ({source_kind}): {_format_exc(exc)}",
+                secrets,
+            )
+            all_ok = False
+            continue
+
+        published_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _mark_private_repro_bundle_published(cfg.repository.work_dir, hold_id, published_at_utc)
+        for h_item in state.get("held_security_reviews") or []:
+            if isinstance(h_item, dict) and h_item.get("hold_id") == hold_id:
+                h_item["published"] = True
+                h_item["published_at_utc"] = published_at_utc
+        save_direct_sync_state(state_path, state)
+        completed_or_dropped.add(hold_id)
+
+        _log_info(
+            f"[P0 publish-held] Published held review {hold_id} ({source_kind}, "
+            f"include_repro={include_repro}): {published_pr_url}",
+            secrets,
+        )
+        notifier.notify_pr_posted(
+            pr_url=published_pr_url,
+            title=title_str,
+            pr_number=published_pr_num,
+            is_draft=published_is_draft,
+            action=published_action,
+            mode=published_mode,
+            help_wanted=help_wanted,
+            degraded=degraded,
+        )
+        _run_post_review_after_publish(
+            cfg,
+            posted_review=post_review_body,
+            pr_url=published_pr_url,
+            pr_number=published_pr_num,
+            title=title_str,
+            head_sha=published_head_sha,
+            action=published_action,
+            mode=published_mode,
+            pipeline_result=None,
+            notifier=notifier,
+            dry_run=dry_run,
+            secrets=secrets,
+        )
+
+    if not dry_run and completed_or_dropped:
+        latest_q = load_publish_held_queue(cfg.repository.work_dir)
+        still_pending = [item for item in latest_q if str(item["hold_id"]) not in completed_or_dropped]
+        save_publish_held_queue(cfg.repository.work_dir, still_pending)
+
+    return all_ok, conflicts_changed
+
+
 def _reconcile_auto_resolved_prs(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -3367,6 +4219,49 @@ def _reconcile_auto_resolved_prs(
             deferred = True
             continue
         _update_quota_alert_state(notifier, state, state_path, blocked=False, dry_run=dry_run)
+
+        if audit_res.security_hold:
+            drop_banner_held = (
+                f"> ✅ **Auto-resolved conflict dropped:** Upstream commits from `{up_head[:12]}` now apply cleanly "
+                f"onto `{ds.target_base}` (`{target_base_sha[:12]}`). Replaced branch with unmodified upstream commits "
+                "and ran a fresh audit below.\n\n"
+            )
+            auto_pr_url_held = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
+            auto_map.pop(pr_key, None)
+            dirty_state = True
+            daily_count, processed_new, _, _ = _handle_security_hold(
+                cfg,
+                source_kind="auto_drop",
+                pr_number=pr_num,
+                base_sha=target_base_sha,
+                head_sha=clean_push_sha,
+                title=pr_title_str,
+                url=auto_pr_url_held,
+                ref_label=f"{ds.target_repo}#{pr_num} ({up_head[:12]})",
+                result=audit_res,
+                publish_metadata={
+                    "pr_number": pr_num,
+                    "pr_url": auto_pr_url_held,
+                    "mirror_branch": entry["mirror_branch"],
+                    "clean_mode": clean_mode,
+                    "clean_push_sha": clean_push_sha,
+                    "upstream_base_sha": up_base,
+                    "upstream_head_sha": up_head,
+                    "target_base_sha": target_base_sha,
+                    "prior_comment_id": entry.get("last_comment_id"),
+                    "is_draft": bool(pr_obj.get("draft") is True),
+                    "node_id": str(pr_obj.get("node_id") or "").strip(),
+                    "drop_banner": drop_banner_held,
+                },
+                state=state,
+                state_path=state_path,
+                daily_count=daily_count,
+                processed_new=processed_new,
+                notifier=notifier,
+                secrets=secrets,
+                target_repo=ds.target_repo,
+            )
+            continue
 
         # Force-push clean unmodified upstream commits to the mirror branch.
         fork_url = f"https://github.com/{ds.fork_repo}.git"
@@ -4064,6 +4959,47 @@ def _reconcile_pending_conflicts(
             continue
         _update_quota_alert_state(notifier, state, state_path, blocked=False, dry_run=dry_run)
 
+        if audit_res.security_hold:
+            _remove_conflict(sha)
+            daily_count, processed_new, _, _ = _handle_security_hold(
+                cfg,
+                source_kind="pending_conflict",
+                pr_number=None,
+                base_sha=up_base,
+                head_sha=sha,
+                title=pr_title,
+                url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+                ref_label=short_sha,
+                result=audit_res,
+                publish_metadata={
+                    "mode": mode,
+                    "base_sha": up_base,
+                    "head_sha": sha,
+                    "target_base_sha": target_base_sha,
+                    "mirror_branch": mirror_branch,
+                    "cherry_commit_sha": cherry_commit_sha,
+                    "cherry_tree_sha": cherry_tree_sha,
+                    "cherry_msg": "" if draft_pr else cherry_msg,
+                    "pr_title": pr_title,
+                    "pr_body": pr_body,
+                    "draft": draft_pr,
+                    "auto_resolved": mode == "auto_resolved",
+                    "resolved_head_sha": cherry_commit_sha if mode == "auto_resolved" else "",
+                    "conflict_files": list(conflict_files_list),
+                    "conflict_pr_body_note": conflict_pr_body_note,
+                    "raw_title": raw_title,
+                    "effective_audit_head": effective_audit_head,
+                },
+                state=state,
+                state_path=state_path,
+                daily_count=daily_count,
+                processed_new=processed_new,
+                notifier=notifier,
+                secrets=secrets,
+                target_repo=ds.target_repo,
+            )
+            continue
+
         tok = get_app_token()
         upstream_labels = _extract_upstream_pr_labels(rest_client, fork_token, sha, raw_title)
         created_pr_num_box: list[int] = []
@@ -4233,11 +5169,17 @@ def run_direct_sync_cycle(
         _prune_expired_pending_audits(cfg.repository.work_dir)
 
     manual_requests = load_manual_rereview_queue(cfg.repository.work_dir)
+    publish_held_requests = load_publish_held_queue(cfg.repository.work_dir)
     daily = _normalize_daily_reviews(state.get("daily_reviews"))
     state["daily_reviews"] = daily
     daily_count = int(daily["count"])
     has_pending = (not dry_run) and _has_pending_audits(cfg.repository.work_dir)
-    if daily_count >= ds.max_reviews_per_day and not has_pending and not manual_requests:
+    if (
+        daily_count >= ds.max_reviews_per_day
+        and not has_pending
+        and not manual_requests
+        and not publish_held_requests
+    ):
         _log_info(
             f"Reached global daily review cap ({daily_count}/{ds.max_reviews_per_day} for {daily['date']} UTC); "
             f"skipping reviews until tomorrow.",
@@ -4276,6 +5218,7 @@ def run_direct_sync_cycle(
         and not has_auto_resolved_to_check
         and not has_pending_conflicts_to_check
         and not manual_requests
+        and not publish_held_requests
     ):
         if not dry_run and state.get("last_target_base_sha") != target_base_sha:
             state["last_target_base_sha"] = target_base_sha
@@ -4349,6 +5292,8 @@ def run_direct_sync_cycle(
         active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
         if cfg.pipeline.test_auditor:
             active_names.add(cfg.pipeline.test_auditor)
+        if cfg.pipeline.repro_verifier:
+            active_names.add(cfg.pipeline.repro_verifier)
         has_worker = bool(cfg.audit_worker and cfg.audit_worker.url)
         if has_worker or any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):
             pf_ok, pf_results = run_preflight_checks(cfg, force=False)
@@ -4363,6 +5308,28 @@ def run_direct_sync_cycle(
 
     conflicts_changed = False
     try:
+        # --- Priority 0a: Operator-queued releases for held security reviews ---
+        if publish_held_requests:
+            held_ok, held_conflicts_changed = _execute_publish_held_queue(
+                cfg,
+                ds,
+                publish_held_requests=publish_held_requests,
+                target_base_sha=target_base_sha,
+                fork_token=fork_token,
+                read_token=read_token,
+                get_app_token=_get_app_token,
+                rest_client=rest_client,
+                state=state,
+                state_path=state_path,
+                dry_run=dry_run,
+                secrets=all_secrets,
+                notifier=effective_notifier,
+            )
+            if not held_ok:
+                all_ok = False
+            if held_conflicts_changed:
+                conflicts_changed = True
+
         # --- Priority 0: Operator-queued manual PR re-reviews (never modifies PR labels) ---
         if manual_requests:
             pr_reviews_p0 = _normalize_pr_reviews(state.get("pr_reviews"))
@@ -4372,6 +5339,7 @@ def run_direct_sync_cycle(
                 pr_num = int(req["pr_number"])
                 req_allow_dynamic = bool(req.get("allow_dynamic", True))
                 req_collapse_prior = bool(req.get("collapse_prior", True))
+                req_allow_security_publish = bool(req.get("allow_security_publish", False))
                 if dry_run:
                     _log_info(
                         f"[dry-run] [P0 manual-rereview] Would re-review {ds.target_repo}#{pr_num} "
@@ -4541,6 +5509,46 @@ def run_direct_sync_cycle(
                     if req_collapse_prior and isinstance(prior_cid, int) and not isinstance(prior_cid, bool) and prior_cid > 0
                     else None
                 )
+                if result.security_hold and not req_allow_security_publish:
+                    pr_entry_held: dict[str, Any] = {
+                        "count": pr_count + 1,
+                        "last_head_sha": resolved_head,
+                        "security_hold": True,
+                    }
+                    if isinstance(prior_cid, int) and not isinstance(prior_cid, bool) and prior_cid > 0:
+                        pr_entry_held["last_comment_id"] = prior_cid
+                    pr_reviews_p0[pr_key] = pr_entry_held
+                    state["pr_reviews"] = pr_reviews_p0
+                    completed_or_dropped_p0.add(pr_num)
+                    daily_count, processed_new, _, _ = _handle_security_hold(
+                        cfg,
+                        source_kind="p0_manual_rereview",
+                        pr_number=pr_num,
+                        base_sha=diff_base,
+                        head_sha=resolved_head,
+                        title=pr_title_str,
+                        url=pr_html_url,
+                        ref_label=f"{ds.target_repo}#{pr_num}",
+                        result=result,
+                        publish_metadata={
+                            "pr_number": pr_num,
+                            "head_sha": resolved_head,
+                            "base_sha": diff_base,
+                            "remove_queue_label": False,
+                            "prior_comment_id": valid_prior_cid,
+                            "collapse_prior": req_collapse_prior,
+                            "update_labels": False,
+                            "is_draft": bool(pr_obj.get("draft", False)),
+                        },
+                        state=state,
+                        state_path=state_path,
+                        daily_count=daily_count,
+                        processed_new=processed_new,
+                        notifier=effective_notifier,
+                        secrets=all_secrets,
+                        target_repo=ds.target_repo,
+                    )
+                    continue
                 tok = _get_app_token()
                 try:
                     posted_cid = _post_target_pr_review_and_labels(
@@ -5238,6 +6246,48 @@ def run_direct_sync_cycle(
                     break
                 _update_quota_alert_state(effective_notifier, state, state_path, blocked=False, dry_run=dry_run)
 
+                if result.security_hold:
+                    _delete_pending_audit(cache_path)
+                    state["last_seen_sha"] = sha
+                    daily_count, processed_new, _, _ = _handle_security_hold(
+                        cfg,
+                        source_kind="p1_upstream",
+                        pr_number=None,
+                        base_sha=base_sha,
+                        head_sha=sha,
+                        title=pr_title,
+                        url=f"https://github.com/bitcoin/bitcoin/commit/{sha}",
+                        ref_label=short_sha,
+                        result=result,
+                        publish_metadata={
+                            "mode": mode,
+                            "base_sha": base_sha,
+                            "head_sha": sha,
+                            "target_base_sha": target_base_sha,
+                            "mirror_branch": mirror_branch,
+                            "cherry_commit_sha": cherry_commit_sha,
+                            "cherry_tree_sha": cherry_tree_sha,
+                            "cherry_msg": "" if draft_pr else cherry_msg,
+                            "pr_title": pr_title,
+                            "pr_body": pr_body,
+                            "draft": draft_pr,
+                            "auto_resolved": mode == "auto_resolved",
+                            "resolved_head_sha": cherry_commit_sha if mode == "auto_resolved" else "",
+                            "conflict_files": list(conflict_files_list),
+                            "conflict_pr_body_note": conflict_pr_body_note,
+                            "raw_title": raw_title,
+                            "effective_audit_head": effective_audit_head,
+                        },
+                        state=state,
+                        state_path=state_path,
+                        daily_count=daily_count,
+                        processed_new=processed_new,
+                        notifier=effective_notifier,
+                        secrets=all_secrets,
+                        target_repo=ds.target_repo,
+                    )
+                    continue
+
                 audit_markdown = result.final_markdown
                 help_wanted = bool(result.help_wanted)
                 degraded = bool(result.degraded)
@@ -5601,6 +6651,60 @@ def run_direct_sync_cycle(
                         continue
                     _update_quota_alert_state(effective_notifier, state, state_path, blocked=False, dry_run=dry_run)
 
+                    if result.security_hold:
+                        _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
+                        pr_entry_held_p2: dict[str, Any] = {
+                            "count": pr_count + 1,
+                            "last_head_sha": resolved_head,
+                            "security_hold": True,
+                        }
+                        if (
+                            isinstance(prior_comment_id, int)
+                            and not isinstance(prior_comment_id, bool)
+                            and prior_comment_id > 0
+                        ):
+                            pr_entry_held_p2["last_comment_id"] = prior_comment_id
+                        pr_reviews[pr_key] = pr_entry_held_p2
+                        state["pr_reviews"] = pr_reviews
+                        daily_count, processed_new, _, _ = _handle_security_hold(
+                            cfg,
+                            source_kind="p2_target_pr",
+                            pr_number=pr_num,
+                            base_sha=diff_base,
+                            head_sha=resolved_head,
+                            title=pr_title_str,
+                            url=pr_html_url,
+                            ref_label=f"{ds.target_repo}#{pr_num}",
+                            result=result,
+                            publish_metadata={
+                                "pr_number": pr_num,
+                                "head_sha": resolved_head,
+                                "base_sha": diff_base,
+                                "remove_queue_label": has_needs_audit,
+                                "prior_comment_id": (
+                                    prior_comment_id
+                                    if isinstance(prior_comment_id, int)
+                                    and not isinstance(prior_comment_id, bool)
+                                    else None
+                                ),
+                                "collapse_prior": bool(
+                                    pr_count > 0 or has_audited or has_prior_review_comment or has_needs_audit
+                                ),
+                                "update_labels": True,
+                                "is_draft": bool(pr_obj.get("draft", False)),
+                                "tier": tier,
+                                "reason": reason,
+                            },
+                            state=state,
+                            state_path=state_path,
+                            daily_count=daily_count,
+                            processed_new=processed_new,
+                            notifier=effective_notifier,
+                            secrets=all_secrets,
+                            target_repo=ds.target_repo,
+                        )
+                        continue
+
                     audit_markdown = result.final_markdown
                     help_wanted = bool(result.help_wanted)
                     degraded = bool(result.degraded)
@@ -5732,9 +6836,17 @@ def run_direct_sync_cycle(
 
 
 __all__ = [
+    "enqueue_manual_rereview",
+    "enqueue_publish_held",
     "load_direct_sync_state",
+    "load_manual_rereview_queue",
+    "load_publish_held_queue",
+    "manual_rereview_queue_path",
     "pending_audits_dir",
+    "publish_held_queue_path",
     "run_direct_sync_cycle",
     "save_direct_sync_state",
+    "save_manual_rereview_queue",
+    "save_publish_held_queue",
     "state_file_path",
 ]

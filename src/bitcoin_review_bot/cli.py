@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
+import json
 import math
+import os
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from bitcoin_review_bot.backends import SUPPORTED_BACKEND_KINDS
 from bitcoin_review_bot.backends.base import redact_secrets
@@ -26,6 +30,7 @@ from bitcoin_review_bot.config import (
 )
 from bitcoin_review_bot.direct_sync import (
     enqueue_manual_rereview,
+    enqueue_publish_held,
     run_direct_sync_cycle,
 )
 from bitcoin_review_bot.github_client import (
@@ -45,6 +50,7 @@ from bitcoin_review_bot.pipeline import (
 )
 from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
 from bitcoin_review_bot.prompt import _TRIAGE_RE
+from bitcoin_review_bot.repro_verify import generate_hold_id, persist_private_repro_bundle
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -220,7 +226,110 @@ def _run_standalone_post_review(
         )
 
 
-def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) -> bool:
+def cli_held_reviews_path(work_dir: Path) -> Path:
+    return Path(work_dir) / "cli_held_reviews.json"
+
+
+def _load_cli_held_reviews(work_dir: Path) -> dict[str, dict[str, Any]]:
+    path = cli_held_reviews_path(work_dir)
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.isdigit() or not isinstance(val, Mapping):
+            continue
+        head_sha = str(val.get("head_sha") or "").strip()
+        if not head_sha:
+            continue
+        cleaned[key] = {
+            "pr_number": int(key),
+            "head_sha": head_sha,
+            "hold_id": str(val.get("hold_id") or "").strip(),
+            "created_at_utc": str(val.get("created_at_utc") or "").strip(),
+        }
+    return cleaned
+
+
+def _save_cli_held_reviews(work_dir: Path, data: Mapping[str, Mapping[str, Any]]) -> None:
+    path = cli_held_reviews_path(work_dir)
+    if not data:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(dict(data), indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".cli_held_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _record_cli_held_review(work_dir: Path, pr_number: int, head_sha: str, hold_id: str) -> None:
+    data = _load_cli_held_reviews(work_dir)
+    data[str(pr_number)] = {
+        "pr_number": pr_number,
+        "head_sha": head_sha,
+        "hold_id": hold_id,
+        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    _save_cli_held_reviews(work_dir, data)
+
+
+def _clear_cli_held_review(work_dir: Path, pr_number: int) -> None:
+    data = _load_cli_held_reviews(work_dir)
+    if str(pr_number) in data:
+        data.pop(str(pr_number), None)
+        _save_cli_held_reviews(work_dir, data)
+
+
+def _summarize_cli_hold_alert(
+    result: PipelineResult,
+    secrets: Sequence[str],
+) -> tuple[str, str]:
+    repro = result.repro_result
+    if repro is None or not repro.results:
+        return "SECURITY_HOLD", ""
+    sec_results = [r for r in repro.results if r.security_sensitive]
+    chosen = sec_results or [
+        r
+        for r in repro.results
+        if r.outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API", "PRE_EXISTING")
+    ] or list(repro.results)
+    outcomes = list(dict.fromkeys(r.outcome for r in chosen if r.outcome))
+    outcome_str = ", ".join(outcomes) if outcomes else "SECURITY_HOLD"
+    summary_parts: list[str] = []
+    for r in chosen[:2]:
+        detail = r.repro_command or r.target_file or r.mode
+        bit = f"[{r.severity}] {r.finding_title}: {r.outcome}"
+        if detail:
+            bit += f" ({detail})"
+        summary_parts.append(bit)
+    return redact_secrets(outcome_str, secrets), redact_secrets("; ".join(summary_parts), secrets)
+
+
+def _process_pr(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    *,
+    secrets: Sequence[str],
+    allow_security_publish: bool = False,
+) -> bool:
     if pr.is_cross_repository:
         _log_stderr(
             f"Refusing cross-repository fork PR #{pr.number} (isCrossRepository=true).",
@@ -244,6 +353,86 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
             secrets,
         )
         return False
+
+    if result.security_hold and not allow_security_publish:
+        effective_secrets = list(secrets)
+        for resolver in (resolve_post_review_webhook_url, resolve_webhook_url):
+            try:
+                url_val = resolver(cfg.webhook)
+            except ConfigError:
+                url_val = ""
+            if url_val and url_val not in effective_secrets:
+                effective_secrets.append(url_val)
+
+        hold_id = generate_hold_id(pr_number=pr.number, head_sha=pr.head_sha)
+        reasons: list[str] = []
+        if result.repro_result is not None:
+            for item in result.repro_result.security_hold_reasons:
+                cleaned = str(item or "").strip()
+                if cleaned and cleaned not in reasons:
+                    reasons.append(cleaned)
+        if result.security_hold_reason and result.security_hold_reason.strip():
+            for part in result.security_hold_reason.split("; "):
+                cleaned = part.strip()
+                if cleaned and cleaned not in reasons:
+                    reasons.append(cleaned)
+
+        bundle_md_path = persist_private_repro_bundle(
+            cfg.repository.work_dir,
+            hold_id=hold_id,
+            target_repo=cfg.repository.owner_repo,
+            source_kind="cli_review_pr",
+            pr_number=pr.number,
+            head_sha=pr.head_sha,
+            base_sha=pr.base_sha,
+            title=pr.title,
+            url=pr.url,
+            audit_markdown=result.final_markdown,
+            help_wanted=bool(result.help_wanted),
+            degraded=bool(result.degraded),
+            security_hold_reasons=reasons,
+            repro_summary=result.repro_result,
+            publish_metadata={
+                "pr_number": pr.number,
+                "head_sha": pr.head_sha,
+                "base_sha": pr.base_sha,
+                "owner_repo": cfg.repository.owner_repo,
+                "remove_queue_label": cfg.repository.queue_label in pr.labels,
+                "update_labels": True,
+            },
+            extra_secrets=effective_secrets,
+        )
+        _record_cli_held_review(cfg.repository.work_dir, pr.number, pr.head_sha, hold_id)
+
+        reason_summary = redact_secrets(
+            "; ".join(reasons) or result.security_hold_reason or "Security-sensitive reproduced finding",
+            effective_secrets,
+        )
+        _log_info(
+            f"[SECURITY HOLD] PR #{pr.number} ({pr.head_sha[:12]}) held from public GitHub: {reason_summary}. "
+            f"Saved private bundle to {bundle_md_path}. "
+            f"Override via: review-pr {pr.number} --allow-security-publish (or queue-publish-held {hold_id})",
+            effective_secrets,
+        )
+        try:
+            override_url = resolve_post_review_webhook_url(cfg.webhook)
+        except ConfigError:
+            override_url = ""
+        outcome_str, repro_summary_str = _summarize_cli_hold_alert(result, effective_secrets)
+        notifier = DiscordWebhookNotifier(cfg.webhook, extra_secrets=effective_secrets)
+        notifier.notify_security_hold(
+            hold_id=hold_id,
+            ref_label=f"{cfg.repository.owner_repo}#{pr.number}",
+            title=pr.title,
+            outcome=outcome_str,
+            reason=reason_summary,
+            private_repro_path=str(bundle_md_path),
+            pr_number=pr.number,
+            repro_summary=repro_summary_str,
+            webhook_url_override=override_url,
+            extra_secrets=effective_secrets,
+        )
+        return True
 
     final_body = result.final_markdown
     if len(final_body) > cfg.pipeline.max_comment_chars:
@@ -286,6 +475,9 @@ def _process_pr(cfg: BotConfig, pr: PullRequestInfo, *, secrets: Sequence[str]) 
             _log_stderr(f"Failed to update labels on PR #{pr.number}: {exc}", secrets)
             return False
 
+    if allow_security_publish:
+        _clear_cli_held_review(cfg.repository.work_dir, pr.number)
+
     label_parts = [*(f"+{lbl}" for lbl in add_labels), *(f"-{lbl}" for lbl in remove_labels)]
     status_note = " (degraded fallback)" if result.degraded else ""
     if label_parts:
@@ -323,6 +515,7 @@ def _run_poll_cycle(cfg: BotConfig, *, secrets: Sequence[str]) -> bool:
         f"Found {len(prs)} pending '{cfg.repository.queue_label}' PR(s) on {cfg.repository.owner_repo}.",
         secrets,
     )
+    held_reviews = _load_cli_held_reviews(cfg.repository.work_dir)
     all_ok = True
     for pr in prs:
         if pr.is_cross_repository:
@@ -333,6 +526,16 @@ def _run_poll_cycle(cfg: BotConfig, *, secrets: Sequence[str]) -> bool:
         bad_reason = _validate_pr_metadata(pr)
         if bad_reason is not None:
             _log_stderr(f"Warning: skipping malformed PR #{pr.number} ({bad_reason}).", secrets)
+            continue
+        held_rec = held_reviews.get(str(pr.number))
+        if (
+            isinstance(held_rec, dict)
+            and str(held_rec.get("head_sha") or "").strip().lower() == pr.head_sha.strip().lower()
+        ):
+            _log_info(
+                f"Skipping PR #{pr.number} (held under security hold {held_rec.get('hold_id') or ''} at {pr.head_sha[:12]}).",
+                secrets,
+            )
             continue
         if not _process_pr(cfg, pr, secrets=secrets):
             all_ok = False
@@ -408,7 +611,13 @@ def _cmd_poll_loop(
                 pass
 
 
-def _cmd_review_pr(cfg: BotConfig, pr_number: int, *, secrets: Sequence[str]) -> int:
+def _cmd_review_pr(
+    cfg: BotConfig,
+    pr_number: int,
+    *,
+    secrets: Sequence[str],
+    allow_security_publish: bool = False,
+) -> int:
     if pr_number <= 0:
         _log_stderr(f"PR number must be > 0 (got {pr_number}).", secrets)
         return 2
@@ -436,7 +645,16 @@ def _cmd_review_pr(cfg: BotConfig, pr_number: int, *, secrets: Sequence[str]) ->
         if bad_reason is not None:
             _log_stderr(f"Refusing malformed PR #{pr.number}: {bad_reason}.", secrets)
             return 1
-        return 0 if _process_pr(cfg, pr, secrets=secrets) else 1
+        return (
+            0
+            if _process_pr(
+                cfg,
+                pr,
+                secrets=secrets,
+                allow_security_publish=allow_security_publish,
+            )
+            else 1
+        )
     except (CrossRepositoryError, GitHubClientError) as exc:
         _log_stderr(f"review-pr #{pr_number} failed: {exc}", secrets)
         return 1
@@ -610,6 +828,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="Pull request number to review.",
     )
+    review_pr.add_argument(
+        "--allow-security-publish",
+        action="store_true",
+        help="Override responsible-disclosure security hold and publish publicly if a security-sensitive repro is found.",
+    )
     _add_role_override_args(review_pr, default=argparse.SUPPRESS)
     sync_up = subparsers.add_parser(
         "sync-upstream",
@@ -658,6 +881,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --rereview-pr, leave previous bot review comments expanded.",
     )
+    sync_up.add_argument(
+        "--allow-security-publish",
+        action="store_true",
+        help="With --rereview-pr, override responsible-disclosure security hold and publish publicly.",
+    )
+    sync_up.add_argument(
+        "--publish-held",
+        action="append",
+        default=None,
+        metavar="HOLD_ID",
+        help="Queue a held security review (<HOLD_ID>) for Priority-0 publishing before syncing.",
+    )
+    sync_up.add_argument(
+        "--include-repro",
+        action="store_true",
+        help="With --publish-held, attach the verified PoC <details> snippet when publishing.",
+    )
     _add_role_override_args(sync_up, default=argparse.SUPPRESS)
     queue_rr = subparsers.add_parser(
         "queue-rereview",
@@ -677,6 +917,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-collapse-prior",
         action="store_true",
         help="Leave previous bot review comments expanded.",
+    )
+    queue_rr.add_argument(
+        "--allow-security-publish",
+        action="store_true",
+        help="Override responsible-disclosure security hold and publish publicly if a security-sensitive repro is found.",
+    )
+    queue_ph = subparsers.add_parser(
+        "queue-publish-held",
+        help="Enqueue a held security review (<HOLD_ID>) for Priority-0 publishing on the next sync-upstream cycle (zero extra LLM tokens).",
+    )
+    queue_ph.add_argument(
+        "hold_id",
+        type=str,
+        help="Hold ID from work_dir/private_repros/<HOLD_ID>.md.",
+    )
+    queue_ph.add_argument(
+        "--include-repro",
+        action="store_true",
+        help="Attach the verified PoC <details> snippet when publishing.",
     )
     check_credits = subparsers.add_parser(
         "check-credits",
@@ -702,6 +961,8 @@ def _validate_active_backend_kinds(cfg: BotConfig) -> None:
         role_entries.append(("test_auditor", cfg.pipeline.test_auditor))
     if cfg.pipeline.post_review_auditor:
         role_entries.append(("post_review_auditor", cfg.pipeline.post_review_auditor))
+    if cfg.pipeline.repro_verifier:
+        role_entries.append(("repro_verifier", cfg.pipeline.repro_verifier))
     for role, bname in role_entries:
         kind = cfg.backends[bname].kind
         if kind not in SUPPORTED_BACKEND_KINDS:
@@ -736,6 +997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 int(args.pr_number),
                 allow_dynamic=not bool(args.no_dynamic),
                 collapse_prior=not bool(args.no_collapse_prior),
+                allow_security_publish=bool(args.allow_security_publish),
             )
         except (ValueError, OSError) as exc:
             _log_stderr(f"Failed to queue re-review: {exc}")
@@ -743,7 +1005,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_label = cfg.direct_sync.target_repo if cfg.direct_sync else cfg.repository.owner_repo
         _log_info(
             f"Queued {target_label}#{entry['pr_number']} for Priority-0 re-review "
-            f"(allow_dynamic={entry['allow_dynamic']}, collapse_prior={entry['collapse_prior']}, update_labels=False)."
+            f"(allow_dynamic={entry['allow_dynamic']}, collapse_prior={entry['collapse_prior']}, "
+            f"allow_security_publish={entry['allow_security_publish']}, update_labels=False)."
+        )
+        return 0
+
+    if args.command == "queue-publish-held":
+        try:
+            entry = enqueue_publish_held(
+                cfg.repository.work_dir,
+                str(args.hold_id).strip(),
+                include_repro=bool(args.include_repro),
+            )
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            _log_stderr(f"Failed to queue held review release: {exc}")
+            return 2
+        _log_info(
+            f"Queued held review {entry['hold_id']} for Priority-0 publishing "
+            f"(include_repro={entry['include_repro']})."
         )
         return 0
 
@@ -771,8 +1050,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_poll_loop(cfg, args.interval, secrets=secrets)
         return _cmd_poll_once(cfg, secrets=secrets)
     if args.command == "review-pr":
-        return _cmd_review_pr(cfg, args.pr_number, secrets=secrets)
+        return _cmd_review_pr(
+            cfg,
+            args.pr_number,
+            secrets=secrets,
+            allow_security_publish=bool(args.allow_security_publish),
+        )
     if args.command == "sync-upstream":
+        if args.publish_held:
+            for hold_id_arg in args.publish_held:
+                try:
+                    enqueue_publish_held(
+                        cfg.repository.work_dir,
+                        str(hold_id_arg).strip(),
+                        include_repro=bool(args.include_repro),
+                    )
+                except (ValueError, FileNotFoundError, OSError) as exc:
+                    _log_stderr(f"Invalid --publish-held value {hold_id_arg!r}: {exc}", secrets)
+                    return 2
         if args.rereview_pr:
             for pr_num in args.rereview_pr:
                 try:
@@ -781,6 +1076,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         int(pr_num),
                         allow_dynamic=not bool(args.no_dynamic),
                         collapse_prior=not bool(args.no_collapse_prior),
+                        allow_security_publish=bool(args.allow_security_publish),
                     )
                 except (ValueError, OSError) as exc:
                     _log_stderr(f"Invalid --rereview-pr value {pr_num!r}: {exc}", secrets)
