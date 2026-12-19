@@ -424,6 +424,30 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertEqual(res["diagnostics"][0]["file"], "src/a.cpp")
             self.assertIn("1/2 files checked", res["error"])
 
+    def test_clang_tidy_workers_scaled_by_host_memory(self) -> None:
+        from bitcoin_audit_worker.tsan_matrix_runner import _compute_clang_tidy_workers
+
+        cfg_12g = DynamicConfig(build_jobs=4, max_worker_ram_gb=9, min_host_free_ram_gb=2)
+        with mock.patch(
+            "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
+            return_value=(11964.0, 9500.0),
+        ):
+            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 67), 2)
+
+        with mock.patch(
+            "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
+            return_value=(8192.0, 4000.0),
+        ):
+            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 67), 1)
+
+        cfg_32g = DynamicConfig(build_jobs=6, max_worker_ram_gb=20, min_host_free_ram_gb=4)
+        with mock.patch(
+            "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
+            return_value=(32768.0, 24000.0),
+        ):
+            self.assertEqual(_compute_clang_tidy_workers(cfg_32g, 67), 4)
+            self.assertEqual(_compute_clang_tidy_workers(cfg_32g, 2), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -650,6 +650,52 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertEqual(cands[0]["severity"], "Bug")
         self.assertIn("Null deref", cands[0]["title"])
 
+    def test_dynamic_repro_skipped_on_phase3a_diff_warnings_and_title_strips_bold(self) -> None:
+        warn_only_judge = (
+            "> **Risk:** Medium | **Triage:** `help-wanted`\n\n"
+            "## Code Quality & Test Coverage\n"
+            "- **`[Bug]`** *(dynamic-repro)* **Residual `-Wextra-semi` warning in `src/net.h:1307` "
+            "(`CConnman::ForEachNode(...) const`):** breaks `-Werror` builds.\n\n"
+            "Triage: help-wanted\n"
+        )
+        dyn_warn = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            markdown=(
+                "- **Build**: `PASS` (targets=all; elapsed=10.0s)\n"
+                "  - Diff compiler warnings (1):\n"
+                "    - `src/net.h:1307:6: warning: extra ';' [-Wextra-semi]`"
+            ),
+        )
+        # Already confirmed by Phase 3a build diff warnings -> skipped without calling Repro LLM
+        self.assertEqual(extract_candidate_repro_findings(warn_only_judge, dyn_warn), [])
+
+        # When Phase 3a had zero warnings and passed cleanly, do NOT skip a dynamic-repro bullet
+        dyn_clean = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            markdown="- **Build**: `PASS` (targets=all; elapsed=10.0s)",
+        )
+        clean_cands = extract_candidate_repro_findings(warn_only_judge, dyn_clean)
+        self.assertEqual(len(clean_cands), 1)
+        self.assertNotIn("**", clean_cands[0]["title"])
+        self.assertFalse(clean_cands[0]["title"].endswith(":"))
+
+        # Genuine code-reading [Bug] is still extracted even when Phase 3a also emitted build warnings
+        mixed_warn = (
+            warn_only_judge.replace(
+                "Triage: help-wanted\n",
+                "- **`[Bug]`** *(code-reading)* **UAF in `src/net.cpp:99`:** freed peer pointer.\n\n"
+                "Triage: help-wanted\n",
+            )
+        )
+        mixed_cands = extract_candidate_repro_findings(mixed_warn, dyn_warn, max_findings=2)
+        self.assertEqual(len(mixed_cands), 1)
+        self.assertEqual(mixed_cands[0]["severity"], "Bug")
+        self.assertEqual(mixed_cands[0]["title"], "UAF in `src/net.cpp:99`: freed peer pointer.")
+
 
 if __name__ == "__main__":
     unittest.main()

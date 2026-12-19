@@ -341,12 +341,14 @@ def format_dynamic_verification(
     build_ran = bool(build_map.get("ran", False))
     build_ok = bool(build_map.get("ok", True))
     skipped_no_cpp = bool(build_map.get("skipped_no_cpp_changes", False))
+    build_diff_warnings_count = 0
     if build_ran:
         sanitizers = str(build_map.get("sanitizers") or "")
         targets = _as_str_list(build_map.get("targets"))
         b_elapsed = _safe_float(build_map.get("elapsed_s", 0.0))
         ccache_rate = str(build_map.get("ccache_hit_rate") or "").strip()
         diff_warnings = _as_str_list(build_map.get("diff_warnings"))
+        build_diff_warnings_count = len(diff_warnings)
         b_status = "PASS" if build_ok else "FAIL"
         meta_bits = [f"targets={','.join(targets) or 'all'}", f"elapsed={b_elapsed:.1f}s"]
         if sanitizers:
@@ -376,6 +378,8 @@ def format_dynamic_verification(
 
     suites_map = data.get("suites") if isinstance(data.get("suites"), Mapping) else {}
     summary_bits: list[str] = []
+    if build_diff_warnings_count > 0:
+        summary_bits.append(f"build {build_diff_warnings_count} warn")
 
     ctest = suites_map.get("ctest_all") if isinstance(suites_map.get("ctest_all"), Mapping) else None
     if ctest and bool(ctest.get("ran", False)):

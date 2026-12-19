@@ -418,8 +418,23 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("[WARNING: SKIPPED ALL]", md)
         self.assertIn("AssertionError", md)
         self.assertIn("seeded_corpus=true", md)
+        self.assertIn("build 1 warn", summary)
         self.assertIn("FAILED", summary)
         self.assertIn("123.4s", summary)
+
+        # Clean build with 0 diff warnings omits "build N warn" from the one-line summary
+        clean_job = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 42.0,
+            "build": {"ran": True, "ok": True, "diff_warnings": [], "elapsed_s": 10.0},
+            "suites": {
+                "ctest_all": {"ran": True, "ok": True, "total": 10, "passed": 10, "failed": 0, "elapsed_s": 5.0},
+            },
+        }
+        _, clean_summary = format_dynamic_verification(clean_job, max_bytes=4000)
+        self.assertNotIn("build ", clean_summary)
+        self.assertIn("ctest 10/10", clean_summary)
 
         # UTF-8 byte cap enforcement
         capped_md, _ = format_dynamic_verification(sample_job, max_bytes=350)

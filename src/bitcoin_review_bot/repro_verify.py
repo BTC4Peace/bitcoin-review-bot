@@ -188,6 +188,13 @@ def _extract_phase3a_failure_markers(
     return failed_suites, failed_ids, compile_files
 
 
+def _has_phase3a_warning_signal(dyn_res: DynamicVerificationResult | None) -> bool:
+    """Return True when Phase 3a build completed with diff compiler warnings."""
+    if dyn_res is None or not dyn_res.ran:
+        return False
+    return "Diff compiler warnings (" in (dyn_res.markdown or "")
+
+
 def _matches_phase3a_failure(
     bullet_text: str,
     dyn_res: DynamicVerificationResult | None,
@@ -195,10 +202,15 @@ def _matches_phase3a_failure(
     failed_ids: set[str],
     compile_files: set[str],
 ) -> bool:
-    if dyn_res is None or not dyn_res.ran or dyn_res.all_passed:
+    if dyn_res is None or not dyn_res.ran:
+        return False
+    has_warning_signal = _has_phase3a_warning_signal(dyn_res)
+    if dyn_res.all_passed and not has_warning_signal:
         return False
     if _DYNAMIC_REPRO_TAG_RE.search(bullet_text):
         return True
+    if dyn_res.all_passed:
+        return False
 
     low_text = bullet_text.lower()
     for fid in failed_ids:
@@ -229,6 +241,8 @@ def _is_mutation_survivor_finding(first_line_rest: str) -> bool:
 def _clean_finding_title(first_line_rest: str, severity: str) -> str:
     cleaned = _PROVENANCE_PREFIX_RE.sub("", first_line_rest or "").strip()
     cleaned = re.sub(r"^[*_`:\-\u2014\s]+", "", cleaned)
+    cleaned = re.sub(r"(?<!\*)\*\*(?!\*)", "", cleaned)
+    cleaned = re.sub(r"[:\s]+$", "", cleaned)
     cleaned = " ".join(cleaned.split())
     if not cleaned:
         return f"{severity} finding"

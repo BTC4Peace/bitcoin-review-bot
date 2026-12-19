@@ -17,12 +17,19 @@ from pathlib import Path
 from typing import Any
 
 from bitcoin_audit_worker.git_sync import _remove_tree, run_git
-from bitcoin_audit_worker.proc_utils import scrub_subprocess_env
+from bitcoin_audit_worker.proc_utils import (
+    _effective_ram_limits_mb,
+    read_host_memory_mb,
+    scrub_subprocess_env,
+)
 
 logger = logging.getLogger("bitcoin_audit_worker.tsan_matrix")
 
 MAX_TAIL_BYTES = 8_192
 MAX_TIDY_DIAGNOSTICS = 50
+_CLANG_TIDY_MEM_PER_WORKER_MB = 2560.0
+_CLANG_TIDY_HOST_SAFETY_BUFFER_MB = 512.0
+_CLANG_TIDY_WORKER_OVERHEAD_MB = 1024.0
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
 
 _CTEST_SUMMARY_RE = re.compile(
@@ -566,6 +573,33 @@ def run_tsan_verify(
     )
 
 
+def _compute_clang_tidy_workers(config: Any, tu_count: int) -> int:
+    """Select bounded parallel clang-tidy worker count respecting CPU jobs and available host RAM."""
+    cpu_cap = min(4, max(1, int(getattr(config, "build_jobs", 1))), max(1, int(tu_count)))
+    if cpu_cap <= 1:
+        return 1
+
+    max_ram_gb = max(0.0, float(getattr(config, "max_worker_ram_gb", 0.0) or 0.0))
+    min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+
+    mem = read_host_memory_mb()
+    if mem is not None:
+        mem_total_mb, mem_avail_mb = mem
+        eff_max_mb, eff_min_free_mb = _effective_ram_limits_mb(max_ram_gb, min_free_gb, mem_total_mb)
+        host_headroom_mb = max(0.0, mem_avail_mb - eff_min_free_mb - _CLANG_TIDY_HOST_SAFETY_BUFFER_MB)
+        if eff_max_mb > 0.0:
+            budget_mb = min(host_headroom_mb, max(0.0, eff_max_mb - _CLANG_TIDY_WORKER_OVERHEAD_MB))
+        else:
+            budget_mb = host_headroom_mb
+    elif max_ram_gb > 0.0:
+        budget_mb = max(0.0, max_ram_gb * 1024.0 - _CLANG_TIDY_WORKER_OVERHEAD_MB)
+    else:
+        return cpu_cap
+
+    ram_cap = max(1, int(budget_mb // _CLANG_TIDY_MEM_PER_WORKER_MB))
+    return max(1, min(cpu_cap, ram_cap))
+
+
 def _default_clang_tidy_result() -> dict[str, Any]:
     return {
         "ran": False,
@@ -765,7 +799,7 @@ def run_clang_tidy(
     tidy_started = time.monotonic()
     tidy_deadline = min(deadline, tidy_started + float(config.clang_tidy_timeout_s))
     tidy_env = _base_ccache_env(config)
-    tidy_workers = min(4, max(1, int(getattr(config, "build_jobs", 1))), len(tu_args))
+    tidy_workers = _compute_clang_tidy_workers(config, len(tu_args))
     stop_event = threading.Event()
     os_err_holder: list[OSError] = []
 
