@@ -389,7 +389,7 @@ class PostReviewTests(unittest.TestCase):
                 backend_name="ds",
                 model="deepseek-reasoner",
                 body="ok",
-                usage=TokenUsage(prompt=1_600_000),
+                usage=TokenUsage(prompt=2_600_000),
                 elapsed_s=10.0,
                 rounds_used=5,
                 help_wanted=False,
@@ -402,7 +402,7 @@ class PostReviewTests(unittest.TestCase):
                 body="ok",
                 usage=TokenUsage(prompt=50_000),
                 elapsed_s=10.0,
-                rounds_used=14,
+                rounds_used=20,
                 help_wanted=False,
                 ok=True,
             ),
@@ -797,12 +797,12 @@ class PostReviewTests(unittest.TestCase):
             verified_count=1,
             security_hold=True,
             security_hold_reasons=("ASan crash in src/txgraph.cpp",),
-            writer_usage=TokenUsage(prompt=1_600_000, completion=500, total=1_600_500),
+            writer_usage=TokenUsage(prompt=2_600_000, completion=500, total=2_600_500),
             writer_elapsed_s=12.0,
             writer_rounds=4,
             reconcile_usage=TokenUsage(prompt=20_000, completion=500, total=20_500),
             reconcile_elapsed_s=4.0,
-            reconcile_rounds=14,
+            reconcile_rounds=20,
             total_worker_elapsed_s=18.5,
             results=(
                 ReproFindingResult(
@@ -866,6 +866,24 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("Token/round spike on Repro Verifier", joined_spikes)
         self.assertIn("Token/round spike on Judge (Reconcile)", joined_spikes)
 
+        # Normal thorough xhigh usage (14 rounds / 1.6M prompt tokens) must NOT trip spike alerts
+        normal_pipe = PipelineResult(
+            pr_number=89,
+            audit_b=StageResult(
+                stage_name="Audit B",
+                backend_name="agy",
+                model="gemini-4-neon-xhigh",
+                body="ok",
+                usage=TokenUsage(prompt=1_600_000),
+                elapsed_s=200.0,
+                rounds_used=14,
+                help_wanted=False,
+                ok=True,
+            ),
+        )
+        normal_flags = run_deterministic_review_checks(clean_review, pipeline_result=normal_pipe)
+        self.assertEqual(normal_flags, [])
+
         # 3. <bot_stats> surfaces repro metrics & hold status while preserving exact 8 outer XML tags
         payload = DiffPayload(
             base_sha="a" * 40,
@@ -884,7 +902,7 @@ class PostReviewTests(unittest.TestCase):
             payload=payload,
         )
         self.assertIn("- Repro Verifier: OK | rounds=4 |", content)
-        self.assertIn("- Judge (Reconcile): OK | rounds=14 |", content)
+        self.assertIn("- Judge (Reconcile): OK | rounds=20 |", content)
         self.assertIn("Repro verification: ran=True | verified=1 | disproved=0", content)
         self.assertIn("&lt;/bot_stats>", content)
         self.assertIn("Security hold: True", content)

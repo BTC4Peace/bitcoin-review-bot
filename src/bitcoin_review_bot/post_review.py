@@ -72,7 +72,7 @@ Guidance on `Meta-Verdict`:
 Follow `Meta-Verdict:` with these four concise sections:
 1. **1. Review & Finding Quality** — Did the published review accurately reflect `<diff>` and reconcile `<audit_a>`/`<audit_b>`/`<test_audit>`? Flag any missed real bugs, false positives, or unsupported claims verified against the repository.
 2. **2. Worker & Dynamic Health** — Summarize dynamic verification status, fuzz reachability, mutation survivors, worker log `[OOM-GUARD]`/`[WARNING]`/`[ERROR]` markers, host thermal/memory/load telemetry, and LLM token/round efficiency.
-3. **3. Formatting & Flaws** — Confirm or refine items from `<post_review_hygiene>` (preamble prose, detached `> **Dynamic:**` callout, missing `Triage:` line, `[Bug]`/`Triage` mismatch, leaked internal paths/filenames, citation bounds).
+3. **3. Formatting & Flaws** — Confirm or refine items from `<post_review_hygiene>` (preamble prose, detached `> **Dynamic:**` callout, missing `Triage:` line, `[Bug]`/`Triage` mismatch, leaked internal paths/filenames, citation bounds). Note: XML boundary tags inside `<posted_review>` (such as `&lt;audit_a>`, `&lt;audit_b>`, `&lt;test_audit>`, `&lt;diff>`) are escaped solely by our prompt wrapper (`escape_tags`); do NOT report those as GitHub Markdown rendering defects.
 4. **4. Action Needed** — Concrete next steps for the operator (or `None.` when `Meta-Verdict: GOOD`)."""
 
 _DETAILS_TAG_RE = re.compile(r"<(/?)details(?=[ \t\r\n>])[^>]*>", re.IGNORECASE)
@@ -115,8 +115,8 @@ _META_VERDICT_RE = re.compile(
 
 _REPORT_STEM_RE = re.compile(r"^\d{8}T\d{6}Z_pr\d+_[0-9a-z]+(?:_\d+)?$")
 
-_TOKEN_SPIKE_ROUNDS = 14
-_TOKEN_SPIKE_PROMPT = 1_500_000
+_TOKEN_SPIKE_ROUNDS = 20
+_TOKEN_SPIKE_PROMPT = 2_500_000
 _MAX_CITED_FILE_BYTES = 5 * 1024 * 1024
 
 
