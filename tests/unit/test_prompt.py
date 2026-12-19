@@ -31,6 +31,7 @@ from bitcoin_review_bot.prompt import (
     neutralize_github_refs,
     sanitize_markdown,
     strip_leading_review_preamble,
+    strip_provenance_tags,
 )
 
 
@@ -79,12 +80,11 @@ class PromptTests(unittest.TestCase):
             self.assertIn("In-tree caller reachability", judge_prompt)
             self.assertIn("Concrete trigger & trace", judge_prompt)
             for tag in (
-                "*(code-reading)*",
                 "*(dynamic-repro)*",
                 "*(mutation-survivor)*",
-                "*(repro-verified)*",
             ):
                 self.assertIn(tag, judge_prompt)
+            self.assertIn("never add `*(code-reading)*`", judge_prompt)
 
         for test_prompt in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
             self.assertIn("MAX_NODES", test_prompt)
@@ -156,7 +156,6 @@ class PromptTests(unittest.TestCase):
                 "TIMEOUT",
                 "SKIPPED",
                 "*(repro-verified)*",
-                "*(code-reading)*",
                 "Top Verdict Callout",
                 "Triage: help-wanted",
                 "Triage: routine",
@@ -572,6 +571,37 @@ class PromptTests(unittest.TestCase):
         # 3. Never strips real structured Markdown before a later `> **Risk:**` mention
         structured = "## Findings\n- Something important\n\n> **Risk:** Medium"
         self.assertEqual(strip_leading_review_preamble(structured), structured)
+
+    def test_strip_provenance_tags_preserves_fences_and_optional_repro_verified(self) -> None:
+        raw = (
+            "## Code Quality & Test Coverage\n"
+            "- **`[Bug]`** *(dynamic-repro)* **Residual warning in `src/net.h:1307`:** details.\n"
+            "- **`[Bug]`** *(repro-verified)* **Crash in `src/validation.cpp:120`:** verified.\n"
+            "- **`[Risk]`** *(mutation-survivor)* **Uncovered disjunction (`src/init.cpp:2324`):** gap.\n"
+            "- **`[Follow-up]`** *(code-reading)* *(mutation-survivor)* Stacked tag note.\n"
+            "- **`[Nit]`** *(code-reading)* Small cleanup.\n"
+            "- **`[Risk]`** Prose mentioning (mutation-survivor) later in sentence stays.\n"
+            "```markdown\n"
+            "- **`[Bug]`** *(code-reading)* Example inside code fence stays untouched.\n"
+            "```\n"
+        )
+        stripped_default = strip_provenance_tags(raw, keep_repro_verified=False)
+        self.assertNotIn("*(dynamic-repro)*", stripped_default)
+        self.assertNotIn("*(mutation-survivor)*", stripped_default)
+        self.assertNotIn("*(repro-verified)*", stripped_default)
+        self.assertIn("- **`[Bug]`** **Residual warning in `src/net.h:1307`:** details.", stripped_default)
+        self.assertIn("- **`[Bug]`** **Crash in `src/validation.cpp:120`:** verified.", stripped_default)
+        self.assertIn("- **`[Risk]`** **Uncovered disjunction (`src/init.cpp:2324`):** gap.", stripped_default)
+        self.assertIn("- **`[Follow-up]`** Stacked tag note.", stripped_default)
+        self.assertIn("- **`[Nit]`** Small cleanup.", stripped_default)
+        self.assertIn("Prose mentioning (mutation-survivor) later in sentence stays.", stripped_default)
+        self.assertIn("- **`[Bug]`** *(code-reading)* Example inside code fence stays untouched.", stripped_default)
+
+        stripped_keep = strip_provenance_tags(raw, keep_repro_verified=True)
+        self.assertIn("- **`[Bug]`** *(repro-verified)* **Crash in `src/validation.cpp:120`:** verified.", stripped_keep)
+        self.assertNotIn("*(dynamic-repro)*", stripped_keep)
+        self.assertNotIn("*(mutation-survivor)*", stripped_keep)
+        self.assertIn("- **`[Nit]`** Small cleanup.", stripped_keep)
 
 
 if __name__ == "__main__":

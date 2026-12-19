@@ -2322,7 +2322,15 @@ class PipelineTests(unittest.TestCase):
                         "agy_cli",
                         [
                             _stage_ok("Audit B", "agy_cli", "B"),
-                            _stage_ok("Judge", "agy_cli", "> **Risk:** Low | **Triage:** `routine`\n\n## Summary\nClean.\n\nTriage: routine"),
+                            _stage_ok(
+                                "Judge",
+                                "agy_cli",
+                                "> **Risk:** Low | **Triage:** `routine`\n\n## Summary\nClean.\n\n"
+                                "## Code Quality & Test Coverage\n"
+                                "- **`[Risk]`** *(mutation-survivor)* Uncovered branch.\n"
+                                "- **`[Nit]`** *(code-reading)* Minor cleanup.\n\n"
+                                "Triage: routine",
+                            ),
                         ],
                     ),
                     "repro_backend": repro_stub_routine,
@@ -2336,6 +2344,10 @@ class PipelineTests(unittest.TestCase):
             self.assertIsNone(res_routine.repro_result)
             self.assertEqual(len(repro_stub_routine.requests), 0)
             self.assertEqual(len(worker_routine.repro_calls), 0)
+            self.assertNotIn("*(mutation-survivor)*", res_routine.final_markdown)
+            self.assertNotIn("*(code-reading)*", res_routine.final_markdown)
+            self.assertIn("- **`[Risk]`** Uncovered branch.", res_routine.final_markdown)
+            self.assertIn("- **`[Nit]`** Minor cleanup.", res_routine.final_markdown)
 
             # 2. help-wanted + compile retry + REPRODUCED_REGRESSION + Pass 2 promotion + dynamic callout + Verified Repro <details>
             pass1_hw = (

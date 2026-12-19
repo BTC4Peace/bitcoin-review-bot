@@ -47,6 +47,7 @@ from bitcoin_review_bot.prompt import (
     inject_dynamic_callout,
     sanitize_markdown,
     strip_leading_review_preamble,
+    strip_provenance_tags,
     with_audit_lens,
 )
 from bitcoin_review_bot.repro_verify import (
@@ -1316,6 +1317,9 @@ def run_review_pipeline(
     security_hold_reason = "; ".join(hold_reasons_acc)
     if security_hold:
         cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason, extra_secrets)})")
+
+    has_verified_repro = bool(repro_summary is not None and repro_summary.verified_count > 0)
+    clean_body = strip_provenance_tags(clean_body, keep_repro_verified=has_verified_repro)
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
