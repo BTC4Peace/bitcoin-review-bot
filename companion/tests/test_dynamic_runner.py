@@ -28,6 +28,7 @@ from bitcoin_audit_worker.dynamic_runner import (
     DynamicJobManager,
     DynamicRunner,
     _compute_all_passed,
+    _format_fuzz_cov_detail,
     _run_subprocess,
     _tail_utf8,
     build_fuzz_cmake_configure_cmd,
@@ -53,8 +54,12 @@ try:
     from test_git_sync import _create_local_repo, _sandbox_safe_file_transport
     from test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
 except ImportError:
-    from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
-    from tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+    try:
+        from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+        from tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+    except ImportError:
+        from companion.tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+        from companion.tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
 
 
 def _http_call(
@@ -3253,6 +3258,206 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 self.assertEqual(dm.status()["cov_warmed_sha"], "")
             finally:
                 dm.shutdown()
+
+    def test_format_fuzz_cov_detail_and_all_log_suite_done_call_sites(self) -> None:
+        # 1. Direct unit tests for _format_fuzz_cov_detail
+        self.assertEqual(_format_fuzz_cov_detail({"ran": False}), "skipped")
+        self.assertEqual(_format_fuzz_cov_detail({"ran": False, "error": "boom"}), "boom")
+        self.assertEqual(
+            _format_fuzz_cov_detail(
+                {
+                    "ran": True,
+                    "targets_reaching_changed_files": ["tx_pool", "script"],
+                    "targets_checked": ["tx_pool", "script", "net"],
+                    "changed_lines_covered": 18,
+                    "changed_lines_total": 22,
+                    "coverage_pct": 81.8,
+                }
+            ),
+            "2/3 reachable, diff=18/22 (81.8%)",
+        )
+        self.assertEqual(
+            _format_fuzz_cov_detail(
+                {
+                    "ran": True,
+                    "targets_reaching_changed_files": ["tx_pool"],
+                    "targets_checked": [],
+                    "changed_lines_covered": 5,
+                    "changed_lines_total": 10,
+                    "coverage_pct": 50.0,
+                },
+                selected_count=2,
+            ),
+            "1/2 reachable, diff=5/10 (50.0%)",
+        )
+        self.assertEqual(
+            _format_fuzz_cov_detail(
+                {
+                    "ran": True,
+                    "targets_reaching_changed_files": [],
+                    "targets_checked": [],
+                    "changed_lines_covered": 3,
+                    "changed_lines_total": 4,
+                    "coverage_pct": 75.0,
+                }
+            ),
+            "diff=3/4 (75.0%)",
+        )
+        self.assertEqual(
+            _format_fuzz_cov_detail({"ran": True, "changed_lines_total": 0}),
+            "",
+        )
+
+        # 2. Verify all 3 _log_suite_done("fuzz_coverage", ...) call sites in DynamicRunner.run_job
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_enabled=True,
+                fuzz_coverage_enabled=True,
+                valgrind_fuzz_enabled=False,
+                tsan_enabled=False,
+                compile_matrix_enabled=False,
+                clang_tidy_enabled=False,
+                mutation_enabled=False,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            def _run_with_fc(
+                *,
+                prefilter_complete: bool,
+                merged_new_seeds: int,
+                suites: list[str],
+                changed_files: list[str],
+            ) -> list[str]:
+                cov_details: list[str] = []
+
+                def on_prog(ev: str, sname: str, detail: str, _meta: dict | None) -> None:
+                    if ev == "suite_done" and sname == "fuzz_coverage":
+                        cov_details.append(detail)
+
+                def fake_fc(wt, targets, cl_map, dcfg, *, job_id, deadline, corpora_lock=None, reachability_files=None, skip_build=False):
+                    if skip_build:
+                        return (
+                            {
+                                "ran": True,
+                                "ok": True,
+                                "timed_out": False,
+                                "elapsed_s": 0.2,
+                                "changed_lines_total": 10,
+                                "changed_lines_covered": 9,
+                                "coverage_pct": 90.0,
+                                "uncovered_hunks": [],
+                                "targets_checked": list(targets),
+                                "targets_reaching_changed_files": list(targets),
+                                "targets_filtered_out": [],
+                                "target_hits": {"tx_pool": 9},
+                                "target_replay_s": {"tx_pool": 0.1},
+                                "prefilter_complete": True,
+                                "error": "",
+                            },
+                            {"src/validation.cpp": {1, 2}},
+                            False,
+                        )
+                    return (
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "timed_out": False,
+                            "elapsed_s": 0.1,
+                            "changed_lines_total": 10,
+                            "changed_lines_covered": 6,
+                            "coverage_pct": 60.0,
+                            "uncovered_hunks": [],
+                            "targets_checked": ["tx_pool", "other_t"] if prefilter_complete else [],
+                            "targets_reaching_changed_files": ["tx_pool"] if prefilter_complete else [],
+                            "targets_filtered_out": ["other_t"] if prefilter_complete else [],
+                            "target_hits": {"tx_pool": 6},
+                            "target_replay_s": {"tx_pool": 0.1},
+                            "prefilter_complete": prefilter_complete,
+                            "error": "",
+                        },
+                        {"src/validation.cpp": {1}},
+                        False,
+                    )
+
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch.object(runner, "_run_primary_build", return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False)),
+                    mock.patch.object(
+                        runner,
+                        "_run_fuzz_smoke",
+                        return_value=(
+                            {"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""},
+                            {
+                                "ran": True,
+                                "ok": True,
+                                "seconds_per_target": 180,
+                                "elapsed_s": 0.3,
+                                "timed_out": False,
+                                "nondeterminism_ok": True,
+                                "results": [
+                                    {
+                                        "target": "tx_pool",
+                                        "ok": True,
+                                        "new_seeds_merged": merged_new_seeds,
+                                        "new_seed_files": ["s1"] if merged_new_seeds else [],
+                                    }
+                                ],
+                            },
+                            False,
+                            ["tx_pool"],
+                        ),
+                    ),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.extract_diff_changed_lines", return_value={"src/validation.cpp": {1, 2}}),
+                    mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=fake_fc),
+                ):
+                    runner.run_job(
+                        job_id=f"fc_{prefilter_complete}_{merged_new_seeds}",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        has_prod_cpp_changes=True,
+                        suites=suites,
+                        changed_files=changed_files,
+                        candidate_tests={"fuzz": ["tx_pool", "other_t"]},
+                        progress_cb=on_prog,
+                    )
+                return cov_details
+
+            # Site 1 (prefilter complete) + Site 3 (post-smoke refresh when merged_new_seeds > 0)
+            details_pf_and_refresh = _run_with_fc(
+                prefilter_complete=True,
+                merged_new_seeds=2,
+                suites=["fuzz_smoke", "fuzz_coverage"],
+                changed_files=["src/validation.cpp"],
+            )
+            self.assertEqual(
+                details_pf_and_refresh,
+                [
+                    "1/2 reachable, diff=6/10 (60.0%)",
+                    "1/2 reachable, diff=9/10 (90.0%)",
+                ],
+            )
+
+            # Site 2 (prefilter_complete=False branch)
+            details_incomplete = _run_with_fc(
+                prefilter_complete=False,
+                merged_new_seeds=0,
+                suites=["fuzz_smoke", "fuzz_coverage"],
+                changed_files=["src/validation.cpp"],
+            )
+            self.assertEqual(details_incomplete, ["0/2 reachable, diff=6/10 (60.0%)"])
 
 
 if __name__ == "__main__":

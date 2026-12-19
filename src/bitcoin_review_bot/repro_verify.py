@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -42,8 +44,11 @@ HOLD_ID_RE = re.compile(
     r"^[0-9]{8}T[0-9]{6}Z_(?:pr\d+|sha_[0-9a-f]{7,12})_[0-9a-z]{6,12}$"
 )
 _TEST_CASE_NAME_RE = re.compile(r"^audit_repro_[a-z0-9_]{1,48}$")
+_FUZZ_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _MAX_REPRO_CODE_BYTES = 32_768
 _MAX_REPRO_INCLUDES = 16
+_MAX_FUZZ_INPUT_BYTES = 65_536
+_MAX_FUZZ_BUILDER_BYTES = 8_192
 _MAX_VERIFIED_SNIPPET_BYTES = 4096
 
 _DETAILS_TAG_RE = re.compile(r"<(/?)details(?=[ \t\r\n>])[^>]*>", re.IGNORECASE)
@@ -412,18 +417,8 @@ def _validate_repro_spec_dict(obj: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     mode = obj.get("mode")
-    if not isinstance(mode, str) or mode not in ("boost_unit", "functional_py"):
-        raise ValueError("Repro writer JSON 'mode' must be 'boost_unit' or 'functional_py'.")
-
-    test_code = obj.get("test_code")
-    if not isinstance(test_code, str) or not test_code.strip():
-        raise ValueError("Repro writer JSON 'test_code' must be a non-empty string.")
-    if "\x00" in test_code:
-        raise ValueError("Repro writer JSON 'test_code' must not contain NUL bytes.")
-    if len(test_code.encode("utf-8")) > _MAX_REPRO_CODE_BYTES:
-        raise ValueError(
-            f"Repro writer JSON 'test_code' exceeds {_MAX_REPRO_CODE_BYTES} UTF-8 bytes."
-        )
+    if not isinstance(mode, str) or mode not in ("boost_unit", "functional_py", "fuzz_input"):
+        raise ValueError("Repro writer JSON 'mode' must be 'boost_unit', 'functional_py', or 'fuzz_input'.")
 
     raw_includes = obj.get("includes", [])
     if raw_includes is None:
@@ -464,6 +459,90 @@ def _validate_repro_spec_dict(obj: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(expected_pattern, str):
         raise ValueError("Repro writer JSON 'expected_failure_pattern' must be a string.")
 
+    if mode == "fuzz_input":
+        raw_fuzz_target = obj.get("fuzz_target", "")
+        if not isinstance(raw_fuzz_target, str) or not _FUZZ_TARGET_RE.fullmatch(raw_fuzz_target.strip()):
+            raise ValueError(
+                "Repro writer JSON 'fuzz_target' must match ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ for mode == 'fuzz_input'."
+            )
+        fuzz_target = raw_fuzz_target.strip()
+
+        raw_input_b64 = obj.get("input_b64", "")
+        if raw_input_b64 is None:
+            raw_input_b64 = ""
+        if not isinstance(raw_input_b64, str):
+            raise ValueError("Repro writer JSON 'input_b64' must be a string.")
+        input_b64 = raw_input_b64.strip()
+
+        raw_input_builder = obj.get("input_builder", "")
+        if raw_input_builder is None:
+            raw_input_builder = ""
+        if not isinstance(raw_input_builder, str):
+            raise ValueError("Repro writer JSON 'input_builder' must be a string.")
+        input_builder = raw_input_builder
+
+        raw_test_code = obj.get("test_code", "")
+        if raw_test_code is None:
+            raw_test_code = ""
+        if not isinstance(raw_test_code, str):
+            raise ValueError("Repro writer JSON 'test_code' must be a string.")
+
+        if not input_b64 and not input_builder.strip() and raw_test_code.strip():
+            input_builder = raw_test_code
+
+        has_b64 = bool(input_b64)
+        has_builder = bool(input_builder.strip())
+        if has_b64 == has_builder:
+            raise ValueError(
+                "Repro writer JSON for mode == 'fuzz_input' must provide exactly one of 'input_b64' or 'input_builder'."
+            )
+
+        if has_b64:
+            if "\x00" in input_b64:
+                raise ValueError("Repro writer JSON 'input_b64' must not contain NUL bytes.")
+            try:
+                decoded = base64.b64decode(input_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f"Repro writer JSON 'input_b64' is not valid base64: {exc}") from exc
+            if not (1 <= len(decoded) <= _MAX_FUZZ_INPUT_BYTES):
+                raise ValueError(
+                    f"Repro writer JSON 'input_b64' decoded size must be between 1 and {_MAX_FUZZ_INPUT_BYTES} bytes."
+                )
+            input_builder = ""
+        else:
+            if "\x00" in input_builder:
+                raise ValueError("Repro writer JSON 'input_builder' must not contain NUL bytes.")
+            if len(input_builder.encode("utf-8")) > _MAX_FUZZ_BUILDER_BYTES:
+                raise ValueError(
+                    f"Repro writer JSON 'input_builder' exceeds {_MAX_FUZZ_BUILDER_BYTES} UTF-8 bytes."
+                )
+
+        return {
+            "action": "run",
+            "mode": "fuzz_input",
+            "target_file": target_file,
+            "test_suite": test_suite.strip(),
+            "test_case_name": test_case_name,
+            "includes": includes,
+            "test_code": "",
+            "fuzz_target": fuzz_target,
+            "input_b64": input_b64,
+            "input_builder": input_builder,
+            "security_sensitive": sec_raw,
+            "security_reason": sec_reason.strip(),
+            "expected_failure_pattern": expected_pattern.strip(),
+        }
+
+    test_code = obj.get("test_code")
+    if not isinstance(test_code, str) or not test_code.strip():
+        raise ValueError("Repro writer JSON 'test_code' must be a non-empty string.")
+    if "\x00" in test_code:
+        raise ValueError("Repro writer JSON 'test_code' must not contain NUL bytes.")
+    if len(test_code.encode("utf-8")) > _MAX_REPRO_CODE_BYTES:
+        raise ValueError(
+            f"Repro writer JSON 'test_code' exceeds {_MAX_REPRO_CODE_BYTES} UTF-8 bytes."
+        )
+
     if mode == "boost_unit":
         if not target_file or "\x00" in target_file:
             raise ValueError("Repro writer JSON 'target_file' is required for mode == 'boost_unit'.")
@@ -480,6 +559,9 @@ def _validate_repro_spec_dict(obj: Mapping[str, Any]) -> dict[str, Any]:
         "test_case_name": test_case_name,
         "includes": includes,
         "test_code": test_code,
+        "fuzz_target": "",
+        "input_b64": "",
+        "input_builder": "",
         "security_sensitive": sec_raw,
         "security_reason": sec_reason.strip(),
         "expected_failure_pattern": expected_pattern.strip(),
@@ -836,7 +918,10 @@ def run_repro_verification_loop(
                     target_file=cur_spec.get("target_file", ""),
                     test_case_name=cur_spec.get("test_case_name", ""),
                     includes=cur_spec.get("includes", ()),
-                    test_code=cur_spec["test_code"],
+                    test_code=cur_spec.get("test_code", ""),
+                    fuzz_target=cur_spec.get("fuzz_target", ""),
+                    input_b64=cur_spec.get("input_b64", ""),
+                    input_builder=cur_spec.get("input_builder", ""),
                     changed_files=eff_changed,
                     timeout_s=single_timeout,
                     budget_s=rem_attempt,
@@ -849,6 +934,7 @@ def run_repro_verification_loop(
                     mode=cur_spec["mode"],
                     target_file=cur_spec.get("target_file", ""),
                     test_case_name=cur_spec.get("test_case_name", ""),
+                    fuzz_target=cur_spec.get("fuzz_target", ""),
                     error=redact_secrets(str(exc), extra_secrets),
                 )
 
@@ -969,6 +1055,9 @@ def run_repro_verification_loop(
                     mode=cur_spec.get("mode", ""),
                     target_file=cur_spec.get("target_file", ""),
                     test_case_name=cur_spec.get("test_case_name", ""),
+                    fuzz_target=redact_secrets(cur_spec.get("fuzz_target", ""), extra_secrets),
+                    input_b64=redact_secrets(cur_spec.get("input_b64", ""), extra_secrets),
+                    input_builder=redact_secrets(cur_spec.get("input_builder", ""), extra_secrets),
                     outcome="SKIPPED",
                     attempts=attempts,
                     head_summary=override_head_summary,
@@ -1017,6 +1106,16 @@ def run_repro_verification_loop(
             if final_worker_res and final_worker_res.test_case_name
             else cur_spec.get("test_case_name", "")
         )
+        eff_fuzz_target = redact_secrets(
+            (
+                final_worker_res.fuzz_target
+                if final_worker_res and final_worker_res.fuzz_target
+                else cur_spec.get("fuzz_target", "")
+            ),
+            extra_secrets,
+        )
+        eff_input_b64 = redact_secrets(cur_spec.get("input_b64", ""), extra_secrets)
+        eff_input_builder = redact_secrets(cur_spec.get("input_builder", ""), extra_secrets)
         eff_cmd = redact_secrets(
             final_worker_res.repro_command if final_worker_res is not None else "",
             extra_secrets,
@@ -1033,7 +1132,10 @@ def run_repro_verification_loop(
                 mode=eff_mode,
                 target_file=eff_target,
                 test_case_name=eff_case,
+                fuzz_target=eff_fuzz_target,
                 test_code=redact_secrets(cur_spec.get("test_code", ""), extra_secrets),
+                input_b64=eff_input_b64,
+                input_builder=eff_input_builder,
                 repro_command=eff_cmd,
                 outcome=final_outcome,
                 attempts=attempts,
@@ -1100,6 +1202,8 @@ def format_repro_xml_for_judge(summary: ReproVerificationSummary) -> str:
             lines.append(f"- Target file: {escape_tags(res.target_file)}")
         if res.test_case_name:
             lines.append(f"- Test case: {escape_tags(res.test_case_name)}")
+        if res.fuzz_target:
+            lines.append(f"- Fuzz target: {escape_tags(res.fuzz_target)}")
         if res.repro_command:
             lines.append(f"- Repro command: {escape_tags(res.repro_command)}")
         if res.crash_signature:
@@ -1134,7 +1238,19 @@ def format_verified_repro_details_markdown(
 
     blocks: list[str] = []
     for idx, res in enumerate(qualifying, start=1):
-        lang = "python" if res.mode == "functional_py" else "cpp"
+        if res.mode == "fuzz_input":
+            if (res.input_builder or "").strip():
+                lang = "python"
+                raw_code_src = res.input_builder
+            elif (res.input_b64 or "").strip():
+                lang = "text"
+                raw_code_src = res.input_b64
+            else:
+                lang = "python"
+                raw_code_src = res.test_code
+        else:
+            lang = "python" if res.mode == "functional_py" else "cpp"
+            raw_code_src = res.test_code
         safe_sev = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.severity, extra_secrets)), 64, suffix="...")
         safe_title = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.finding_title, extra_secrets)), 512, suffix="...")
         safe_outcome = _wrap_inline_code_safe(_truncate_utf8(redact_secrets(res.outcome, extra_secrets), 128, suffix="..."))
@@ -1142,6 +1258,9 @@ def format_verified_repro_details_markdown(
             f"### {idx}. [{safe_sev}] {safe_title}",
             f"- **Outcome:** {safe_outcome}",
         ]
+        if res.fuzz_target:
+            bounded_tgt = _truncate_utf8(redact_secrets(res.fuzz_target, extra_secrets), 256, suffix="...")
+            parts.append(f"- **Fuzz target:** {_wrap_inline_code_safe(bounded_tgt)}")
         if res.repro_command:
             bounded_cmd = _truncate_utf8(redact_secrets(res.repro_command, extra_secrets), 1024, suffix="...")
             parts.append(f"- **Command:** {_wrap_inline_code_safe(bounded_cmd)}")
@@ -1152,7 +1271,7 @@ def format_verified_repro_details_markdown(
         header_md = redact_secrets(sanitize_markdown("\n".join(parts), repo_root=repo_root), extra_secrets)
         header_md = _neutralize_details_tags(header_md)
 
-        raw_code = redact_secrets((res.test_code or "").strip(), extra_secrets)
+        raw_code = redact_secrets((raw_code_src or "").strip(), extra_secrets)
         if raw_code:
             safe_raw_code = _neutralize_details_tags(raw_code)
             tmp_fence = _fence_for_text(safe_raw_code)
@@ -1305,7 +1424,10 @@ def persist_private_repro_bundle(
                     "mode": redact_secrets(res.mode, extra_secrets),
                     "target_file": redact_secrets(res.target_file, extra_secrets),
                     "test_case_name": redact_secrets(res.test_case_name, extra_secrets),
+                    "fuzz_target": redact_secrets(res.fuzz_target, extra_secrets),
                     "test_code": redact_secrets(res.test_code, extra_secrets),
+                    "input_b64": redact_secrets(res.input_b64, extra_secrets),
+                    "input_builder": redact_secrets(res.input_builder, extra_secrets),
                     "repro_command": redact_secrets(res.repro_command, extra_secrets),
                     "outcome": redact_secrets(res.outcome, extra_secrets),
                     "attempts": res.attempts,
@@ -1401,6 +1523,8 @@ def persist_private_repro_bundle(
                     f"- **Outcome:** `{item['outcome']}` (attempts={item['attempts']}, security_sensitive={item['security_sensitive']})",
                 ]
             )
+            if item["fuzz_target"]:
+                md_lines.append(f"- **Fuzz Target:** `{item['fuzz_target']}`")
             if item["repro_command"]:
                 md_lines.append(f"- **Command:** `{item['repro_command']}`")
             if item["crash_signature"]:
@@ -1411,7 +1535,13 @@ def persist_private_repro_bundle(
                 md_lines.append(f"- **Head Summary:** {item['head_summary']}")
             if item["base_summary"]:
                 md_lines.append(f"- **Base Summary:** {item['base_summary']}")
-            if item["test_code"]:
+            if item["input_builder"]:
+                fence = _fence_for_text(item["input_builder"])
+                md_lines.extend([f"{fence}python", item["input_builder"], fence])
+            elif item["input_b64"]:
+                fence = _fence_for_text(item["input_b64"])
+                md_lines.extend([f"{fence}text", item["input_b64"], fence])
+            elif item["test_code"]:
                 lang = "python" if item["mode"] == "functional_py" else "cpp"
                 fence = _fence_for_text(item["test_code"])
                 md_lines.extend([f"{fence}{lang}", item["test_code"], fence])

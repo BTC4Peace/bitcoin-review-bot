@@ -47,7 +47,14 @@ from bitcoin_review_bot.fs_utils import (
     is_symlink_or_reparse,
     truncate_utf8,
 )
-from bitcoin_review_bot.git_ops import isolated_git_env, run_git
+from bitcoin_review_bot.git_ops import (
+    build_previous_review_delta,
+    isolated_git_env,
+    pin_reviewed_pr_refs,
+    prune_closed_reviewed_pr_refs,
+    read_reviewed_pr_refs,
+    run_git,
+)
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
 from bitcoin_review_bot.lock import FileLock
@@ -736,6 +743,12 @@ def _normalize_pr_reviews(raw_prs: Any) -> dict[str, dict[str, Any]]:
         if last_head and not _SHA40_RE.fullmatch(last_head):
             last_head = ""
         entry: dict[str, Any] = {"count": cnt, "last_head_sha": last_head}
+        raw_rev_head = str(val.get("last_reviewed_head_sha") or "").strip()
+        if raw_rev_head and _SHA40_RE.fullmatch(raw_rev_head):
+            entry["last_reviewed_head_sha"] = raw_rev_head
+        raw_rev_base = str(val.get("last_reviewed_base_sha") or "").strip()
+        if raw_rev_base and _SHA40_RE.fullmatch(raw_rev_base):
+            entry["last_reviewed_base_sha"] = raw_rev_base
         raw_cid = val.get("last_comment_id")
         if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
             entry["last_comment_id"] = raw_cid
@@ -2049,6 +2062,234 @@ def _changed_files_in_range(clone_dir: Path, base_sha: str, head_sha: str) -> li
     ]
 
 
+_SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _safe_read_reviewed_pr_refs(clone_dir: Path, pr_number: int) -> dict[str, str | None]:
+    if (
+        isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+        or not (Path(clone_dir) / ".git").exists()
+    ):
+        return {"head": None, "base": None}
+    try:
+        return read_reviewed_pr_refs(Path(clone_dir), pr_number)
+    except Exception:
+        return {"head": None, "base": None}
+
+
+def _safe_pin_reviewed_pr_refs(
+    clone_dir: Path,
+    pr_number: int | None,
+    head_sha: str,
+    base_sha: str = "",
+) -> bool:
+    if (
+        pr_number is None
+        or isinstance(pr_number, bool)
+        or not isinstance(pr_number, int)
+        or pr_number <= 0
+    ):
+        return False
+    cleaned_head = (head_sha or "").strip()
+    if not _SHA_HEX_RE.fullmatch(cleaned_head):
+        return False
+    if not (Path(clone_dir) / ".git").exists():
+        return False
+    cleaned_base = (base_sha or "").strip()
+    valid_base = cleaned_base if _SHA_HEX_RE.fullmatch(cleaned_base) else ""
+    try:
+        return pin_reviewed_pr_refs(Path(clone_dir), pr_number, cleaned_head, base_sha=valid_base)
+    except Exception:
+        return False
+
+
+def _safe_prune_closed_reviewed_pr_refs(clone_dir: Path, open_pr_numbers: set[int]) -> int:
+    if not (Path(clone_dir) / ".git").exists():
+        return 0
+    try:
+        return prune_closed_reviewed_pr_refs(Path(clone_dir), open_pr_numbers)
+    except Exception:
+        return 0
+
+
+def _safe_build_previous_review_delta(
+    clone_dir: Path,
+    *,
+    prev_head_sha: str = "",
+    prev_base_sha: str = "",
+    new_head_sha: str = "",
+    new_base_sha: str = "",
+    prior_review_body: str = "",
+) -> str:
+    if not (Path(clone_dir) / ".git").exists() and not (prior_review_body or "").strip():
+        return ""
+    try:
+        return build_previous_review_delta(
+            Path(clone_dir),
+            prev_head_sha=prev_head_sha,
+            prev_base_sha=prev_base_sha,
+            new_head_sha=new_head_sha,
+            new_base_sha=new_base_sha,
+            prior_review_body=prior_review_body,
+        )
+    except Exception:
+        return ""
+
+
+def _fetch_prior_review_body_by_id(
+    rest_client: GitHubClient,
+    token: str,
+    target_repo: str,
+    comment_id: int | None,
+) -> str:
+    """Fetch a single previously posted bot review comment by ID (no-op when comment_id is None)."""
+    if (
+        isinstance(comment_id, bool)
+        or not isinstance(comment_id, int)
+        or comment_id <= 0
+        or not target_repo
+    ):
+        return ""
+    try:
+        status, raw = rest_client._rest_request(
+            "GET",
+            f"/repos/{target_repo}/issues/comments/{comment_id}",
+            token,
+            retry=False,
+            accept_statuses=frozenset({404}),
+        )
+        if status != 200 or not raw:
+            return ""
+        data = json.loads(raw)
+        if isinstance(data, Mapping):
+            body = data.get("body")
+            if isinstance(body, str):
+                return body
+    except Exception:
+        return ""
+    return ""
+
+
+def format_compact_overlap_line(
+    open_pr_index: Mapping[int, Mapping[str, Any]] | Sequence[Mapping[str, Any]],
+    changed_files: Sequence[str],
+    *,
+    clone_dir: Path | None = None,
+    upstream_base_sha: str = "",
+    blocked_sha: str = "",
+    exclude_pr_number: int | None = None,
+    max_prs: int = 3,
+) -> str:
+    """Format a compact one-line open-PR overlap summary using strictly local #N references."""
+    if not open_pr_index or max_prs <= 0:
+        return ""
+
+    index_map: dict[int, Mapping[str, Any]] = {}
+    if isinstance(open_pr_index, Mapping):
+        for pr_num, meta in open_pr_index.items():
+            if (
+                isinstance(pr_num, int)
+                and not isinstance(pr_num, bool)
+                and pr_num > 0
+                and isinstance(meta, Mapping)
+            ):
+                index_map[pr_num] = meta
+    else:
+        for meta in open_pr_index:
+            if not isinstance(meta, Mapping):
+                continue
+            pr_num = meta.get("number")
+            if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
+                index_map[pr_num] = meta
+
+    if not index_map:
+        return ""
+
+    norm_changed = {
+        str(f).strip().replace("\\", "/").lstrip("./")
+        for f in changed_files
+        if isinstance(f, str) and str(f).strip()
+    }
+
+    ancestor_dist: dict[int, int] = {}
+    if (
+        clone_dir is not None
+        and (Path(clone_dir) / ".git").exists()
+        and str(upstream_base_sha or "").strip()
+    ):
+        try:
+            anc_pairs = find_upstream_ancestor_prs(
+                Path(clone_dir),
+                str(upstream_base_sha).strip(),
+                index_map,
+                blocked_sha=blocked_sha,
+            )
+            ancestor_dist = {pr_num: dist for pr_num, dist in anc_pairs}
+        except Exception:
+            ancestor_dist = {}
+
+    if not norm_changed and not ancestor_dist:
+        return ""
+
+    rows: list[tuple[int, int, int, int, list[str]]] = []
+    for pr_num, meta in index_map.items():
+        if exclude_pr_number is not None and pr_num == exclude_pr_number:
+            continue
+        raw_files = meta.get("files") or ()
+        pr_files = sorted(
+            {
+                str(f).strip().replace("\\", "/").lstrip("./")
+                for f in raw_files
+                if isinstance(f, str) and str(f).strip()
+            }
+        )
+        overlap = sorted(norm_changed & set(pr_files)) if norm_changed else []
+        is_anc = pr_num in ancestor_dist
+        if not overlap and not is_anc:
+            continue
+        display_files = (
+            overlap
+            if overlap
+            else sorted(
+                pr_files,
+                key=lambda f: (0 if (f.startswith("src/") and f.endswith((".h", ".hh", ".hpp", ".hxx"))) else 1, f),
+            )
+        )
+        rows.append(
+            (
+                0 if is_anc else 1,
+                -len(overlap),
+                ancestor_dist.get(pr_num, 0),
+                pr_num,
+                display_files,
+            )
+        )
+
+    if not rows:
+        return ""
+
+    rows.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
+    items: list[str] = []
+    for _, _, _, pr_num, dfiles in rows[:max_prs]:
+        if dfiles:
+            first_file = dfiles[0].replace("`", "'")
+            if len(dfiles) > 1:
+                extra = len(dfiles) - 1
+                file_word = "file" if extra == 1 else "files"
+                items.append(f"#{pr_num} (`{first_file}`, +{extra} {file_word})")
+            else:
+                items.append(f"#{pr_num} (`{first_file}`)")
+        else:
+            items.append(f"#{pr_num}")
+
+    summary = ", ".join(items)
+    if len(rows) > max_prs:
+        summary += f" (+{len(rows) - max_prs} more)"
+    return summary
+
+
 def _format_overlapping_open_prs(
     open_pr_index: Mapping[int, Mapping[str, Any]] | None,
     changed_files: Sequence[str],
@@ -2656,6 +2897,7 @@ def _inspect_existing_target_pr_review_comments(
     expected_bot_user_id: int | None = None,
     expected_bot_login: str = "",
     fork_owner: str = "",
+    out_latest_body: list[str] | None = None,
 ) -> tuple[bool, bool, int | None]:
     """Check existing bot review comments on a target PR when local state has no record.
 
@@ -2666,6 +2908,8 @@ def _inspect_existing_target_pr_review_comments(
     already_at_head = False
     has_any_prior = False
     matched_cid: int | None = None
+    latest_uncollapsed_body = ""
+    latest_any_body = ""
 
     for page in range(1, _MAX_COMMENT_SCAN_PAGES + 1):
         try:
@@ -2677,6 +2921,10 @@ def _inspect_existing_target_pr_review_comments(
                 accept_statuses=frozenset({404}),
             )
         except GitHubClientError:
+            if out_latest_body is not None:
+                chosen = latest_uncollapsed_body or latest_any_body
+                if chosen:
+                    out_latest_body.append(chosen)
             return False, has_any_prior, matched_cid
         if status != 200:
             break
@@ -2707,6 +2955,9 @@ def _inspect_existing_target_pr_review_comments(
             if not marker_match and not is_legacy:
                 continue
             has_any_prior = True
+            latest_any_body = body
+            if not _SUPERSEDED_MARKER_RE.match(body):
+                latest_uncollapsed_body = body
             if marker_match and int(marker_match.group(1)) == pr_number:
                 if marker_match.group(2)[:12].lower() == short_head:
                     already_at_head = True
@@ -2716,6 +2967,10 @@ def _inspect_existing_target_pr_review_comments(
         if len(items) < 100:
             break
 
+    if out_latest_body is not None:
+        chosen = latest_uncollapsed_body or latest_any_body
+        if chosen:
+            out_latest_body.append(chosen)
     return already_at_head, has_any_prior, matched_cid
 
 
@@ -4259,6 +4514,13 @@ def _execute_publish_held_queue(
         published_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         _mark_private_repro_bundle_published(cfg.repository.work_dir, hold_id, published_at_utc)
         _unpin_held_commit(cfg.repository.clone_dir, hold_id)
+        if published_pr_num is not None and published_head_sha:
+            _safe_pin_reviewed_pr_refs(
+                cfg.repository.clone_dir,
+                published_pr_num,
+                published_head_sha,
+                base_sha=str(meta.get("target_base_sha") or meta.get("base_sha") or bundle.get("base_sha") or ""),
+            )
         for h_item in state.get("held_security_reviews") or []:
             if isinstance(h_item, dict) and h_item.get("hold_id") == hold_id:
                 h_item["published"] = True
@@ -4532,13 +4794,63 @@ def _reconcile_auto_resolved_prs(
                 cherry_commit_sha=clean_push_sha,
                 secrets=secrets,
             )
+            auto_drop_changed_files = (
+                auto_drop_files
+                or _changed_files_in_range(cfg.repository.clone_dir, target_base_sha, clean_push_sha)
+            )
             auto_drop_overlap = _format_overlapping_open_prs(
                 open_pr_index,
-                auto_drop_files or _changed_files_in_range(cfg.repository.clone_dir, target_base_sha, clean_push_sha),
+                auto_drop_changed_files,
                 exclude_pr_number=pr_num,
                 clone_dir=cfg.repository.clone_dir,
                 upstream_base_sha=up_base,
                 blocked_sha=up_head,
+            )
+            auto_drop_overlap_line = format_compact_overlap_line(
+                open_pr_index or {},
+                auto_drop_changed_files,
+                exclude_pr_number=pr_num,
+                clone_dir=cfg.repository.clone_dir,
+                upstream_base_sha=up_base,
+                blocked_sha=up_head,
+            )
+            auto_drop_refs = _safe_read_reviewed_pr_refs(cfg.repository.clone_dir, pr_num)
+            auto_pr_reviews_ro = _normalize_pr_reviews(state.get("pr_reviews"))
+            auto_pr_rec_ro = auto_pr_reviews_ro.get(pr_key, {})
+            auto_prev_head = str(
+                auto_pr_rec_ro.get("last_reviewed_head_sha")
+                or auto_pr_rec_ro.get("last_head_sha")
+                or auto_drop_refs.get("head")
+                or entry.get("bot_pushed_sha")
+                or ""
+            ).strip()
+            auto_prev_base = str(
+                auto_pr_rec_ro.get("last_reviewed_base_sha")
+                or auto_drop_refs.get("base")
+                or ""
+            ).strip()
+            auto_prior_cid = entry.get("last_comment_id") or (
+                auto_pr_rec_ro.get("last_comment_id") if isinstance(auto_pr_rec_ro, Mapping) else None
+            )
+            auto_prior_body = _fetch_prior_review_body_by_id(
+                rest_client,
+                read_token,
+                ds.target_repo,
+                auto_prior_cid
+                if isinstance(auto_prior_cid, int) and not isinstance(auto_prior_cid, bool) and auto_prior_cid > 0
+                else None,
+            )
+            auto_drop_delta = (
+                _safe_build_previous_review_delta(
+                    cfg.repository.clone_dir,
+                    prev_head_sha=auto_prev_head,
+                    prev_base_sha=auto_prev_base,
+                    new_head_sha=clean_push_sha,
+                    new_base_sha=target_base_sha,
+                    prior_review_body=auto_prior_body,
+                )
+                if (auto_prev_head or auto_prior_body)
+                else ""
             )
             dyn_target_kw: dict[str, Any] = (
                 {
@@ -4575,6 +4887,8 @@ def _reconcile_auto_resolved_prs(
                 test_system_prompt=TEST_HARNESS_SYSTEM_PROMPT,
                 repo_url=ds.upstream_url,
                 overlapping_open_prs=auto_drop_overlap,
+                previous_review_delta=auto_drop_delta,
+                overlap_summary=auto_drop_overlap_line,
                 allow_dynamic=True,
                 extra_secrets=secrets,
                 persist_private_repro=False,
@@ -4729,6 +5043,12 @@ def _reconcile_auto_resolved_prs(
         auto_map.pop(pr_key, None)
         dirty_state = True
         save_direct_sync_state(state_path, state)
+        _safe_pin_reviewed_pr_refs(
+            cfg.repository.clone_dir,
+            pr_num,
+            clean_push_sha,
+            base_sha=target_base_sha,
+        )
         _log_info(
             f"Auto-drop: PR #{pr_num} replaced with clean upstream commits ({clean_push_sha[:12]}) and re-audited.",
             secrets,
@@ -5698,9 +6018,20 @@ def _reconcile_pending_conflicts(
                 cherry_commit_sha=cherry_commit_sha,
                 secrets=secrets,
             )
+        pending_changed_files = (
+            target_changed_files
+            or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head)
+        )
         pending_overlap_audit = _format_overlapping_open_prs(
             open_pr_index,
-            target_changed_files or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head),
+            pending_changed_files,
+            clone_dir=cfg.repository.clone_dir,
+            upstream_base_sha=up_base,
+            blocked_sha=sha,
+        )
+        pending_overlap_line = format_compact_overlap_line(
+            open_pr_index or {},
+            pending_changed_files,
             clone_dir=cfg.repository.clone_dir,
             upstream_base_sha=up_base,
             blocked_sha=sha,
@@ -5745,6 +6076,7 @@ def _reconcile_pending_conflicts(
                 repo_url=ds.upstream_url,
                 conflict_resolution=conflict_audit_context,
                 overlapping_open_prs=pending_overlap_audit,
+                overlap_summary=pending_overlap_line,
                 allow_dynamic=True,
                 dynamic_result_override=dyn_res_override,
                 extra_secrets=secrets,
@@ -5906,6 +6238,13 @@ def _reconcile_pending_conflicts(
             secrets,
         )
         created_num = created_pr_num_box[0] if created_pr_num_box else None
+        if created_num is not None:
+            _safe_pin_reviewed_pr_refs(
+                cfg.repository.clone_dir,
+                created_num,
+                effective_audit_head,
+                base_sha=effective_audit_base,
+            )
         if notifier is not None:
             notifier.notify_pr_posted(
                 pr_url=pr_url,
@@ -6149,6 +6488,16 @@ def run_direct_sync_cycle(
         dry_run=dry_run,
         clone_dir=cfg.repository.clone_dir,
     )
+    if not dry_run and (open_target_prs or recent_target_prs):
+        open_pr_nums = {
+            int(pr["number"])
+            for pr in open_target_prs
+            if isinstance(pr, Mapping)
+            and isinstance(pr.get("number"), int)
+            and not isinstance(pr.get("number"), bool)
+            and int(pr["number"]) > 0
+        }
+        _safe_prune_closed_reviewed_pr_refs(cfg.repository.clone_dir, open_pr_nums)
     fork_owner = ds.fork_repo.split("/", 1)[0]
     all_ok = True
     processed_new = 0
@@ -6336,10 +6685,51 @@ def run_direct_sync_cycle(
                     resolved_head,
                     rest_client=rest_client,
                 )
+                p0_changed_files = _changed_files_in_range(cfg.repository.clone_dir, diff_base, resolved_head)
                 p0_overlap = _format_overlapping_open_prs(
                     open_pr_index,
-                    _changed_files_in_range(cfg.repository.clone_dir, diff_base, resolved_head),
+                    p0_changed_files,
                     exclude_pr_number=pr_num,
+                )
+                p0_overlap_line = format_compact_overlap_line(
+                    open_pr_index or {},
+                    p0_changed_files,
+                    exclude_pr_number=pr_num,
+                )
+                pr_key = str(pr_num)
+                pr_rec = pr_reviews_p0.get(pr_key, {"count": 0, "last_head_sha": ""})
+                p0_refs = _safe_read_reviewed_pr_refs(cfg.repository.clone_dir, pr_num)
+                p0_prev_head = str(
+                    pr_rec.get("last_reviewed_head_sha")
+                    or pr_rec.get("last_head_sha")
+                    or p0_refs.get("head")
+                    or ""
+                ).strip()
+                p0_prev_base = str(
+                    pr_rec.get("last_reviewed_base_sha")
+                    or p0_refs.get("base")
+                    or ""
+                ).strip()
+                p0_prior_cid = pr_rec.get("last_comment_id") if isinstance(pr_rec, Mapping) else None
+                p0_prior_body = _fetch_prior_review_body_by_id(
+                    rest_client,
+                    read_token,
+                    ds.target_repo,
+                    p0_prior_cid
+                    if isinstance(p0_prior_cid, int) and not isinstance(p0_prior_cid, bool) and p0_prior_cid > 0
+                    else None,
+                )
+                p0_delta = (
+                    _safe_build_previous_review_delta(
+                        cfg.repository.clone_dir,
+                        prev_head_sha=p0_prev_head,
+                        prev_base_sha=p0_prev_base,
+                        new_head_sha=resolved_head,
+                        new_base_sha=diff_base,
+                        prior_review_body=p0_prior_body,
+                    )
+                    if (p0_prev_head or p0_prior_body)
+                    else ""
                 )
                 try:
                     extra_worker_kw = (
@@ -6354,6 +6744,8 @@ def run_direct_sync_cycle(
                         synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
                         ci_status=ci_status,
                         overlapping_open_prs=p0_overlap,
+                        previous_review_delta=p0_delta,
+                        overlap_summary=p0_overlap_line,
                         test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                         repo_url=ds.target_url,
                         allow_dynamic=req_allow_dynamic,
@@ -6486,6 +6878,12 @@ def run_direct_sync_cycle(
                             h_item["published"] = True
                             h_item["published_at_utc"] = pub_ts
                 save_direct_sync_state(state_path, state)
+                _safe_pin_reviewed_pr_refs(
+                    cfg.repository.clone_dir,
+                    pr_num,
+                    resolved_head,
+                    base_sha=diff_base,
+                )
                 processed_new += 1
                 _log_info(
                     f"[P0 manual-rereview] Posted review on {ds.target_repo}#{pr_num} "
@@ -6707,6 +7105,12 @@ def run_direct_sync_cycle(
                 _delete_pending_audit(cache_path)
                 state["last_seen_sha"] = sha
                 save_direct_sync_state(state_path, state)
+                _safe_pin_reviewed_pr_refs(
+                    cfg.repository.clone_dir,
+                    created_pr_num,
+                    str(cached.get("resolved_head_sha") or sha),
+                    base_sha=target_base_sha if cached.get("resolved_head_sha") else base_sha,
+                )
                 processed_new += 1
                 status_note = " (degraded fallback)" if cached["degraded"] else ""
                 _log_info(
@@ -7068,10 +7472,20 @@ def run_direct_sync_cycle(
                         cherry_commit_sha=cherry_commit_sha,
                         secrets=all_secrets,
                     )
+                p1_changed_files = (
+                    target_changed_files
+                    or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head)
+                )
                 p1_overlap_audit = _format_overlapping_open_prs(
                     open_pr_index,
-                    target_changed_files
-                    or _changed_files_in_range(cfg.repository.clone_dir, effective_audit_base, effective_audit_head),
+                    p1_changed_files,
+                    clone_dir=cfg.repository.clone_dir,
+                    upstream_base_sha=base_sha,
+                    blocked_sha=sha,
+                )
+                p1_overlap_line = format_compact_overlap_line(
+                    open_pr_index or {},
+                    p1_changed_files,
                     clone_dir=cfg.repository.clone_dir,
                     upstream_base_sha=base_sha,
                     blocked_sha=sha,
@@ -7116,6 +7530,7 @@ def run_direct_sync_cycle(
                         repo_url=ds.upstream_url,
                         conflict_resolution=conflict_audit_context,
                         overlapping_open_prs=p1_overlap_audit,
+                        overlap_summary=p1_overlap_line,
                         allow_dynamic=True,
                         dynamic_result_override=dyn_res_override,
                         extra_secrets=all_secrets,
@@ -7324,6 +7739,13 @@ def run_direct_sync_cycle(
                 all_secrets,
             )
             created_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
+            if created_pr_num is not None:
+                _safe_pin_reviewed_pr_refs(
+                    cfg.repository.clone_dir,
+                    created_pr_num,
+                    effective_audit_head,
+                    base_sha=effective_audit_base,
+                )
             effective_notifier.notify_pr_posted(
                 pr_url=pr_url,
                 title=pr_title,
@@ -7417,6 +7839,7 @@ def run_direct_sync_cycle(
                 )
                 prior_comment_id = pr_rec.get("last_comment_id") if isinstance(pr_rec, Mapping) else None
                 has_prior_review_comment = False
+                inspected_prior_bodies: list[str] = []
                 if pr_key not in pr_reviews and not has_needs_audit and not cfg.repository.reviewed_label:
                     already_at_head, has_prior_review_comment, matched_cid = (
                         _inspect_existing_target_pr_review_comments(
@@ -7428,6 +7851,7 @@ def run_direct_sync_cycle(
                             expected_bot_user_id=state.get("bot_user_id"),
                             expected_bot_login=str(state.get("bot_login") or ""),
                             fork_owner=fork_owner,
+                            out_latest_body=inspected_prior_bodies,
                         )
                     )
                     if already_at_head:
@@ -7472,6 +7896,7 @@ def run_direct_sync_cycle(
 
                 if cached_pr is not None:
                     resolved_head = head_sha
+                    pin_base = str(cached_pr.get("base_sha") or base_sha)
                     audit_markdown = str(cached_pr["final_markdown"])
                     help_wanted = bool(cached_pr["help_wanted"])
                     degraded = bool(cached_pr["degraded"])
@@ -7527,6 +7952,7 @@ def run_direct_sync_cycle(
                         _log_err(f"Failed to fetch/checkout {ds.target_repo}#{pr_num}: {_format_exc(exc)}", all_secrets)
                         all_ok = False
                         continue
+                    pin_base = diff_base
 
                     pr_info = PullRequestInfo(
                         number=pr_num,
@@ -7545,10 +7971,54 @@ def run_direct_sync_cycle(
                         resolved_head,
                         rest_client=rest_client,
                     )
+                    p2_changed_files = _changed_files_in_range(cfg.repository.clone_dir, diff_base, resolved_head)
                     p2_overlap = _format_overlapping_open_prs(
                         open_pr_index,
-                        _changed_files_in_range(cfg.repository.clone_dir, diff_base, resolved_head),
+                        p2_changed_files,
                         exclude_pr_number=pr_num,
+                    )
+                    p2_overlap_line = format_compact_overlap_line(
+                        open_pr_index or {},
+                        p2_changed_files,
+                        exclude_pr_number=pr_num,
+                    )
+                    p2_refs = _safe_read_reviewed_pr_refs(cfg.repository.clone_dir, pr_num)
+                    p2_prev_head = str(
+                        pr_rec.get("last_reviewed_head_sha")
+                        or pr_rec.get("last_head_sha")
+                        or p2_refs.get("head")
+                        or ""
+                    ).strip()
+                    p2_prev_base = str(
+                        pr_rec.get("last_reviewed_base_sha")
+                        or p2_refs.get("base")
+                        or ""
+                    ).strip()
+                    p2_prior_body = (
+                        inspected_prior_bodies[-1]
+                        if inspected_prior_bodies
+                        else _fetch_prior_review_body_by_id(
+                            rest_client,
+                            read_token,
+                            ds.target_repo,
+                            prior_comment_id
+                            if isinstance(prior_comment_id, int)
+                            and not isinstance(prior_comment_id, bool)
+                            and prior_comment_id > 0
+                            else None,
+                        )
+                    )
+                    p2_delta = (
+                        _safe_build_previous_review_delta(
+                            cfg.repository.clone_dir,
+                            prev_head_sha=p2_prev_head,
+                            prev_base_sha=p2_prev_base,
+                            new_head_sha=resolved_head,
+                            new_base_sha=diff_base,
+                            prior_review_body=p2_prior_body,
+                        )
+                        if (p2_prev_head or p2_prior_body)
+                        else ""
                     )
                     try:
                         extra_worker_kw = (
@@ -7563,6 +8033,8 @@ def run_direct_sync_cycle(
                             synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
                             ci_status=ci_status,
                             overlapping_open_prs=p2_overlap,
+                            previous_review_delta=p2_delta,
+                            overlap_summary=p2_overlap_line,
                             test_system_prompt=PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
                             repo_url=ds.target_url,
                             allow_dynamic=(tier == 2),
@@ -7715,6 +8187,12 @@ def run_direct_sync_cycle(
                 pr_reviews[pr_key] = pr_entry
                 state["pr_reviews"] = pr_reviews
                 save_direct_sync_state(state_path, state)
+                _safe_pin_reviewed_pr_refs(
+                    cfg.repository.clone_dir,
+                    pr_num,
+                    resolved_head,
+                    base_sha=pin_base,
+                )
                 processed_new += 1
                 status_note = " (degraded fallback)" if degraded else ""
                 cache_note = " (cached retry)" if from_cache else ""
@@ -7794,6 +8272,7 @@ def run_direct_sync_cycle(
 __all__ = [
     "enqueue_manual_rereview",
     "enqueue_publish_held",
+    "format_compact_overlap_line",
     "load_direct_sync_state",
     "load_manual_rereview_queue",
     "load_publish_held_queue",

@@ -241,6 +241,58 @@ def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 24_0
             elif item is not None:
                 lines.append(f"- {item}")
 
+    in_tree_callers = data.get("in_tree_callers")
+    if (
+        isinstance(in_tree_callers, Sequence)
+        and not isinstance(in_tree_callers, (str, bytes, bytearray))
+        and in_tree_callers
+    ):
+        caller_entries = [c for c in in_tree_callers if isinstance(c, Mapping)]
+        if caller_entries:
+            lines.append("")
+            lines.append(
+                "### In-Tree Callers (lexical, non-exhaustive — verify templates/macros/overloads via grep_code)"
+            )
+            for entry in caller_entries:
+                sym = str(entry.get("symbol") or "<unknown>")
+                qual = str(entry.get("qualified_name") or sym)
+                label = f"`{qual}`" if qual and qual != sym else f"`{sym}`"
+                total_hits = _safe_int(entry.get("total_hits", 0))
+                prod_hits = _safe_int(entry.get("prod_hits", 0))
+                test_hits = _safe_int(entry.get("test_hits", 0))
+                high_fanout = bool(entry.get("high_fanout", False))
+                if high_fanout:
+                    sub_counts = entry.get("subsystem_counts")
+                    sub_str = ""
+                    if isinstance(sub_counts, Mapping) and sub_counts:
+                        sub_bits = [
+                            f"`{k}`: {_safe_int(v)}" for k, v in list(sub_counts.items())[:6]
+                        ]
+                        sub_str = f" — top subsystems: {', '.join(sub_bits)}"
+                    lines.append(
+                        f"- {label}: HIGH FANOUT ({total_hits} hits: {prod_hits} prod, {test_hits} test){sub_str}"
+                    )
+                elif total_hits == 0:
+                    lines.append(f"- {label}: (0 lexical hits in src/)")
+                else:
+                    lines.append(f"- {label}: {total_hits} hits ({prod_hits} prod, {test_hits} test)")
+                    raw_sites = entry.get("sites")
+                    if (
+                        isinstance(raw_sites, Sequence)
+                        and not isinstance(raw_sites, (str, bytes, bytearray))
+                    ):
+                        for site in raw_sites:
+                            if not isinstance(site, Mapping):
+                                continue
+                            sfile = str(site.get("file") or "")
+                            sline = _safe_int(site.get("line", 0))
+                            is_test = bool(site.get("is_test", False))
+                            stext = " ".join(str(site.get("text") or "").split())
+                            tag = "[test]" if is_test else "[prod]"
+                            loc = f"`{sfile}:{sline}`" if sfile else f"line {sline}"
+                            snippet_part = f": `{stext}`" if stext else ""
+                            lines.append(f"  - {tag} {loc}{snippet_part}")
+
     return _truncate_utf8("\n".join(lines).strip(), max_bytes)
 
 
@@ -579,6 +631,14 @@ def format_dynamic_verification(
         lines.append(f"- **fuzz_smoke**: `SKIPPED` ({skip_reason}{skipped_note})")
         summary_bits.append("fuzz 0 reachable targets (skipped)")
 
+    fc = suites_map.get("fuzz_coverage") if isinstance(suites_map.get("fuzz_coverage"), Mapping) else None
+    if fc and bool(fc.get("ran", False)):
+        c_tot = _safe_int(fc.get("changed_lines_total", 0))
+        if c_tot > 0:
+            c_cov = _safe_int(fc.get("changed_lines_covered", 0))
+            c_pct = _safe_float(fc.get("coverage_pct", 0.0))
+            summary_bits.append(f"cov {c_cov}/{c_tot} ({c_pct:.0f}%)")
+
     tsan = suites_map.get("tsan_verify") if isinstance(suites_map.get("tsan_verify"), Mapping) else None
     if tsan and bool(tsan.get("ran", False)):
         t_ok = bool(tsan.get("ok", False))
@@ -787,10 +847,17 @@ def format_mutation_testing(
     elapsed_s = _safe_float(mut.get("elapsed_s", 0.0))
     error = str(mut.get("error") or "").strip()
 
+    if "killed_by_unit" in mut or "killed_by_functional" in mut:
+        killed_unit = _safe_int(mut.get("killed_by_unit", 0))
+        killed_func = _safe_int(mut.get("killed_by_functional", 0))
+        killed_summary = f"killed={killed} ({killed_unit} unit + {killed_func} func)"
+    else:
+        killed_summary = f"killed={killed}"
+
     summary_parts = [
         f"score={mutation_score:.1%}",
         f"total={total_mutants}",
-        f"killed={killed}",
+        killed_summary,
         f"survived={survived}",
         f"timeout={timeout}",
         f"unviable={unviable}",
@@ -825,6 +892,33 @@ def format_mutation_testing(
                     lines.append(f"  {dline}")
                 lines.append(f"  {fence}")
 
+    func_kills = mut.get("functional_only_kills")
+    if (
+        isinstance(func_kills, Sequence)
+        and not isinstance(func_kills, (str, bytes, bytearray))
+        and func_kills
+    ):
+        lines.append("")
+        lines.append("### Functional-Only Kills (escaped unit suites, killed by functional tests)")
+        for item in list(func_kills)[:10]:
+            if not isinstance(item, Mapping):
+                continue
+            mid = _safe_int(item.get("id", 0))
+            fpath = str(item.get("file_path") or "unknown")
+            op = str(item.get("operator") or "unknown")
+            scripts = _as_str_list(item.get("killed_by_scripts"))
+            diff_txt = str(item.get("diff") or "").strip()
+            lines.append(f"- **Mutant #{mid}** in `{fpath}` (operator: `{op}`)")
+            if scripts:
+                lines.append("  - Killed by functional tests: " + ", ".join(f"`{s}`" for s in scripts))
+            if diff_txt:
+                capped_diff = _truncate_utf8(diff_txt, 1024)
+                fence = _fence_for_text(capped_diff)
+                lines.append(f"  {fence}diff")
+                for dline in capped_diff.splitlines():
+                    lines.append(f"  {dline}")
+                lines.append(f"  {fence}")
+
     return _truncate_utf8("\n".join(lines).strip(), max_bytes)
 
 
@@ -851,33 +945,36 @@ def format_fuzz_coverage(
     elapsed_s = _safe_float(cov.get("elapsed_s", 0.0))
     error = str(cov.get("error") or "").strip()
 
-    summary_parts = [
-        f"coverage={covered}/{total} ({pct:.1f}%)",
-        f"elapsed={elapsed_s:.1f}s",
-    ]
-    if timed_out:
-        summary_parts.append("timed_out=true")
-    lines: list[str] = [f"Summary: {'; '.join(summary_parts)}"]
     raw_checked = cov.get("targets_checked")
     raw_filtered = cov.get("targets_filtered_out")
     raw_reaching = cov.get("targets_reaching_changed_files")
-    if (
+    has_checked = (
         isinstance(raw_checked, Sequence)
         and not isinstance(raw_checked, (str, bytes, bytearray))
-        and raw_checked
-        and bool(cov.get("prefilter_complete", False))
-    ):
+        and bool(raw_checked)
+    )
+    reaching_list = (
+        [str(t).strip() for t in raw_reaching if str(t).strip()]
+        if isinstance(raw_reaching, Sequence) and not isinstance(raw_reaching, (str, bytes, bytearray))
+        else []
+    )
+    filtered_list = (
+        [str(t).strip() for t in raw_filtered if str(t).strip()]
+        if isinstance(raw_filtered, Sequence) and not isinstance(raw_filtered, (str, bytes, bytearray))
+        else []
+    )
+
+    summary_parts = [
+        f"coverage={covered}/{total} ({pct:.1f}%)",
+    ]
+    if has_checked:
+        summary_parts.append(f"reachable={len(reaching_list)}/{len(raw_checked)}")
+    summary_parts.append(f"elapsed={elapsed_s:.1f}s")
+    if timed_out:
+        summary_parts.append("timed_out=true")
+    lines: list[str] = [f"Summary: {'; '.join(summary_parts)}"]
+    if has_checked and bool(cov.get("prefilter_complete", False)):
         checked_n = len(raw_checked)
-        reaching_list = (
-            [str(t).strip() for t in raw_reaching if str(t).strip()]
-            if isinstance(raw_reaching, Sequence) and not isinstance(raw_reaching, (str, bytes, bytearray))
-            else []
-        )
-        filtered_list = (
-            [str(t).strip() for t in raw_filtered if str(t).strip()]
-            if isinstance(raw_filtered, Sequence) and not isinstance(raw_filtered, (str, bytes, bytearray))
-            else []
-        )
         pf_line = (
             f"Reachability pre-filter: {len(reaching_list)}/{checked_n} candidate target(s) reached changed files"
         )
@@ -1819,7 +1916,10 @@ class AuditWorkerClient:
         target_file: str = "",
         test_case_name: str = "",
         includes: Sequence[str] = (),
-        test_code: str,
+        test_code: str = "",
+        fuzz_target: str = "",
+        input_b64: str = "",
+        input_builder: str = "",
         changed_files: Sequence[str] | None = None,
         timeout_s: float = 180.0,
         budget_s: float | None = None,
@@ -1838,6 +1938,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
+                fuzz_target=fuzz_target,
                 error="audit_worker.url is not configured.",
             )
 
@@ -1854,6 +1955,7 @@ class AuditWorkerClient:
                     mode=mode,
                     target_file=target_file,
                     test_case_name=test_case_name,
+                    fuzz_target=fuzz_target,
                     error="Repro verification budget exhausted.",
                 )
         else:
@@ -1875,6 +1977,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
+                fuzz_target=fuzz_target,
                 error=redact_secrets(str(exc), _secrets(token)),
             )
 
@@ -1903,6 +2006,9 @@ class AuditWorkerClient:
             "test_case_name": test_case_name,
             "includes": list(includes),
             "test_code": test_code,
+            "fuzz_target": fuzz_target,
+            "input_b64": input_b64,
+            "input_builder": input_builder,
             "changed_files": list(changed_files) if changed_files is not None else [],
             "timeout_s": eff_timeout_s,
         }
@@ -1950,6 +2056,7 @@ class AuditWorkerClient:
                     mode=mode,
                     target_file=target_file,
                     test_case_name=test_case_name,
+                    fuzz_target=fuzz_target,
                     head_compile_ok=False,
                     head_error_tail=redact_secrets(detail, secrets),
                     error="",
@@ -1961,6 +2068,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
+                fuzz_target=fuzz_target,
                 error=err_text,
             )
 
@@ -1973,6 +2081,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
+                fuzz_target=fuzz_target,
                 error="Audit worker /v1/dynamic/verify-repro response missing or invalid job_id.",
             )
 
@@ -1995,6 +2104,7 @@ class AuditWorkerClient:
                     mode=mode,
                     target_file=target_file,
                     test_case_name=test_case_name,
+                    fuzz_target=fuzz_target,
                     head_timed_out=True,
                     elapsed_s=elapsed,
                     error=redact_secrets(
@@ -2009,6 +2119,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
+                fuzz_target=fuzz_target,
                 elapsed_s=elapsed,
                 error=redact_secrets(
                     f"Repro verification queue/budget deadline exceeded for job {job_id}.",
@@ -2047,6 +2158,7 @@ class AuditWorkerClient:
                         mode=mode,
                         target_file=target_file,
                         test_case_name=test_case_name,
+                        fuzz_target=fuzz_target,
                         elapsed_s=max(0.0, now_err - submitted_at),
                         error=redact_secrets(
                             f"Repro verification polling timed out for job {job_id}.",
@@ -2066,6 +2178,7 @@ class AuditWorkerClient:
                     mode=mode,
                     target_file=target_file,
                     test_case_name=test_case_name,
+                    fuzz_target=fuzz_target,
                     elapsed_s=max(0.0, now_err - submitted_at),
                     error=redact_secrets(
                         f"Repro verification polling timed out for job {job_id}.",
@@ -2083,6 +2196,7 @@ class AuditWorkerClient:
                         mode=mode,
                         target_file=target_file,
                         test_case_name=test_case_name,
+                        fuzz_target=fuzz_target,
                         head_timed_out=True,
                         elapsed_s=max(0.0, now_err - submitted_at),
                         error=err_text,
@@ -2101,6 +2215,7 @@ class AuditWorkerClient:
                     mode=mode,
                     target_file=target_file,
                     test_case_name=test_case_name,
+                    fuzz_target=fuzz_target,
                     elapsed_s=max(0.0, now_err - submitted_at),
                     error=err_text,
                 )
@@ -2116,6 +2231,7 @@ class AuditWorkerClient:
                     mode=mode,
                     target_file=target_file,
                     test_case_name=test_case_name,
+                    fuzz_target=fuzz_target,
                     elapsed_s=max(0.0, time.monotonic() - submitted_at),
                     error=redact_secrets(
                         str(job_data.get("error") or f"Unrecognized repro job status: {status!r}"),
@@ -2156,6 +2272,7 @@ class AuditWorkerClient:
                 mode=mode,
                 target_file=target_file,
                 test_case_name=test_case_name,
+                fuzz_target=fuzz_target,
                 head_timed_out=(status == "timed_out"),
                 elapsed_s=_safe_float(job_data.get("elapsed_s", 0.0)),
                 error=redact_secrets(raw_err, secrets),
@@ -2172,6 +2289,9 @@ class AuditWorkerClient:
             target_file=redact_secrets(str(repro_raw.get("target_file") or target_file).strip(), secrets),
             test_case_name=redact_secrets(
                 str(repro_raw.get("test_case_name") or test_case_name).strip(), secrets
+            ),
+            fuzz_target=redact_secrets(
+                str(repro_raw.get("fuzz_target") or fuzz_target).strip(), secrets
             ),
             repro_command=redact_secrets(str(repro_raw.get("repro_command") or "").strip(), secrets),
             crash_signature=redact_secrets(str(repro_raw.get("crash_signature") or "").strip(), secrets),

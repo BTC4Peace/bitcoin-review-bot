@@ -1053,6 +1053,135 @@ app_private_key_path = "{pem.as_posix()}"
                 [(q["pr_number"], q["allow_security_publish"]) for q in load_manual_rereview_queue(loaded_cfg.repository.work_dir)],
             )
 
+    def test_stats_subcommand_runs_offline_and_supports_json_and_work_dir_override(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        parser = build_parser()
+        self.assertIn("stats", parser.format_help())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            default_pr_dir = root / "work" / "post_reviews"
+            default_pr_dir.mkdir(parents=True, exist_ok=True)
+            now_utc = datetime.now(timezone.utc)
+            recent_ts = (now_utc - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            old_ts = (now_utc - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            (default_pr_dir / "20261218T000000Z_pr10_aaaaaaaa.json").write_text(
+                json.dumps(
+                    {
+                        "created_at_utc": recent_ts,
+                        "pr_number": 10,
+                        "verdict": "good",
+                        "metadata": {
+                            "run_metrics": {
+                                "triage": "routine",
+                                "pipeline_elapsed_s": 12.5,
+                                "total_tokens": 1500,
+                                "total_prompt": 1000,
+                                "total_cache_hit": 500,
+                                "total_completion": 400,
+                                "total_reasoning": 100,
+                                "total_rounds": 4,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (default_pr_dir / "20261118T000000Z_pr9_bbbbbbbb.json").write_text(
+                json.dumps(
+                    {
+                        "created_at_utc": old_ts,
+                        "pr_number": 9,
+                        "verdict": "attention",
+                        "elapsed_s": 5.0,
+                        "usage": {"prompt": 200, "total": 250},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            alt_work = root / "alt_work"
+            alt_pr_dir = alt_work / "post_reviews"
+            alt_pr_dir.mkdir(parents=True, exist_ok=True)
+            (alt_pr_dir / "20261218T000000Z_pr77_cccccccc.json").write_text(
+                json.dumps(
+                    {
+                        "created_at_utc": recent_ts,
+                        "pr_number": 77,
+                        "verdict": "flaw",
+                        "metadata": {
+                            "run_metrics": {
+                                "triage": "help-wanted",
+                                "pipeline_elapsed_s": 25.0,
+                                "total_tokens": 3000,
+                                "total_prompt": 2000,
+                                "total_cache_hit": 0,
+                                "total_completion": 1000,
+                                "total_reasoning": 0,
+                                "total_rounds": 6,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Runs completely offline with GH_TOKEN unset and resolve_secret blocked
+            env = {
+                "GH_TOKEN": "",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            stdout_text = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.resolve_secret", side_effect=AssertionError("must not resolve secrets")),
+                mock.patch("sys.stdout", stdout_text),
+            ):
+                rc_text = main(["--config", str(cfg_path), "stats", "--days", "14"])
+            self.assertEqual(rc_text, 0)
+            self.assertIn("Reports: 1 total", stdout_text.getvalue())
+            self.assertIn("GOOD=1", stdout_text.getvalue())
+
+            stdout_json = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.resolve_secret", side_effect=AssertionError("must not resolve secrets")),
+                mock.patch("sys.stdout", stdout_json),
+            ):
+                rc_json = main(["--config", str(cfg_path), "stats", "--days", "0", "--json"])
+            self.assertEqual(rc_json, 0)
+            parsed = json.loads(stdout_json.getvalue())
+            self.assertEqual(parsed["reports_count"], 2)
+            self.assertEqual(parsed["structured_reports_count"], 1)
+            self.assertEqual(parsed["legacy_reports_count"], 1)
+
+            # --work-dir overrides repository.work_dir
+            stdout_alt = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("sys.stdout", stdout_alt),
+            ):
+                rc_alt = main(
+                    ["--config", str(cfg_path), "stats", "--work-dir", str(alt_work), "--json"]
+                )
+            self.assertEqual(rc_alt, 0)
+            parsed_alt = json.loads(stdout_alt.getvalue())
+            self.assertEqual(parsed_alt["reports_count"], 1)
+            self.assertEqual(parsed_alt["verdicts"]["flaw"], 1)
+
+            # Negative --days rejected cleanly with exit code 2
+            stderr_bad = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("sys.stderr", stderr_bad),
+            ):
+                rc_bad = main(["--config", str(cfg_path), "stats", "--days", "-1"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("days must be >= 0", stderr_bad.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

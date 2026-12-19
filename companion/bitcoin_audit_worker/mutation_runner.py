@@ -27,7 +27,10 @@ logger = logging.getLogger("bitcoin_audit_worker.mutation")
 MAX_MUTATION_SURVIVORS = 25
 MAX_UNMAPPED_MUTANTS = 25
 MAX_FUNCTIONAL_MUTATION_SCRIPTS = 2
+MAX_STAGE2_FUNC_SURVIVORS = 3
+MAX_STAGE2_FUNC_SCRIPTS = 2
 MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER = 0.25
+_OOM_GUARD_RETURN_CODE = -9
 _MAX_TAIL_BYTES = 8_192
 _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS = (
     "feature_dbcrash",
@@ -314,14 +317,21 @@ def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]
         "elapsed_s": 0.0,
         "total_mutants": 0,
         "killed": 0,
+        "killed_by_unit": 0,
+        "killed_by_functional": 0,
         "survived": 0,
         "timeout": 0,
         "unviable": 0,
         "mutation_score": 1.0,
         "coverage_guided": coverage_guided,
         "survivors": [],
+        "functional_only_kills": [],
         "error": "",
     }
+
+
+def _is_oom_guard(rc: int, out: str) -> bool:
+    return rc == _OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (out or "")
 
 
 def _mutation_env(config: Any) -> dict[str, str]:
@@ -563,13 +573,12 @@ def run_mutation_test(
         ]
         if not mapped_suites:
             mapped_suites = _fallback_unit_suites(mutation_wt, ordered_files)
-        func_scripts: list[str] = []
-        if not mapped_suites:
-            func_scripts = _select_mutation_functional_scripts(
-                mutation_wt,
-                changed_files,
-                candidate_functional_tests,
-            )
+        func_scripts = _select_mutation_functional_scripts(
+            mutation_wt,
+            changed_files,
+            candidate_functional_tests,
+            max_scripts=MAX_STAGE2_FUNC_SCRIPTS,
+        )
         use_functional_kill = (not mapped_suites) and bool(func_scripts)
         unmapped = not bool(mapped_suites)
 
@@ -675,7 +684,7 @@ def run_mutation_test(
                 if win_bin.exists():
                     test_bitcoin_bin = win_bin
 
-            test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
+            filtered_suites: list[str] = []
             if mapped_suites:
                 valid_boost_names: set[str] | None = None
                 try:
@@ -703,14 +712,22 @@ def run_mutation_test(
                     res = _default_mutation_result(coverage_guided=coverage_guided)
                     res["elapsed_s"] = round(time.monotonic() - started, 3)
                     return res, False
-                if filtered_suites:
-                    # Boost.Test requires ':' between independent filter paths (',' breaks paths with '/')
-                    test_cmd_parts.append(f"--run_test={':'.join(filtered_suites)}")
 
-            kill_cmd = (
-                f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
-                f"&& {' '.join(shlex.quote(part) for part in test_cmd_parts)}"
-            )
+            if filtered_suites:
+                suite_cmds = " && ".join(
+                    f"{shlex.quote(str(test_bitcoin_bin))} --catch_system_error=no --run_test={shlex.quote(suite)}"
+                    for suite in filtered_suites
+                )
+                kill_cmd = (
+                    f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
+                    f"&& {suite_cmds}"
+                )
+            else:
+                test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
+                kill_cmd = (
+                    f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
+                    f"&& {' '.join(shlex.quote(part) for part in test_cmd_parts)}"
+                )
             mutant_timeout_s = float(config.mutation_mutant_timeout_s)
 
         # Step 1: Mutate changed files
@@ -905,6 +922,168 @@ def run_mutation_test(
             elif st == "unviable":
                 unviable += 1
 
+        # Stage 2: Re-test up to MAX_STAGE2_FUNC_SURVIVORS unit-surviving mutants against fast functional scripts
+        stage2_killed = 0
+        functional_only_kills: list[dict[str, Any]] = []
+        if (
+            (not use_functional_kill)
+            and bool(survivors)
+            and bool(func_scripts)
+            and (not any_timeout)
+            and (deadline - time.monotonic()) > 45.0
+        ):
+            stage2_ready = False
+            cfg2_cmd = build_mutation_cmake_configure_cmd(
+                mutation_wt,
+                mutation_build_dir,
+                config,
+                enable_daemon=True,
+            )
+            try:
+                rem2 = deadline - time.monotonic()
+                c2_rc, _c2_out, c2_to, _ = _exec_subproc(
+                    cfg2_cmd,
+                    cwd=mutation_wt,
+                    env=env,
+                    timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
+                    low_priority=True,
+                )
+            except OSError as exc:
+                logger.warning("mutation_test Stage-2 configure unavailable: %s", exc)
+                c2_rc, c2_to = 1, False
+
+            if not c2_to and c2_rc == 0:
+                rem2 = deadline - time.monotonic()
+                if rem2 > 20.0:
+                    try:
+                        b2_rc, _b2_out, b2_to, _ = _exec_subproc(
+                            [
+                                "cmake",
+                                "--build",
+                                str(mutation_build_dir),
+                                "--target",
+                                "bitcoind",
+                                "bitcoin-cli",
+                                f"-j{config.build_jobs}",
+                            ],
+                            cwd=mutation_wt,
+                            env=env,
+                            timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
+                            low_priority=True,
+                        )
+                        stage2_ready = (not b2_to) and (b2_rc == 0)
+                    except OSError as exc:
+                        logger.warning("mutation_test Stage-2 daemon build unavailable: %s", exc)
+
+            if stage2_ready:
+                run_git(["reset", "--hard", "HEAD"], cwd=mutation_wt, timeout_s=60.0, check=False)
+                test_runner_path = mutation_build_dir / "test" / "functional" / "test_runner.py"
+                for mutant in list(survivors[:MAX_STAGE2_FUNC_SURVIVORS]):
+                    rem2 = deadline - time.monotonic()
+                    if rem2 <= 20.0:
+                        break
+                    diff_text = str(mutant.get("diff") or "")
+                    if not diff_text:
+                        continue
+                    mut_id = mutant["id"]
+                    mut_tmp = tmp_job_dir / f"mut_func_{mut_id}"
+                    patch_file = tmp_job_dir / f"mut_{mut_id}.patch"
+                    try:
+                        patch_file.write_text(diff_text, encoding="utf-8")
+                        ap_proc = run_git(
+                            ["apply", "--whitespace=nowarn", str(patch_file)],
+                            cwd=mutation_wt,
+                            timeout_s=30.0,
+                            check=False,
+                        )
+                        if ap_proc.returncode != 0:
+                            logger.warning(
+                                "mutation_test Stage-2 git apply failed for mutant %s (rc=%d)",
+                                mut_id,
+                                ap_proc.returncode,
+                            )
+                            continue
+                        rem2 = deadline - time.monotonic()
+                        if rem2 <= 1.0:
+                            break
+                        try:
+                            rb_rc, _rb_out, rb_to, _ = _exec_subproc(
+                                [
+                                    "cmake",
+                                    "--build",
+                                    str(mutation_build_dir),
+                                    "--target",
+                                    "bitcoind",
+                                    "bitcoin-cli",
+                                    f"-j{config.build_jobs}",
+                                ],
+                                cwd=mutation_wt,
+                                env=env,
+                                timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
+                                low_priority=True,
+                            )
+                        except OSError as exc:
+                            logger.warning("mutation_test Stage-2 rebuild error for mutant %s: %s", mut_id, exc)
+                            continue
+                        if rb_to or rb_rc != 0:
+                            continue
+
+                        mut_tmp.mkdir(parents=True, exist_ok=True)
+                        rem2 = deadline - time.monotonic()
+                        if rem2 <= 1.0:
+                            break
+                        try:
+                            t_rc, t_out, t_to, _ = _exec_subproc(
+                                [
+                                    sys.executable,
+                                    str(test_runner_path),
+                                    "--jobs=1",
+                                    "--timeout-factor=2",
+                                    f"--tmpdirprefix={mut_tmp}",
+                                    *func_scripts,
+                                ],
+                                cwd=mutation_wt,
+                                env=env,
+                                timeout_s=min(
+                                    max(60.0, float(config.mutation_mutant_timeout_s)),
+                                    max(1.0, rem2),
+                                ),
+                                low_priority=True,
+                            )
+                        except OSError as exc:
+                            logger.warning("mutation_test Stage-2 functional run error for mutant %s: %s", mut_id, exc)
+                            continue
+
+                        if (not t_to) and (not _is_oom_guard(t_rc, t_out)) and t_rc != 0:
+                            functional_only_kills.append(
+                                {
+                                    "id": mutant["id"],
+                                    "file_path": mutant["file_path"],
+                                    "operator": mutant["operator"],
+                                    "diff": mutant["diff"],
+                                    "killed_by_scripts": list(func_scripts),
+                                }
+                            )
+                            survivors.remove(mutant)
+                            stage2_killed += 1
+                            survived = max(0, survived - 1)
+                    finally:
+                        run_git(["reset", "--hard", "HEAD"], cwd=mutation_wt, timeout_s=60.0, check=False)
+                        _remove_tree_safe(mut_tmp)
+                        try:
+                            patch_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+        if use_functional_kill:
+            killed_by_unit = 0
+            killed_by_functional = killed
+            killed = killed_by_functional
+        else:
+            killed_by_unit = killed
+            killed_by_functional = stage2_killed
+            killed = killed_by_unit + killed_by_functional
+
         total_mutants = killed + survived + timeout_cnt + unviable
         denom = killed + survived
         mutation_score = round(killed / denom, 3) if denom > 0 else 1.0
@@ -922,12 +1101,15 @@ def run_mutation_test(
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "total_mutants": total_mutants,
                 "killed": killed,
+                "killed_by_unit": killed_by_unit,
+                "killed_by_functional": killed_by_functional,
                 "survived": survived,
                 "timeout": timeout_cnt,
                 "unviable": unviable,
                 "mutation_score": mutation_score,
                 "coverage_guided": coverage_guided,
                 "survivors": survivors,
+                "functional_only_kills": functional_only_kills,
                 "error": error_msg,
             },
             any_timeout,

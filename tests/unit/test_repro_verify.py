@@ -696,6 +696,201 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertEqual(mixed_cands[0]["severity"], "Bug")
         self.assertEqual(mixed_cands[0]["title"], "UAF in `src/net.cpp:99`: freed peer pointer.")
 
+    def test_fuzz_input_spec_validation_and_aliases(self) -> None:
+        import base64
+
+        spec_b64 = parse_repro_writer_json(
+            json.dumps(
+                {
+                    "action": "run",
+                    "mode": "fuzz_input",
+                    "fuzz_target": "tx_pool",
+                    "input_b64": base64.b64encode(b"\x01\x02\x03").decode("ascii"),
+                    "security_sensitive": False,
+                }
+            )
+        )
+        self.assertEqual(spec_b64["mode"], "fuzz_input")
+        self.assertEqual(spec_b64["fuzz_target"], "tx_pool")
+        self.assertEqual(spec_b64["input_b64"], "AQID")
+        self.assertEqual(spec_b64["input_builder"], "")
+        self.assertEqual(spec_b64["test_code"], "")
+
+        builder_code = "def build_input(fdp):\n    fdp.add_bool(True)\n    return fdp.finish()\n"
+        spec_builder = parse_repro_writer_json(
+            json.dumps(
+                {
+                    "action": "run",
+                    "mode": "fuzz_input",
+                    "fuzz_target": "process_message-v2.0",
+                    "input_builder": builder_code,
+                }
+            )
+        )
+        self.assertEqual(spec_builder["fuzz_target"], "process_message-v2.0")
+        self.assertEqual(spec_builder["input_builder"], builder_code)
+        self.assertEqual(spec_builder["input_b64"], "")
+
+        # test_code fallback alias mapped to input_builder when input_b64 and input_builder are empty
+        spec_alias = parse_repro_writer_json(
+            json.dumps(
+                {
+                    "action": "run",
+                    "mode": "fuzz_input",
+                    "fuzz_target": "tx_pool",
+                    "test_code": builder_code,
+                }
+            )
+        )
+        self.assertEqual(spec_alias["input_builder"], builder_code)
+        self.assertEqual(spec_alias["test_code"], "")
+
+        oversized_b64 = base64.b64encode(b"x" * 65_537).decode("ascii")
+        oversized_builder = "def build_input(fdp):\n" + ("    pass\n" * 1000)
+        for bad in (
+            '{"action": "run", "mode": "fuzz_input", "fuzz_target": "../evil", "input_b64": "AQID"}',
+            '{"action": "run", "mode": "fuzz_input", "fuzz_target": "", "input_b64": "AQID"}',
+            '{"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool"}',
+            '{"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool", "input_b64": "AQID", "input_builder": "def build_input(fdp): pass"}',
+            '{"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool", "input_b64": "not!base64!"}',
+            '{"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool", "input_b64": ""}',
+            json.dumps({"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool", "input_b64": oversized_b64}),
+            json.dumps({"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool", "input_builder": oversized_builder}),
+            json.dumps({"action": "run", "mode": "fuzz_input", "fuzz_target": "tx_pool", "input_builder": "a\x00b"}),
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_repro_writer_json(bad)
+
+    def test_fuzz_input_loop_formatting_and_private_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _make_cfg(tmp_path, max_findings=2, max_retries=1)
+            pr = _make_pr(88)
+            payload = _make_payload()
+            judge_body = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+                "- **`[Bug]`** *(code-reading)* Fuzz crash 1 in `src/txgraph.cpp:10`.\n"
+                "- **`[Risk]`** *(code-reading)* Fuzz crash 2 in `src/txgraph.cpp:20`.\n\n"
+                "Triage: help-wanted\n"
+            )
+            secret = "fuzz_secret_token_abc"
+            builder_code = f"# {secret}\ndef build_input(fdp):\n    fdp.add_integral(7, 0, 10)\n    return fdp.finish()\n"
+            spec_builder = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "fuzz_input",
+                    "fuzz_target": "tx_pool",
+                    "input_builder": builder_code,
+                    "security_sensitive": False,
+                }
+            )
+            spec_b64 = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "fuzz_input",
+                    "fuzz_target": "script_ops",
+                    "input_b64": "QUJDRA==",
+                    "security_sensitive": False,
+                }
+            )
+            backend = _StubReproBackend([_writer_stage_ok(spec_builder), _writer_stage_ok(spec_b64)])
+            worker = _StubReproWorker(
+                [
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_REGRESSION",
+                        mode="fuzz_input",
+                        fuzz_target="tx_pool",
+                        repro_command="FUZZ=tx_pool build_fuzz/bin/fuzz -runs=1 repro_input.bin",
+                        crash_signature="UndefinedBehaviorSanitizer: signed-integer-overflow",
+                        head_compile_ok=True,
+                        head_passed=False,
+                        base_ran=True,
+                        base_compile_ok=True,
+                        base_passed=True,
+                        elapsed_s=2.5,
+                    ),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_NEW_API",
+                        mode="fuzz_input",
+                        fuzz_target="script_ops",
+                        repro_command="FUZZ=script_ops build_fuzz/bin/fuzz -runs=1 repro_input.bin",
+                        head_compile_ok=True,
+                        head_passed=False,
+                        base_ran=True,
+                        base_compile_ok=True,
+                        base_passed=True,
+                        elapsed_s=1.5,
+                    ),
+                ]
+            )
+
+            summary = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=backend,
+                worker_client=worker,
+                extra_secrets=(secret,),
+            )
+            self.assertTrue(summary.ran)
+            self.assertEqual(summary.verified_count, 2)
+            self.assertEqual(worker.calls[0]["mode"], "fuzz_input")
+            self.assertEqual(worker.calls[0]["fuzz_target"], "tx_pool")
+            self.assertEqual(worker.calls[0]["input_builder"], builder_code)
+            self.assertEqual(worker.calls[0]["input_b64"], "")
+            self.assertEqual(worker.calls[1]["fuzz_target"], "script_ops")
+            self.assertEqual(worker.calls[1]["input_b64"], "QUJDRA==")
+
+            self.assertEqual(summary.results[0].fuzz_target, "tx_pool")
+            self.assertNotIn(secret, summary.results[0].input_builder)
+            self.assertIn("[REDACTED]", summary.results[0].input_builder)
+
+            xml_out = format_repro_xml_for_judge(summary)
+            self.assertIn("- Fuzz target: tx_pool", xml_out)
+            self.assertIn("- Fuzz target: script_ops", xml_out)
+
+            details_md = format_verified_repro_details_markdown(summary, extra_secrets=(secret,))
+            self.assertIn("<summary>Verified Repro (2 findings)</summary>", details_md)
+            self.assertIn("- **Fuzz target:** `tx_pool`", details_md)
+            self.assertIn("```python\n# [REDACTED]\ndef build_input(fdp):", details_md)
+            self.assertIn("- **Fuzz target:** `script_ops`", details_md)
+            self.assertIn("```text\nQUJDRA==\n```", details_md)
+            self.assertIn("FUZZ=tx_pool build_fuzz/bin/fuzz -runs=1 repro_input.bin", details_md)
+            self.assertNotIn(secret, details_md)
+
+            work_dir = tmp_path / "work"
+            work_dir.mkdir(exist_ok=True)
+            hold_id = generate_hold_id(pr_number=88, head_sha="b" * 40)
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_id,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=88,
+                head_sha="b" * 40,
+                base_sha="a" * 40,
+                title="Fuzz crashes",
+                url="https://github.com/owner/repo/pull/88",
+                audit_markdown="Body",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=("ASan crash",),
+                repro_summary=summary,
+                publish_metadata={},
+                extra_secrets=(secret,),
+            )
+            loaded = load_private_repro_bundle(work_dir, hold_id)
+            self.assertEqual(loaded["repro_results"][0]["fuzz_target"], "tx_pool")
+            self.assertIn("def build_input(fdp):", loaded["repro_results"][0]["input_builder"])
+            self.assertNotIn(secret, json.dumps(loaded))
+            self.assertEqual(loaded["repro_results"][1]["fuzz_target"], "script_ops")
+            self.assertEqual(loaded["repro_results"][1]["input_b64"], "QUJDRA==")
+
 
 if __name__ == "__main__":
     unittest.main()

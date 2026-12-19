@@ -6,7 +6,11 @@ from pathlib import Path
 import unittest
 
 from bitcoin_review_bot.models import TokenUsage
-from bitcoin_review_bot.post_review import _FINDING_BULLET_START_RE, _extract_finding_citations
+from bitcoin_review_bot.post_review import (
+    _FINDING_BULLET_START_RE,
+    _extract_finding_citations,
+    run_deterministic_review_checks,
+)
 from bitcoin_review_bot.prompt import (
     FINAL_ROUND_NUDGE,
     JUDGE_RECONCILE_SYSTEM_PROMPT,
@@ -23,6 +27,7 @@ from bitcoin_review_bot.prompt import (
     _safe_label,
     assemble_review_markdown,
     detect_help_wanted,
+    ensure_overlap_callout,
     format_combined_stats_table,
     format_dynamic_callout_chip,
     format_judge_reconcile_prompt,
@@ -605,6 +610,103 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn("*(dynamic-repro)*", stripped_all)
         self.assertNotIn("*(mutation-survivor)*", stripped_all)
         self.assertNotIn("*(repro-verified)*", stripped_all)
+
+    def test_fuzz_input_repro_and_previous_review_delta_prompt_contracts(self) -> None:
+        # 1. REPRO_WRITER_SYSTEM_PROMPT & REPRO_FIX_PROMPT document fuzz_input mode & fdp methods
+        for marker in (
+            '"fuzz_input"',
+            "fuzz_target",
+            "input_b64",
+            "input_builder",
+            "def build_input(fdp):",
+            "add_bool",
+            "add_integral(val, lo, hi)",
+            "add_bytes",
+            "add_bytes_with_length(data, max_len)",
+            "add_remaining_bytes",
+        ):
+            self.assertIn(marker, REPRO_WRITER_SYSTEM_PROMPT)
+        for marker in ("fuzz_input", "fuzz_target", "input_b64", "input_builder", "def build_input(fdp):"):
+            self.assertIn(marker, REPRO_FIX_PROMPT)
+
+        # 2. Judge prompts include <previous_review_delta> & ## Since Previous Review; blind stages do NOT
+        for judge_prompt in (
+            SYNTHESIZER_PROMPT,
+            PRE_MERGE_SYNTHESIZER_PROMPT,
+            format_judge_reconcile_prompt(pre_merge=False),
+            format_judge_reconcile_prompt(pre_merge=True),
+        ):
+            self.assertIn("<previous_review_delta>", judge_prompt)
+            self.assertIn("## Since Previous Review", judge_prompt)
+            self.assertIn("Addressed", judge_prompt)
+            self.assertIn("Still Open", judge_prompt)
+            self.assertIn("New in Latest Push", judge_prompt)
+
+        for blind_prompt in (
+            SYSTEM_PROMPT,
+            PRE_MERGE_SYSTEM_PROMPT,
+            TEST_HARNESS_SYSTEM_PROMPT,
+            PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+        ):
+            self.assertNotIn("<previous_review_delta>", blind_prompt)
+            self.assertNotIn("Since Previous Review", blind_prompt)
+
+    def test_ensure_overlap_callout_placement_idempotency_and_hygiene(self) -> None:
+        base_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Findings:** No blocking issues found.\n"
+            "> **Dynamic:** ✅ ctest 10/10 in 1.2s\n\n"
+            "## Summary\n- Clean.\n\nTriage: routine"
+        )
+        overlap = "#43 (`src/net.h`), #58 (`src/init.cpp`, +2 files)"
+
+        # 1. No-op when overlap summary is empty
+        self.assertEqual(ensure_overlap_callout(base_body, ""), base_body)
+        self.assertEqual(ensure_overlap_callout(base_body, "   "), base_body)
+
+        # 2. Anchors contiguously immediately after > **Dynamic:** and is idempotent
+        with_overlap = ensure_overlap_callout(base_body, overlap)
+        self.assertTrue(
+            with_overlap.startswith(
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n"
+                "> **Dynamic:** ✅ ctest 10/10 in 1.2s\n"
+                "> **Overlaps:** #43 (`src/net.h`), #58 (`src/init.cpp`, +2 files)\n\n"
+                "## Summary"
+            ),
+            msg=with_overlap,
+        )
+        self.assertEqual(ensure_overlap_callout(with_overlap, overlap), with_overlap)
+        self.assertEqual(with_overlap.count("**Overlaps:**"), 1)
+        self.assertEqual(run_deterministic_review_checks(with_overlap), [])
+
+        # 3. Anchors immediately after > **Findings:** when > **Dynamic:** is absent
+        no_dyn_body = (
+            "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+            "> **Findings:** Check lock.\n\n"
+            "## Summary\n- Details.\n\nTriage: help-wanted"
+        )
+        with_overlap_no_dyn = ensure_overlap_callout(no_dyn_body, "#43 (`src/net.h`)")
+        self.assertTrue(
+            with_overlap_no_dyn.startswith(
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+                "> **Findings:** Check lock.\n"
+                "> **Overlaps:** #43 (`src/net.h`)\n\n"
+                "## Summary"
+            ),
+            msg=with_overlap_no_dyn,
+        )
+
+        # 4. Neutralizes foreign owner/repo#N refs and skips if no local #N remains
+        neutralized = ensure_overlap_callout(base_body, "bitcoin/bitcoin#999, #43 (`src/net.h`)")
+        self.assertNotIn("bitcoin/bitcoin#999", neutralized)
+        self.assertIn("> **Overlaps:** upstream PR 999, #43 (`src/net.h`)", neutralized)
+        self.assertEqual(ensure_overlap_callout(base_body, "bitcoin/bitcoin#999"), base_body)
+
+        # 5. Prepends cleanly when no leading blockquote exists
+        plain = "## Summary\n- Clean.\n\nTriage: routine"
+        prepended = ensure_overlap_callout(plain, "#43 (`src/net.h`)")
+        self.assertTrue(prepended.startswith("> **Overlaps:** #43 (`src/net.h`)\n\n## Summary"))
 
 
 if __name__ == "__main__":

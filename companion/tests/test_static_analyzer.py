@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from unittest import mock
 
 from bitcoin_audit_worker.static_analyzer import (
+    MAX_CALLER_LINE_CHARS,
+    MAX_CALLER_SYMBOLS,
     MAX_CANDIDATES_PER_CATEGORY,
     MAX_CHANGED_FUNCTIONS,
+    MAX_INLINE_CALLER_SITES,
     MAX_SNIPPET_CHARS,
     MAX_STRING_LITERALS,
     StaticAnalyzer,
+    extract_in_tree_callers,
 )
 
 
@@ -397,6 +404,308 @@ class TestStaticAnalyzer(unittest.TestCase):
         )
         self.assertIn("TrimToSize", res["candidate_tests"]["unit"][0]["evidence"])
         self.assertEqual(res["unattributed_changes"][0]["lines"], [12, 13])
+
+
+class TestExtractInTreeCallers(unittest.TestCase):
+    def _make_git_dir(self, tmp: str) -> Path:
+        root = Path(tmp)
+        (root / ".git").mkdir()
+        return root
+
+    def test_fails_open_on_missing_or_non_git_repo(self) -> None:
+        fns = [
+            {
+                "file": "src/validation.cpp",
+                "name": "ConnectBlock",
+                "enclosing_scope": "Chainstate",
+                "start_line": 10,
+                "end_line": 30,
+            }
+        ]
+        self.assertEqual(extract_in_tree_callers(Path("/nonexistent/path/xyz"), "a" * 40, fns), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            # Exists as directory, but has no .git entry.
+            self.assertEqual(extract_in_tree_callers(Path(tmp), "a" * 40, fns), [])
+
+    def test_filters_invalid_symbols_and_caps_at_max_symbols(self) -> None:
+        fns = [
+            {"file": "src/test/foo_tests.cpp", "name": "TestOnlyHelper", "enclosing_scope": "", "start_line": 1, "end_line": 5},
+            {"file": "src/fuzz/tx.cpp", "name": "FuzzOnlyHelper", "enclosing_scope": "", "start_line": 1, "end_line": 5},
+            {"file": "src/bench/coin.cpp", "name": "BenchOnlyHelper", "enclosing_scope": "", "start_line": 1, "end_line": 5},
+            {"file": "src/wallet/wallet.cpp", "name": "CWallet::CWallet", "enclosing_scope": "CWallet", "start_line": 10, "end_line": 20},
+            {"file": "src/wallet/wallet.cpp", "name": "CWallet::~CWallet()", "enclosing_scope": "CWallet", "start_line": 21, "end_line": 25},
+            {"file": "src/amount.h", "name": "CAmount::operator+=", "enclosing_scope": "CAmount", "start_line": 30, "end_line": 35},
+            {"file": "src/amount.h", "name": "Foo::operator()", "enclosing_scope": "Foo", "start_line": 36, "end_line": 40},
+            {"file": "src/util.cpp", "name": "Run", "enclosing_scope": "", "start_line": 41, "end_line": 45},
+            {"file": "src/util.cpp", "name": "ToString", "enclosing_scope": "", "start_line": 46, "end_line": 50},
+            {"file": "src/util.cpp", "name": "Handle", "enclosing_scope": "", "start_line": 51, "end_line": 55},
+            {"file": "src/util.cpp", "name": "init", "enclosing_scope": "", "start_line": 56, "end_line": 60},
+            {"file": "src/util.cpp", "name": "bad-ident", "enclosing_scope": "", "start_line": 61, "end_line": 65},
+            {"file": "src/util.cpp", "name": "bad$ident", "enclosing_scope": "", "start_line": 66, "end_line": 70},
+        ]
+        # Add 12 valid unique production symbols (plus 1 duplicate) -> must cap at 10.
+        for i in range(12):
+            fns.append(
+                {
+                    "file": "src/node/blockstorage.cpp",
+                    "name": f"BlockStorage::ProcessBlock_{i}<int>(const CBlock&)",
+                    "enclosing_scope": "BlockStorage",
+                    "start_line": 100 + i * 10,
+                    "end_line": 108 + i * 10,
+                }
+            )
+        fns.append(
+            {
+                "file": "src/node/blockstorage.cpp",
+                "name": "OtherClass::ProcessBlock_0",
+                "enclosing_scope": "OtherClass",
+                "start_line": 500,
+                "end_line": 510,
+            }
+        )
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_run_git(args, *, cwd, timeout_s=600.0, check=True, **kwargs):
+            seen_cmds.append(list(args))
+            return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_git_dir(tmp)
+            with mock.patch("bitcoin_audit_worker.static_analyzer.run_git", side_effect=fake_run_git):
+                res = extract_in_tree_callers(repo, "a" * 40, fns)
+
+        self.assertEqual(len(res), MAX_CALLER_SYMBOLS)
+        self.assertEqual(
+            [entry["symbol"] for entry in res],
+            [f"ProcessBlock_{i}" for i in range(MAX_CALLER_SYMBOLS)],
+        )
+        self.assertEqual(res[0]["qualified_name"], "BlockStorage::ProcessBlock_0")
+        for entry in res:
+            self.assertEqual(entry["total_hits"], 0)
+            self.assertFalse(entry["high_fanout"])
+            self.assertEqual(entry["sites"], [])
+            self.assertEqual(entry["subsystem_counts"], {})
+        self.assertEqual(len(seen_cmds), MAX_CALLER_SYMBOLS)
+        self.assertEqual(
+            seen_cmds[0],
+            ["grep", "-n", "-w", "-F", "--", "ProcessBlock_0", "a" * 40, "--", "src/"],
+        )
+
+    def test_excludes_own_definition_span_partitions_prod_test_and_truncates(self) -> None:
+        head_sha = "b" * 40
+        fns = [
+            {
+                "file": "src/validation.cpp",
+                "name": "Chainstate::ConnectBlock",
+                "enclosing_scope": "Chainstate",
+                "start_line": 100,
+                "end_line": 140,
+            },
+            {
+                # Second overload/definition span in another file must also be excluded.
+                "file": "src/node/chain.cpp",
+                "name": "ConnectBlock",
+                "enclosing_scope": "",
+                "start_line": 50,
+                "end_line": 60,
+            },
+        ]
+        long_call = "    " + ("x" * 110) + "  ConnectBlock(block);"
+        grep_out = "\n".join(
+            [
+                f"{head_sha}:src/validation.cpp:100:bool Chainstate::ConnectBlock(CBlock& block) {{",
+                f"{head_sha}:src/validation.cpp:125:    // inside own definition span",
+                f"{head_sha}:src/node/chain.cpp:55:    // inside second definition span",
+                f"{head_sha}:src/test/validation_tests.cpp:42:    BOOST_CHECK(ConnectBlock(b));",
+                f"{head_sha}:src/validation.cpp:350:    if (!ConnectBlock(block)) return false;",
+                f"{head_sha}:src/node/miner.cpp:88:{long_call}",
+            ]
+        )
+
+        def fake_run_git(args, *, cwd, timeout_s=600.0, check=True, **kwargs):
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=grep_out, stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_git_dir(tmp)
+            with mock.patch("bitcoin_audit_worker.static_analyzer.run_git", side_effect=fake_run_git):
+                res = extract_in_tree_callers(repo, head_sha, fns)
+
+        self.assertEqual(len(res), 1)
+        item = res[0]
+        self.assertEqual(item["symbol"], "ConnectBlock")
+        self.assertEqual(item["total_hits"], 3)
+        self.assertEqual(item["prod_hits"], 2)
+        self.assertEqual(item["test_hits"], 1)
+        self.assertFalse(item["high_fanout"])
+        self.assertEqual(item["subsystem_counts"], {})
+
+        sites = item["sites"]
+        self.assertEqual(len(sites), 3)
+        # Production sites must come before test sites.
+        self.assertEqual(sites[0]["file"], "src/validation.cpp")
+        self.assertEqual(sites[0]["line"], 350)
+        self.assertFalse(sites[0]["is_test"])
+        self.assertEqual(sites[1]["file"], "src/node/miner.cpp")
+        self.assertEqual(sites[1]["line"], 88)
+        self.assertFalse(sites[1]["is_test"])
+        self.assertEqual(len(sites[1]["text"]), MAX_CALLER_LINE_CHARS)
+        self.assertEqual(sites[2]["file"], "src/test/validation_tests.cpp")
+        self.assertEqual(sites[2]["line"], 42)
+        self.assertTrue(sites[2]["is_test"])
+
+    def test_high_fanout_summarizes_top_6_subsystems(self) -> None:
+        head_sha = "c" * 40
+        fns = [
+            {
+                "file": "src/validation.cpp",
+                "name": "GetTransaction",
+                "enclosing_scope": "",
+                "start_line": 10,
+                "end_line": 20,
+            }
+        ]
+        # Build > 15 hits across 7 subsystems (src/, src/node/, src/wallet/, src/test/, src/rpc/, src/net/, src/index/).
+        lines = []
+        subsystem_files = [
+            ("src/node/block.cpp", 5),
+            ("src/wallet/spend.cpp", 4),
+            ("src/validation.cpp", 3),  # top-level src/
+            ("src/test/tx_tests.cpp", 3),
+            ("src/rpc/rawtransaction.cpp", 2),
+            ("src/net_processing.cpp", 0),
+            ("src/index/txindex.cpp", 2),
+            ("src/script/interpreter.cpp", 1),
+        ]
+        line_num = 100
+        for path, count in subsystem_files:
+            for _ in range(count):
+                lines.append(f"{head_sha}:{path}:{line_num}:  GetTransaction(hash);")
+                line_num += 1
+        self.assertGreater(len(lines), MAX_INLINE_CALLER_SITES)
+
+        def fake_run_git(args, *, cwd, timeout_s=600.0, check=True, **kwargs):
+            return subprocess.CompletedProcess(
+                args=args, returncode=0, stdout="\n".join(lines), stderr=""
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_git_dir(tmp)
+            with mock.patch("bitcoin_audit_worker.static_analyzer.run_git", side_effect=fake_run_git):
+                res = extract_in_tree_callers(repo, head_sha, fns)
+
+        self.assertEqual(len(res), 1)
+        item = res[0]
+        self.assertTrue(item["high_fanout"])
+        self.assertEqual(item["sites"], [])
+        self.assertEqual(item["total_hits"], 20)
+        self.assertEqual(item["prod_hits"], 17)
+        self.assertEqual(item["test_hits"], 3)
+        self.assertEqual(len(item["subsystem_counts"]), 6)
+        self.assertEqual(
+            item["subsystem_counts"],
+            {
+                "src/node/": 5,
+                "src/wallet/": 4,
+                "src/": 3,
+                "src/test/": 3,
+                "src/index/": 2,
+                "src/rpc/": 2,
+            },
+        )
+
+    def test_fails_open_on_git_grep_timeout_or_error_exit(self) -> None:
+        fns = [
+            {
+                "file": "src/validation.cpp",
+                "name": "CheckFinalTx",
+                "enclosing_scope": "",
+                "start_line": 10,
+                "end_line": 20,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_git_dir(tmp)
+            with mock.patch(
+                "bitcoin_audit_worker.static_analyzer.run_git",
+                side_effect=subprocess.TimeoutExpired(cmd="git", timeout=5.0),
+            ):
+                self.assertEqual(extract_in_tree_callers(repo, "d" * 40, fns), [])
+
+            with mock.patch(
+                "bitcoin_audit_worker.static_analyzer.run_git",
+                return_value=subprocess.CompletedProcess(
+                    args=["git"], returncode=128, stdout="", stderr="fatal: bad object"
+                ),
+            ):
+                self.assertEqual(extract_in_tree_callers(repo, "d" * 40, fns), [])
+
+    def test_static_analyzer_analyze_wires_in_tree_callers_with_real_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "node").mkdir(parents=True)
+            (repo / "src" / "test").mkdir(parents=True)
+            (repo / "src" / "validation.cpp").write_text(
+                "bool ValidateSpecialTx(int x) {\n    return x > 0;\n}\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "node" / "miner.cpp").write_text(
+                "bool MineOne() {\n    return ValidateSpecialTx(1);\n}\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "test" / "val_tests.cpp").write_text(
+                "void TestIt() {\n    ValidateSpecialTx(2);\n}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            def fake_build_context(r, base, head, meta, cfg):
+                return FakeContext(
+                    analysis_complete=True,
+                    analysis_limitations=[],
+                    warnings=[],
+                    file_counts_by_class={"production_cpp": 1},
+                    changed_functions=[
+                        FakeChangedFn(
+                            file="src/validation.cpp",
+                            name="ValidateSpecialTx",
+                            enclosing_scope="",
+                            kind="function_definition",
+                            start_line=1,
+                            end_line=3,
+                            changed_lines=[2],
+                            rpc_name="",
+                            snippet="bool ValidateSpecialTx(int x) { return x > 0; }",
+                        )
+                    ],
+                    changed_string_literals=[],
+                    candidate_tests={"unit": [], "functional": [], "fuzz": []},
+                    unattributed_changes=[],
+                )
+
+            analyzer = StaticAnalyzer(
+                build_context_fn=fake_build_context,
+                planner_config_cls=FakePlannerConfig,
+            )
+            res = analyzer.analyze(repo, head_sha, head_sha)
+            self.assertTrue(res["has_prod_cpp_changes"])
+            self.assertEqual(len(res["in_tree_callers"]), 1)
+            caller = res["in_tree_callers"][0]
+            self.assertEqual(caller["symbol"], "ValidateSpecialTx")
+            self.assertEqual(caller["total_hits"], 2)
+            self.assertEqual(caller["prod_hits"], 1)
+            self.assertEqual(caller["test_hits"], 1)
+            self.assertEqual(caller["sites"][0]["file"], "src/node/miner.cpp")
+            self.assertEqual(caller["sites"][0]["line"], 2)
+            self.assertEqual(caller["sites"][1]["file"], "src/test/val_tests.cpp")
+            self.assertEqual(caller["sites"][1]["line"], 2)
 
 
 if __name__ == "__main__":

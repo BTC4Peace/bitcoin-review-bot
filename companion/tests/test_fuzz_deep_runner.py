@@ -31,7 +31,10 @@ from bitcoin_audit_worker.git_sync import GitCloneManager
 try:
     from test_git_sync import _create_local_repo, _sandbox_safe_file_transport
 except ImportError:
-    from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+    try:
+        from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+    except ImportError:
+        from companion.tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
 
 
 class TestFuzzDeepRunner(unittest.TestCase):
@@ -1128,6 +1131,153 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(staged_counts["slow_db"], SLOW_INLINE_CORPUS_SEEDS)
             self.assertEqual(staged_counts["fast_rpc"], 300)
+
+    def test_fuzz_coverage_silent_drop_warnings_and_quiet_disabled(self) -> None:
+        import logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+
+            expected_keys = {
+                "ran",
+                "ok",
+                "timed_out",
+                "elapsed_s",
+                "changed_lines_total",
+                "changed_lines_covered",
+                "coverage_pct",
+                "uncovered_hunks",
+                "targets_checked",
+                "targets_reaching_changed_files",
+                "targets_filtered_out",
+                "target_hits",
+                "target_replay_s",
+                "prefilter_complete",
+                "error",
+            }
+
+            # 1. Quiet when disabled or empty inputs (no warning emitted)
+            cfg_off = DynamicConfig(
+                worktree_dir=cfg.worktree_dir,
+                build_dir=cfg.build_dir,
+                tmp_dir=cfg.tmp_dir,
+                fuzz_coverage_enabled=False,
+            )
+            cov_logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
+            with self.assertNoLogs(cov_logger, level="WARNING"):
+                r_off, _, to_off = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg_off,
+                    job_id="cov_off",
+                    deadline=time.monotonic() + 30.0,
+                )
+            self.assertFalse(r_off["ran"])
+            self.assertFalse(to_off)
+            self.assertEqual(set(r_off.keys()), expected_keys)
+            self.assertNotIn("skipped", r_off)
+
+            # 2. Configure failure logs explicit warning
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                return_value=(1, "cmake error: missing clang", False, 0.1),
+            ):
+                with self.assertLogs(cov_logger, level="WARNING") as cm_cfg:
+                    r_cfg, _, _ = run_fuzz_coverage(
+                        cfg.worktree_dir,
+                        ["tx_pool"],
+                        {"src/txmempool.cpp": {10}},
+                        cfg,
+                        job_id="cov_cfg_fail",
+                        deadline=time.monotonic() + 30.0,
+                        corpora_lock=threading.Lock(),
+                    )
+            self.assertFalse(r_cfg["ran"])
+            self.assertTrue(any("fuzz_coverage aborted:" in msg and "cmake configure" in msg for msg in cm_cfg.output))
+
+            # 3. Missing profraw files logs explicit warning
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                return_value=(0, "", False, 0.05),
+            ):
+                with self.assertLogs(cov_logger, level="WARNING") as cm_profraw:
+                    r_pr, _, _ = run_fuzz_coverage(
+                        cfg.worktree_dir,
+                        ["tx_pool"],
+                        {"src/txmempool.cpp": {10}},
+                        cfg,
+                        job_id="cov_no_profraw",
+                        deadline=time.monotonic() + 30.0,
+                        corpora_lock=threading.Lock(),
+                        skip_build=True,
+                    )
+            self.assertFalse(r_pr["ran"])
+            self.assertTrue(any("fuzz_coverage aborted:" in msg and "profraw" in msg for msg in cm_profraw.output))
+
+            # 4. llvm-profdata unavailable (OSError) logs explicit warning
+            def fake_missing_profdata(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    raise FileNotFoundError("llvm-profdata not found")
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_missing_profdata):
+                with self.assertLogs(cov_logger, level="WARNING") as cm_pd:
+                    r_pd, _, _ = run_fuzz_coverage(
+                        cfg.worktree_dir,
+                        ["tx_pool"],
+                        {"src/txmempool.cpp": {10}},
+                        cfg,
+                        job_id="cov_no_pd",
+                        deadline=time.monotonic() + 30.0,
+                        corpora_lock=threading.Lock(),
+                        skip_build=True,
+                    )
+            self.assertFalse(r_pd["ran"])
+            self.assertTrue(any("fuzz_coverage aborted:" in msg and "llvm-profdata" in msg for msg in cm_pd.output))
+
+            # 5. llvm-cov JSON parse failure logs explicit warning
+            def fake_bad_json(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    return 0, "{not-valid-json", False, 0.05
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_bad_json):
+                with self.assertLogs(cov_logger, level="WARNING") as cm_json:
+                    r_js, _, _ = run_fuzz_coverage(
+                        cfg.worktree_dir,
+                        ["tx_pool"],
+                        {"src/txmempool.cpp": {10}},
+                        cfg,
+                        job_id="cov_bad_json",
+                        deadline=time.monotonic() + 30.0,
+                        corpora_lock=threading.Lock(),
+                        skip_build=True,
+                    )
+            self.assertFalse(r_js["ran"])
+            self.assertTrue(any("fuzz_coverage aborted:" in msg and "JSON" in msg for msg in cm_json.output))
 
 
 if __name__ == "__main__":

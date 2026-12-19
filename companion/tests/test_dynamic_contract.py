@@ -320,7 +320,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
                 self.assertIn("all_passed=`true`", dyn_res.markdown)
                 self.assertIn("ctest 14/14", dyn_res.summary_line)
                 self.assertIn("func 1/2 (1 skipped)", dyn_res.summary_line)
-                self.assertIn("fuzz 1 targets", dyn_res.summary_line)
+                self.assertIn("fuzz 1 target", dyn_res.summary_line)
 
                 rendered = format_audit_user_content(
                     DiffPayload(

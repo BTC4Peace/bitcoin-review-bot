@@ -13,11 +13,15 @@ from bitcoin_review_bot.git_ops import (
     _inject_no_ext_diff,
     _validate_repo_url,
     build_diff_context,
+    build_previous_review_delta,
     ensure_detached_clone,
     escape_tags,
     format_audit_user_content,
     format_synthesizer_user_content,
     isolated_git_env,
+    pin_reviewed_pr_refs,
+    prune_closed_reviewed_pr_refs,
+    read_reviewed_pr_refs,
     run_git,
     sanitize_pr_body,
 )
@@ -765,6 +769,169 @@ class GitOpsUnitTests(unittest.TestCase):
             # Brand-new 280-line test file is preserved completely
             self.assertIn("+    int t_0 = 0;", payload.diff)
             self.assertIn("+    int t_279 = 279;", payload.diff)
+
+    def test_reviewed_pr_refs_pin_read_prune_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            non_git = root / "non_git"
+            non_git.mkdir()
+
+            sha1 = "a" * 40
+            sha2 = "b" * 40
+            # Missing .git fails open safely
+            self.assertFalse(pin_reviewed_pr_refs(non_git, 11, sha1, base_sha=sha2))
+            self.assertEqual(read_reviewed_pr_refs(non_git, 11), {"head": None, "base": None})
+            self.assertEqual(prune_closed_reviewed_pr_refs(non_git, {11}), 0)
+
+            # Invalid inputs raise ValueError before running git
+            with self.assertRaises(ValueError):
+                pin_reviewed_pr_refs(non_git, 0, sha1)
+            with self.assertRaises(ValueError):
+                pin_reviewed_pr_refs(non_git, True, sha1)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                pin_reviewed_pr_refs(non_git, 11, "not-a-sha")
+            with self.assertRaises(ValueError):
+                pin_reviewed_pr_refs(non_git, 11, sha1, base_sha="--bad")
+            with self.assertRaises(ValueError):
+                read_reviewed_pr_refs(non_git, -5)
+
+            repo = root / "repo"
+            repo.mkdir()
+            c0 = _init_repo(repo)
+            c1 = _git_commit_file(repo, "src/a.cpp", "int a = 1;\n", "PR 11 v1")
+            c2 = _git_commit_file(repo, "src/b.cpp", "int b = 2;\n", "PR 22 v1")
+
+            self.assertTrue(pin_reviewed_pr_refs(repo, 11, c1, base_sha=c0))
+            self.assertTrue(pin_reviewed_pr_refs(repo, 22, c2))
+            self.assertEqual(
+                read_reviewed_pr_refs(repo, 11),
+                {"head": c1, "base": c0},
+            )
+            self.assertEqual(
+                read_reviewed_pr_refs(repo, 22),
+                {"head": c2, "base": None},
+            )
+            self.assertEqual(
+                read_reviewed_pr_refs(repo, 99),
+                {"head": None, "base": None},
+            )
+
+            # Verify exact ref namespace refs/audit-reviewed/pr-<N>{,-base}
+            refs_out = run_git(
+                ["for-each-ref", "--format=%(refname)", "refs/audit-reviewed/"],
+                cwd=repo,
+            ).stdout.splitlines()
+            self.assertEqual(
+                sorted(refs_out),
+                [
+                    "refs/audit-reviewed/pr-11",
+                    "refs/audit-reviewed/pr-11-base",
+                    "refs/audit-reviewed/pr-22",
+                ],
+            )
+
+            # Prune closed PR #11 (head + base = 2 refs) while keeping open PR #22
+            pruned = prune_closed_reviewed_pr_refs(repo, {22})
+            self.assertEqual(pruned, 2)
+            self.assertEqual(read_reviewed_pr_refs(repo, 11), {"head": None, "base": None})
+            self.assertEqual(read_reviewed_pr_refs(repo, 22), {"head": c2, "base": None})
+
+    def test_build_previous_review_delta_range_diff_fallbacks_and_caps(self) -> None:
+        self.assertEqual(
+            escape_tags("<previous_review_delta></PREVIOUS_REVIEW_DELTA>"),
+            "&lt;previous_review_delta>&lt;/PREVIOUS_REVIEW_DELTA>",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            c0 = _init_repo(repo)
+            run_git(["branch", "-M", "main"], cwd=repo)
+
+            # PR v1 on branch pr-v1
+            run_git(["checkout", "-b", "pr-v1", c0], cwd=repo)
+            prev_head = _git_commit_file(repo, "src/mempool.cpp", "int limit = 10;\n", "Add limit")
+
+            # Master advances (c_new_base), PR rebases onto c_new_base and changes limit to 20
+            run_git(["checkout", "main"], cwd=repo)
+            new_base = _git_commit_file(repo, "doc/notes.md", "master update\n", "Master commit")
+            run_git(["checkout", "-b", "pr-v2", new_base], cwd=repo)
+            new_head = _git_commit_file(repo, "src/mempool.cpp", "int limit = 20;\n", "Add limit v2")
+
+            prior_body = (
+                "<!-- review-bot-review pr=11 head=" + prev_head[:12] + " -->\n"
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+                "> **Findings:** Limit too small.\n\n"
+                "- **`[Risk]`** Increase `limit` in `src/mempool.cpp:1`.\n\n"
+                "<details>\n<summary>Cross-Review Reconciliation</summary>\n\nNoisy internals\n</details>\n"
+                "<details>\n<summary>📊 Token Usage & Review Stats</summary>\n\n| Stage |\n</details>\n"
+            )
+
+            # 1. Both bases and heads reachable -> git range-diff + stripped <details>
+            delta_rd = build_previous_review_delta(
+                repo,
+                prev_head_sha=prev_head,
+                prev_base_sha=c0,
+                new_head_sha=new_head,
+                new_base_sha=new_base,
+                prior_review_body=prior_body,
+            )
+            self.assertIn("git range-diff", delta_rd)
+            self.assertIn("Increase `limit`", delta_rd)
+            self.assertNotIn("Noisy internals", delta_rd)
+            self.assertNotIn("Token Usage", delta_rd)
+            self.assertNotIn("review-bot-review", delta_rd)
+
+            # 2. Missing prev_base_sha -> falls back cleanly to git diff prev_head..new_head
+            delta_diff = build_previous_review_delta(
+                repo,
+                prev_head_sha=prev_head,
+                prev_base_sha="",
+                new_head_sha=new_head,
+                new_base_sha=new_base,
+                prior_review_body=prior_body,
+            )
+            self.assertIn(f"git diff {prev_head[:12]}..{new_head[:12]}", delta_diff)
+            self.assertIn("+int limit = 20;", delta_diff)
+
+            # 3. Missing local prev_head object -> graceful note + prior review summary
+            missing_sha = "f" * 40
+            delta_missing = build_previous_review_delta(
+                repo,
+                prev_head_sha=missing_sha,
+                prev_base_sha="",
+                new_head_sha=new_head,
+                new_base_sha=new_base,
+                prior_review_body=prior_body,
+            )
+            self.assertIn("unavailable locally", delta_missing)
+            self.assertIn("Increase `limit`", delta_missing)
+
+            # 4. Neither git delta nor prior review body -> empty string
+            self.assertEqual(
+                build_previous_review_delta(
+                    repo,
+                    prev_head_sha=missing_sha,
+                    new_head_sha=new_head,
+                    prior_review_body="",
+                ),
+                "",
+            )
+
+            # 5. Enforces max_diff_bytes and max_review_bytes UTF-8 caps
+            huge_review = "- **`[Risk]`** " + ("x" * 10_000)
+            capped = build_previous_review_delta(
+                repo,
+                prev_head_sha=prev_head,
+                prev_base_sha="",
+                new_head_sha=new_head,
+                new_base_sha=new_base,
+                prior_review_body=huge_review,
+                max_diff_bytes=120,
+                max_review_bytes=200,
+            )
+            self.assertIn("... [truncated]", capped)
+            self.assertLess(len(capped.encode("utf-8")), 600)
 
 
 if __name__ == "__main__":

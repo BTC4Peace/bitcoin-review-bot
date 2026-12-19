@@ -6,16 +6,19 @@ import html
 import os
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from bitcoin_review_bot.backends.base import STRIPPED_SECRET_ENV_KEYS
+from bitcoin_review_bot.fs_utils import strip_details_blocks, truncate_utf8
 from bitcoin_review_bot.models import DiffPayload
 
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_REVIEWED_PR_REF_PREFIX = "refs/audit-reviewed/"
+_REVIEWED_PR_REF_RE = re.compile(r"^refs/audit-reviewed/pr-(\d+)(?:-base)?$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats)\b)",
+    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta)\b)",
     re.IGNORECASE,
 )
 MAX_PR_BODY_BYTES = 16_000
@@ -150,6 +153,12 @@ def _validate_sha(sha: str, label: str = "sha") -> str:
     if not isinstance(sha, str) or not _GIT_SHA_RE.fullmatch(sha):
         raise ValueError(f"Invalid git {label}: {sha!r}")
     return sha
+
+
+def _validate_pr_number(pr_number: int) -> int:
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        raise ValueError(f"Invalid pr_number: {pr_number!r}")
+    return pr_number
 
 
 def _validate_repo_url(repo_url: str) -> str:
@@ -572,3 +581,223 @@ def format_synthesizer_user_content(
             "</test_audit>\n"
         )
     return out
+
+
+def pin_reviewed_pr_refs(
+    repo_dir: Path,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str = "",
+) -> bool:
+    """Pin local-only refs/audit-reviewed/pr-<N> (and optional -base) so range-diff survives rebases."""
+    pr_num = _validate_pr_number(pr_number)
+    validated_head = _validate_sha(head_sha, "head_sha")
+    validated_base = _validate_sha(base_sha, "base_sha") if base_sha else ""
+    repo = Path(repo_dir)
+    if not (repo / ".git").exists():
+        return False
+    try:
+        head_proc = run_git(
+            ["update-ref", f"{_REVIEWED_PR_REF_PREFIX}pr-{pr_num}", validated_head],
+            cwd=repo,
+            check=False,
+        )
+        if head_proc.returncode != 0:
+            return False
+        if validated_base:
+            base_proc = run_git(
+                ["update-ref", f"{_REVIEWED_PR_REF_PREFIX}pr-{pr_num}-base", validated_base],
+                cwd=repo,
+                check=False,
+            )
+            if base_proc.returncode != 0:
+                return False
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def read_reviewed_pr_refs(repo_dir: Path, pr_number: int) -> dict[str, str | None]:
+    """Read previously pinned refs/audit-reviewed/pr-<N> head and base SHAs (fail-open)."""
+    pr_num = _validate_pr_number(pr_number)
+    repo = Path(repo_dir)
+    result: dict[str, str | None] = {"head": None, "base": None}
+    if not (repo / ".git").exists():
+        return result
+    for key, ref_name in (
+        ("head", f"{_REVIEWED_PR_REF_PREFIX}pr-{pr_num}"),
+        ("base", f"{_REVIEWED_PR_REF_PREFIX}pr-{pr_num}-base"),
+    ):
+        try:
+            proc = run_git(
+                ["rev-parse", "--verify", "--quiet", ref_name],
+                cwd=repo,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if _GIT_SHA_RE.fullmatch(sha):
+                result[key] = sha
+    return result
+
+
+def prune_closed_reviewed_pr_refs(repo_dir: Path, open_pr_numbers: Collection[int]) -> int:
+    """Delete local refs/audit-reviewed/pr-<N>* refs whose PR numbers are no longer open."""
+    repo = Path(repo_dir)
+    if not (repo / ".git").exists():
+        return 0
+    open_set = {
+        n
+        for n in open_pr_numbers
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0
+    }
+    try:
+        proc = run_git(
+            ["for-each-ref", "--format=%(refname)", _REVIEWED_PR_REF_PREFIX],
+            cwd=repo,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if proc.returncode != 0 or not proc.stdout:
+        return 0
+
+    pruned = 0
+    for raw_line in proc.stdout.splitlines():
+        refname = raw_line.strip()
+        if not refname:
+            continue
+        m = _REVIEWED_PR_REF_RE.fullmatch(refname)
+        if m is None:
+            continue
+        ref_pr_num = int(m.group(1))
+        if ref_pr_num in open_set:
+            continue
+        try:
+            del_proc = run_git(["update-ref", "-d", refname], cwd=repo, check=False)
+            if del_proc.returncode == 0:
+                pruned += 1
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return pruned
+
+
+def _commit_exists_locally(repo_dir: Path, sha: str) -> bool:
+    cleaned = sha.strip()
+    if not _GIT_SHA_RE.fullmatch(cleaned) or not (repo_dir / ".git").exists():
+        return False
+    try:
+        proc = run_git(["cat-file", "-e", f"{cleaned}^{{commit}}"], cwd=repo_dir, check=False)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def build_previous_review_delta(
+    repo_dir: Path,
+    *,
+    prev_head_sha: str = "",
+    prev_base_sha: str = "",
+    new_head_sha: str = "",
+    new_base_sha: str = "",
+    prior_review_body: str = "",
+    max_diff_bytes: int = 8_000,
+    max_review_bytes: int = 6_000,
+) -> str:
+    """Build a bounded Judge-only delta combining git range-diff/diff and prior bot review summary."""
+    repo = Path(repo_dir)
+    p_head = prev_head_sha.strip() if _GIT_SHA_RE.fullmatch((prev_head_sha or "").strip()) else ""
+    p_base = prev_base_sha.strip() if _GIT_SHA_RE.fullmatch((prev_base_sha or "").strip()) else ""
+    n_head = new_head_sha.strip() if _GIT_SHA_RE.fullmatch((new_head_sha or "").strip()) else ""
+    n_base = new_base_sha.strip() if _GIT_SHA_RE.fullmatch((new_base_sha or "").strip()) else ""
+
+    review_block = ""
+    if prior_review_body and max_review_bytes > 0:
+        stripped_review = strip_details_blocks(prior_review_body)
+        stripped_review = _strip_html_comments_linear(stripped_review)
+        stripped_review = _EXCESS_NEWLINES_RE.sub("\n\n", stripped_review).strip()
+        if stripped_review:
+            review_block = truncate_utf8(stripped_review, max_review_bytes)
+
+    diff_block = ""
+    missing_prev_note = ""
+    if max_diff_bytes > 0 and p_head and n_head:
+        has_p_head = _commit_exists_locally(repo, p_head)
+        has_n_head = _commit_exists_locally(repo, n_head)
+        if has_p_head and has_n_head:
+            has_range_bases = (
+                bool(p_base)
+                and bool(n_base)
+                and _commit_exists_locally(repo, p_base)
+                and _commit_exists_locally(repo, n_base)
+            )
+            if p_head.lower() == n_head.lower() and (not has_range_bases or p_base.lower() == n_base.lower()):
+                if review_block:
+                    diff_block = f"No code changes since previously reviewed commit ({p_head[:12]})."
+            else:
+                if has_range_bases:
+                    try:
+                        rd_proc = run_git(
+                            ["range-diff", f"{p_base}..{p_head}", f"{n_base}..{n_head}"],
+                            cwd=repo,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        rd_proc = None
+                    if rd_proc is not None and rd_proc.returncode == 0:
+                        rd_out = rd_proc.stdout.strip()
+                        if rd_out:
+                            diff_block = truncate_utf8(
+                                f"git range-diff {p_base[:12]}..{p_head[:12]} {n_base[:12]}..{n_head[:12]}:\n{rd_out}",
+                                max_diff_bytes,
+                            )
+                        else:
+                            diff_block = (
+                                f"git range-diff {p_base[:12]}..{p_head[:12]} {n_base[:12]}..{n_head[:12]}: "
+                                "rebased cleanly with identical patch."
+                            )
+
+                if not diff_block and p_head.lower() != n_head.lower():
+                    try:
+                        stat_proc = run_git(
+                            ["-c", "core.quotePath=false", "diff", "--stat", f"{p_head}..{n_head}"],
+                            cwd=repo,
+                            check=False,
+                        )
+                        patch_proc = run_git(
+                            ["-c", "core.quotePath=false", "diff", f"{p_head}..{n_head}"],
+                            cwd=repo,
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        stat_proc = patch_proc = None
+                    stat_txt = stat_proc.stdout.strip() if stat_proc is not None and stat_proc.returncode == 0 else ""
+                    patch_txt = patch_proc.stdout.strip() if patch_proc is not None and patch_proc.returncode == 0 else ""
+                    combined = "\n\n".join(part for part in (stat_txt, patch_txt) if part)
+                    if combined:
+                        diff_block = truncate_utf8(
+                            f"git diff {p_head[:12]}..{n_head[:12]}:\n{combined}",
+                            max_diff_bytes,
+                        )
+        elif review_block:
+            missing_prev_note = "Previous head SHA unavailable locally; showing prior review summary only."
+    elif review_block and not p_head:
+        missing_prev_note = "Previous head SHA unavailable locally; showing prior review summary only."
+
+    if not diff_block and not review_block:
+        return ""
+
+    parts: list[str] = []
+    if p_head or n_head:
+        parts.append(
+            f"Previous reviewed head: {p_head[:12] or '(unknown)'} -> Current head: {n_head[:12] or '(unknown)'}"
+        )
+    if diff_block:
+        parts.append(f"### Code Delta\n{diff_block}")
+    elif missing_prev_note:
+        parts.append(missing_prev_note)
+    if review_block:
+        parts.append(f"### Previous Bot Review Summary\n{review_block}")
+    return "\n\n".join(parts)

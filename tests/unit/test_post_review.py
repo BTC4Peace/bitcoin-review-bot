@@ -29,6 +29,9 @@ from bitcoin_review_bot.models import (
 )
 from bitcoin_review_bot.post_review import (
     POST_REVIEW_AUDITOR_PROMPT,
+    _OVERLAP_CALLOUT_RE,
+    _extract_run_metrics,
+    _fallback_verdict_from_hygiene,
     build_post_review_user_content,
     extract_worker_health_summary,
     parse_meta_verdict,
@@ -925,6 +928,228 @@ class PostReviewTests(unittest.TestCase):
                 "bot_stats",
             ],
         )
+
+    def test_overlap_blockquote_hygiene_checks_and_fallback_verdict(self) -> None:
+        # Local regex does not depend on prompt.py
+        self.assertIsNotNone(_OVERLAP_CALLOUT_RE.match("> **Overlaps:** #43 (`src/net.h`)"))
+
+        # Clean contiguous > **Overlaps:** inside > **Risk:** blockquote passes
+        clean_overlap = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Findings:** No actionable bugs or regressions found.\n"
+            "> **Dynamic:** ✅ ctest 10/10 in 1.2s\n"
+            "> **Overlaps:** #43 (`src/net.h`), #58 (`src/init.cpp`, +2 files)\n\n"
+            "## Summary\nClean.\n\nTriage: routine\n"
+        )
+        self.assertEqual(run_deterministic_review_checks(clean_overlap), [])
+
+        # Degraded fallback with leading > **Overlaps:** (no > **Risk:**) passes
+        degraded_overlap = (
+            "> **Dynamic:** ✅ ok\n"
+            "> **Overlaps:** #43 (`src/net.h`)\n\n"
+            "## Summary\nOk.\n\nTriage: routine\n"
+        )
+        self.assertEqual(run_deterministic_review_checks(degraded_overlap), [])
+
+        # Detached outside > **Risk:** blockquote -> flagged + fallback verdict "flaw"
+        detached_overlap = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Findings:** None.\n\n"
+            "> **Overlaps:** #43 (`src/net.h`)\n\n"
+            "Triage: routine\n"
+        )
+        flags_detached = run_deterministic_review_checks(detached_overlap)
+        self.assertTrue(any("detached `> **overlaps:**`" in f.lower() for f in flags_detached), flags_detached)
+        self.assertEqual(_fallback_verdict_from_hygiene(flags_detached), "flaw")
+
+        # Detached after non-blockquote text when > **Risk:** absent -> flagged + "flaw"
+        detached_no_risk = (
+            "## Summary\nBody prose.\n\n"
+            "> **Overlaps:** #43 (`src/net.h`)\n\n"
+            "Triage: routine\n"
+        )
+        flags_no_risk = run_deterministic_review_checks(detached_no_risk)
+        self.assertTrue(any("detached `> **overlaps:**`" in f.lower() for f in flags_no_risk), flags_no_risk)
+        self.assertEqual(_fallback_verdict_from_hygiene(flags_no_risk), "flaw")
+
+        # Multiple > **Overlaps:** lines -> flagged + "flaw"
+        dup_overlap = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Overlaps:** #43 (`src/net.h`)\n"
+            "> **Overlaps:** #58 (`src/init.cpp`)\n\n"
+            "Triage: routine\n"
+        )
+        flags_dup = run_deterministic_review_checks(dup_overlap)
+        self.assertTrue(any("multiple `> **overlaps:**`" in f.lower() for f in flags_dup), flags_dup)
+        self.assertEqual(_fallback_verdict_from_hygiene(flags_dup), "flaw")
+
+        # Foreign owner/repo#N ref or missing local #N ref -> flagged + "flaw"
+        foreign_overlap = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Overlaps:** bitcoin/bitcoin#43 (`src/net.h`)\n\n"
+            "Triage: routine\n"
+        )
+        flags_foreign = run_deterministic_review_checks(foreign_overlap)
+        self.assertTrue(any("foreign repository reference" in f.lower() for f in flags_foreign), flags_foreign)
+        self.assertTrue(any("lacks a local" in f.lower() for f in flags_foreign), flags_foreign)
+        self.assertEqual(_fallback_verdict_from_hygiene(flags_foreign), "flaw")
+
+    def test_extract_run_metrics_and_persisted_json_without_md_dump(self) -> None:
+        self.assertEqual(_extract_run_metrics(None), {})
+
+        secret_tok = "secret_telemetry_tok_xyz"
+        dyn = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            timed_out=False,
+            elapsed_s=45.2,
+            summary_line="build 2 warn, ctest 14/14, cov 18/22 (82%) in 45.2s",
+            markdown="- **Build**: `PASS` (ccache_hit=92.5%)\n  - Diff compiler warnings (2):",
+            mutation_markdown="Summary: score=83.3%; total=6; killed=5 (3 unit + 2 func); survived=1; elapsed=10.0s",
+            coverage_markdown="Summary: coverage=18/22 (81.8%); reachable=2/3; elapsed=5.0s",
+            survivors_count=1,
+            uncovered_lines_count=4,
+            telemetry_summary="peak_cpu_temp_c=81.0C, max_load_1m=4.25, min_mem_avail_mb=6144.0MB, samples_above_85c=2",
+        )
+        repro = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            disproved_count=0,
+            pre_existing_count=0,
+            inconclusive_count=0,
+            security_hold=False,
+            writer_usage=TokenUsage(prompt=300, cache_hit=100, completion=80, reasoning=20, total=400),
+            writer_elapsed_s=4.5,
+            writer_rounds=2,
+            reconcile_usage=TokenUsage(prompt=200, cache_hit=50, completion=40, reasoning=10, total=250),
+            reconcile_elapsed_s=2.5,
+            reconcile_rounds=1,
+            total_worker_elapsed_s=6.0,
+            results=(
+                ReproFindingResult(
+                    finding_title=f"Null deref {secret_tok}",
+                    severity="Bug",
+                    mode="fuzz_input",
+                    outcome="REPRODUCED_REGRESSION",
+                    attempts=1,
+                ),
+            ),
+        )
+        pipe = PipelineResult(
+            pr_number=314,
+            audit_a=StageResult(
+                stage_name="Audit A",
+                backend_name="ds",
+                model="deepseek-reasoner",
+                body="draft A",
+                usage=TokenUsage(prompt=1000, cache_hit=400, completion=200, reasoning=50, total=1250),
+                elapsed_s=10.0,
+                rounds_used=3,
+                help_wanted=True,
+                ok=True,
+            ),
+            audit_b=StageResult(
+                stage_name="Audit B",
+                backend_name="agy",
+                model="gemini-neon",
+                body="draft B",
+                usage=TokenUsage(prompt=1200, cache_hit=600, completion=250, reasoning=0, total=1450),
+                elapsed_s=12.0,
+                rounds_used=4,
+                help_wanted=True,
+                ok=True,
+            ),
+            test_auditor=StageResult(
+                stage_name="Test Auditor",
+                backend_name="agy",
+                model="gemini-neon",
+                body="test draft",
+                usage=TokenUsage(prompt=500, cache_hit=100, completion=100, reasoning=0, total=600),
+                elapsed_s=5.0,
+                rounds_used=2,
+                help_wanted=False,
+                ok=True,
+            ),
+            judge=StageResult(
+                stage_name="Judge",
+                backend_name="agy",
+                model="gemini-neon",
+                body="judge body",
+                usage=TokenUsage(prompt=2000, cache_hit=1000, completion=300, reasoning=100, total=2400),
+                elapsed_s=8.0,
+                rounds_used=2,
+                help_wanted=True,
+                ok=True,
+            ),
+            final_markdown="> **Risk:** High | **Triage:** `help-wanted`\n\n## Summary\nBug.\n\nTriage: help-wanted\n",
+            help_wanted=True,
+            degraded=False,
+            dynamic_result=dyn,
+            repro_result=repro,
+        )
+
+        metrics = _extract_run_metrics(pipe)
+        self.assertEqual(metrics["triage"], "help-wanted")
+        self.assertTrue(metrics["help_wanted"])
+        self.assertFalse(metrics["degraded"])
+        self.assertEqual(metrics["total_prompt"], 5200)
+        self.assertEqual(metrics["total_cache_hit"], 2250)
+        self.assertEqual(metrics["total_completion"], 970)
+        self.assertEqual(metrics["total_reasoning"], 180)
+        self.assertEqual(metrics["total_tokens"], 6350)
+        self.assertEqual(metrics["total_rounds"], 14)
+        self.assertAlmostEqual(metrics["pipeline_elapsed_s"], 93.2, places=2)
+        self.assertEqual(set(metrics["stages"].keys()), {
+            "audit_a", "audit_b", "test_auditor", "judge", "repro_writer", "repro_reconcile"
+        })
+        self.assertEqual(metrics["dynamic"]["ccache_hit_pct"], 92.5)
+        self.assertEqual(metrics["dynamic"]["min_mem_avail_mb"], 6144.0)
+        self.assertEqual(metrics["dynamic"]["max_load_1m"], 4.25)
+        self.assertEqual(metrics["dynamic"]["samples_above_85c"], 2)
+        self.assertEqual(metrics["dynamic"]["diff_warnings_count"], 2)
+        self.assertEqual(metrics["dynamic"]["mutation_killed_unit"], 3)
+        self.assertEqual(metrics["dynamic"]["mutation_killed_func"], 2)
+        self.assertEqual(metrics["dynamic"]["mutation_survived"], 1)
+        self.assertEqual(metrics["dynamic"]["fuzz_cov_pct"], 81.8)
+        self.assertEqual(metrics["repro"]["verified_count"], 1)
+        self.assertEqual(metrics["repro"]["outcomes"], {"REPRODUCED_REGRESSION": 1})
+
+        # Legacy mutation format fallback
+        dyn_legacy = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            mutation_markdown="Summary: score=80.0%; total=5; killed=4; survived=1",
+            survivors_count=1,
+        )
+        legacy_metrics = _extract_run_metrics(PipelineResult(pr_number=1, dynamic_result=dyn_legacy))
+        self.assertEqual(legacy_metrics["dynamic"]["mutation_killed_unit"], 4)
+        self.assertEqual(legacy_metrics["dynamic"]["mutation_killed_func"], 0)
+        self.assertEqual(legacy_metrics["dynamic"]["mutation_survived"], 1)
+
+        # Persist via run_post_review_audit and verify JSON contains run_metrics while MD omits raw dict
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp), post_review_auditor="")
+            rep = run_post_review_audit(
+                cfg,
+                posted_review=pipe.final_markdown,
+                pr_number=314,
+                pr_title=f"Fix {secret_tok}",
+                head_sha="abcdef1234567890",
+                pipeline_result=pipe,
+                extra_secrets=(secret_tok,),
+                persist=True,
+            )
+            self.assertIsNotNone(rep.report_path)
+            assert rep.report_path is not None
+            md_text = rep.report_path.read_text(encoding="utf-8")
+            json_text = rep.report_path.with_suffix(".json").read_text(encoding="utf-8")
+            self.assertNotIn("run_metrics", md_text)
+            self.assertNotIn(secret_tok, md_text)
+            self.assertNotIn(secret_tok, json_text)
+            parsed = json.loads(json_text)
+            self.assertEqual(parsed["metadata"]["run_metrics"]["total_tokens"], 6350)
+            self.assertEqual(parsed["metadata"]["run_metrics"]["dynamic"]["mutation_killed_func"], 2)
 
 
 if __name__ == "__main__":

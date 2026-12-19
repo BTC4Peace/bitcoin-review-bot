@@ -1700,6 +1700,233 @@ class AuditWorkerClientTests(unittest.TestCase):
                 self.assertNotIn(secret, res_top.error)
                 self.assertIn("[REDACTED]", res_top.error)
 
+    def test_format_mutation_testing_stage2_split_and_legacy_fallback(self) -> None:
+        legacy = {
+            "ran": True,
+            "total_mutants": 5,
+            "killed": 4,
+            "survived": 1,
+            "timeout": 0,
+            "unviable": 0,
+            "mutation_score": 0.8,
+        }
+        legacy_md = format_mutation_testing(legacy)
+        self.assertIn("killed=4;", legacy_md)
+        self.assertNotIn("unit +", legacy_md)
+        self.assertNotIn("Functional-Only Kills", legacy_md)
+
+        two_stage = {
+            "ran": True,
+            "total_mutants": 16,
+            "killed": 14,
+            "killed_by_unit": 11,
+            "killed_by_functional": 3,
+            "survived": 2,
+            "timeout": 0,
+            "unviable": 0,
+            "mutation_score": 0.875,
+            "coverage_guided": True,
+            "survivors": [
+                {"id": 99, "file_path": "src/txmempool.cpp", "operator": "Op", "diff": "-a\n+b"}
+            ],
+            "functional_only_kills": [
+                {
+                    "id": i,
+                    "file_path": "src/validation.cpp",
+                    "operator": "LogicalOrToAnd",
+                    "diff": f"-if (x || y)\n+if (x && y) // item {i}",
+                    "killed_by_scripts": ["feature_block.py", "mempool_limit.py"],
+                }
+                for i in range(1, 13)
+            ],
+        }
+        mut_md = format_mutation_testing(two_stage, max_bytes=12_000)
+        self.assertIn("killed=14 (11 unit + 3 func)", mut_md)
+        self.assertIn("### Surviving Mutants", mut_md)
+        self.assertIn("### Functional-Only Kills (escaped unit suites, killed by functional tests)", mut_md)
+        self.assertIn("Killed by functional tests: `feature_block.py`, `mempool_limit.py`", mut_md)
+        # Capped at 10 entries
+        self.assertIn("**Mutant #10**", mut_md)
+        self.assertNotIn("**Mutant #11**", mut_md)
+
+        capped_mut = format_mutation_testing(two_stage, max_bytes=220)
+        self.assertLessEqual(len(capped_mut.encode("utf-8")), 220)
+
+    def test_format_static_analysis_in_tree_callers(self) -> None:
+        static_with_callers = {
+            "analysis_complete": True,
+            "has_prod_cpp_changes": True,
+            "changed_prod_functions_count": 3,
+            "in_tree_callers": [
+                {
+                    "symbol": "NewHelper",
+                    "qualified_name": "NewHelper",
+                    "total_hits": 0,
+                    "prod_hits": 0,
+                    "test_hits": 0,
+                    "high_fanout": False,
+                    "sites": [],
+                    "subsystem_counts": {},
+                },
+                {
+                    "symbol": "CheckBlock",
+                    "qualified_name": "Chainstate::CheckBlock",
+                    "total_hits": 2,
+                    "prod_hits": 1,
+                    "test_hits": 1,
+                    "high_fanout": False,
+                    "sites": [
+                        {
+                            "file": "src/node/miner.cpp",
+                            "line": 210,
+                            "is_test": False,
+                            "text": "if (!CheckBlock(block)) return false;",
+                        },
+                        {
+                            "file": "src/test/validation_tests.cpp",
+                            "line": 88,
+                            "is_test": True,
+                            "text": "BOOST_CHECK(CheckBlock(b));",
+                        },
+                    ],
+                    "subsystem_counts": {},
+                },
+                {
+                    "symbol": "GetMainSignals",
+                    "qualified_name": "GetMainSignals",
+                    "total_hits": 42,
+                    "prod_hits": 30,
+                    "test_hits": 12,
+                    "high_fanout": True,
+                    "sites": [],
+                    "subsystem_counts": {"src/node/": 18, "src/wallet/": 12, "src/test/": 12},
+                },
+            ],
+        }
+        md = format_static_analysis(static_with_callers, max_bytes=8_000)
+        self.assertIn(
+            "### In-Tree Callers (lexical, non-exhaustive — verify templates/macros/overloads via grep_code)",
+            md,
+        )
+        self.assertIn("`NewHelper`: (0 lexical hits in src/)", md)
+        self.assertIn("`Chainstate::CheckBlock`: 2 hits (1 prod, 1 test)", md)
+        self.assertIn("[prod] `src/node/miner.cpp:210`: `if (!CheckBlock(block)) return false;`", md)
+        self.assertIn("[test] `src/test/validation_tests.cpp:88`: `BOOST_CHECK(CheckBlock(b));`", md)
+        self.assertIn("`GetMainSignals`: HIGH FANOUT (42 hits: 30 prod, 12 test)", md)
+        self.assertIn("`src/node/`: 18", md)
+
+        capped = format_static_analysis(static_with_callers, max_bytes=180)
+        self.assertLessEqual(len(capped.encode("utf-8")), 180)
+
+    def test_format_dynamic_verification_fuzz_cov_summary_and_reachable_telemetry(self) -> None:
+        job = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 55.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 10.0},
+            "suites": {
+                "fuzz_smoke": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "seconds_per_target": 30,
+                    "elapsed_s": 25.0,
+                    "results": [{"target": "tx_pool", "ok": True, "runs": 1000, "elapsed_s": 25.0}],
+                },
+                "fuzz_coverage": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 20.0,
+                    "changed_lines_total": 22,
+                    "changed_lines_covered": 18,
+                    "coverage_pct": 81.8,
+                    "targets_checked": ["tx_pool", "script_ops"],
+                    "targets_reaching_changed_files": ["tx_pool"],
+                    "targets_filtered_out": ["script_ops"],
+                    "prefilter_complete": False,
+                },
+            },
+        }
+        _md, one_line = format_dynamic_verification(job, max_bytes=16_000)
+        self.assertIn("fuzz 1 target", one_line)
+        self.assertNotIn("fuzz 1 targets", one_line)
+        self.assertIn("cov 18/22 (82%)", one_line)
+
+        cov_md_incomplete = format_fuzz_coverage(job, max_bytes=8_000)
+        self.assertIn("reachable=1/2", cov_md_incomplete)
+        self.assertNotIn("Reachability pre-filter:", cov_md_incomplete)
+
+        job_complete = {
+            "suites": {
+                "fuzz_coverage": {
+                    **job["suites"]["fuzz_coverage"],
+                    "prefilter_complete": True,
+                }
+            }
+        }
+        cov_md_complete = format_fuzz_coverage(job_complete, max_bytes=8_000)
+        self.assertIn("reachable=1/2", cov_md_complete)
+        self.assertIn("Reachability pre-filter: 1/2 candidate target(s) reached changed files", cov_md_complete)
+
+    def test_run_repro_verification_forwards_fuzz_input_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            secret = "fuzz-repro-secret-9001"
+            tok_path.write_text(secret, encoding="utf-8")
+            cfg = AuditWorkerConfig(
+                url="http://127.0.0.1:8787",
+                token_file=tok_path,
+                dynamic_enabled=True,
+                dynamic_poll_interval_s=0.01,
+            )
+            client = AuditWorkerClient(cfg)
+
+            with (
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.post_json",
+                    return_value={"job_id": "rep-fuzz-1", "status": "queued"},
+                ) as p_mock,
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "rep-fuzz-1",
+                        "status": "completed",
+                        "elapsed_s": 3.2,
+                        "repro_result": {
+                            "mode": "fuzz_input",
+                            "target_file": "",
+                            "test_case_name": "tx_pool",
+                            "fuzz_target": "tx_pool",
+                            "outcome": "REPRODUCED_REGRESSION",
+                            "repro_command": "FUZZ=tx_pool build_fuzz/bin/fuzz -runs=1 repro_input.bin",
+                            "head_result": {"ran": True, "compile_ok": True, "passed": False},
+                            "base_result": {"ran": True, "compile_ok": True, "passed": True},
+                        },
+                    },
+                ),
+            ):
+                res = client.run_repro_verification(
+                    "https://github.com/bitcoin/bitcoin.git",
+                    "1" * 40,
+                    "2" * 40,
+                    mode="fuzz_input",
+                    fuzz_target="tx_pool",
+                    input_b64="QUJD",
+                    input_builder="",
+                )
+
+            sent = p_mock.call_args.args[2]
+            self.assertEqual(sent["mode"], "fuzz_input")
+            self.assertEqual(sent["test_code"], "")
+            self.assertEqual(sent["fuzz_target"], "tx_pool")
+            self.assertEqual(sent["input_b64"], "QUJD")
+            self.assertEqual(sent["input_builder"], "")
+            self.assertTrue(res.ok)
+            self.assertEqual(res.mode, "fuzz_input")
+            self.assertEqual(res.fuzz_target, "tx_pool")
+            self.assertEqual(res.outcome, "REPRODUCED_REGRESSION")
+
 
 if __name__ == "__main__":
     unittest.main()

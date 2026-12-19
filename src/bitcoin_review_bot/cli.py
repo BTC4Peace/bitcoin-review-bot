@@ -51,6 +51,7 @@ from bitcoin_review_bot.pipeline import (
 from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
 from bitcoin_review_bot.prompt import _TRIAGE_RE
 from bitcoin_review_bot.repro_verify import generate_hold_id, persist_private_repro_bundle
+from bitcoin_review_bot.stats import compute_review_stats, format_stats_report
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -1000,6 +1001,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check all backends declared in [backends.*], not only active pipeline roles.",
     )
     _add_role_override_args(check_credits, default=argparse.SUPPRESS)
+    stats_cmd = subparsers.add_parser(
+        "stats",
+        help="Aggregate offline post-review telemetry from work_dir/post_reviews/*.json (no network or LLM calls).",
+    )
+    stats_cmd.add_argument(
+        "--work-dir",
+        type=Path,
+        default=None,
+        help="Optional override for [repository].work_dir.",
+    )
+    stats_cmd.add_argument(
+        "--days",
+        type=int,
+        default=14,
+        help="Trailing window in days (default: 14; 0 = all retained reports).",
+    )
+    stats_cmd.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Print aggregated stats as JSON.",
+    )
     return parser
 
 
@@ -1090,6 +1113,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = redact_secrets(format_credit_report(cfg, results, overall_ok), secrets)
         print(report, end="", file=sys.stdout, flush=True)
         return 0 if overall_ok else 1
+
+    if args.command == "stats":
+        target_work_dir = args.work_dir if args.work_dir is not None else cfg.repository.work_dir
+        try:
+            summary = compute_review_stats(target_work_dir, days=int(args.days))
+        except (ValueError, OSError) as exc:
+            _log_stderr(f"Failed to compute review stats: {exc}")
+            return 2
+        if args.json_output:
+            print(json.dumps(summary, indent=2, ensure_ascii=False), file=sys.stdout, flush=True)
+        else:
+            print(format_stats_report(summary), end="", file=sys.stdout, flush=True)
+        return 0
 
     try:
         gh_token = resolve_secret(cfg.repository.github_token_env, required=True)

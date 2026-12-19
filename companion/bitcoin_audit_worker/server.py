@@ -1018,6 +1018,9 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "patch_text": patch_text,
                     "changed_files": changed_files,
                     **validated_spec,
+                    "fuzz_target": validated_spec.get("fuzz_target", ""),
+                    "input_b64": validated_spec.get("input_b64", ""),
+                    "input_builder": validated_spec.get("input_builder", ""),
                 }
             )
         except DynamicDisabledError as exc:

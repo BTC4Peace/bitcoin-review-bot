@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import math
@@ -24,12 +25,17 @@ from bitcoin_audit_worker.git_sync import GitCloneManager, run_git
 from bitcoin_audit_worker.rag_engine import RagEngine
 from bitcoin_audit_worker.repro_runner import (
     FUNCTIONAL_TMP_REL,
+    MAX_FUZZ_BUILDER_BYTES,
+    MAX_FUZZ_INPUT_BYTES,
     MAX_REPRO_CODE_BYTES,
     MAX_REPRO_INCLUDES,
     MAX_REPRO_TIMEOUT_S,
+    FuzzedDataProviderBuilder,
     _inject_boost_test_case,
     classify_repro_security_floor,
+    materialize_fuzz_input_bytes,
     run_repro_verification,
+    validate_fuzz_input_builder_ast,
     validate_repro_spec,
 )
 from bitcoin_audit_worker.server import (
@@ -43,8 +49,12 @@ try:
     from test_git_sync import _sandbox_safe_file_transport
     from test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
 except ImportError:
-    from tests.test_git_sync import _sandbox_safe_file_transport
-    from tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+    try:
+        from tests.test_git_sync import _sandbox_safe_file_transport
+        from tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
+    except ImportError:
+        from companion.tests.test_git_sync import _sandbox_safe_file_transport
+        from companion.tests.test_rag_engine import _make_fake_mutant_rag, _write_bugs_jsonl
 
 
 def _http_call(
@@ -1247,6 +1257,527 @@ class TestReproHTTPServer(unittest.TestCase):
             with self.subTest(py=bad_py):
                 with self.assertRaises(ValueError):
                     validate_repro_spec({"mode": "functional_py", "test_code": bad_py})
+
+
+class TestFuzzInputReproMode(unittest.TestCase):
+    def test_validate_fuzz_input_builder_ast_rules(self) -> None:
+        # Valid builder with struct.pack and FuzzedDataProviderBuilder calls
+        valid_code = (
+            "from struct import pack\n"
+            "import struct\n"
+            "def build_input(fdp):\n"
+            "    fdp.add_bool(True)\n"
+            "    fdp.add_integral(42, 0, 100)\n"
+            "    fdp.add_bytes(pack('<I', 7))\n"
+            "    fdp.add_bytes(struct.pack('>H', 9))\n"
+            "    return fdp.finish()\n"
+        )
+        self.assertIsNone(validate_fuzz_input_builder_ast(valid_code))
+
+        bad_snippets = [
+            "",
+            "def other_fn(fdp):\n    return b'a'\n",
+            "def build_input():\n    return b'a'\n",
+            "def build_input(fdp, extra):\n    return b'a'\n",
+            "def build_input(*args):\n    return b'a'\n",
+            "async def build_input(fdp):\n    return b'a'\n",
+            "class Evil:\n    pass\ndef build_input(fdp):\n    return b'a'\n",
+            "def build_input(fdp):\n    global x\n    return b'a'\n",
+            "import os\ndef build_input(fdp):\n    return b'a'\n",
+            "import sys\ndef build_input(fdp):\n    return b'a'\n",
+            "import subprocess\ndef build_input(fdp):\n    return b'a'\n",
+            "from struct import unpack\ndef build_input(fdp):\n    return b'a'\n",
+            "def build_input(fdp):\n    return eval('b\"a\"')\n",
+            "def build_input(fdp):\n    return open('/etc/passwd', 'rb').read()\n",
+            "def build_input(fdp):\n    return getattr(fdp, '_front')\n",
+            "def build_input(fdp):\n    return ().__class__\n",
+            "def build_input(fdp):\n    return fdp._front\n",
+            "def build_input(fdp):\n    return __builtins__\n",
+            "def build_input(fdp):\n    return b'a'\n" + ("# x\n" * (MAX_FUZZ_BUILDER_BYTES // 4 + 50)),
+        ]
+        for snippet in bad_snippets:
+            with self.subTest(snippet=snippet[:60]):
+                with self.assertRaises(ValueError):
+                    validate_fuzz_input_builder_ast(snippet)
+
+    def test_fuzzed_data_provider_builder_reverse_packing_matches_cpp(self) -> None:
+        # 1. Single integral: ConsumeIntegralInRange<uint16_t>(0, 0x1234) reads MSB from end
+        #    Value 0x0509 -> little-endian bytes b"\x09\x05" -> C++ reads data[1]=0x05, data[0]=0x09 => 0x0509.
+        fdp1 = FuzzedDataProviderBuilder()
+        fdp1.add_integral(0x0509, 0, 0x1234)
+        self.assertEqual(fdp1.finish(), b"\x09\x05")
+
+        # 2. lo == hi consumes 0 bytes
+        fdp2 = FuzzedDataProviderBuilder()
+        fdp2.add_integral(7, 7, 7)
+        self.assertEqual(fdp2.finish(), b"")
+
+        # 3. Multiple integrals/bools + front bytes + remaining bytes:
+        #    Consume order: bool(True), integral(0x0509, 0, 0x1234), bytes_with_length(b"ABCD", 100), remaining(b"REST")
+        #    Back chunks in consume order: [b"\x01", b"\x09\x05", b"\x04"] -> reversed: b"\x04\x09\x05\x01"
+        fdp3 = FuzzedDataProviderBuilder()
+        fdp3.add_bool(True)
+        fdp3.add_integral(0x0509, 0, 0x1234)
+        fdp3.add_bytes_with_length(b"ABCD", 100)
+        fdp3.add_remaining_bytes(b"REST")
+        self.assertEqual(fdp3.finish(), b"ABCDREST\x04\x09\x05\x01")
+
+        # 4. Out-of-range check
+        with self.assertRaises(ValueError):
+            fdp3.add_integral(101, 0, 100)
+
+    def test_materialize_fuzz_input_bytes_b64_and_sandboxed_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            raw = b"\x00\x01\x02hello"
+            b64 = base64.b64encode(raw).decode("ascii")
+            self.assertEqual(materialize_fuzz_input_bytes(input_b64=b64, tmp_dir=tmp_dir), raw)
+
+            with self.assertRaises(ValueError):
+                materialize_fuzz_input_bytes(input_b64="!!!bad!!!", tmp_dir=tmp_dir)
+            with self.assertRaises(ValueError):
+                materialize_fuzz_input_bytes(
+                    input_b64=base64.b64encode(b"x" * (MAX_FUZZ_INPUT_BYTES + 1)).decode("ascii"),
+                    tmp_dir=tmp_dir,
+                )
+
+            # Valid builder executed in isolated python -I -S subprocess (returns None -> fdp.finish())
+            builder_implicit = (
+                "from struct import pack\n"
+                "def build_input(fdp):\n"
+                "    fdp.add_bytes(pack('<I', 0xdeadbeef))\n"
+                "    fdp.add_bool(True)\n"
+            )
+            out_implicit = materialize_fuzz_input_bytes(
+                input_builder=builder_implicit,
+                tmp_dir=tmp_dir,
+            )
+            self.assertEqual(out_implicit, b"\xef\xbe\xad\xde\x01")
+
+            # Builder returning bytes exceeding 65,536 bytes fails closed
+            with self.assertRaises(ValueError):
+                materialize_fuzz_input_bytes(
+                    input_builder="def build_input(fdp):\n    return b'A' * 65537\n",
+                    tmp_dir=tmp_dir,
+                )
+
+            # Builder infinite loop is terminated by FUZZ_BUILDER_TIMEOUT_S
+            with mock.patch("bitcoin_audit_worker.repro_runner.FUZZ_BUILDER_TIMEOUT_S", 0.25):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    materialize_fuzz_input_bytes(
+                        input_builder="def build_input(fdp):\n    while True:\n        pass\n",
+                        tmp_dir=tmp_dir,
+                    )
+
+    def test_validate_repro_spec_fuzz_input_mode(self) -> None:
+        b64_ok = base64.b64encode(b"abc").decode("ascii")
+        spec_b64 = validate_repro_spec(
+            {
+                "mode": "fuzz_input",
+                "fuzz_target": "tx_pool",
+                "input_b64": b64_ok,
+            }
+        )
+        self.assertEqual(
+            spec_b64,
+            {
+                "mode": "fuzz_input",
+                "target_file": "",
+                "test_case_name": "tx_pool",
+                "includes": [],
+                "test_code": "",
+                "timeout_s": 180.0,
+                "fuzz_target": "tx_pool",
+                "input_b64": b64_ok,
+                "input_builder": "",
+            },
+        )
+
+        # test_code fallback alias for input_builder
+        builder_code = "def build_input(fdp):\n    return b'z'\n"
+        spec_alias = validate_repro_spec(
+            {
+                "mode": "fuzz_input",
+                "fuzz_target": "process_message",
+                "test_code": builder_code,
+            }
+        )
+        self.assertEqual(spec_alias["input_builder"], builder_code)
+        self.assertEqual(spec_alias["input_b64"], "")
+
+        # Reject invalid target, missing payload, both payloads, bad base64
+        for bad in (
+            {"mode": "fuzz_input", "fuzz_target": "../bad", "input_b64": b64_ok},
+            {"mode": "fuzz_input", "fuzz_target": "tx_pool"},
+            {
+                "mode": "fuzz_input",
+                "fuzz_target": "tx_pool",
+                "input_b64": b64_ok,
+                "input_builder": builder_code,
+            },
+            {"mode": "fuzz_input", "fuzz_target": "tx_pool", "input_b64": "not-b64!"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_repro_spec(bad)
+
+    def test_run_repro_verification_fuzz_input_calibration_and_http_warmup_invalidation(self) -> None:
+        b64_ok = base64.b64encode(b"\x01\x02\x03").decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(
+                root,
+                fuzz_build_dir=root / "build-fuzz",
+                fuzz_rss_limit_mb=2048,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            # 1. NOT_REPRODUCED (warmed head binary via .repro_head_sha skips rebuild)
+            (cfg.fuzz_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / ("fuzz.exe" if os.name == "nt" else "fuzz")
+            fuzz_bin.write_text("", encoding="utf-8")
+            (cfg.fuzz_build_dir / ".repro_head_sha").write_text(head_sha + "\n", encoding="utf-8")
+
+            seen_cmds: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_not_repro(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                seen_cmds.append((list(cmd), dict(env) if env else None))
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\nprocess_message\n", False, 0.02
+                return 0, "Executed repro_input.bin in 5 ms\n", False, 0.05
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch("bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built") as mock_fbuild,
+                mock.patch("bitcoin_audit_worker.repro_runner._exec_subproc", side_effect=fake_not_repro),
+            ):
+                res_nr = run_repro_verification(
+                    job_id="fz_nr",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="tx_pool",
+                    input_b64=b64_ok,
+                    changed_files=("src/validation.cpp",),
+                    config=cfg,
+                    git_manager=gm,
+                )
+            mock_fbuild.assert_not_called()
+            self.assertEqual(res_nr["repro_result"]["outcome"], "NOT_REPRODUCED")
+            self.assertEqual(res_nr["repro_result"]["fuzz_target"], "tx_pool")
+            self.assertFalse(res_nr["rebuilt_fuzz_at_base"])
+            self.assertIn("-rss_limit_mb=2048", seen_cmds[-1][0])
+            self.assertIn("-runs=1", seen_cmds[-1][0])
+            self.assertEqual((seen_cmds[-1][1] or {}).get("FUZZ"), "tx_pool")
+
+            # 2. REPRODUCED_REGRESSION: head crashes (ASan on high-risk src/validation.cpp), base passes
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ) as mock_fbuild2,
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "tx_pool\n", False, 0.01),
+                        (77, "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n", False, 0.1),
+                        (0, "tx_pool\n", False, 0.01),
+                        (0, "Executed repro_input.bin in 2 ms\n", False, 0.05),
+                    ],
+                ),
+            ):
+                res_reg = run_repro_verification(
+                    job_id="fz_reg",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="tx_pool",
+                    input_builder="def build_input(fdp):\n    fdp.add_bool(True)\n",
+                    changed_files=("src/validation.cpp",),
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(mock_fbuild2.call_count, 1)  # head reused stamp, base rebuilt
+            self.assertTrue(res_reg["rebuilt_fuzz_at_base"])
+            self.assertFalse((cfg.fuzz_build_dir / ".repro_head_sha").exists())
+            rr_reg = res_reg["repro_result"]
+            self.assertEqual(rr_reg["outcome"], "REPRODUCED_REGRESSION")
+            self.assertTrue(rr_reg["deterministic_security_sensitive"])
+            self.assertEqual(rr_reg["repro_command"], "FUZZ=tx_pool build_fuzz/bin/fuzz -runs=1 repro_input.bin")
+
+            # 3. REPRODUCED_NEW_API: target absent in base binary
+            (cfg.fuzz_build_dir / ".repro_head_sha").write_text(head_sha + "\n", encoding="utf-8")
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "new_fuzz_target\n", False, 0.01),
+                        (1, "Assertion `x` failed", False, 0.1),
+                        (0, "tx_pool\n", False, 0.01),  # new_fuzz_target absent at base
+                    ],
+                ),
+            ):
+                res_new = run_repro_verification(
+                    job_id="fz_new",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="new_fuzz_target",
+                    input_b64=b64_ok,
+                    changed_files=("src/validation.cpp",),
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_new["repro_result"]["outcome"], "REPRODUCED_NEW_API")
+
+            # 4. PRE_EXISTING: both head and base crash
+            (cfg.fuzz_build_dir / ".repro_head_sha").write_text(head_sha + "\n", encoding="utf-8")
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "tx_pool\n", False, 0.01),
+                        (77, "SEGV on unknown address", False, 0.1),
+                        (0, "tx_pool\n", False, 0.01),
+                        (77, "SEGV on unknown address", False, 0.1),
+                    ],
+                ),
+            ):
+                res_pre = run_repro_verification(
+                    job_id="fz_pre",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="tx_pool",
+                    input_b64=b64_ok,
+                    changed_files=("src/validation.cpp",),
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_pre["repro_result"]["outcome"], "PRE_EXISTING")
+            self.assertTrue(res_pre["repro_result"]["deterministic_security_sensitive"])
+
+            # 5. COMPILE_ERROR when fuzz_target missing at head
+            (cfg.fuzz_build_dir / ".repro_head_sha").write_text(head_sha + "\n", encoding="utf-8")
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    return_value=(0, "other_target\n", False, 0.01),
+                ),
+            ):
+                res_ce = run_repro_verification(
+                    job_id="fz_ce",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="missing_target",
+                    input_b64=b64_ok,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_ce["repro_result"]["outcome"], "COMPILE_ERROR")
+            self.assertFalse(res_ce["repro_result"]["head_result"]["compile_ok"])
+
+            # 6. DynamicJobManager._worker_loop forwards fuzz_target/input_b64/input_builder
+            #    and clears _fuzz_warmed_sha when rebuilt_fuzz_at_base=True
+            dm = DynamicJobManager(cfg, gm)
+            try:
+                dm._fuzz_warmed_sha = head_sha
+                with mock.patch(
+                    "bitcoin_audit_worker.repro_runner.run_repro_verification",
+                    return_value={
+                        "job_id": "mocked",
+                        "job_type": "verify_repro",
+                        "priority": "high",
+                        "status": "completed",
+                        "all_passed": False,
+                        "failure_summary": "",
+                        "repo_url": upstream.as_uri(),
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "suites_requested": [],
+                        "patch_applied": False,
+                        "rebuilt_fuzz_at_base": True,
+                        "elapsed_s": 0.1,
+                        "error": "",
+                        "repro_result": {
+                            "mode": "fuzz_input",
+                            "fuzz_target": "tx_pool",
+                            "outcome": "REPRODUCED_REGRESSION",
+                            "elapsed_s": 0.1,
+                        },
+                    },
+                ) as spy_repro:
+                    queued = dm.submit_repro_job(
+                        {
+                            "repo_url": upstream.as_uri(),
+                            "base_sha": base_sha,
+                            "head_sha": head_sha,
+                            "mode": "fuzz_input",
+                            "fuzz_target": "tx_pool",
+                            "input_b64": b64_ok,
+                            "input_builder": "",
+                        }
+                    )
+                    wait_dl = time.monotonic() + 5.0
+                    done_job = None
+                    while time.monotonic() < wait_dl:
+                        done_job = dm.get_job(queued["job_id"])
+                        if done_job and done_job.get("status") == "completed":
+                            break
+                        time.sleep(0.02)
+                self.assertIsNotNone(done_job)
+                self.assertEqual(done_job["status"], "completed")
+                self.assertEqual(spy_repro.call_args.kwargs["fuzz_target"], "tx_pool")
+                self.assertEqual(spy_repro.call_args.kwargs["input_b64"], b64_ok)
+                self.assertEqual(spy_repro.call_args.kwargs["input_builder"], "")
+                self.assertEqual(dm.status()["fuzz_warmed_sha"], "")
+            finally:
+                dm.shutdown()
+
+    def test_http_verify_repro_forwards_fuzz_input_payload(self) -> None:
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+            rag = RagEngine(
+                root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            rag.start(async_=False)
+            token = "fuzz-repro-http-tok"
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                api_key=token,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                allow_local_repos=True,
+                dynamic_enabled=True,
+                repro_verify_enabled=True,
+                worktree_dir=root / "worktree",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
+            server = build_server(
+                cfg,
+                git_manager=gm,
+                rag_engine=rag,
+                start_rag=False,
+                start_dynamic_warmup=False,
+            )
+            port = server.server_address[1]
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=serve_until_stopped,
+                args=(server,),
+                kwargs={"stop_event": stop, "install_signals": False},
+                daemon=True,
+            )
+            thread.start()
+            auth_hdr = {"Authorization": f"Bearer {token}"}
+            builder = "def build_input(fdp):\n    return b'\\xaa\\xbb'\n"
+            try:
+                # 400 on unsafe input_builder via HTTP
+                code_bad, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/verify-repro",
+                    headers=auth_hdr,
+                    body=json.dumps(
+                        {
+                            "repo_url": upstream.as_uri(),
+                            "base_sha": base_sha,
+                            "head_sha": head_sha,
+                            "mode": "fuzz_input",
+                            "fuzz_target": "tx_pool",
+                            "input_builder": "import os\ndef build_input(fdp):\n    return b'x'\n",
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(code_bad, 400)
+
+                # 202 + completion forwarding fuzz_target and input_builder
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built",
+                        return_value=(True, False, False, "", 0.05),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        side_effect=[
+                            (0, "tx_pool\n", False, 0.01),
+                            (0, "Executed in 1 ms\n", False, 0.02),
+                        ],
+                    ),
+                ):
+                    code_ok, sub = _http_call(
+                        port,
+                        "POST",
+                        "/v1/dynamic/verify-repro",
+                        headers=auth_hdr,
+                        body=json.dumps(
+                            {
+                                "repo_url": upstream.as_uri(),
+                                "base_sha": base_sha,
+                                "head_sha": head_sha,
+                                "mode": "fuzz_input",
+                                "fuzz_target": "tx_pool",
+                                "input_builder": builder,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(code_ok, 202)
+                    job_id = sub["job_id"]
+                    job_data = {}
+                    dl = time.monotonic() + 10.0
+                    while time.monotonic() < dl:
+                        _, job_data = _http_call(
+                            port,
+                            "GET",
+                            f"/v1/dynamic/jobs/{job_id}",
+                            headers=auth_hdr,
+                        )
+                        if job_data.get("status") in ("completed", "failed", "timed_out"):
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(job_data.get("status"), "completed")
+                    self.assertEqual(job_data["repro_result"]["mode"], "fuzz_input")
+                    self.assertEqual(job_data["repro_result"]["fuzz_target"], "tx_pool")
+                    self.assertEqual(job_data["repro_result"]["outcome"], "NOT_REPRODUCED")
+            finally:
+                stop.set()
+                thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

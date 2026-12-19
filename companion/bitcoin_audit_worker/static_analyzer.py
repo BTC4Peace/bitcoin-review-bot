@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import math
+import re
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from .git_sync import GitSyncError, run_git
+
+logger = logging.getLogger("bitcoin_audit_worker.static_analyzer")
 
 MAX_SNIPPET_CHARS = 1500
 MAX_CHANGED_FUNCTIONS = 32
@@ -20,6 +27,64 @@ MAX_RELATIONSHIP_CHARS = 128
 MAX_SHORT_TEXT_CHARS = 512
 MAX_UNATTRIBUTED_CHANGES = 50
 MAX_CALL_DEPTH = 8
+
+MAX_CALLER_SYMBOLS = 10
+MAX_INLINE_CALLER_SITES = 15
+MAX_CALLER_LINE_CHARS = 90
+_GENERIC_CALLER_STOPLIST = frozenset(
+    {
+        "init",
+        "reset",
+        "clear",
+        "size",
+        "empty",
+        "begin",
+        "end",
+        "data",
+        "type",
+        "name",
+        "hash",
+        "value",
+        "check",
+        "valid",
+        "parse",
+        "write",
+        "read",
+        "close",
+        "open",
+        "start",
+        "stop",
+        "update",
+        "process",
+        "apply",
+        "build",
+        "create",
+        "destroy",
+        "compare",
+        "equal",
+        "clone",
+        "copy",
+        "swap",
+        "find",
+        "insert",
+        "erase",
+        "push",
+        "pop",
+        "append",
+        "remove",
+        "format",
+        "print",
+        "dump",
+        "serialize",
+        "unserialize",
+        "tostring",
+        "handle",
+    }
+)
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TRAILING_QUALIFIERS_RE = re.compile(
+    r"\s+(?:const|noexcept|override|final)\b(?:\s+(?:const|noexcept|override|final)\b)*\s*$"
+)
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -641,4 +706,257 @@ class StaticAnalyzer:
         planner_cfg = _build_planner_config(planner_config_cls, context_limits_cls)
         meta = _build_pr_metadata(pr_metadata_cls, pr_meta)
         ctx = build_context(Path(repo_path), base_sha, head_sha, meta, planner_cfg)
-        return extract_static_payload(ctx)
+        payload = extract_static_payload(ctx)
+        if payload.get("has_prod_cpp_changes"):
+            payload["in_tree_callers"] = extract_in_tree_callers(
+                Path(repo_path),
+                head_sha,
+                payload.get("changed_functions", []),
+            )
+        else:
+            payload["in_tree_callers"] = []
+        return payload
+
+
+def _strip_trailing_signature_suffix(raw_name: str) -> str:
+    """Strip trailing function qualifiers, parameter parens, and template arguments."""
+    base = _TRAILING_QUALIFIERS_RE.sub("", raw_name.strip()).strip()
+    if base.endswith(")"):
+        depth = 0
+        for idx in range(len(base) - 1, -1, -1):
+            ch = base[idx]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    base = base[:idx].strip()
+                    break
+    if base.endswith(">") and "operator" not in base:
+        depth = 0
+        for idx in range(len(base) - 1, -1, -1):
+            ch = base[idx]
+            if ch == ">":
+                depth += 1
+            elif ch == "<":
+                depth -= 1
+                if depth == 0:
+                    base = base[:idx].strip()
+                    break
+    return base
+
+
+def _derive_caller_names(fn: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Return (short_name, qualified_name, enclosing_scope) from a changed_functions entry."""
+    raw_name = str(fn.get("name") or fn.get("short_name") or "").strip()
+    enclosing_scope = str(fn.get("enclosing_scope") or "").strip()
+    if not raw_name:
+        return "", "", enclosing_scope
+    base_name = _strip_trailing_signature_suffix(raw_name)
+    short_name = base_name.split("::")[-1].strip()
+    if not short_name:
+        return "", "", enclosing_scope
+    if "::" in base_name:
+        qualified_name = base_name
+    elif enclosing_scope:
+        qualified_name = f"{enclosing_scope}::{short_name}"
+    else:
+        qualified_name = short_name
+    return short_name, qualified_name, enclosing_scope
+
+
+def _is_eligible_caller_symbol(short_name: str, base_name: str, enclosing_scope: str) -> bool:
+    if not short_name or len(short_name) < 4:
+        return False
+    if short_name.startswith(("~", "operator")):
+        return False
+    if not _IDENT_RE.fullmatch(short_name):
+        return False
+    scope_leaf = enclosing_scope.split("::")[-1].strip() if enclosing_scope else ""
+    if scope_leaf and short_name == scope_leaf:
+        return False
+    base_parts = base_name.split("::")
+    if len(base_parts) >= 2 and base_parts[-2].strip() == short_name:
+        return False
+    if short_name.lower() in _GENERIC_CALLER_STOPLIST:
+        return False
+    return True
+
+
+def _parse_git_grep_line(line: str, head_sha: str) -> tuple[str, int, str] | None:
+    if not line:
+        return None
+    rest = line.rstrip("\r\n")
+    if head_sha and rest.startswith(f"{head_sha}:"):
+        rest = rest[len(head_sha) + 1 :]
+    parts = rest.split(":", 2)
+    if len(parts) < 3:
+        return None
+    file_part, line_str, text = parts
+    if not line_str.isdigit():
+        sub_parts = text.split(":", 1)
+        if len(sub_parts) == 2 and sub_parts[0].isdigit():
+            file_part = line_str
+            line_str = sub_parts[0]
+            text = sub_parts[1]
+        else:
+            return None
+    try:
+        line_no = int(line_str)
+    except ValueError:
+        return None
+    if line_no <= 0:
+        return None
+    norm_file = file_part.replace("\\", "/").lstrip("./")
+    if not norm_file:
+        return None
+    return norm_file, line_no, text
+
+
+def _subsystem_key(file_path: str) -> str:
+    norm = file_path.replace("\\", "/").lstrip("./")
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 3 and parts[0] == "src":
+        return f"src/{parts[1]}/"
+    if len(parts) >= 2:
+        return f"{parts[0]}/"
+    return "src/"
+
+
+def extract_in_tree_callers(
+    repo_path: Path,
+    head_sha: str,
+    changed_functions: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Bounded lexical caller lookup via `git grep -n -w -F` for changed production C++ symbols."""
+    if not repo_path:
+        return []
+    repo_dir = Path(repo_path)
+    if not repo_dir.is_dir() or not (repo_dir / ".git").exists():
+        return []
+    sha = str(head_sha or "").strip()
+    if not sha or sha.startswith("-") or any(ch.isspace() for ch in sha):
+        return []
+    if not changed_functions:
+        return []
+
+    def_spans: dict[str, list[tuple[str, int, int]]] = {}
+    candidates: list[tuple[str, str]] = []
+    seen_symbols: set[str] = set()
+
+    for fn in changed_functions:
+        if not isinstance(fn, Mapping):
+            continue
+        file_path = str(fn.get("file") or "").replace("\\", "/").lstrip("./")
+        short_name, qualified_name, enclosing_scope = _derive_caller_names(fn)
+        if not short_name:
+            continue
+
+        start_line = _safe_int(fn.get("start_line"), 0)
+        end_line = _safe_int(fn.get("end_line"), 0)
+        if file_path and start_line > 0:
+            eff_end = end_line if end_line >= start_line else start_line
+            def_spans.setdefault(short_name, []).append((file_path, start_line, eff_end))
+
+        if not is_production_cpp_path(file_path):
+            continue
+        base_name = _strip_trailing_signature_suffix(
+            str(fn.get("name") or fn.get("short_name") or "").strip()
+        )
+        if not _is_eligible_caller_symbol(short_name, base_name, enclosing_scope):
+            continue
+        if short_name in seen_symbols:
+            continue
+        seen_symbols.add(short_name)
+        if len(candidates) < MAX_CALLER_SYMBOLS:
+            candidates.append((short_name, qualified_name))
+
+    if not candidates:
+        return []
+
+    results: list[dict[str, Any]] = []
+    for short_name, qualified_name in candidates:
+        try:
+            proc = run_git(
+                ["grep", "-n", "-w", "-F", "--", short_name, sha, "--", "src/"],
+                cwd=repo_dir,
+                timeout_s=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired, GitSyncError) as exc:
+            logger.debug("extract_in_tree_callers git grep failed for %s: %s", short_name, exc)
+            continue
+
+        if proc.returncode not in (0, 1):
+            logger.debug(
+                "extract_in_tree_callers git grep returned %s for %s",
+                proc.returncode,
+                short_name,
+            )
+            continue
+
+        spans = def_spans.get(short_name, [])
+        prod_hits: list[dict[str, Any]] = []
+        test_hits: list[dict[str, Any]] = []
+        subsystem_counts: dict[str, int] = {}
+
+        if proc.returncode == 0 and proc.stdout:
+            for raw_line in proc.stdout.splitlines():
+                parsed = _parse_git_grep_line(raw_line, sha)
+                if parsed is None:
+                    continue
+                match_file, line_no, raw_text = parsed
+                if any(
+                    match_file == def_file and def_start <= line_no <= def_end
+                    for def_file, def_start, def_end in spans
+                ):
+                    continue
+                is_test = not is_production_cpp_path(match_file)
+                snippet = " ".join(raw_text.split())
+                if len(snippet) > MAX_CALLER_LINE_CHARS:
+                    snippet = snippet[:MAX_CALLER_LINE_CHARS]
+                site = {
+                    "file": match_file,
+                    "line": line_no,
+                    "is_test": is_test,
+                    "text": snippet,
+                }
+                if is_test:
+                    test_hits.append(site)
+                else:
+                    prod_hits.append(site)
+                sub_key = _subsystem_key(match_file)
+                subsystem_counts[sub_key] = subsystem_counts.get(sub_key, 0) + 1
+
+        total_hits = len(prod_hits) + len(test_hits)
+        if total_hits > MAX_INLINE_CALLER_SITES:
+            top_subsystems = dict(
+                sorted(subsystem_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+            )
+            results.append(
+                {
+                    "symbol": short_name,
+                    "qualified_name": qualified_name,
+                    "total_hits": total_hits,
+                    "prod_hits": len(prod_hits),
+                    "test_hits": len(test_hits),
+                    "high_fanout": True,
+                    "sites": [],
+                    "subsystem_counts": top_subsystems,
+                }
+            )
+        else:
+            results.append(
+                {
+                    "symbol": short_name,
+                    "qualified_name": qualified_name,
+                    "total_hits": total_hits,
+                    "prod_hits": len(prod_hits),
+                    "test_hits": len(test_hits),
+                    "high_fanout": False,
+                    "sites": prod_hits + test_hits,
+                    "subsystem_counts": {},
+                }
+            )
+
+    return results

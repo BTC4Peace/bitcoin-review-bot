@@ -6241,6 +6241,377 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(rline.count("`") % 2, 0, msg=f"Unbalanced backticks in {rline!r}")
         self.assertIn("`#36895`", reason_lines[1])
 
+    def test_format_compact_overlap_line_ranking_ancestors_cap_and_local_refs(self) -> None:
+        from bitcoin_review_bot.direct_sync import format_compact_overlap_line
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clone_dir = Path(tmp) / "clone"
+            c0 = _init_repo(clone_dir, {"README.md": "init\n"}, "base")
+            c_anc = _commit(clone_dir, {"src/net.h": "struct Net {};\n"}, "ancestor PR #43")
+            c_up_base = _commit(clone_dir, {"src/other.cpp": "int o = 1;\n"}, "upstream base")
+            c_blocked = _commit(clone_dir, {"src/init.cpp": "int i = 1;\n"}, "blocked")
+
+            open_pr_index = {
+                43: {
+                    "number": 43,
+                    "title": "Ancestor PR bitcoin/bitcoin#99999",
+                    "upstream_sha": c_anc,
+                    "files": frozenset({"src/net.h"}),
+                },
+                58: {
+                    "number": 58,
+                    "title": "Init & util refactor",
+                    "files": frozenset({"src/init.cpp", "src/util.cpp", "src/tx.cpp"}),
+                },
+                61: {
+                    "number": 61,
+                    "title": "Two file overlap",
+                    "files": frozenset({"src/init.cpp", "src/util.cpp"}),
+                },
+                72: {
+                    "number": 72,
+                    "title": "One file overlap",
+                    "files": frozenset({"src/init.cpp"}),
+                },
+                80: {
+                    "number": 80,
+                    "title": "Self PR",
+                    "files": frozenset({"src/init.cpp", "src/net.h", "src/util.cpp", "src/tx.cpp"}),
+                },
+            }
+
+            line = format_compact_overlap_line(
+                open_pr_index,
+                ["src/net.h", "src/init.cpp", "src/util.cpp", "src/tx.cpp"],
+                clone_dir=clone_dir,
+                upstream_base_sha=c_up_base,
+                blocked_sha=c_blocked,
+                exclude_pr_number=80,
+                max_prs=3,
+            )
+            # Ancestor PR #43 ranks first, then #58 (+2 files), then #61 (+1 file), capped at 3 (+1 more)
+            self.assertEqual(
+                line,
+                "#43 (`src/net.h`), #58 (`src/init.cpp`, +2 files), #61 (`src/init.cpp`, +1 file) (+1 more)",
+            )
+            self.assertNotIn("bitcoin/bitcoin#", line)
+            self.assertNotIn("#80", line)
+            self.assertNotIn("#72", line)
+
+            # Without ancestor lookup, ranks strictly by overlap count descending, then PR number asc
+            simple = format_compact_overlap_line(
+                open_pr_index,
+                ["src/net.h", "src/init.cpp", "src/util.cpp", "src/tx.cpp"],
+                exclude_pr_number=80,
+                max_prs=2,
+            )
+            self.assertEqual(
+                simple,
+                "#58 (`src/init.cpp`, +2 files), #61 (`src/init.cpp`, +1 file) (+2 more)",
+            )
+
+            # Empty when no overlaps
+            self.assertEqual(
+                format_compact_overlap_line(open_pr_index, ["doc/unrelated.md"]),
+                "",
+            )
+
+    def test_inspect_existing_comments_out_latest_body_and_prior_comment_fetch_rules(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            _fetch_prior_review_body_by_id,
+            _inspect_existing_target_pr_review_comments,
+            _safe_pin_reviewed_pr_refs,
+            _safe_prune_closed_reviewed_pr_refs,
+            _safe_read_reviewed_pr_refs,
+        )
+
+        # 1. Fail-open ref wrappers when .git is missing
+        with tempfile.TemporaryDirectory() as tmp:
+            no_git = Path(tmp) / "empty"
+            no_git.mkdir()
+            self.assertFalse(_safe_pin_reviewed_pr_refs(no_git, 11, "a" * 40, base_sha="b" * 40))
+            self.assertEqual(_safe_read_reviewed_pr_refs(no_git, 11), {"head": None, "base": None})
+            self.assertEqual(_safe_prune_closed_reviewed_pr_refs(no_git, {11}), 0)
+
+        # 2. _inspect_existing_target_pr_review_comments returns 3-tuple and populates out_latest_body
+        old_sha = "1" * 40
+        new_sha = "2" * 40
+        rest = mock.MagicMock()
+        rest._rest_request.return_value = (
+            200,
+            json.dumps(
+                [
+                    {
+                        "id": 10,
+                        "user": {"id": 42, "login": "my-bot[bot]", "type": "Bot"},
+                        "body": f"<!-- review-bot-superseded -->\n<details><summary>old</summary>\n<!-- review-bot-review pr=12 head={old_sha[:12]} -->\nOld collapsed\n</details>",
+                    },
+                    {
+                        "id": 20,
+                        "user": {"id": 42, "login": "my-bot[bot]", "type": "Bot"},
+                        "body": f"<!-- review-bot-review pr=12 head={old_sha[:12]} -->\nLatest uncollapsed review body",
+                    },
+                ]
+            ),
+        )
+        captured_bodies: list[str] = []
+        already, has_any, cid = _inspect_existing_target_pr_review_comments(
+            rest,
+            "tok",
+            "org/repo",
+            12,
+            new_sha,
+            expected_bot_user_id=42,
+            out_latest_body=captured_bodies,
+        )
+        self.assertFalse(already)
+        self.assertTrue(has_any)
+        self.assertIsNone(cid)
+        self.assertEqual(len(captured_bodies), 1)
+        self.assertIn("Latest uncollapsed review body", captured_bodies[0])
+        self.assertEqual(rest._rest_request.call_count, 1)
+
+        # 3. _fetch_prior_review_body_by_id makes ZERO API calls when comment_id is None
+        rest_fetch = mock.MagicMock()
+        self.assertEqual(_fetch_prior_review_body_by_id(rest_fetch, "tok", "org/repo", None), "")
+        self.assertEqual(_fetch_prior_review_body_by_id(rest_fetch, "tok", "org/repo", 0), "")
+        rest_fetch._rest_request.assert_not_called()
+
+        rest_fetch._rest_request.return_value = (200, json.dumps({"id": 20, "body": "Prior comment body"}))
+        self.assertEqual(_fetch_prior_review_body_by_id(rest_fetch, "tok", "org/repo", 20), "Prior comment body")
+        rest_fetch._rest_request.assert_called_once_with(
+            "GET",
+            "/repos/org/repo/issues/comments/20",
+            "tok",
+            retry=False,
+            accept_statuses=frozenset({404}),
+        )
+
+    def test_direct_sync_wires_re_review_delta_refs_pruning_and_overlap_across_p0_p1_p2(self) -> None:
+        from bitcoin_review_bot.git_ops import pin_reviewed_pr_refs, read_reviewed_pr_refs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            clone_dir = root / "clone"
+            pem_path = root / "app.pem"
+            work_dir.mkdir()
+            pem_path.write_text("dummy-pem", encoding="utf-8")
+
+            c0 = _init_repo(clone_dir, {"src/net.h": "int a = 0;\n"}, "base")
+            c_up = _commit(clone_dir, {"src/net.h": "int a = 1;\n"}, "Merge #700: update net")
+            c_p2_v1 = _commit(clone_dir, {"src/net.h": "int a = 2;\n"}, "PR 11 v1")
+            c_p2_v2 = _commit(clone_dir, {"src/net.h": "int a = 3;\n"}, "PR 11 v2")
+            run_git(["update-ref", "refs/remotes/upstream/master", c0], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            # Pin a stale closed PR ref #999 to verify dry_run skips pruning and live run prunes it
+            self.assertTrue(pin_reviewed_pr_refs(clone_dir, 999, c0, base_sha=c0))
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-repo.git",
+                pem_path=pem_path,
+            )
+            from dataclasses import replace
+
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            cfg = replace(
+                cfg,
+                direct_sync=replace(
+                    cfg.direct_sync,
+                    review_target_prs=True,
+                    trusted_authors=("trusted_dev",),
+                ),
+            )
+            st_path = state_file_path(work_dir)
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": c0,
+                    "last_target_base_sha": c0,
+                    "pr_reviews": {
+                        "11": {
+                            "count": 1,
+                            "last_head_sha": c_p2_v1,
+                            "last_comment_id": 501,
+                        }
+                    },
+                },
+            )
+            # Pin v1 ref for PR #11 so range-diff / diff works on re-review
+            self.assertTrue(pin_reviewed_pr_refs(clone_dir, 11, c_p2_v1, base_sha=c0))
+
+            env = {
+                "GH_TOKEN": "ghp_test_token",
+                "GITHUB_TOKEN": "ghp_test_token",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+            target_prs = [
+                {
+                    "number": 11,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Trusted PR #11",
+                    "html_url": "https://github.com/example-org/example-repo/pull/11",
+                    "user": {"login": "trusted_dev", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "feat-11", "sha": c_p2_v2},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+                {
+                    "number": 43,
+                    "state": "open",
+                    "draft": False,
+                    "title": "Overlapping open PR #43",
+                    "html_url": "https://github.com/example-org/example-repo/pull/43",
+                    "user": {"login": "other", "type": "User"},
+                    "labels": [],
+                    "head": {"ref": "feat-43", "sha": c_p2_v1},
+                    "base": {"ref": "master", "sha": c0},
+                    "body": "",
+                },
+            ]
+            captured_calls: list[dict[str, Any]] = []
+            posted_pr_bodies: list[str] = []
+
+            def _fake_pipeline(cfg_in, pr_in, **kwargs):
+                captured_calls.append(
+                    {
+                        "pr_number": pr_in.number,
+                        "previous_review_delta": kwargs.get("previous_review_delta", ""),
+                        "overlap_summary": kwargs.get("overlap_summary", ""),
+                    }
+                )
+                return PipelineResult(
+                    pr_number=pr_in.number,
+                    final_markdown=(
+                        "> **Risk:** Low | **Triage:** `routine`\n"
+                        "> **Findings:** Clean.\n\n"
+                        "## Summary\n- OK\n\nTriage: routine"
+                    ),
+                    help_wanted=False,
+                    degraded=False,
+                    ok=True,
+                )
+
+            def _fake_rest(method: str, path: str, token: str, **kw: Any) -> tuple[int, str]:
+                if method == "GET" and "/pulls?" in path:
+                    if "head=" in path:
+                        return 200, "[]"
+                    return 200, json.dumps(target_prs)
+                if method == "GET" and "/pulls/11/files" in path:
+                    return 200, json.dumps([{"filename": "src/net.h"}])
+                if method == "GET" and "/pulls/43/files" in path:
+                    return 200, json.dumps([{"filename": "src/net.h"}])
+                if method == "GET" and path.endswith("/issues/comments/501"):
+                    return 200, json.dumps(
+                        {
+                            "id": 501,
+                            "body": "<!-- review-bot-review pr=11 head=1111111 -->\n- **`[Risk]`** Old check in `src/net.h:1`.",
+                        }
+                    )
+                if method == "GET" and path.endswith("/issues/comments/602"):
+                    return 200, json.dumps(
+                        {
+                            "id": 602,
+                            "body": "<!-- review-bot-review pr=11 head=2222222 -->\n- **`[Nit]`** P2 review body.",
+                        }
+                    )
+                if method == "GET" and "/check-runs" in path:
+                    return 404, "{}"
+                if method == "POST" and path.endswith("/pulls"):
+                    posted_pr_bodies.append(str((kw.get("payload") or {}).get("body") or ""))
+                    return 201, json.dumps(
+                        {"number": 77, "html_url": "https://github.com/example-org/example-repo/pull/77"}
+                    )
+                if method == "POST" and "/comments" in path:
+                    return 201, json.dumps({"id": 602, "user": {"id": 9, "type": "Bot"}})
+                if method == "GET" and "/pulls/11" in path:
+                    return 200, json.dumps(target_prs[0])
+                if method == "GET" and "/labels/" in path:
+                    return 200, "{}"
+                if method == "GET" and "/commits/" in path:
+                    return 404, "{}"
+                return 200, "[]"
+
+            # 1. dry_run=True MUST NOT prune refs/audit-reviewed/pr-999
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_dry = run_direct_sync_cycle(cfg, dry_run=True, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok_dry)
+            self.assertEqual(read_reviewed_pr_refs(clone_dir, 999)["head"], c0)
+
+            # 2. Live cycle: P1 opens PR #77 + P2 re-reviews PR #11; prunes #999, pins #77 and updates #11
+            run_git(["update-ref", "refs/remotes/upstream/master", c_up], cwd=clone_dir)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", return_value=(c0, c_p2_v2)),
+                mock.patch("bitcoin_review_bot.direct_sync._prepare_mirror_commit", return_value=("fast_path", c_up, "", "")),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", wraps=run_git) as wrapped_git,
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                # Avoid real git push in _publish_branch_and_pr
+                def _git_side_effect(args, *, cwd, timeout_s=120.0, env=None, check=True):
+                    if args and args[0] == "push":
+                        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                    return run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+                wrapped_git.side_effect = _git_side_effect
+                ok_live = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+
+            self.assertTrue(ok_live)
+            # Closed PR #999 ref was pruned
+            self.assertEqual(read_reviewed_pr_refs(clone_dir, 999), {"head": None, "base": None})
+            # P1 pinned PR #77 and P2 updated PR #11
+            self.assertEqual(read_reviewed_pr_refs(clone_dir, 77), {"head": c_up, "base": c0})
+            self.assertEqual(read_reviewed_pr_refs(clone_dir, 11), {"head": c_p2_v2, "base": c0})
+            # P1 PR description never edited with overlap callout
+            self.assertTrue(posted_pr_bodies)
+            self.assertNotIn("**Overlaps:**", posted_pr_bodies[0])
+
+            # Verify P1 (index 0) and P2 (index 1) pipeline args
+            self.assertEqual(len(captured_calls), 2)
+            p1_call, p2_call = captured_calls[0], captured_calls[1]
+            self.assertEqual(p1_call["previous_review_delta"], "")
+            self.assertIn("#43 (`src/net.h`)", p1_call["overlap_summary"])
+            self.assertIn("#11 (`src/net.h`)", p1_call["overlap_summary"])
+            self.assertEqual(p2_call["pr_number"], 11)
+            self.assertEqual(p2_call["overlap_summary"], "#43 (`src/net.h`)")
+            self.assertIn("Old check in `src/net.h:1`.", p2_call["previous_review_delta"])
+            self.assertIn("git range-diff", p2_call["previous_review_delta"])
+
+            # 3. P0 manual-rereview wires previous_review_delta & overlap_summary and updates refs
+            captured_calls.clear()
+            enqueue_manual_rereview(work_dir, 11, allow_dynamic=False, collapse_prior=True)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync._checkout_target_pr_for_review", return_value=(c0, c_p2_v2)),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_fake_rest),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_p0 = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok_p0)
+            self.assertEqual(len(captured_calls), 1)
+            self.assertEqual(captured_calls[0]["pr_number"], 11)
+            self.assertEqual(captured_calls[0]["overlap_summary"], "#43 (`src/net.h`)")
+            self.assertIn("No code changes since previously reviewed commit", captured_calls[0]["previous_review_delta"])
+
 
 if __name__ == "__main__":
     unittest.main()

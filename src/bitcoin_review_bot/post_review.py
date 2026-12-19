@@ -115,6 +115,16 @@ _META_VERDICT_RE = re.compile(
 
 _REPORT_STEM_RE = re.compile(r"^\d{8}T\d{6}Z_pr\d+_[0-9a-z]+(?:_\d+)?$")
 
+_OVERLAP_CALLOUT_LINE_RE = re.compile(
+    r"^[ \t]*>[ \t]*(?:\*\*|__)?Overlaps(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_OVERLAP_CALLOUT_RE = _OVERLAP_CALLOUT_LINE_RE
+_FOREIGN_PR_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b"
+)
+_LOCAL_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])#\d+\b")
+
 _TOKEN_SPIKE_ROUNDS = 20
 _TOKEN_SPIKE_PROMPT = 2_500_000
 _MAX_CITED_FILE_BYTES = 5 * 1024 * 1024
@@ -304,6 +314,12 @@ def run_deterministic_review_checks(
         lines = structure_text.splitlines()
         risk_indices = [idx for idx, ln in enumerate(lines) if _VERDICT_RISK_LINE_RE.match(ln)]
         dyn_indices = [idx for idx, ln in enumerate(lines) if _DYNAMIC_CALLOUT_LINE_RE.match(ln)]
+        overlap_matches = [
+            (idx, match)
+            for idx, ln in enumerate(lines)
+            if (match := _OVERLAP_CALLOUT_LINE_RE.match(ln)) is not None
+        ]
+        overlap_indices = [idx for idx, _ in overlap_matches]
 
         if risk_indices:
             first_risk = risk_indices[0]
@@ -332,6 +348,15 @@ def run_deterministic_review_checks(
                 findings.append(
                     "Detached `> **Dynamic:**` callout sits outside the `> **Risk:**` verdict blockquote."
                 )
+
+            if len(overlap_indices) > 1:
+                findings.append(
+                    f"Multiple `> **Overlaps:**` callout lines found ({len(overlap_indices)}); expected at most one."
+                )
+            if any(not (block_start <= idx <= block_end) for idx in overlap_indices):
+                findings.append(
+                    "Detached `> **Overlaps:**` callout sits outside the `> **Risk:**` verdict blockquote."
+                )
         else:
             # No > **Risk:** callout (e.g. degraded Audit A/B fallback).
             if len(dyn_indices) > 1:
@@ -358,6 +383,32 @@ def run_deterministic_review_checks(
                         findings.append(
                             "Leading preamble prose appears before the leading `> **Dynamic:**` callout."
                         )
+
+            if len(overlap_indices) > 1:
+                findings.append(
+                    f"Multiple `> **Overlaps:**` callout lines found ({len(overlap_indices)}); expected at most one."
+                )
+            if any(
+                any(ln.strip() and not ln.lstrip().startswith(">") for ln in lines[:idx])
+                for idx in overlap_indices
+            ):
+                findings.append(
+                    "Detached `> **Overlaps:**` callout appears after non-blockquote body text."
+                )
+
+        for _, ov_match in overlap_matches:
+            ov_payload = (ov_match.group(1) or "").strip()
+            foreign_refs = list(dict.fromkeys(_FOREIGN_PR_REF_RE.findall(ov_payload)))
+            if foreign_refs:
+                findings.append(
+                    "Overlap callout `> **Overlaps:**` contains foreign repository reference(s): "
+                    + ", ".join(f"`{ref}`" for ref in foreign_refs[:5])
+                    + " (expected strictly local `#N` links)."
+                )
+            if not _LOCAL_PR_REF_RE.search(ov_payload):
+                findings.append(
+                    "Overlap callout `> **Overlaps:**` lacks a local `#<num>` PR reference."
+                )
 
         # 2. Leaked staged context filenames / internal paths (scan full posted review)
         leaked_tokens: list[str] = []
@@ -570,6 +621,279 @@ def extract_worker_health_summary(dynamic_result: DynamicVerificationResult | No
         parts.append(f"max_load_1m={load_match.group(1)}")
 
     return ", ".join(parts)
+
+
+def _stage_metrics_dict(
+    *,
+    model: str,
+    ok: bool,
+    rounds: int,
+    elapsed_s: float,
+    usage: TokenUsage,
+) -> dict[str, Any]:
+    return {
+        "model": str(model or ""),
+        "ok": bool(ok),
+        "rounds": int(rounds),
+        "elapsed_s": round(float(elapsed_s), 3),
+        "prompt": int(usage.prompt),
+        "cache_hit": int(usage.cache_hit),
+        "completion": int(usage.completion),
+        "reasoning": int(usage.reasoning),
+        "total": int(usage.total),
+    }
+
+
+def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, Any]:
+    """Extract compact, structured telemetry from a PipelineResult for JSON persistence."""
+    if pipeline_result is None:
+        return {}
+
+    triage = ""
+    for candidate_md in (
+        pipeline_result.final_markdown,
+        pipeline_result.judge.body if pipeline_result.judge is not None else "",
+    ):
+        if not candidate_md:
+            continue
+        visible = strip_code_fences(strip_details_blocks(candidate_md))
+        matches = _TRIAGE_RE.findall(visible)
+        if matches:
+            triage = matches[-1].strip().lower()
+            break
+    if not triage:
+        triage = "help-wanted" if pipeline_result.help_wanted else "unknown"
+
+    stages: dict[str, dict[str, Any]] = {}
+    for key, stage in (
+        ("audit_a", pipeline_result.audit_a),
+        ("audit_b", pipeline_result.audit_b),
+        ("test_auditor", pipeline_result.test_auditor),
+        ("judge", pipeline_result.judge),
+    ):
+        if stage is not None:
+            stages[key] = _stage_metrics_dict(
+                model=stage.model or stage.backend_name,
+                ok=stage.ok,
+                rounds=stage.rounds_used,
+                elapsed_s=stage.elapsed_s,
+                usage=stage.usage,
+            )
+
+    repro_res = pipeline_result.repro_result
+    if repro_res is not None:
+        if (
+            repro_res.writer_rounds > 0
+            or repro_res.writer_usage.total > 0
+            or repro_res.writer_elapsed_s > 0.0
+        ):
+            stages["repro_writer"] = _stage_metrics_dict(
+                model="",
+                ok=not bool(repro_res.error),
+                rounds=repro_res.writer_rounds,
+                elapsed_s=repro_res.writer_elapsed_s,
+                usage=repro_res.writer_usage,
+            )
+        if (
+            repro_res.reconcile_rounds > 0
+            or repro_res.reconcile_usage.total > 0
+            or repro_res.reconcile_elapsed_s > 0.0
+        ):
+            judge_model = (
+                pipeline_result.judge.model or pipeline_result.judge.backend_name
+                if pipeline_result.judge is not None
+                else ""
+            )
+            stages["repro_reconcile"] = _stage_metrics_dict(
+                model=judge_model,
+                ok=True,
+                rounds=repro_res.reconcile_rounds,
+                elapsed_s=repro_res.reconcile_elapsed_s,
+                usage=repro_res.reconcile_usage,
+            )
+
+    total_prompt = sum(s["prompt"] for s in stages.values())
+    total_cache_hit = sum(s["cache_hit"] for s in stages.values())
+    total_completion = sum(s["completion"] for s in stages.values())
+    total_reasoning = sum(s["reasoning"] for s in stages.values())
+    total_tokens = sum(s["total"] for s in stages.values())
+    total_rounds = sum(s["rounds"] for s in stages.values())
+
+    dyn = pipeline_result.dynamic_result
+    stage_elapsed_sum = sum(float(s["elapsed_s"]) for s in stages.values())
+    dyn_elapsed = float(dyn.elapsed_s) if dyn is not None else 0.0
+    repro_worker_elapsed = float(repro_res.total_worker_elapsed_s) if repro_res is not None else 0.0
+    pipeline_elapsed_s = round(stage_elapsed_sum + dyn_elapsed + repro_worker_elapsed, 3)
+
+    if repro_res is not None:
+        outcomes: dict[str, int] = {}
+        for item in repro_res.results:
+            out_key = str(item.outcome or "UNKNOWN").strip() or "UNKNOWN"
+            outcomes[out_key] = outcomes.get(out_key, 0) + 1
+        repro_dict: dict[str, Any] = {
+            "ran": bool(repro_res.ran),
+            "total": len(repro_res.results),
+            "verified_count": int(repro_res.verified_count),
+            "disproved_count": int(repro_res.disproved_count),
+            "pre_existing_count": int(repro_res.pre_existing_count),
+            "inconclusive_count": int(repro_res.inconclusive_count),
+            "security_hold": bool(repro_res.security_hold),
+            "total_worker_elapsed_s": round(float(repro_res.total_worker_elapsed_s), 3),
+            "outcomes": outcomes,
+        }
+    else:
+        repro_dict = {
+            "ran": False,
+            "total": 0,
+            "verified_count": 0,
+            "disproved_count": 0,
+            "pre_existing_count": 0,
+            "inconclusive_count": 0,
+            "security_hold": False,
+            "total_worker_elapsed_s": 0.0,
+            "outcomes": {},
+        }
+
+    ccache_hit_pct: float | None = None
+    min_mem_avail_mb: float | None = None
+    max_load_1m: float | None = None
+    samples_above_85c: int | None = None
+    diff_warnings_count = 0
+    mutation_killed_unit: int | None = None
+    mutation_killed_func: int | None = None
+    mutation_survived: int | None = None
+    fuzz_cov_pct: float | None = None
+
+    if dyn is not None:
+        health_summary = extract_worker_health_summary(dyn)
+        combined = "\n".join(
+            s
+            for s in (
+                health_summary,
+                dyn.telemetry_summary or "",
+                dyn.markdown or "",
+                dyn.worker_log_summary or "",
+                dyn.summary_line or "",
+            )
+            if s
+        )
+        m_cc = re.search(
+            r"\bccache(?:_hit|[ _-]+hit(?:[ _-]+rate)?)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*%",
+            combined,
+            re.IGNORECASE,
+        )
+        if m_cc:
+            ccache_hit_pct = float(m_cc.group(1))
+        m_mem = re.search(
+            r"\bmin_mem_avail_mb\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)",
+            combined,
+            re.IGNORECASE,
+        )
+        if m_mem:
+            min_mem_avail_mb = float(m_mem.group(1))
+        m_load = re.search(
+            r"\bmax_load_1m\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)",
+            combined,
+            re.IGNORECASE,
+        )
+        if m_load:
+            max_load_1m = float(m_load.group(1))
+        m_temp = re.search(
+            r"\bsamples_above_85c\s*[=:]\s*(\d+)",
+            combined,
+            re.IGNORECASE,
+        )
+        if m_temp:
+            samples_above_85c = int(m_temp.group(1))
+
+        m_warn = re.search(
+            r"Diff compiler warnings\s*\((\d+)\)",
+            dyn.markdown or "",
+            re.IGNORECASE,
+        )
+        if not m_warn:
+            m_warn = re.search(r"\bbuild\s+(\d+)\s+warn\b", dyn.summary_line or "", re.IGNORECASE)
+        if not m_warn:
+            m_warn = re.search(
+                r"\bdiff_warnings(?:_count)?\s*[=:]\s*(\d+)",
+                combined,
+                re.IGNORECASE,
+            )
+        if m_warn:
+            diff_warnings_count = int(m_warn.group(1))
+
+        mut_text = "\n".join(
+            s
+            for s in (dyn.mutation_markdown or "", dyn.summary_line or "", dyn.markdown or "")
+            if s
+        )
+        m_mut_split = re.search(
+            r"\bkilled\s*=\s*(\d+)\s*\(\s*(\d+)\s*unit\s*\+\s*(\d+)\s*func\s*\)",
+            mut_text,
+            re.IGNORECASE,
+        )
+        if m_mut_split:
+            mutation_killed_unit = int(m_mut_split.group(2))
+            mutation_killed_func = int(m_mut_split.group(3))
+        else:
+            m_mut_legacy = re.search(r"\bkilled\s*=\s*(\d+)", mut_text, re.IGNORECASE)
+            if m_mut_legacy:
+                mutation_killed_unit = int(m_mut_legacy.group(1))
+                mutation_killed_func = 0
+
+        m_surv = re.search(r"\bsurvived\s*=\s*(\d+)", mut_text, re.IGNORECASE)
+        if m_surv:
+            mutation_survived = int(m_surv.group(1))
+        elif mutation_killed_unit is not None or dyn.survivors_count > 0:
+            mutation_survived = int(dyn.survivors_count)
+
+        m_cov = re.search(
+            r"\bcoverage\s*=\s*\d+/\d+\s*\(([0-9]+(?:\.[0-9]+)?)%\)",
+            dyn.coverage_markdown or "",
+            re.IGNORECASE,
+        )
+        if not m_cov:
+            m_cov = re.search(
+                r"\bcov\s+\d+/\d+\s*\(([0-9]+(?:\.[0-9]+)?)%\)",
+                "\n".join(s for s in (dyn.summary_line or "", dyn.markdown or "") if s),
+                re.IGNORECASE,
+            )
+        if m_cov:
+            fuzz_cov_pct = float(m_cov.group(1))
+
+    dynamic_dict: dict[str, Any] = {
+        "ran": bool(dyn.ran) if dyn is not None else False,
+        "all_passed": bool(dyn.all_passed) if dyn is not None else True,
+        "timed_out": bool(dyn.timed_out) if dyn is not None else False,
+        "elapsed_s": round(float(dyn.elapsed_s), 3) if dyn is not None else 0.0,
+        "survivors_count": int(dyn.survivors_count) if dyn is not None else 0,
+        "uncovered_lines_count": int(dyn.uncovered_lines_count) if dyn is not None else 0,
+        "ccache_hit_pct": ccache_hit_pct,
+        "min_mem_avail_mb": min_mem_avail_mb,
+        "max_load_1m": max_load_1m,
+        "samples_above_85c": samples_above_85c,
+        "diff_warnings_count": diff_warnings_count,
+        "mutation_killed_unit": mutation_killed_unit,
+        "mutation_killed_func": mutation_killed_func,
+        "mutation_survived": mutation_survived,
+        "fuzz_cov_pct": fuzz_cov_pct,
+    }
+
+    return {
+        "triage": triage,
+        "help_wanted": bool(pipeline_result.help_wanted),
+        "degraded": bool(pipeline_result.degraded),
+        "pipeline_elapsed_s": pipeline_elapsed_s,
+        "total_tokens": total_tokens,
+        "total_prompt": total_prompt,
+        "total_cache_hit": total_cache_hit,
+        "total_completion": total_completion,
+        "total_reasoning": total_reasoning,
+        "total_rounds": total_rounds,
+        "stages": stages,
+        "repro": repro_dict,
+        "dynamic": dynamic_dict,
+    }
 
 
 def _format_stage_attrs(stage: StageResult) -> str:
@@ -949,6 +1273,8 @@ def save_post_review_report(
         ]
         if redacted_meta:
             for mkey, mval in redacted_meta.items():
+                if mkey == "run_metrics":
+                    continue
                 if mval not in ("", None):
                     md_lines.append(f"- **{mkey}:** {mval}")
         md_lines.extend(["", "## Deterministic Hygiene Findings"])
@@ -1007,6 +1333,9 @@ def _fallback_verdict_from_hygiene(hygiene_findings: Sequence[str]) -> Literal["
                 "leading preamble prose",
                 "detached `> **dynamic:**`",
                 "multiple `> **dynamic:**`",
+                "detached `> **overlaps:**`",
+                "multiple `> **overlaps:**`",
+                "overlap callout `> **overlaps:**`",
                 "posted review body is empty",
                 "dynamic verification failed",
                 "dynamic verification timed out",
@@ -1095,12 +1424,14 @@ def run_post_review_audit(
             redact_secrets(f"Deterministic hygiene check error: {exc}", extra_secrets),
         )
 
-    metadata = {
+    metadata: dict[str, Any] = {
         "pr_url": pr_url,
         "pr_title": pr_title,
         "action": action,
         "mode": mode,
     }
+    if pipeline_result is not None:
+        metadata["run_metrics"] = _extract_run_metrics(pipeline_result)
 
     def _finalize_fallback(
         reason: str,

@@ -137,6 +137,7 @@ class WorkerReproResult:
     base_error_tail: str = ""
     elapsed_s: float = 0.0
     error: str = ""
+    fuzz_target: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +159,9 @@ class ReproFindingResult:
     security_sensitive: bool = False
     security_reason: str = ""
     elapsed_s: float = 0.0
+    fuzz_target: str = ""
+    input_b64: str = ""
+    input_builder: str = ""
 
 
 @dataclass(frozen=True, slots=True)

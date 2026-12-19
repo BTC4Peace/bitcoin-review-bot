@@ -13,6 +13,9 @@ from bitcoin_audit_worker.dynamic_runner import DynamicConfig
 from bitcoin_audit_worker.git_sync import GitCloneManager, run_git
 from bitcoin_audit_worker.mutation_runner import (
     MAX_MUTATION_SURVIVORS,
+    MAX_STAGE2_FUNC_SCRIPTS,
+    MAX_STAGE2_FUNC_SURVIVORS,
+    _default_mutation_result,
     build_mutation_cmake_configure_cmd,
     extract_diff_changed_lines,
     is_high_risk_cpp_path,
@@ -24,7 +27,10 @@ from bitcoin_audit_worker.mutation_runner import (
 try:
     from test_git_sync import _create_local_repo, _sandbox_safe_file_transport
 except ImportError:
-    from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+    try:
+        from tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
+    except ImportError:
+        from companion.tests.test_git_sync import _create_local_repo, _sandbox_safe_file_transport
 
 
 def _init_mutants_db(db_path: Path, *, run_id: int, file_path: str, count: int) -> None:
@@ -476,6 +482,520 @@ class TestMutationRunner(unittest.TestCase):
         )
         self.assertEqual(filtered, ["feebumper_tests", "rpc_tests/rpc_rawparams", "wallet_tests"])
         self.assertEqual(":".join(filtered), "feebumper_tests:rpc_tests/rpc_rawparams:wallet_tests")
+
+    def test_stage1_multi_suite_isolated_chaining_and_bare_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if len(cmd_list) >= 2 and cmd_list[1] == "--list_content":
+                    return 0, "validation_tests*\ntxvalidation_tests*\n", False, 0.01
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=2)
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'killed'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                return 0, "", False, 0.01
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), base_sha, head_sha, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests", "txvalidation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_chain",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertEqual(res["killed_by_unit"], 2)
+            self.assertEqual(res["killed_by_functional"], 0)
+            analyze_cmd = next(c for c in seen_cmds if c[:2] == ["bcore-mutation", "analyze"])
+            kill_cmd = analyze_cmd[analyze_cmd.index("-c") + 1]
+            self.assertIn("--target test_bitcoin", kill_cmd)
+            self.assertIn("--catch_system_error=no --run_test=validation_tests &&", kill_cmd)
+            self.assertIn("--catch_system_error=no --run_test=txvalidation_tests", kill_cmd)
+            self.assertNotIn("validation_tests:txvalidation_tests", kill_cmd)
+
+            # Bare --catch_system_error=no else branch when no unit suites and no functional scripts
+            seen_cmds.clear()
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), base_sha, head_sha, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res_bare, to_bare = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=[],
+                        candidate_functional_tests=[],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_bare",
+                        deadline=time.monotonic() + 120.0,
+                    )
+            self.assertFalse(to_bare)
+            self.assertTrue(res_bare["ran"])
+            analyze_bare = next(c for c in seen_cmds if c[:2] == ["bcore-mutation", "analyze"])
+            kill_bare = analyze_bare[analyze_bare.index("-c") + 1]
+            self.assertIn("--target test_bitcoin", kill_bare)
+            self.assertIn("--catch_system_error=no", kill_bare)
+            self.assertNotIn("--run_test=", kill_bare)
+
+    def test_stage2_functional_kill_pass_promotes_survivors_and_respects_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "feature_fast_a.py").write_text("print('a')\n", encoding="utf-8")
+            (upstream / "test" / "functional" / "feature_fast_b.py").write_text("print('b')\n", encoding="utf-8")
+            (upstream / "test" / "functional" / "feature_dbcrash.py").write_text("print('slow')\n", encoding="utf-8")
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 1;\n}\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add validation lines and func scripts"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            # Build real unified diffs against new_head for realistic git apply
+            real_diffs: list[str] = []
+            for val in (10, 20, 30, 40, 50):
+                (upstream / "src" / "validation.cpp").write_text(
+                    f"int ConnectBlock() {{\n    return {val};\n}}\n",
+                    encoding="utf-8",
+                )
+                real_diffs.append(run_git(["diff", "--", "src/validation.cpp"], cwd=upstream).stdout)
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            seen_calls: list[tuple[list[str], dict[str, str] | None]] = []
+            func_run_idx = 0
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal func_run_idx
+                cmd_list = list(cmd)
+                seen_calls.append((cmd_list, dict(env) if env is not None else None))
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS mutants (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                run_id INTEGER NOT NULL,
+                                file_path TEXT NOT NULL,
+                                operator TEXT NOT NULL,
+                                diff TEXT NOT NULL,
+                                command_to_test TEXT NOT NULL,
+                                status TEXT NOT NULL
+                            )
+                            """
+                        )
+                        for idx, d in enumerate(real_diffs + [real_diffs[0]]):
+                            conn.execute(
+                                "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (1, rel_file, "ReturnVal", d, "test_bitcoin", "pending"),
+                            )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        rows = conn.execute("SELECT id FROM mutants ORDER BY id").fetchall()
+                        # First 5 survive Stage 1, 6th killed by unit
+                        for idx, (mid,) in enumerate(rows):
+                            st = "survived" if idx < 5 else "killed"
+                            conn.execute("UPDATE mutants SET status = ? WHERE id = ?", (st, mid))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if "test_runner.py" in " ".join(cmd_list):
+                    func_run_idx += 1
+                    # Verify tmpdirprefix is inside tmp_job_dir, not system /tmp
+                    tp_arg = next(a for a in cmd_list if a.startswith("--tmpdirprefix="))
+                    tp_path = Path(tp_arg.split("=", 1)[1])
+                    self.assertTrue(tp_path.is_relative_to(cfg.tmp_dir / "mut_stage2_mutation"))
+                    # Mutant 1 killed (rc=1), mutant 2 survives (rc=0), mutant 3 killed (rc=2)
+                    if func_run_idx in (1, 3):
+                        return func_run_idx, "AssertionError: block rejected", False, 0.2
+                    return 0, "ok", False, 0.2
+                return 0, "", False, 0.02
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=[
+                            "feature_dbcrash.py",
+                            "feature_fast_a.py",
+                            "feature_fast_b.py",
+                        ],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_stage2",
+                        deadline=time.monotonic() + 180.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(set(res.keys()), set(_default_mutation_result().keys()))
+            self.assertEqual(res["total_mutants"], 6)
+            self.assertEqual(res["killed_by_unit"], 1)
+            self.assertEqual(res["killed_by_functional"], 2)
+            self.assertEqual(res["killed"], 3)
+            self.assertEqual(res["survived"], 3)
+            self.assertEqual(res["mutation_score"], 0.5)
+            self.assertEqual(len(res["survivors"]), 3)
+            self.assertEqual(len(res["functional_only_kills"]), 2)
+            for fk in res["functional_only_kills"]:
+                self.assertEqual(fk["killed_by_scripts"], ["feature_fast_a.py", "feature_fast_b.py"])
+                self.assertIn("file_path", fk)
+                self.assertIn("operator", fk)
+                self.assertIn("diff", fk)
+
+            # Exactly MAX_STAGE2_FUNC_SURVIVORS (3) functional runs occurred
+            func_cmds = [(c, e) for c, e in seen_calls if "test_runner.py" in " ".join(c)]
+            self.assertEqual(len(func_cmds), MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(MAX_STAGE2_FUNC_SCRIPTS, 2)
+            for fcmd, fenv in func_cmds:
+                self.assertIn("--jobs=1", fcmd)
+                self.assertIn("feature_fast_a.py", fcmd)
+                self.assertIn("feature_fast_b.py", fcmd)
+                self.assertNotIn("feature_dbcrash.py", fcmd)
+                self.assertEqual(fenv.get("CCACHE_DIR"), str(cfg.ccache_dir))
+
+            # Stage-2 reconfigured once with BUILD_DAEMON=ON and built bitcoind + bitcoin-cli
+            daemon_cfgs = [c for c, _ in seen_calls if c[:2] == ["cmake", "-S"] and "-DBUILD_DAEMON=ON" in c]
+            self.assertEqual(len(daemon_cfgs), 1)
+            daemon_builds = [
+                c for c, _ in seen_calls if c[:2] == ["cmake", "--build"] and "bitcoind" in c and "bitcoin-cli" in c
+            ]
+            # 1 initial build + 3 per-mutant incremental rebuilds
+            self.assertEqual(len(daemon_builds), 4)
+            # Mutation worktree restored cleanly
+            self.assertEqual(run_git(["status", "--porcelain"], cwd=cfg.mutation_dir / "worktree").stdout.strip(), "")
+
+    def test_stage2_oom_timeout_apply_fail_and_build_fail_do_not_kill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "feature_fast.py").write_text("print('ok')\n", encoding="utf-8")
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() {\n    return 1;\n}\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add func script"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() {\n    return 2;\n}\n", encoding="utf-8")
+            valid_diff = run_git(["diff", "--", "src/validation.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            func_outcomes = [
+                (-9, "", False),                 # OOM return code
+                (1, "[OOM-GUARD] rss exceeded", False),  # OOM marker
+                (1, "timed out", True),          # Timeout
+            ]
+            func_idx = 0
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal func_idx
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS mutants (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                run_id INTEGER NOT NULL,
+                                file_path TEXT NOT NULL,
+                                operator TEXT NOT NULL,
+                                diff TEXT NOT NULL,
+                                command_to_test TEXT NOT NULL,
+                                status TEXT NOT NULL
+                            )
+                            """
+                        )
+                        diffs = [
+                            "not a valid git patch",  # Mutant 1: git apply fails
+                            valid_diff,               # Mutant 2: OOM rc=-9
+                            valid_diff,               # Mutant 3: OOM marker
+                        ]
+                        for d in diffs:
+                            conn.execute(
+                                "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (1, rel_file, "ReturnVal", d, "test_bitcoin", "pending"),
+                            )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if "test_runner.py" in " ".join(cmd_list):
+                    rc, out, to_flag = func_outcomes[func_idx]
+                    func_idx += 1
+                    return rc, out, to_flag, 0.1
+                return 0, "", False, 0.02
+
+            reset_calls: list[list[str]] = []
+            orig_run_git = run_git
+
+            def spy_run_git(args, **kwargs):
+                if list(args[:3]) == ["reset", "--hard", "HEAD"]:
+                    reset_calls.append(list(args))
+                return orig_run_git(args, **kwargs)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_git", side_effect=spy_run_git),
+                ):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["feature_fast.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_oom",
+                        deadline=time.monotonic() + 180.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["timed_out"])
+            self.assertEqual(res["killed_by_functional"], 0)
+            self.assertEqual(res["survived"], 3)
+            self.assertEqual(res["functional_only_kills"], [])
+            # reset --hard HEAD ran at Stage-2 start + once per mutant in finally + outer finally
+            self.assertGreaterEqual(len(reset_calls), 5)
+
+            # Timeout on mutant 3 specifically without counting as kill
+            func_outcomes[:] = [(1, "timed out", True), (0, "ok", False)]
+            func_idx = 0
+
+            def fake_subproc_build_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and "bitcoind" in cmd_list:
+                    return 1, "build failed", False, 0.1
+                return fake_subproc(cmd, cwd=cwd, env=env, timeout_s=timeout_s, low_priority=low_priority)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc_build_fail):
+                    res_bf, to_bf = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["feature_fast.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_bf",
+                        deadline=time.monotonic() + 180.0,
+                    )
+
+            self.assertFalse(to_bf)
+            self.assertTrue(res_bf["ok"])
+            self.assertEqual(res_bf["survived"], 3)
+            self.assertEqual(res_bf["killed_by_functional"], 0)
+
+            # Also verify timeout in Stage-2 test_runner does not promote kill
+            def fake_subproc_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if "test_runner.py" in " ".join(cmd_list):
+                    return 1, "timed out", True, 60.0
+                return fake_subproc(cmd, cwd=cwd, env=env, timeout_s=timeout_s, low_priority=low_priority)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc_timeout):
+                    res_to, to_flag = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["feature_fast.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_s2to",
+                        deadline=time.monotonic() + 180.0,
+                    )
+            self.assertFalse(to_flag)
+            self.assertEqual(res_to["killed_by_functional"], 0)
+            self.assertEqual(res_to["survived"], 3)
+
+    def test_stage2_skip_conditions_and_stage1_functional_kill_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "rpc_whitelist.py").write_text("print('ok')\n", encoding="utf-8")
+            (upstream / "src" / "httprpc.cpp").write_text("int line_1 = 1;\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add httprpc and rpc_whitelist"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=3)
+                    return 0, "", False, 0.02
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        # 2 killed, 1 survived
+                        conn.execute("UPDATE mutants SET status = CASE WHEN id <= 2 THEN 'killed' ELSE 'survived' END")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.02
+                return 0, "", False, 0.02
+
+            # Case 1: use_functional_kill=True -> killed_by_unit=0, killed_by_functional=2, Stage-2 skipped
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res_f, to_f = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=[],
+                        candidate_functional_tests=["rpc_whitelist.py"],
+                        changed_files=["src/httprpc.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_s1f",
+                        deadline=time.monotonic() + 180.0,
+                    )
+
+            self.assertFalse(to_f)
+            self.assertEqual(res_f["killed_by_unit"], 0)
+            self.assertEqual(res_f["killed_by_functional"], 2)
+            self.assertEqual(res_f["killed"], 2)
+            self.assertEqual(res_f["survived"], 1)
+            self.assertEqual(res_f["functional_only_kills"], [])
+            # Only 1 cmake configure (Stage 1), no Stage 2
+            self.assertEqual(len([c for c in seen_cmds if c[:2] == ["cmake", "-S"]]), 1)
+
+            # Case 2: Unit suite with remaining time <= 45s -> Stage-2 skipped even with survivors & func_scripts
+            seen_cmds.clear()
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res_low_t, to_low_t = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["rpc_whitelist.py"],
+                        changed_files=["src/httprpc.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_lowt",
+                        deadline=time.monotonic() + 30.0,
+                    )
+            self.assertFalse(to_low_t)
+            self.assertEqual(res_low_t["killed_by_unit"], 2)
+            self.assertEqual(res_low_t["killed_by_functional"], 0)
+            self.assertEqual(res_low_t["survived"], 1)
+            self.assertEqual(len([c for c in seen_cmds if c[:2] == ["cmake", "-S"]]), 1)
 
 
 if __name__ == "__main__":

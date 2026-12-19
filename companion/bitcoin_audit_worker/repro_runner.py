@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
+import inspect
 import logging
 import math
 import os
@@ -37,6 +40,11 @@ DEFAULT_REPRO_TIMEOUT_S = 180.0
 MAX_REPRO_TIMEOUT_S = 180.0
 MAX_TAIL_BYTES = 8_192
 _OOM_GUARD_RETURN_CODE = -9
+
+MAX_FUZZ_INPUT_BYTES = 65_536
+MAX_FUZZ_BUILDER_BYTES = 8_192
+FUZZ_BUILDER_TIMEOUT_S = 2.0
+FUZZ_BUILDER_MEM_LIMIT_BYTES = 256 * 1024 * 1024
 
 BOOST_TARGET_PATH_RE = re.compile(
     r"^src/(?:[A-Za-z0-9_.-]+/)*test/[A-Za-z0-9_.-]+_tests\.cpp$"
@@ -164,6 +172,40 @@ _PY_BLOCKED_MODULES = (
 )
 
 _PY_BLOCKED_BUILTINS = frozenset({"eval", "exec", "compile", "__import__", "breakpoint"})
+
+_FUZZ_BUILDER_BANNED_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "open",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+        "input",
+        "breakpoint",
+        "memoryview",
+        "type",
+        "object",
+        "os",
+        "sys",
+        "subprocess",
+        "socket",
+        "pathlib",
+        "ctypes",
+        "importlib",
+        "builtins",
+        "__builtins__",
+        "help",
+        "exit",
+        "quit",
+    }
+)
 
 _CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AddressSanitizer"),
@@ -640,6 +682,276 @@ def validate_python_test_code(test_code: str) -> None:
     _validate_python_ast(test_code)
 
 
+def validate_fuzz_input_builder_ast(code: str) -> None:
+    """Validate untrusted Python fuzz input builder code via fail-closed AST checks."""
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("input_builder must be a non-empty string")
+    if "\x00" in code:
+        raise ValueError("input_builder must not contain NUL bytes")
+    if len(code.encode("utf-8")) > MAX_FUZZ_BUILDER_BYTES:
+        raise ValueError(f"input_builder exceeds {MAX_FUZZ_BUILDER_BYTES} byte limit")
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid Python syntax in input_builder: {exc.msg}") from exc
+
+    top_builders = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "build_input"
+    ]
+    if len(top_builders) != 1:
+        raise ValueError(
+            "input_builder must define a single top-level 'def build_input(fdp):' function"
+        )
+    fn_args = top_builders[0].args
+    total_pos = len(fn_args.posonlyargs) + len(fn_args.args)
+    if (
+        total_pos != 1
+        or fn_args.vararg is not None
+        or fn_args.kwarg is not None
+        or bool(fn_args.kwonlyargs)
+    ):
+        raise ValueError("build_input must accept exactly 1 positional parameter (fdp)")
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.AsyncFunctionDef, ast.ClassDef, ast.Global, ast.Nonlocal)):
+            raise ValueError(
+                f"Blocked Python construct in input_builder: {type(node).__name__}"
+            )
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name != "struct":
+                    raise ValueError(
+                        f"Blocked import in input_builder: {alias.name!r} (only 'import struct' allowed)"
+                    )
+                if alias.asname and (
+                    alias.asname.startswith("__") or alias.asname in _FUZZ_BUILDER_BANNED_NAMES
+                ):
+                    raise ValueError(f"Blocked import alias in input_builder: {alias.asname!r}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or node.module != "struct":
+                raise ValueError(
+                    f"Blocked import from {node.module!r} in input_builder (only 'from struct import pack' allowed)"
+                )
+            for alias in node.names:
+                if alias.name != "pack":
+                    raise ValueError(
+                        f"Blocked import from 'struct' in input_builder: {alias.name!r} (only 'pack' allowed)"
+                    )
+                if alias.asname and (
+                    alias.asname.startswith("__") or alias.asname in _FUZZ_BUILDER_BANNED_NAMES
+                ):
+                    raise ValueError(f"Blocked import alias in input_builder: {alias.asname!r}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                raise ValueError(
+                    f"Blocked underscore attribute access in input_builder: {node.attr!r}"
+                )
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("__") or node.id in _FUZZ_BUILDER_BANNED_NAMES:
+                raise ValueError(f"Blocked identifier in input_builder: {node.id!r}")
+        elif isinstance(node, ast.arg):
+            if node.arg.startswith("__") or node.arg in _FUZZ_BUILDER_BANNED_NAMES:
+                raise ValueError(f"Blocked parameter name in input_builder: {node.arg!r}")
+        elif isinstance(node, ast.FunctionDef):
+            if node.name.startswith("__") or node.name in _FUZZ_BUILDER_BANNED_NAMES:
+                raise ValueError(f"Blocked function name in input_builder: {node.name!r}")
+
+
+class FuzzedDataProviderBuilder:
+    """Packs bytes matching LLVM FuzzedDataProvider (front=bytes, back=integrals/bools in reverse)."""
+
+    def __init__(self) -> None:
+        self._front = bytearray()
+        self._remaining = bytearray()
+        self._back_chunks: list[bytes] = []
+
+    def add_bool(self, val: bool) -> None:
+        self._back_chunks.append(b"\x01" if bool(val) else b"\x00")
+
+    def add_integral(self, val: int, lo: int, hi: int) -> None:
+        if isinstance(lo, bool) or not isinstance(lo, int):
+            raise TypeError("lo must be an int")
+        if isinstance(hi, bool) or not isinstance(hi, int):
+            raise TypeError("hi must be an int")
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise TypeError("val must be an int")
+        if hi < lo:
+            raise ValueError(f"Invalid range [{lo}, {hi}]")
+        if val < lo or val > hi:
+            raise ValueError(f"Value {val} out of range [{lo}, {hi}]")
+        rng = hi - lo
+        if rng == 0:
+            return
+        nbytes = (rng.bit_length() + 7) // 8
+        self._back_chunks.append((val - lo).to_bytes(nbytes, "little"))
+
+    def add_bytes(self, data: bytes | bytearray) -> None:
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("data must be bytes or bytearray")
+        self._front.extend(bytes(data))
+
+    def add_bytes_with_length(self, data: bytes | bytearray, max_len: int) -> None:
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("data must be bytes or bytearray")
+        if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 0:
+            raise ValueError("max_len must be a non-negative int")
+        b = bytes(data)
+        self.add_integral(len(b), 0, max_len)
+        self._front.extend(b)
+
+    def add_remaining_bytes(self, data: bytes | bytearray) -> None:
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("data must be bytes or bytearray")
+        self._remaining.extend(bytes(data))
+
+    def finish(self) -> bytes:
+        return bytes(self._front) + bytes(self._remaining) + b"".join(reversed(self._back_chunks))
+
+
+def materialize_fuzz_input_bytes(
+    *,
+    input_b64: str = "",
+    input_builder: str = "",
+    tmp_dir: Path,
+) -> bytes:
+    """Decode raw base64 fuzz input or execute AST-validated builder in a scrubbed child Python."""
+    clean_b64 = input_b64.strip() if isinstance(input_b64, str) else ""
+    has_b64 = bool(clean_b64)
+    has_builder = isinstance(input_builder, str) and bool(input_builder.strip())
+    if has_b64 == has_builder:
+        raise ValueError("Exactly one of input_b64 or input_builder must be non-empty")
+
+    if has_b64:
+        if "\x00" in clean_b64:
+            raise ValueError("input_b64 must not contain NUL bytes")
+        try:
+            raw = base64.b64decode(clean_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"input_b64 is not valid base64: {exc}") from exc
+        if len(raw) < 1 or len(raw) > MAX_FUZZ_INPUT_BYTES:
+            raise ValueError(
+                f"Decoded fuzz input length {len(raw)} must be between 1 and {MAX_FUZZ_INPUT_BYTES} bytes"
+            )
+        return raw
+
+    validate_fuzz_input_builder_ast(input_builder)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    fdp_src = inspect.getsource(FuzzedDataProviderBuilder)
+    builder_b64 = base64.b64encode(input_builder.encode("utf-8")).decode("ascii")
+    harness_src = "\n".join(
+        [
+            "from __future__ import annotations",
+            "import base64",
+            "import struct as _real_struct",
+            "import sys",
+            "",
+            fdp_src,
+            "",
+            "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):",
+            "    if level != 0 or name != 'struct':",
+            "        raise ImportError(f'Import of {name!r} is not allowed')",
+            "    if fromlist:",
+            "        for item in fromlist:",
+            "            if item != 'pack':",
+            "                raise ImportError(f'Import of {item!r} from struct is not allowed')",
+            "    return _real_struct",
+            "",
+            "_SAFE_BUILTINS = {",
+            "    'int': int,",
+            "    'bool': bool,",
+            "    'bytes': bytes,",
+            "    'bytearray': bytearray,",
+            "    'str': str,",
+            "    'len': len,",
+            "    'range': range,",
+            "    'enumerate': enumerate,",
+            "    'zip': zip,",
+            "    'min': min,",
+            "    'max': max,",
+            "    'sum': sum,",
+            "    'abs': abs,",
+            "    'isinstance': isinstance,",
+            "    'list': list,",
+            "    'tuple': tuple,",
+            "    'dict': dict,",
+            "    'set': set,",
+            "    'ValueError': ValueError,",
+            "    'TypeError': TypeError,",
+            "    'RuntimeError': RuntimeError,",
+            "    '__import__': _safe_import,",
+            "}",
+            "",
+            "def _apply_limits() -> None:",
+            "    try:",
+            "        import resource",
+            "        resource.setrlimit(resource.RLIMIT_CPU, (2, 2))",
+            f"        resource.setrlimit(resource.RLIMIT_AS, ({FUZZ_BUILDER_MEM_LIMIT_BYTES}, {FUZZ_BUILDER_MEM_LIMIT_BYTES}))",
+            "    except (ImportError, ValueError, OSError):",
+            "        pass",
+            "",
+            f"_src = base64.b64decode({builder_b64!r}).decode('utf-8')",
+            "_code = compile(_src, '<fuzz_builder>', 'exec')",
+            "_apply_limits()",
+            "_globals = {'__builtins__': _SAFE_BUILTINS}",
+            "exec(_code, _globals)",
+            "_fdp = FuzzedDataProviderBuilder()",
+            "_res = _globals['build_input'](_fdp)",
+            "if _res is None:",
+            "    _out = _fdp.finish()",
+            "elif isinstance(_res, (bytes, bytearray)):",
+            "    _out = bytes(_res)",
+            "else:",
+            "    raise TypeError(f'build_input(fdp) must return bytes, bytearray, or None, got {type(_res).__name__}')",
+            f"if not (1 <= len(_out) <= {MAX_FUZZ_INPUT_BYTES}):",
+            f"    raise ValueError(f'fuzz input length {{len(_out)}} must be between 1 and {MAX_FUZZ_INPUT_BYTES} bytes')",
+            "sys.stdout.buffer.write(_out)",
+            "sys.stdout.buffer.flush()",
+        ]
+    )
+    harness_path = tmp_dir / f"fuzz_builder_{os.getpid()}_{time.monotonic_ns()}.py"
+    child_env: dict[str, str] = {"PATH": os.environ.get("PATH", "")}
+    if os.name == "nt":
+        for win_key in ("SYSTEMROOT", "WINDIR"):
+            if os.environ.get(win_key):
+                child_env[win_key] = os.environ[win_key]
+    try:
+        harness_path.write_text(harness_src, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", str(harness_path)],
+            cwd=str(tmp_dir),
+            env=child_env,
+            capture_output=True,
+            timeout=FUZZ_BUILDER_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(
+            f"fuzz input builder timed out after {FUZZ_BUILDER_TIMEOUT_S}s"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(f"fuzz input builder failed to execute: {exc}") from exc
+    finally:
+        try:
+            harness_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if proc.returncode != 0:
+        err_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            f"fuzz input builder failed (rc={proc.returncode}): {err_txt[:500]}"
+        )
+
+    out = proc.stdout or b""
+    if len(out) < 1 or len(out) > MAX_FUZZ_INPUT_BYTES:
+        raise ValueError(
+            f"fuzz input builder output length {len(out)} must be between 1 and {MAX_FUZZ_INPUT_BYTES} bytes"
+        )
+    return out
+
+
 def validate_repro_spec(
     spec: Mapping[str, Any],
     *,
@@ -650,16 +962,19 @@ def validate_repro_spec(
         raise ValueError("Repro specification must be an object")
 
     mode = spec.get("mode")
-    if not isinstance(mode, str) or mode not in ("boost_unit", "functional_py"):
-        raise ValueError("mode must be 'boost_unit' or 'functional_py'")
+    if not isinstance(mode, str) or mode not in ("boost_unit", "functional_py", "fuzz_input"):
+        raise ValueError("mode must be 'boost_unit', 'functional_py', or 'fuzz_input'")
 
-    test_code = spec.get("test_code")
-    if not isinstance(test_code, str) or not test_code.strip():
-        raise ValueError("test_code must be a non-empty string")
-    if "\x00" in test_code:
-        raise ValueError("test_code must not contain NUL bytes")
-    if len(test_code.encode("utf-8")) > MAX_REPRO_CODE_BYTES:
-        raise ValueError(f"test_code exceeds {MAX_REPRO_CODE_BYTES} byte limit")
+    test_code = ""
+    if mode in ("boost_unit", "functional_py"):
+        raw_tc = spec.get("test_code")
+        if not isinstance(raw_tc, str) or not raw_tc.strip():
+            raise ValueError("test_code must be a non-empty string")
+        if "\x00" in raw_tc:
+            raise ValueError("test_code must not contain NUL bytes")
+        if len(raw_tc.encode("utf-8")) > MAX_REPRO_CODE_BYTES:
+            raise ValueError(f"test_code exceeds {MAX_REPRO_CODE_BYTES} byte limit")
+        test_code = raw_tc
 
     raw_timeout = DEFAULT_REPRO_TIMEOUT_S if "timeout_s" not in spec else spec["timeout_s"]
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
@@ -749,18 +1064,73 @@ def validate_repro_spec(
             "timeout_s": timeout_val,
         }
 
-    # mode == "functional_py"
-    validate_python_test_code(test_code)
+    if mode == "functional_py":
+        validate_python_test_code(test_code)
 
-    raw_case = spec.get("test_case_name")
-    case_name = raw_case.strip() if isinstance(raw_case, str) else ""
+        raw_case = spec.get("test_case_name")
+        case_name = raw_case.strip() if isinstance(raw_case, str) else ""
+        return {
+            "mode": "functional_py",
+            "target_file": FUNCTIONAL_TMP_REL,
+            "test_case_name": case_name,
+            "includes": includes_list,
+            "test_code": test_code,
+            "timeout_s": timeout_val,
+        }
+
+    # mode == "fuzz_input"
+    from bitcoin_audit_worker import fuzz_deep_runner
+
+    raw_fuzz_target = spec.get("fuzz_target")
+    if not isinstance(raw_fuzz_target, str):
+        raise ValueError("fuzz_target must be a non-empty string for fuzz_input")
+    fuzz_target = raw_fuzz_target.strip()
+    if not fuzz_deep_runner.is_safe_fuzz_target(fuzz_target):
+        raise ValueError(f"Invalid fuzz_target identifier: {raw_fuzz_target!r}")
+
+    raw_b64 = spec.get("input_b64")
+    if raw_b64 is not None and not isinstance(raw_b64, str):
+        raise ValueError("input_b64 must be a string")
+    raw_builder = spec.get("input_builder")
+    if raw_builder is not None and not isinstance(raw_builder, str):
+        raise ValueError("input_builder must be a string")
+
+    input_b64 = (raw_b64 or "").strip()
+    input_builder = raw_builder or ""
+    if not input_b64 and not input_builder.strip():
+        raw_tc_alias = spec.get("test_code")
+        if raw_tc_alias is not None and not isinstance(raw_tc_alias, str):
+            raise ValueError("test_code alias for input_builder must be a string")
+        if isinstance(raw_tc_alias, str) and raw_tc_alias.strip():
+            input_builder = raw_tc_alias
+
+    if bool(input_b64) == bool(input_builder.strip()):
+        raise ValueError("fuzz_input mode requires exactly one of input_b64 or input_builder")
+
+    if input_b64:
+        if "\x00" in input_b64:
+            raise ValueError("input_b64 must not contain NUL bytes")
+        try:
+            raw_bytes = base64.b64decode(input_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"input_b64 is not valid base64: {exc}") from exc
+        if len(raw_bytes) < 1 or len(raw_bytes) > MAX_FUZZ_INPUT_BYTES:
+            raise ValueError(
+                f"Decoded input_b64 length {len(raw_bytes)} must be between 1 and {MAX_FUZZ_INPUT_BYTES} bytes"
+            )
+    else:
+        validate_fuzz_input_builder_ast(input_builder)
+
     return {
-        "mode": "functional_py",
-        "target_file": FUNCTIONAL_TMP_REL,
-        "test_case_name": case_name,
+        "mode": "fuzz_input",
+        "target_file": "",
+        "test_case_name": fuzz_target,
         "includes": includes_list,
-        "test_code": test_code,
+        "test_code": "",
         "timeout_s": timeout_val,
+        "fuzz_target": fuzz_target,
+        "input_b64": input_b64,
+        "input_builder": input_builder,
     }
 
 
@@ -1154,6 +1524,86 @@ def _ensure_configured_and_built(
     return True, False, False, "", elapsed
 
 
+def _build_fuzz_cmake_configure_cmd(
+    worktree_dir: Path,
+    fuzz_build_dir: Path,
+    config: Any,
+) -> list[str]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner.build_fuzz_cmake_configure_cmd(worktree_dir, fuzz_build_dir, config)
+
+
+def _ensure_fuzz_configured_and_built(
+    *,
+    wt: Path,
+    fuzz_build_dir: Path,
+    config: Any,
+    env: Mapping[str, str],
+    deadline: float,
+) -> tuple[bool, bool, bool, str, float]:
+    """Configure fuzz_build_dir if needed and build the fuzz target.
+
+    Returns (ok, timed_out, oom_guarded, error_tail, elapsed_s).
+    """
+    started = time.monotonic()
+    needs_configure = not (
+        (fuzz_build_dir / "build.ninja").exists()
+        or (fuzz_build_dir / "CMakeCache.txt").exists()
+    )
+    if needs_configure:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, True, False, "overall repro job deadline exceeded before fuzz configure", 0.0
+        fuzz_build_dir.mkdir(parents=True, exist_ok=True)
+        cfg_cmd = _build_fuzz_cmake_configure_cmd(wt, fuzz_build_dir, config)
+        rc, cfg_out, cfg_to, _ = _exec_subproc(
+            cfg_cmd,
+            cwd=wt,
+            env=env,
+            timeout_s=min(600.0, max(1.0, rem)),
+            low_priority=True,
+        )
+        if _is_oom_guard(rc, cfg_out):
+            return False, False, True, _tail_utf8(cfg_out), round(time.monotonic() - started, 3)
+        if cfg_to or rc != 0:
+            return False, cfg_to, False, _tail_utf8(cfg_out), round(time.monotonic() - started, 3)
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return (
+            False,
+            True,
+            False,
+            "overall repro job deadline exceeded before fuzz build",
+            round(time.monotonic() - started, 3),
+        )
+
+    build_jobs = max(1, int(getattr(config, "build_jobs", 4)))
+    build_cmd = [
+        "cmake",
+        "--build",
+        str(fuzz_build_dir),
+        "--target",
+        "fuzz",
+        "-j",
+        str(build_jobs),
+    ]
+    rc, build_out, build_to, _ = _exec_subproc(
+        build_cmd,
+        cwd=wt,
+        env=env,
+        timeout_s=min(600.0, max(1.0, rem)),
+        low_priority=True,
+    )
+    elapsed = round(time.monotonic() - started, 3)
+    if _is_oom_guard(rc, build_out):
+        return False, False, True, _tail_utf8(build_out), elapsed
+    if build_to or rc != 0:
+        return False, build_to, False, _tail_utf8(build_out), elapsed
+    return True, False, False, "", elapsed
+
+
 def _build_functional_env(wt: Path, build_dir: Path, base_env: Mapping[str, str]) -> dict[str, str]:
     env = dict(base_env)
     func_pp = str(wt / "test" / "functional")
@@ -1174,6 +1624,7 @@ def _build_repro_job_record(
     elapsed_s: float,
     error: str,
     repro_result: dict[str, Any] | None,
+    rebuilt_fuzz_at_base: bool = False,
 ) -> dict[str, Any]:
     failure_summary = ""
     if status != "completed":
@@ -1190,6 +1641,7 @@ def _build_repro_job_record(
         "head_sha": head_sha,
         "suites_requested": [],
         "patch_applied": patch_applied,
+        "rebuilt_fuzz_at_base": bool(rebuilt_fuzz_at_base),
         "elapsed_s": round(elapsed_s, 3),
         "error": error,
         "repro_result": repro_result,
@@ -1208,7 +1660,10 @@ def run_repro_verification(
     target_file: str = "",
     test_case_name: str = "",
     includes: Sequence[str] = (),
-    test_code: str,
+    test_code: str = "",
+    fuzz_target: str = "",
+    input_b64: str = "",
+    input_builder: str = "",
     changed_files: Sequence[str] = (),
     timeout_s: float = DEFAULT_REPRO_TIMEOUT_S,
     config: Any,
@@ -1229,6 +1684,9 @@ def run_repro_verification(
         "test_case_name": test_case_name,
         "includes": list(includes),
         "test_code": test_code,
+        "fuzz_target": fuzz_target,
+        "input_b64": input_b64,
+        "input_builder": input_builder,
         "timeout_s": timeout_s,
     }
     validated = validate_repro_spec(spec)
@@ -1251,6 +1709,7 @@ def run_repro_verification(
     patch_applied = False
     base_checked_out = False
     rebuilt_at_base = False
+    rebuilt_fuzz_at_base = False
     repro_command = ""
 
     def _finish_normal(
@@ -1274,6 +1733,7 @@ def run_repro_verification(
             "mode": validated["mode"],
             "target_file": validated["target_file"],
             "test_case_name": validated["test_case_name"],
+            "fuzz_target": validated.get("fuzz_target", ""),
             "outcome": outcome,
             "repro_command": repro_command,
             "crash_signature": crash_sig,
@@ -1293,6 +1753,7 @@ def run_repro_verification(
             elapsed_s=total_elapsed,
             error=top_error,
             repro_result=repro_payload,
+            rebuilt_fuzz_at_base=rebuilt_fuzz_at_base,
         )
 
     try:
@@ -1393,14 +1854,155 @@ def run_repro_verification(
             ]
 
         env = _build_sanitizer_env(wt, config)
-        _invalidate_built_tree_marker(build_dir)
+        if validated["mode"] != "fuzz_input":
+            _invalidate_built_tree_marker(build_dir)
 
         # ------------------------------------------------------------------
         # Step 1: Head Run
         # ------------------------------------------------------------------
         head_started = time.monotonic()
         head_tmp: Path | None = None
-        if validated["mode"] == "boost_unit":
+        if validated["mode"] == "fuzz_input":
+            ftarget = validated["fuzz_target"]
+            repro_command = f"FUZZ={ftarget} build_fuzz/bin/fuzz -runs=1 repro_input.bin"
+            input_file = job_tmp_dir / "repro_input.bin"
+            try:
+                raw_input = materialize_fuzz_input_bytes(
+                    input_b64=validated["input_b64"],
+                    input_builder=validated["input_builder"],
+                    tmp_dir=job_tmp_dir,
+                )
+                input_file.write_bytes(raw_input)
+            except (ValueError, subprocess.TimeoutExpired, OSError) as exc:
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = _tail_utf8(str(exc))
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal("COMPILE_ERROR", effective_changed=effective_changed)
+
+            fuzz_build_dir = Path(config.fuzz_build_dir)
+            fuzz_bin = _resolve_binary(fuzz_build_dir / "bin" / "fuzz")
+            fuzz_stamp_path = fuzz_build_dir / ".repro_head_sha"
+            try:
+                saved_fuzz_sha = fuzz_stamp_path.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                saved_fuzz_sha = ""
+
+            need_head_fuzz_build = (
+                patch_applied
+                or (not fuzz_bin.is_file())
+                or (saved_fuzz_sha != effective_head.lower())
+            )
+            if need_head_fuzz_build:
+                if patch_applied:
+                    try:
+                        fuzz_stamp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                b_ok, b_to, b_oom, b_err, _ = _ensure_fuzz_configured_and_built(
+                    wt=wt,
+                    fuzz_build_dir=fuzz_build_dir,
+                    config=config,
+                    env=env,
+                    deadline=eff_deadline,
+                )
+                if b_oom:
+                    head_result["compile_ok"] = False
+                    head_result["error_tail"] = b_err
+                    head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        effective_changed=effective_changed,
+                        top_status="failed",
+                        top_error=b_err,
+                    )
+                if b_to and eff_deadline - time.monotonic() <= 0:
+                    head_result["compile_ok"] = False
+                    head_result["timed_out"] = True
+                    head_result["error_tail"] = b_err
+                    head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                    return _finish_normal(
+                        "TIMEOUT",
+                        effective_changed=effective_changed,
+                        top_status="timed_out",
+                        top_error=b_err or "overall repro job deadline exceeded",
+                    )
+                if not b_ok:
+                    head_result["compile_ok"] = False
+                    head_result["timed_out"] = b_to
+                    head_result["error_tail"] = b_err
+                    head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                    return _finish_normal(
+                        "TIMEOUT" if b_to else "COMPILE_ERROR",
+                        effective_changed=effective_changed,
+                    )
+                fuzz_bin = _resolve_binary(fuzz_build_dir / "bin" / "fuzz")
+                if not patch_applied:
+                    try:
+                        fuzz_stamp_path.parent.mkdir(parents=True, exist_ok=True)
+                        fuzz_stamp_path.write_text(effective_head.lower() + "\n", encoding="utf-8")
+                    except OSError:
+                        pass
+
+            rem = eff_deadline - time.monotonic()
+            if rem <= 0:
+                head_result["timed_out"] = True
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "TIMEOUT",
+                    effective_changed=effective_changed,
+                    top_status="timed_out",
+                    top_error="overall repro job deadline exceeded before fuzz target probe",
+                )
+            list_env = dict(env)
+            list_env["PRINT_ALL_FUZZ_TARGETS_AND_ABORT"] = "1"
+            l_rc, l_out, l_to, _ = _exec_subproc(
+                [str(fuzz_bin)],
+                cwd=wt,
+                env=list_env,
+                timeout_s=min(60.0, max(1.0, rem)),
+                low_priority=True,
+            )
+            if _is_oom_guard(l_rc, l_out):
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = _tail_utf8(l_out)
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    effective_changed=effective_changed,
+                    top_status="failed",
+                    top_error=_tail_utf8(l_out),
+                )
+            if l_to:
+                head_result["compile_ok"] = False
+                head_result["timed_out"] = True
+                head_result["error_tail"] = _tail_utf8(
+                    l_out or "PRINT_ALL_FUZZ_TARGETS_AND_ABORT timed out"
+                )
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal("TIMEOUT", effective_changed=effective_changed)
+            head_available = {ln.strip() for ln in (l_out or "").splitlines() if ln.strip()}
+            if l_rc != 0 or ftarget not in head_available:
+                sample = ", ".join(sorted(head_available)[:15])
+                err_msg = f"Fuzz target {ftarget!r} not found in head fuzz binary"
+                if sample:
+                    err_msg += f" (available sample: {sample})"
+                if l_out:
+                    err_msg += f"\n{l_out}"
+                head_result["compile_ok"] = False
+                head_result["error_tail"] = _tail_utf8(err_msg)
+                head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
+                return _finish_normal("COMPILE_ERROR", effective_changed=effective_changed)
+
+            rss_limit_mb = max(128, int(getattr(config, "fuzz_rss_limit_mb", 4096)))
+            head_cmd = [
+                str(fuzz_bin),
+                "-runs=1",
+                f"-rss_limit_mb={rss_limit_mb}",
+                str(input_file),
+            ]
+            head_env = dict(env)
+            head_env["FUZZ"] = ftarget
+        elif validated["mode"] == "boost_unit":
             try:
                 suite_name = _inject_boost_test_case(
                     wt / validated["target_file"],
@@ -1599,6 +2201,11 @@ def run_repro_verification(
         func_tmp_path = wt / FUNCTIONAL_TMP_REL
         if func_tmp_path.exists() and not func_tmp_path.is_symlink():
             func_tmp_path.unlink(missing_ok=True)
+        if validated["mode"] == "fuzz_input":
+            try:
+                (Path(config.fuzz_build_dir) / ".repro_head_sha").unlink(missing_ok=True)
+            except OSError:
+                pass
         run_git(["reset", "--hard", "--quiet"], cwd=wt, timeout_s=60.0)
         run_git(["clean", "-ffdx"], cwd=wt, timeout_s=60.0)
         run_git(["checkout", "--force", "--detach", validated_base], cwd=wt, timeout_s=120.0)
@@ -1606,7 +2213,115 @@ def run_repro_verification(
 
         base_env = _build_sanitizer_env(wt, config)
         base_tmp: Path | None = None
-        if validated["mode"] == "boost_unit":
+        if validated["mode"] == "fuzz_input":
+            ftarget = validated["fuzz_target"]
+            fuzz_build_dir = Path(config.fuzz_build_dir)
+            rebuilt_fuzz_at_base = True
+            b_ok, b_to, b_oom, b_err, _ = _ensure_fuzz_configured_and_built(
+                wt=wt,
+                fuzz_build_dir=fuzz_build_dir,
+                config=config,
+                env=base_env,
+                deadline=eff_deadline,
+            )
+            if b_oom:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = b_err
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                    top_status="failed",
+                    top_error=b_err,
+                )
+            if b_to:
+                base_result["compile_ok"] = False
+                base_result["timed_out"] = True
+                base_result["error_tail"] = b_err
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+            if not b_ok:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = b_err
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "REPRODUCED_NEW_API",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+
+            fuzz_bin = _resolve_binary(fuzz_build_dir / "bin" / "fuzz")
+            rem = eff_deadline - time.monotonic()
+            if rem <= 0:
+                base_result["timed_out"] = True
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                    top_status="timed_out",
+                    top_error="overall repro job deadline exceeded before base fuzz target probe",
+                )
+            list_env = dict(base_env)
+            list_env["PRINT_ALL_FUZZ_TARGETS_AND_ABORT"] = "1"
+            l_rc, l_out, l_to, _ = _exec_subproc(
+                [str(fuzz_bin)],
+                cwd=wt,
+                env=list_env,
+                timeout_s=min(60.0, max(1.0, rem)),
+                low_priority=True,
+            )
+            if _is_oom_guard(l_rc, l_out):
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = _tail_utf8(l_out)
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                    top_status="failed",
+                    top_error=_tail_utf8(l_out),
+                )
+            if l_to:
+                base_result["compile_ok"] = False
+                base_result["timed_out"] = True
+                base_result["error_tail"] = _tail_utf8(
+                    l_out or "PRINT_ALL_FUZZ_TARGETS_AND_ABORT timed out"
+                )
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+            base_available = {ln.strip() for ln in (l_out or "").splitlines() if ln.strip()}
+            if l_rc != 0 or ftarget not in base_available:
+                base_result["compile_ok"] = False
+                base_result["error_tail"] = _tail_utf8(
+                    f"Fuzz target {ftarget!r} does not exist at base_sha {validated_base[:12]}"
+                )
+                base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
+                return _finish_normal(
+                    "REPRODUCED_NEW_API",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+
+            rss_limit_mb = max(128, int(getattr(config, "fuzz_rss_limit_mb", 4096)))
+            base_cmd = [
+                str(fuzz_bin),
+                "-runs=1",
+                f"-rss_limit_mb={rss_limit_mb}",
+                str(job_tmp_dir / "repro_input.bin"),
+            ]
+            base_run_env = dict(base_env)
+            base_run_env["FUZZ"] = ftarget
+        elif validated["mode"] == "boost_unit":
             wt_root = wt.resolve()
             base_target_path = wt / validated["target_file"]
             if _has_symlink_component(base_target_path, wt):
@@ -1847,7 +2562,8 @@ def run_repro_verification(
             effective_changed=effective_changed,
         )
     finally:
-        _invalidate_built_tree_marker(build_dir)
+        if validated["mode"] != "fuzz_input":
+            _invalidate_built_tree_marker(build_dir)
         if wt.exists() and (wt / ".git").exists():
             try:
                 func_p = wt / FUNCTIONAL_TMP_REL

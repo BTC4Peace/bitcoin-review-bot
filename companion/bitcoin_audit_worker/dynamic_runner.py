@@ -1226,6 +1226,27 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
     }
 
 
+def _format_fuzz_cov_detail(
+    fc_res: Mapping[str, Any],
+    *,
+    selected_count: int | None = None,
+) -> str:
+    """Format concise fuzz_coverage status detail with reachability and diff-line coverage."""
+    reaching = fc_res.get("targets_reaching_changed_files") or []
+    checked = fc_res.get("targets_checked") or []
+    cov = int(fc_res.get("changed_lines_covered", 0) or 0)
+    tot = int(fc_res.get("changed_lines_total", 0) or 0)
+    pct = float(fc_res.get("coverage_pct", 0.0) or 0.0)
+    if not fc_res.get("ran", False):
+        return str(fc_res.get("error") or "skipped")
+    if checked or (selected_count is not None and selected_count > 0):
+        denom = len(checked) if checked else int(selected_count)  # type: ignore[arg-type]
+        return f"{len(reaching)}/{denom} reachable, diff={cov}/{tot} ({pct:.1f}%)"
+    if tot > 0:
+        return f"diff={cov}/{tot} ({pct:.1f}%)"
+    return str(fc_res.get("error") or "")
+
+
 def _compute_all_passed(
     *,
     status: str,
@@ -1558,6 +1579,19 @@ class DynamicRunner:
             low_priority=True,
         )
         ok = (not timed_out) and (rc == 0)
+        repro_stamp = self.config.fuzz_build_dir / ".repro_head_sha"
+        if ok:
+            try:
+                head_proc = run_git(["rev-parse", "HEAD"], cwd=worktree_dir, timeout_s=15.0, check=False)
+                if head_proc.returncode == 0 and head_proc.stdout.strip():
+                    repro_stamp.write_text(head_proc.stdout.strip().lower() + "\n", encoding="utf-8")
+            except Exception:
+                pass
+        else:
+            try:
+                repro_stamp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return (
             {
                 "ran": True,
@@ -3897,8 +3931,7 @@ class DynamicRunner:
                     _log_suite_done(
                         "fuzz_coverage",
                         fc_res,
-                        f"{len(selected_fuzz_targets)}/{len(checked_list or fuzz_targets)} reachable, "
-                        f"diff={fc_res.get('changed_lines_covered', 0)}/{fc_res.get('changed_lines_total', 0)}",
+                        _format_fuzz_cov_detail(fc_res, selected_count=len(fuzz_targets)),
                     )
                     if filtered_out_fuzz_targets:
                         logger.info(
@@ -3909,7 +3942,11 @@ class DynamicRunner:
                             pinned_kept,
                         )
                 else:
-                    _log_suite_done("fuzz_coverage", fc_res)
+                    _log_suite_done(
+                        "fuzz_coverage",
+                        fc_res,
+                        _format_fuzz_cov_detail(fc_res, selected_count=len(fuzz_targets)),
+                    )
 
         # On wide 'full' PRs with > MAX_FUZZ_SMOKE_TARGETS reachable targets, prioritize
         # modified fuzzers -> direct #include-pinned targets -> highest diff-hit targets
@@ -4143,7 +4180,11 @@ class DynamicRunner:
                             fc_res[meta_key] = prefilter_cov_res[meta_key]
                 cov_covered_lines = post_cov_lines
                 suite_results["fuzz_coverage"] = fc_res
-                _log_suite_done("fuzz_coverage", fc_res)
+                _log_suite_done(
+                    "fuzz_coverage",
+                    fc_res,
+                    _format_fuzz_cov_detail(fc_res, selected_count=len(valid_fuzz_targets)),
+                )
             elif not prefilter_ran_cov:
                 suite_results["fuzz_coverage"] = fc_res
 
@@ -4763,6 +4804,10 @@ class DynamicJobManager:
             repro_params = dict(params)
             repro_params["_job_kind"] = "verify_repro"
             repro_params["priority"] = "high"
+            repro_params.setdefault("test_code", "")
+            repro_params.setdefault("fuzz_target", "")
+            repro_params.setdefault("input_b64", "")
+            repro_params.setdefault("input_builder", "")
             initial_record: dict[str, Any] = {
                 "job_id": job_id,
                 "job_type": "verify_repro",
@@ -5287,12 +5332,27 @@ class DynamicJobManager:
                         target_file=params.get("target_file", ""),
                         test_case_name=params.get("test_case_name", ""),
                         includes=params.get("includes", ()),
-                        test_code=params["test_code"],
+                        test_code=params.get("test_code", ""),
+                        fuzz_target=params.get("fuzz_target", ""),
+                        input_b64=params.get("input_b64", ""),
+                        input_builder=params.get("input_builder", ""),
                         changed_files=params.get("changed_files", ()),
                         timeout_s=params.get("timeout_s", repro_runner.DEFAULT_REPRO_TIMEOUT_S),
                         config=self.config,
                         git_manager=self.git_manager,
                     )
+                    repro_stamp_path = self.config.fuzz_build_dir / ".repro_head_sha"
+                    try:
+                        repro_stamp_sha = repro_stamp_path.read_text(encoding="utf-8").strip().lower()
+                    except OSError:
+                        repro_stamp_sha = ""
+                    if result.get("rebuilt_fuzz_at_base") or (
+                        params.get("mode") == "fuzz_input"
+                        and self._fuzz_warmed_sha
+                        and repro_stamp_sha != self._fuzz_warmed_sha.lower()
+                    ):
+                        with self._lock:
+                            self._fuzz_warmed_sha = ""
                     result.setdefault("build", {
                         "ran": False,
                         "ok": True,

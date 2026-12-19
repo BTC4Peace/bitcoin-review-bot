@@ -41,6 +41,7 @@ from bitcoin_review_bot.prompt import (
     TEST_HARNESS_SYSTEM_PROMPT,
     assemble_review_markdown,
     detect_help_wanted,
+    ensure_overlap_callout,
     format_combined_stats_table,
     format_dynamic_callout_chip,
     format_judge_reconcile_prompt,
@@ -585,6 +586,8 @@ def run_review_pipeline(
     ci_status: str = "",
     conflict_resolution: str = "",
     overlapping_open_prs: str = "",
+    previous_review_delta: str = "",
+    overlap_summary: str = "",
     test_system_prompt: str = TEST_HARNESS_SYSTEM_PROMPT,
     worker_client: AuditWorkerClient | None = None,
     repo_url: str = "",
@@ -1043,6 +1046,12 @@ def run_review_pipeline(
             test_audit_provider=test_res.backend_name if test_ok and test_res is not None else "",
             test_audit_model=test_res.model if test_ok and test_res is not None else "",
         )
+        if previous_review_delta and previous_review_delta.strip():
+            synth_user += (
+                "\n<previous_review_delta>\n"
+                f"{escape_tags(previous_review_delta.strip())}\n"
+                "</previous_review_delta>\n"
+            )
         req_judge = StageRequest(
             stage_name="Judge",
             mode="synthesize",
@@ -1226,6 +1235,12 @@ def run_review_pipeline(
                     f"<judge_pass1>\n{escape_tags(clean_body)}\n</judge_pass1>\n\n"
                     f"{format_repro_xml_for_judge(repro_summary)}\n"
                 )
+                if previous_review_delta and previous_review_delta.strip():
+                    reconcile_user += (
+                        "\n<previous_review_delta>\n"
+                        f"{escape_tags(previous_review_delta.strip())}\n"
+                        "</previous_review_delta>\n"
+                    )
                 req_reconcile = StageRequest(
                     stage_name="Judge (Reconcile)",
                     mode="synthesize",
@@ -1347,6 +1362,8 @@ def run_review_pipeline(
             )
             if dyn_chip:
                 clean_body = inject_dynamic_callout(clean_body, dyn_chip)
+    if overlap_summary:
+        clean_body = ensure_overlap_callout(clean_body, overlap_summary)
     banner = "\n".join(banners)
 
     if repro_summary is not None and not security_hold:
