@@ -2344,9 +2344,9 @@ class PipelineTests(unittest.TestCase):
             self.assertIsNone(res_routine.repro_result)
             self.assertEqual(len(repro_stub_routine.requests), 0)
             self.assertEqual(len(worker_routine.repro_calls), 0)
-            self.assertNotIn("*(mutation-survivor)*", res_routine.final_markdown)
+            self.assertIn("*(mutation-survivor)*", res_routine.final_markdown)
             self.assertNotIn("*(code-reading)*", res_routine.final_markdown)
-            self.assertIn("- **`[Risk]`** Uncovered branch.", res_routine.final_markdown)
+            self.assertIn("- **`[Risk]`** *(mutation-survivor)* Uncovered branch.", res_routine.final_markdown)
             self.assertIn("- **`[Nit]`** Minor cleanup.", res_routine.final_markdown)
 
             # 2. help-wanted + compile retry + REPRODUCED_REGRESSION + Pass 2 promotion + dynamic callout + Verified Repro <details>

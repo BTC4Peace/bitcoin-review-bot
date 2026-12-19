@@ -1319,7 +1319,11 @@ def run_review_pipeline(
         cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason, extra_secrets)})")
 
     has_verified_repro = bool(repro_summary is not None and repro_summary.verified_count > 0)
-    clean_body = strip_provenance_tags(clean_body, keep_repro_verified=has_verified_repro)
+    clean_body = strip_provenance_tags(
+        clean_body,
+        keep_repro_verified=has_verified_repro,
+        keep_dynamic_tags=True,
+    )
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:

@@ -586,22 +586,25 @@ class PromptTests(unittest.TestCase):
             "```\n"
         )
         stripped_default = strip_provenance_tags(raw, keep_repro_verified=False)
-        self.assertNotIn("*(dynamic-repro)*", stripped_default)
-        self.assertNotIn("*(mutation-survivor)*", stripped_default)
         self.assertNotIn("*(repro-verified)*", stripped_default)
-        self.assertIn("- **`[Bug]`** **Residual warning in `src/net.h:1307`:** details.", stripped_default)
+        self.assertIn("- **`[Bug]`** *(dynamic-repro)* **Residual warning in `src/net.h:1307`:** details.", stripped_default)
         self.assertIn("- **`[Bug]`** **Crash in `src/validation.cpp:120`:** verified.", stripped_default)
-        self.assertIn("- **`[Risk]`** **Uncovered disjunction (`src/init.cpp:2324`):** gap.", stripped_default)
-        self.assertIn("- **`[Follow-up]`** Stacked tag note.", stripped_default)
+        self.assertIn("- **`[Risk]`** *(mutation-survivor)* **Uncovered disjunction (`src/init.cpp:2324`):** gap.", stripped_default)
+        self.assertIn("- **`[Follow-up]`** *(mutation-survivor)* Stacked tag note.", stripped_default)
         self.assertIn("- **`[Nit]`** Small cleanup.", stripped_default)
         self.assertIn("Prose mentioning (mutation-survivor) later in sentence stays.", stripped_default)
         self.assertIn("- **`[Bug]`** *(code-reading)* Example inside code fence stays untouched.", stripped_default)
 
         stripped_keep = strip_provenance_tags(raw, keep_repro_verified=True)
         self.assertIn("- **`[Bug]`** *(repro-verified)* **Crash in `src/validation.cpp:120`:** verified.", stripped_keep)
-        self.assertNotIn("*(dynamic-repro)*", stripped_keep)
-        self.assertNotIn("*(mutation-survivor)*", stripped_keep)
+        self.assertIn("- **`[Bug]`** *(dynamic-repro)* **Residual warning in `src/net.h:1307`:** details.", stripped_keep)
+        self.assertIn("- **`[Risk]`** *(mutation-survivor)* **Uncovered disjunction (`src/init.cpp:2324`):** gap.", stripped_keep)
         self.assertIn("- **`[Nit]`** Small cleanup.", stripped_keep)
+
+        stripped_all = strip_provenance_tags(raw, keep_repro_verified=False, keep_dynamic_tags=False)
+        self.assertNotIn("*(dynamic-repro)*", stripped_all)
+        self.assertNotIn("*(mutation-survivor)*", stripped_all)
+        self.assertNotIn("*(repro-verified)*", stripped_all)
 
 
 if __name__ == "__main__":
