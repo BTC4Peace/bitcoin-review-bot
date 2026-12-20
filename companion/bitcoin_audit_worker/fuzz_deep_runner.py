@@ -637,12 +637,13 @@ def run_deep_fuzz(
     target_replay_s: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Execute 2-stage PR fuzzing (Stage A -runs=1 replay + Stage B live burst + merge + crash minimization)."""
+    job_tag = (job_id or "")[:8] or "unknown"
     safe_targets: list[str] = []
     for t in targets:
         if is_safe_fuzz_target(t):
             safe_targets.append(t)
         else:
-            logger.warning("fuzz_smoke: skipping unsafe fuzz target name %r", t)
+            logger.warning("[job %s] fuzz_smoke: skipping unsafe fuzz target name %r", job_tag, t)
     if not safe_targets:
         return (
             {
@@ -672,7 +673,6 @@ def run_deep_fuzz(
     progress_lock = threading.Lock()
     completed_count = 0
     total_targets = len(targets)
-    job_tag = job_id[:8]
     check_addrman_enabled = _pr_touches_addrman(changed_files)
 
     workers = max(1, int(config.fuzz_jobs))
@@ -927,7 +927,7 @@ def run_deep_fuzz(
                     reason = "timed out" if nd_to else f"exited {nd_rc}"
                     snippet = _tail_utf8((nd_out or "").strip(), 1024)
                     msg = f"[{target}] standalone primary fuzz replay {reason}" + (f": {snippet}" if snippet else "")
-                    logger.warning("fuzz_smoke standalone replay failed: %s", msg)
+                    logger.warning("[job %s] fuzz_smoke standalone replay failed: %s", job_tag, msg)
                     with nondet_lock:
                         nondeterminism_ok = False
                         nondeterminism_tails.append(msg)
@@ -1380,6 +1380,28 @@ def run_valgrind_fuzz(
         _remove_tree(tmp_vg_dir)
 
 
+def _parse_llvm_cov_json(raw_output: str) -> Mapping[str, Any]:
+    """Parse llvm-cov export JSON, tolerating stderr warning lines merged into output."""
+    text = (raw_output or "").strip()
+    if not text:
+        raise json.JSONDecodeError("Empty llvm-cov output", "", 0)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as first_exc:
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"(?m)^\{", text):
+            try:
+                obj, _end = decoder.raw_decode(text, match.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, Mapping) and isinstance(obj.get("data"), list):
+                return obj
+        raise first_exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError("llvm-cov export returned non-object JSON")
+    return parsed
+
+
 def _extract_covered_lines_from_llvm_cov_json(
     cov_json: Mapping[str, Any],
     worktree_dir: Path,
@@ -1636,12 +1658,13 @@ def run_fuzz_coverage(
         "prefilter_complete": False,
         "error": "",
     }
+    job_tag = (job_id or "")[:8] or "unknown"
     if not targets or not changed_lines_by_file or not config.fuzz_coverage_enabled:
         return default_res, {}, False
 
     targets = [t for t in targets if is_safe_fuzz_target(t)]
     if not targets:
-        logger.warning("fuzz_coverage aborted: no safe fuzz targets remained after filtering")
+        logger.warning("[job %s] fuzz_coverage aborted: no safe fuzz targets remained after filtering", job_tag)
         return default_res, {}, False
 
     started = time.monotonic()
@@ -1653,7 +1676,7 @@ def run_fuzz_coverage(
 
     rem = deadline - time.monotonic()
     if rem <= 0:
-        logger.warning("fuzz_coverage aborted: overall deadline exceeded before start")
+        logger.warning("[job %s] fuzz_coverage aborted: overall deadline exceeded before start", job_tag)
         res = dict(default_res)
         res["ran"] = True
         res["timed_out"] = True
@@ -1671,11 +1694,12 @@ def run_fuzz_coverage(
                 low_priority=True,
             )
         except OSError as exc:
-            logger.warning("fuzz_coverage aborted: cmake configure failed to launch: %s", exc)
+            logger.warning("[job %s] fuzz_coverage aborted: cmake configure failed to launch: %s", job_tag, exc)
             return default_res, {}, False
         if timed_out or rc != 0:
             logger.warning(
-                "fuzz_coverage aborted: cmake configure %s (rc=%d): %s",
+                "[job %s] fuzz_coverage aborted: cmake configure %s (rc=%d): %s",
+                job_tag,
                 "timed out" if timed_out else "failed",
                 rc,
                 _tail_utf8(_out, 300).strip(),
@@ -1684,7 +1708,7 @@ def run_fuzz_coverage(
 
         rem = deadline - time.monotonic()
         if rem <= 0:
-            logger.warning("fuzz_coverage aborted: overall deadline exceeded before coverage build")
+            logger.warning("[job %s] fuzz_coverage aborted: overall deadline exceeded before coverage build", job_tag)
             return default_res, {}, True
 
         try:
@@ -1696,11 +1720,12 @@ def run_fuzz_coverage(
                 low_priority=True,
             )
         except OSError as exc:
-            logger.warning("fuzz_coverage aborted: cmake build failed to launch: %s", exc)
+            logger.warning("[job %s] fuzz_coverage aborted: cmake build failed to launch: %s", job_tag, exc)
             return default_res, {}, False
         if timed_out or rc != 0:
             logger.warning(
-                "fuzz_coverage aborted: cmake build %s (rc=%d): %s",
+                "[job %s] fuzz_coverage aborted: cmake build %s (rc=%d): %s",
+                job_tag,
                 "timed out" if timed_out else "failed",
                 rc,
                 _tail_utf8(_out, 300).strip(),
@@ -1721,10 +1746,10 @@ def run_fuzz_coverage(
                 timeout_s=min(60.0, max(1.0, rem)),
             )
         except OSError as exc:
-            logger.warning("fuzz_coverage: fuzz binary target probe failed (%s)", exc)
+            logger.warning("[job %s] fuzz_coverage: fuzz binary target probe failed (%s)", job_tag, exc)
             l_rc, l_out, l_to = 0, "", False
         if l_to:
-            logger.warning("fuzz_coverage aborted: PRINT_ALL_FUZZ_TARGETS_AND_ABORT timed out")
+            logger.warning("[job %s] fuzz_coverage aborted: PRINT_ALL_FUZZ_TARGETS_AND_ABORT timed out", job_tag)
             return default_res, {}, True
         if l_rc == 0:
             available = {ln.strip() for ln in l_out.splitlines() if ln.strip()}
@@ -1732,7 +1757,8 @@ def run_fuzz_coverage(
                 valid_targets = [t for t in targets if t in available]
                 if not valid_targets:
                     logger.warning(
-                        "fuzz_coverage aborted: 0/%d target(s) present in coverage fuzz binary",
+                        "[job %s] fuzz_coverage aborted: 0/%d target(s) present in coverage fuzz binary",
+                        job_tag,
                         len(targets),
                     )
                     return default_res, {}, False
@@ -1791,13 +1817,14 @@ def run_fuzz_coverage(
             cov_stop.set()
             return target, [], False, True, 0.0
         if t_to:
-            logger.warning("fuzz_coverage target %s timed out; continuing with remaining targets", target)
+            logger.warning("[job %s] fuzz_coverage target %s timed out; continuing with remaining targets", job_tag, target)
             if deadline - time.monotonic() <= 5.0:
                 cov_stop.set()
             return target, [], True, False, round(float(f_elapsed), 2)
         if f_rc != 0:
             logger.warning(
-                "fuzz_coverage target %s exited %d: %s",
+                "[job %s] fuzz_coverage target %s exited %d: %s",
+                job_tag,
                 target,
                 f_rc,
                 _tail_utf8(f_out, 400).strip(),
@@ -1859,10 +1886,8 @@ def run_fuzz_coverage(
         if e_to or e_rc != 0 or not e_out.strip():
             return target, None
         try:
-            t_json = json.loads(e_out)
-        except json.JSONDecodeError:
-            return target, None
-        if not isinstance(t_json, Mapping):
+            t_json = _parse_llvm_cov_json(e_out)
+        except (json.JSONDecodeError, ValueError):
             return target, None
         hits, has_table = _count_covered_lines_in_files(t_json, worktree_dir, reach_set)
         if not has_table:
@@ -1877,7 +1902,8 @@ def run_fuzz_coverage(
                 cov_outcomes = list(pool.map(_run_cov_target, valid_targets))
         if any(item[3] for item in cov_outcomes):
             logger.warning(
-                "fuzz_coverage aborted: coverage fuzz binary failed to launch (OSError; cov_bin=%s)",
+                "[job %s] fuzz_coverage aborted: coverage fuzz binary failed to launch (OSError; cov_bin=%s)",
+                job_tag,
                 cov_fuzz_bin,
             )
             return default_res, {}, False
@@ -1891,7 +1917,8 @@ def run_fuzz_coverage(
         if not profraw_files:
             # Graceful degradation under mocked _run_subprocess
             logger.warning(
-                "fuzz_coverage aborted: 0 profraw files produced across %d target(s) (timed_out=%s)",
+                "[job %s] fuzz_coverage aborted: 0 profraw files produced across %d target(s) (timed_out=%s)",
+                job_tag,
                 len(valid_targets),
                 any_timeout,
             )
@@ -1927,11 +1954,37 @@ def run_fuzz_coverage(
                     target_hits[tgt] = 0
                     targets_filtered.append(tgt)
 
+        def _export_abort_result(err_msg: str, *, timed_out_flag: bool) -> tuple[dict[str, Any], dict[str, set[int]], bool]:
+            if not prefilter_complete:
+                return default_res, {}, timed_out_flag
+            # Preserve completed per-target reachability pre-filter results even if merged export fails.
+            return (
+                {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": any_timeout or timed_out_flag,
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                    "changed_lines_total": 0,
+                    "changed_lines_covered": 0,
+                    "coverage_pct": 0.0,
+                    "uncovered_hunks": [],
+                    "targets_checked": list(valid_targets),
+                    "targets_reaching_changed_files": list(targets_reaching),
+                    "targets_filtered_out": list(targets_filtered),
+                    "target_hits": dict(target_hits),
+                    "target_replay_s": dict(target_replay_s),
+                    "prefilter_complete": True,
+                    "error": err_msg,
+                },
+                {},
+                any_timeout or timed_out_flag,
+            )
+
         merged_profdata = tmp_cov_dir / "merged.profdata"
         rem = deadline - time.monotonic()
         if rem <= 0:
-            logger.warning("fuzz_coverage aborted: overall deadline exceeded before llvm-profdata merge")
-            return default_res, {}, True
+            logger.warning("[job %s] fuzz_coverage aborted: overall deadline exceeded before llvm-profdata merge", job_tag)
+            return _export_abort_result("overall deadline exceeded before llvm-profdata merge", timed_out_flag=True)
         try:
             m_rc, _m_out, m_to, _ = _exec_subproc(
                 ["llvm-profdata", "merge", "-sparse", *[str(p) for p in profraw_files], "-o", str(merged_profdata)],
@@ -1940,57 +1993,99 @@ def run_fuzz_coverage(
                 timeout_s=min(60.0, max(1.0, rem)),
             )
         except OSError as exc:
-            logger.warning("fuzz_coverage aborted: llvm-profdata unavailable or failed to launch: %s", exc)
-            return default_res, {}, False
+            logger.warning("[job %s] fuzz_coverage aborted: llvm-profdata unavailable or failed to launch: %s", job_tag, exc)
+            return _export_abort_result(f"llvm-profdata failed to launch: {exc}", timed_out_flag=False)
         if m_to or m_rc != 0 or not merged_profdata.is_file():
             logger.warning(
-                "fuzz_coverage aborted: llvm-profdata merge %s (rc=%d, profdata_exists=%s): %s",
+                "[job %s] fuzz_coverage aborted: llvm-profdata merge %s (rc=%d, profdata_exists=%s): %s",
+                job_tag,
                 "timed out" if m_to else "failed",
                 m_rc,
                 merged_profdata.is_file(),
                 _tail_utf8(_m_out, 300).strip(),
             )
-            return default_res, {}, m_to
+            return _export_abort_result(
+                f"llvm-profdata merge {'timed out' if m_to else 'failed'} (rc={m_rc})",
+                timed_out_flag=m_to,
+            )
 
         rem = deadline - time.monotonic()
         if rem <= 0:
-            logger.warning("fuzz_coverage aborted: overall deadline exceeded before llvm-cov export")
-            return default_res, {}, True
+            logger.warning("[job %s] fuzz_coverage aborted: overall deadline exceeded before llvm-cov export", job_tag)
+            return _export_abort_result("overall deadline exceeded before llvm-cov export", timed_out_flag=True)
+
+        # Scope llvm-cov export strictly to changed repo files and strip expansions/functions so
+        # full Bitcoin Core coverage JSON stays tiny (~KB instead of 100+ MB exceeding capture caps).
+        export_sources: list[str] = []
+        try:
+            wt_resolved = worktree_dir.resolve()
+        except OSError:
+            wt_resolved = worktree_dir
+        for rel in sorted(changed_lines_by_file):
+            norm_rel = _normalize_rel_path(rel)
+            if not norm_rel:
+                continue
+            cand_path = worktree_dir / norm_rel
+            try:
+                if cand_path.resolve().is_relative_to(wt_resolved) and cand_path.is_file():
+                    export_sources.append(str(cand_path))
+            except OSError:
+                continue
+
+        base_export_cmd: list[str] = [
+            "llvm-cov",
+            "export",
+            "-skip-expansions",
+            "-skip-functions",
+            f"-instr-profile={merged_profdata}",
+            f"-ignore-filename-regex={_COV_IGNORE_REGEX}",
+            str(cov_fuzz_bin),
+        ]
+        export_cmd = [*base_export_cmd, *export_sources]
         try:
             e_rc, e_out, e_to, _ = _exec_subproc(
-                [
-                    "llvm-cov",
-                    "export",
-                    str(cov_fuzz_bin),
-                    f"-instr-profile={merged_profdata}",
-                    f"-ignore-filename-regex={_COV_IGNORE_REGEX}",
-                ],
+                export_cmd,
                 cwd=worktree_dir,
                 env=env,
                 timeout_s=min(60.0, max(1.0, rem)),
                 max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
             )
+            if export_sources and not e_to and e_rc != 0:
+                # Fallback once without source filter if llvm-cov rejects an unmapped file path.
+                rem_fb = deadline - time.monotonic()
+                if rem_fb > 1.0:
+                    e_rc, e_out, e_to, _ = _exec_subproc(
+                        base_export_cmd,
+                        cwd=worktree_dir,
+                        env=env,
+                        timeout_s=min(60.0, max(1.0, rem_fb)),
+                        max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
+                    )
         except OSError as exc:
-            logger.warning("fuzz_coverage aborted: llvm-cov unavailable or failed to launch: %s", exc)
-            return default_res, {}, False
+            logger.warning("[job %s] fuzz_coverage aborted: llvm-cov unavailable or failed to launch: %s", job_tag, exc)
+            return _export_abort_result(f"llvm-cov failed to launch: {exc}", timed_out_flag=False)
         if e_to or e_rc != 0 or not e_out.strip():
             logger.warning(
-                "fuzz_coverage aborted: llvm-cov export %s (rc=%d, empty=%s): %s",
+                "[job %s] fuzz_coverage aborted: llvm-cov export %s (rc=%d, empty=%s): %s",
+                job_tag,
                 "timed out" if e_to else "failed",
                 e_rc,
                 not e_out.strip(),
                 _tail_utf8(e_out, 300).strip(),
             )
-            return default_res, {}, e_to
+            return _export_abort_result(
+                f"llvm-cov export {'timed out' if e_to else 'failed'} (rc={e_rc})",
+                timed_out_flag=e_to,
+            )
 
         try:
-            cov_json = json.loads(e_out)
+            cov_json = _parse_llvm_cov_json(e_out)
         except json.JSONDecodeError as exc:
-            logger.warning("fuzz_coverage aborted: llvm-cov export JSON parse error: %s", exc)
-            return default_res, {}, False
-        if not isinstance(cov_json, Mapping):
-            logger.warning("fuzz_coverage aborted: llvm-cov export returned non-object JSON")
-            return default_res, {}, False
+            logger.warning("[job %s] fuzz_coverage aborted: llvm-cov export JSON parse error: %s", job_tag, exc)
+            return _export_abort_result(f"llvm-cov export JSON parse error: {exc}", timed_out_flag=False)
+        except ValueError:
+            logger.warning("[job %s] fuzz_coverage aborted: llvm-cov export returned non-object JSON", job_tag)
+            return _export_abort_result("llvm-cov export returned non-object JSON", timed_out_flag=False)
 
         cov_covered_lines = _extract_covered_lines_from_llvm_cov_json(cov_json, worktree_dir)
 
@@ -2592,21 +2687,26 @@ def run_eval_harness(
                     )
                     if not m_to and m_rc == 0 and merged.is_file():
                         e_rc, e_out, e_to, _ = _exec_subproc(
-                            ["llvm-cov", "export", str(run_bin), f"-instr-profile={merged}"],
+                            ["llvm-cov", "export", "-summary-only", f"-instr-profile={merged}", str(run_bin)],
                             cwd=eval_root,
                             env=env,
                             timeout_s=20.0,
                             max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
                         )
                         if not e_to and e_rc == 0 and e_out.strip():
-                            cov_data = json.loads(e_out)
-                            totals = (
-                                cov_data.get("data", [{}])[0].get("totals", {})
-                                if isinstance(cov_data.get("data"), list) and cov_data.get("data")
+                            cov_data = _parse_llvm_cov_json(e_out)
+                            data_items = cov_data.get("data")
+                            first_item = (
+                                data_items[0]
+                                if isinstance(data_items, list) and data_items and isinstance(data_items[0], Mapping)
                                 else {}
                             )
-                            lines_info = totals.get("lines", {})
-                            branches_info = totals.get("branches", {})
+                            totals_raw = first_item.get("totals")
+                            totals: Mapping[str, Any] = totals_raw if isinstance(totals_raw, Mapping) else {}
+                            lines_raw = totals.get("lines")
+                            lines_info: Mapping[str, Any] = lines_raw if isinstance(lines_raw, Mapping) else {}
+                            branches_raw = totals.get("branches")
+                            branches_info: Mapping[str, Any] = branches_raw if isinstance(branches_raw, Mapping) else {}
                             lines_cov = int(lines_info.get("covered", 0))
                             branches_cov = int(branches_info.get("covered", 0))
                             pct_after = round(float(lines_info.get("percent", 0.0)), 2)

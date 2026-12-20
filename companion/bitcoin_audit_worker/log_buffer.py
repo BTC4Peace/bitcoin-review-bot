@@ -9,6 +9,8 @@ from collections import deque
 from collections.abc import Callable
 
 _JOB_TAG_RE = re.compile(r"\[job\s+([^\]]+)\]")
+_JOB_START_RE = re.compile(r"\[job\s+([^\]]+)\]\s+START\b")
+_JOB_DONE_RE = re.compile(r"\[job\s+([^\]]+)\]\s+DONE\b")
 
 _CTEST_TICK_RE = re.compile(r"ctest_all:\s+\d+/\d+\s+\(\d+s\)\s*$")
 _FUNC_TICK_RE = re.compile(
@@ -190,6 +192,25 @@ class WorkerLogRingBuffer(logging.Handler):
         pre_job: list[tuple[int, int, str, str]] = []
         job_window: list[tuple[int, int, str, str]] = []
 
+        # Track other-job START..DONE spans before start_seq so untagged WARNING/ERROR lines
+        # emitted during a previous job do not bleed into this job's pre_job context.
+        seen_other_starts: set[str] = set()
+        active_other_jobs: set[str] = set()
+        for seq, _levelno, _logger_name, text in entries:
+            if seq > start_seq:
+                break
+            m_start = _JOB_START_RE.search(text)
+            if m_start is not None:
+                other = m_start.group(1).strip()
+                if not tag or other != tag:
+                    seen_other_starts.add(other)
+            m_done = _JOB_DONE_RE.search(text)
+            if m_done is not None:
+                other = m_done.group(1).strip()
+                if (not tag or other != tag) and other not in seen_other_starts:
+                    # Prior job's START rolled off the ring buffer before its DONE.
+                    active_other_jobs.add(other)
+
         for item in entries:
             seq, levelno, logger_name, text = item
             if _is_benign_startup_warning(levelno, logger_name, text):
@@ -197,10 +218,24 @@ class WorkerLogRingBuffer(logging.Handler):
             if _is_http_access_log(logger_name, text):
                 continue
             if seq <= start_seq:
-                if "[warmup]" in text or levelno >= logging.WARNING:
-                    m = _JOB_TAG_RE.search(text)
-                    if m is not None and (not tag or m.group(1).strip() != tag):
+                m_start = _JOB_START_RE.search(text)
+                if m_start is not None:
+                    other = m_start.group(1).strip()
+                    if not tag or other != tag:
+                        active_other_jobs.add(other)
                         continue
+                m_done = _JOB_DONE_RE.search(text)
+                if m_done is not None:
+                    other = m_done.group(1).strip()
+                    if not tag or other != tag:
+                        active_other_jobs.discard(other)
+                        continue
+                m = _JOB_TAG_RE.search(text)
+                if m is not None and (not tag or m.group(1).strip() != tag):
+                    continue
+                if "[warmup]" in text:
+                    pre_job.append(item)
+                elif levelno >= logging.WARNING and not active_other_jobs:
                     pre_job.append(item)
             else:
                 if tag and f"[job {tag}]" not in text:

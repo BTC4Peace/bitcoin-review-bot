@@ -1277,6 +1277,182 @@ class TestFuzzDeepRunner(unittest.TestCase):
                     )
             self.assertFalse(r_js["ran"])
             self.assertTrue(any("fuzz_coverage aborted:" in msg and "JSON" in msg for msg in cm_json.output))
+            self.assertTrue(any("[job cov_bad_]" in msg for msg in cm_json.output))
+
+    def test_llvm_cov_export_scopes_changed_files_tolerates_stderr_and_preserves_prefilter(self) -> None:
+        import logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            (wt / "src" / "rpc").mkdir(parents=True)
+            req_cpp = wt / "src" / "rpc" / "request.cpp"
+            req_cpp.write_text("int parse() { return 0; }\n", encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+            )
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+
+            # 1. Scoped llvm-cov export flags + positional source filter + stderr warning tolerance
+            export_cmds: list[list[str]] = []
+
+            def fake_scoped(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, max_capture_bytes=None):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    export_cmds.append(cmd_list)
+                    payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": str(req_cpp),
+                                        "segments": [[1, 1, 5, True, True, False]],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    # Simulate merged stderr warning preceding top-level JSON
+                    out = "warning: 2 functions have mismatched data\n" + json.dumps(payload) + "\n"
+                    return 0, out, False, 0.01
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_scoped):
+                res, cov_map, to = run_fuzz_coverage(
+                    wt,
+                    ["rpc"],
+                    {"src/rpc/request.cpp": {1}},
+                    cfg,
+                    job_id="7b00a34fabcd",
+                    deadline=time.monotonic() + 60.0,
+                    corpora_lock=threading.Lock(),
+                    skip_build=True,
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertEqual(res["changed_lines_covered"], 1)
+            self.assertEqual(cov_map, {"src/rpc/request.cpp": {1}})
+            self.assertEqual(len(export_cmds), 1)
+            cmd0 = export_cmds[0]
+            self.assertIn("-skip-expansions", cmd0)
+            self.assertIn("-skip-functions", cmd0)
+            self.assertEqual(cmd0[-1], str(req_cpp))
+            # Binary precedes positional source filter
+            self.assertLess(cmd0.index(str(cfg.cov_build_dir / "bin" / "fuzz")), cmd0.index(str(req_cpp)))
+
+            # 2. Fallback to unfiltered -skip-expansions -skip-functions when source-filtered export exits non-zero
+            fb_cmds: list[list[str]] = []
+
+            def fake_fallback(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, max_capture_bytes=None):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    fb_cmds.append(cmd_list)
+                    if str(req_cpp) in cmd_list:
+                        return 1, "error: No coverage data found", False, 0.01
+                    return 0, json.dumps({"data": [{"files": []}]}), False, 0.01
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fallback):
+                res_fb, _, _ = run_fuzz_coverage(
+                    wt,
+                    ["rpc"],
+                    {"src/rpc/request.cpp": {1}},
+                    cfg,
+                    job_id="fb123456",
+                    deadline=time.monotonic() + 60.0,
+                    corpora_lock=threading.Lock(),
+                    skip_build=True,
+                )
+            self.assertTrue(res_fb["ran"])
+            self.assertEqual(len(fb_cmds), 2)
+            self.assertIn(str(req_cpp), fb_cmds[0])
+            self.assertNotIn(str(req_cpp), fb_cmds[1])
+            self.assertIn("-skip-expansions", fb_cmds[1])
+            self.assertIn("-skip-functions", fb_cmds[1])
+
+            # 3. Pre-filter reachability results are preserved even if merged export fails JSON parsing
+            def fake_prefilter_ok_merged_truncated(
+                cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, max_capture_bytes=None
+            ):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.01
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    if "-summary-only" in cmd_list:
+                        prof_arg = next(a for a in cmd_list if a.startswith("-instr-profile="))
+                        hits = 3 if Path(prof_arg.split("=", 1)[1]).name == "rpc.profdata" else 0
+                        return (
+                            0,
+                            json.dumps(
+                                {
+                                    "data": [
+                                        {
+                                            "files": [
+                                                {
+                                                    "filename": str(req_cpp),
+                                                    "summary": {"lines": {"count": 10, "covered": hits}},
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ),
+                            False,
+                            0.01,
+                        )
+                    # Truncated mid-JSON tail matching real Extra data: line 1 column 2 (char 1)
+                    return 0, '0,true,false],["x":1]}', False, 0.01
+                return 0, "", False, 0.01
+
+            cov_logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                side_effect=fake_prefilter_ok_merged_truncated,
+            ):
+                with self.assertLogs(cov_logger, level="WARNING") as cm_trunc:
+                    res_pf, cov_map_pf, _ = run_fuzz_coverage(
+                        wt,
+                        ["rpc", "string"],
+                        {"src/rpc/request.cpp": {1}},
+                        cfg,
+                        job_id="7b00a34f9999",
+                        deadline=time.monotonic() + 60.0,
+                        corpora_lock=threading.Lock(),
+                        reachability_files=["src/rpc/request.cpp"],
+                        skip_build=True,
+                    )
+            self.assertTrue(res_pf["ran"])
+            self.assertTrue(res_pf["prefilter_complete"])
+            self.assertEqual(res_pf["targets_checked"], ["rpc", "string"])
+            self.assertEqual(res_pf["targets_reaching_changed_files"], ["rpc"])
+            self.assertEqual(res_pf["targets_filtered_out"], ["string"])
+            self.assertEqual(cov_map_pf, {})
+            self.assertIn("JSON parse error", res_pf["error"])
+            self.assertTrue(any("[job 7b00a34f] fuzz_coverage aborted:" in m for m in cm_trunc.output))
 
 
 if __name__ == "__main__":

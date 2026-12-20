@@ -253,6 +253,49 @@ class TestWorkerLogRingBuffer(unittest.TestCase):
         self.assertIn("[OOM-GUARD] Host MemAvailable low", snap)
         self.assertIn("[job curr5678] START head=deadbeef", snap)
 
+    def test_pre_job_excludes_untagged_warnings_emitted_during_prior_job(self) -> None:
+        buf = WorkerLogRingBuffer(maxlen=200, pre_job_cap=20)
+        buf.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
+
+        # Normal prior job START..DONE span with untagged warnings inside must not bleed into next job
+        buf.emit(_make_record("[warmup] Stage 1/4: primary DONE"))
+        buf.emit(_make_record("[job 7b00a34f] START head=8325fe1fd8dd"))
+        buf.emit(
+            _make_record(
+                "fuzz_coverage aborted: llvm-cov export JSON parse error: Extra data: line 1 column 2 (char 1)",
+                level=logging.WARNING,
+                logger_name="bitcoin_audit_worker.fuzz_deep",
+            )
+        )
+        buf.emit(_make_record("[job 7b00a34f] DONE status=completed all_passed=True elapsed=945.3s/9000s"))
+        # Genuine inter-job daemon warning emitted after prior job DONE is still preserved
+        buf.emit(_make_record("[OOM-GUARD] Host MemAvailable low before idle", level=logging.WARNING))
+
+        start_seq = buf.current_seq()
+        buf.emit(_make_record("[job 5be7eeee] START head=90754f313162"))
+        buf.emit(_make_record("[job 5be7eeee] DONE status=completed all_passed=True elapsed=610.1s/9000s"))
+
+        snap = buf.snapshot_for_job(start_seq, "5be7eeee")
+        self.assertIn("[warmup] Stage 1/4: primary DONE", snap)
+        self.assertNotIn("7b00a34f", snap)
+        self.assertNotIn("llvm-cov export JSON parse error", snap)
+        self.assertIn("[OOM-GUARD] Host MemAvailable low before idle", snap)
+        self.assertIn("[job 5be7eeee] START head=90754f313162", snap)
+
+        # Ring-buffer wraparound: prior job's START rolled off leaving untagged warning + prior DONE
+        buf_wrap = WorkerLogRingBuffer(maxlen=20, pre_job_cap=20)
+        buf_wrap.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
+        buf_wrap.emit(_make_record("untagged warning from rolled-off job", level=logging.WARNING))
+        buf_wrap.emit(_make_record("[job old11111] DONE status=completed all_passed=True elapsed=10.0s/9000s"))
+        buf_wrap.emit(_make_record("inter-job warning after old11111", level=logging.WARNING))
+        s_wrap = buf_wrap.current_seq()
+        buf_wrap.emit(_make_record("[job new22222] START head=abcdef123456"))
+
+        snap_wrap = buf_wrap.snapshot_for_job(s_wrap, "new22222")
+        self.assertNotIn("untagged warning from rolled-off job", snap_wrap)
+        self.assertIn("inter-job warning after old11111", snap_wrap)
+        self.assertIn("[job new22222] START head=abcdef123456", snap_wrap)
+
 
 if __name__ == "__main__":
     unittest.main()
