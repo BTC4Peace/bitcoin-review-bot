@@ -47,7 +47,6 @@ from bitcoin_review_bot.prompt import (
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
-    TEST_HARNESS_SYSTEM_PROMPT,
 )
 
 
@@ -106,7 +105,7 @@ def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
     )
     return BotConfig(
         repository=RepositoryConfig(
-            owner_repo="BTC4Peace/bitcoin-agentic-workflow",
+            owner_repo="example-owner/bitcoin-fork",
             clone_dir=clone_dir,
             work_dir=work_dir,
         ),
@@ -166,7 +165,7 @@ class PipelineTests(unittest.TestCase):
             pr = PullRequestInfo(
                 number=100,
                 title="[Review] Merge #100",
-                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/100",
+                url="https://github.com/example-owner/bitcoin-fork/pull/100",
                 base_ref="review/base-100",
                 head_ref="review/merge-100",
                 base_sha=base_sha,
@@ -315,7 +314,7 @@ class PipelineTests(unittest.TestCase):
             pr = PullRequestInfo(
                 number=103,
                 title="Sync clone test",
-                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/103",
+                url="https://github.com/example-owner/bitcoin-fork/pull/103",
                 base_ref="review/base-103",
                 head_ref="review/merge-103",
                 base_sha=base_sha,
@@ -365,7 +364,7 @@ class PipelineTests(unittest.TestCase):
             pr = PullRequestInfo(
                 number=104,
                 title="Swap judge to DeepSeek",
-                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/104",
+                url="https://github.com/example-owner/bitcoin-fork/pull/104",
                 base_ref="review/base-104",
                 head_ref="review/merge-104",
                 base_sha=base_sha,
@@ -2095,7 +2094,7 @@ class PipelineTests(unittest.TestCase):
             pr = PullRequestInfo(
                 number=210,
                 title="[Review] Merge #210",
-                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/210",
+                url="https://github.com/example-owner/bitcoin-fork/pull/210",
                 base_ref="review/base-210",
                 head_ref="review/merge-210",
                 base_sha=base_sha,
@@ -2797,6 +2796,110 @@ class PipelineTests(unittest.TestCase):
                 "> **Findings:** Potential regression in txgraph.\n> **Overlaps:** #43 (`src/txgraph.cpp`)\n\n## Since Previous Review",
                 res_no_dyn.final_markdown,
             )
+
+    def test_distinct_agy_cli_backend_names_serialize_while_deepseek_runs_concurrently(self) -> None:
+        shared_guard = threading.Lock()
+        agy_active = 0
+        max_agy_active = 0
+        ds_overlapped_with_agy = False
+
+        class _KindAwareStub(ReviewerBackend):
+            def __init__(self, name: str, kind: str, outcomes: list[StageResult], delay_s: float = 0.06) -> None:
+                super().__init__(name)
+                self.cfg = BackendConfig(name=name, kind=kind, model="m")
+                self.outcomes = list(outcomes)
+                self.delay_s = delay_s
+
+            def run_stage(self, request: StageRequest) -> StageResult:
+                nonlocal agy_active, max_agy_active, ds_overlapped_with_agy
+                if self.cfg.kind == "agy_cli":
+                    with shared_guard:
+                        agy_active += 1
+                        max_agy_active = max(max_agy_active, agy_active)
+                    try:
+                        time.sleep(self.delay_s)
+                        return self.outcomes.pop(0)
+                    finally:
+                        with shared_guard:
+                            agy_active -= 1
+                else:
+                    # Wait briefly so we observe overlap with agy_cli
+                    for _ in range(20):
+                        with shared_guard:
+                            if agy_active > 0:
+                                ds_overlapped_with_agy = True
+                                break
+                        time.sleep(0.005)
+                    return self.outcomes.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/test/lock_tests.cpp": "int x = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/test/lock_tests.cpp": "int x = 2;\n"}, "Update test")
+
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_a="deepseek_api",
+                audit_b="agy_cli_xhigh",
+                judge="agy_cli_xhigh",
+                test_auditor="agy_cli",
+            )
+            cfg = BotConfig(
+                repository=cfg.repository,
+                pipeline=cfg.pipeline,
+                backends={
+                    **cfg.backends,
+                    "agy_cli_xhigh": BackendConfig(
+                        name="agy_cli_xhigh",
+                        kind="agy_cli",
+                        model="gemini-4-neon-xhigh",
+                    ),
+                },
+            )
+            pr = PullRequestInfo(
+                number=415,
+                title="test: lock serialization across agy_cli names",
+                url="https://github.com/o/r/pull/415",
+                base_ref="master",
+                head_ref="pr-415",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _KindAwareStub(
+                        "deepseek_api",
+                        "deepseek_api",
+                        [_stage_ok("Audit A", "deepseek_api", "A_OK\nTriage: routine")],
+                    ),
+                    "agy_cli_xhigh": _KindAwareStub(
+                        "agy_cli_xhigh",
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli_xhigh", "B_OK\nTriage: routine"),
+                            _stage_ok("Judge", "agy_cli_xhigh", "JUDGE_OK\nTriage: routine"),
+                        ],
+                    ),
+                    "agy_cli": _KindAwareStub(
+                        "agy_cli",
+                        "agy_cli",
+                        [_stage_ok("Test Auditor", "agy_cli", "T_OK\nTriage: routine")],
+                    ),
+                },
+                sync_clone=False,
+            )
+
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertEqual(max_agy_active, 1, "Distinct agy_cli backends must serialize on shared lock")
+            self.assertTrue(ds_overlapped_with_agy, "deepseek_api should still run concurrently with agy_cli")
 
 
 if __name__ == "__main__":

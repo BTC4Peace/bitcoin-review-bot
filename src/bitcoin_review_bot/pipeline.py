@@ -23,6 +23,7 @@ from bitcoin_review_bot.git_ops import (
     format_synthesizer_user_content,
 )
 from bitcoin_review_bot.models import (
+    DiffPayload,
     DynamicVerificationResult,
     PipelineResult,
     PreflightResult,
@@ -66,13 +67,26 @@ _BACKEND_LOCKS_GUARD = threading.Lock()
 _BACKEND_LOCKS: dict[str, threading.Lock] = {}
 
 
-def _get_backend_lock(backend_name: str) -> threading.Lock:
+def _get_backend_lock(lock_key: str) -> threading.Lock:
     with _BACKEND_LOCKS_GUARD:
-        lock = _BACKEND_LOCKS.get(backend_name)
+        lock = _BACKEND_LOCKS.get(lock_key)
         if lock is None:
             lock = threading.Lock()
-            _BACKEND_LOCKS[backend_name] = lock
+            _BACKEND_LOCKS[lock_key] = lock
         return lock
+
+
+def _backend_lock_key(backend: ReviewerBackend) -> str:
+    """Return the concurrency lock key for a backend.
+
+    All ``agy_cli`` backends share the same local CLI binary and session state
+    (even when configured under distinct names like ``agy_cli`` and ``agy_cli_xhigh``),
+    so they must serialize on a single shared lock to prevent concurrent CLI races.
+    """
+    cfg = getattr(backend, "cfg", None)
+    if getattr(cfg, "kind", "") == "agy_cli":
+        return "kind:agy_cli"
+    return backend.name
 
 
 def _log_pipeline(message: str, extra_secrets: Sequence[str] = ()) -> None:
@@ -149,7 +163,7 @@ def _run_stage_safe(
     *,
     extra_secrets: Sequence[str] = (),
 ) -> StageResult:
-    with _get_backend_lock(backend.name):
+    with _get_backend_lock(_backend_lock_key(backend)):
         try:
             res = backend.run_stage(request)
         except Exception as exc:
@@ -943,7 +957,8 @@ def run_review_pipeline(
     test_res: StageResult | None = None
 
     if run_test_auditor:
-        assert backend_test is not None
+        if backend_test is None:
+            raise RuntimeError("Test Auditor backend is not initialized")
         req_test = StageRequest(
             stage_name="Test Auditor",
             mode="audit",

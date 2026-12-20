@@ -921,7 +921,223 @@ child.wait()
             self.assertIn(AGY_REPO_MCP_FULL_SERVER_NAME, rules_md)
             self.assertIn("grep_code", rules_md)
             self.assertIn("list_dir", rules_md)
+            self.assertIn("/usr/include/", rules_md)
             self.assertIn("Never mention internal sandbox" if "Never" in rules_md else "Do not mention internal sandbox", rules_md)
+
+    def test_agy_cli_stream_json_step_update_fallback_and_empty_retry_diagnostics(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import _parse_agy_output
+
+        # 1. NDJSON stream where result.response is empty falls back to last agent_response text.
+        ndjson_fallback = "\n".join(
+            [
+                json.dumps({"event": "init", "init": {"model": "gemini-4-neon-high"}}),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "text": "Recovered markdown body.\nTriage: routine",
+                        },
+                    }
+                ),
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
+            ]
+        )
+        env_data, init_model, tool_calls, rounds = _parse_agy_output(ndjson_fallback)
+        self.assertEqual(init_model, "gemini-4-neon-high")
+        self.assertEqual(tool_calls, 0)
+        self.assertEqual(rounds, 1)
+        self.assertEqual(env_data["response"], "Recovered markdown body.\nTriage: routine")
+
+        # 2. Transient empty response retries once and succeeds; repeated empty fails with diagnostics.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            repo.mkdir()
+            work.mkdir()
+            cfg = BackendConfig(name="agy_cli", kind="agy_cli", model="gemini-4-neon-high", cli_path="agy")
+            backend = AgyCliBackend("agy_cli", cfg)
+            req = StageRequest(
+                stage_name="Test Auditor",
+                mode="audit",
+                system_prompt="SYS",
+                user_content="USR",
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=8,
+                soft_timeout_s=20.0,
+                hard_timeout_s=30.0,
+            )
+
+            def _make_proc(stdout: str, stderr: str = "", rc: int = 0) -> mock.MagicMock:
+                p = mock.MagicMock()
+                p.pid = 12345
+                p.returncode = rc
+                p.poll.return_value = rc
+                p.communicate.return_value = (stdout, stderr)
+                return p
+
+            empty_env = json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "response": "",
+                    "num_turns": 2,
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 0,
+                        "thinking_tokens": 42,
+                        "total_tokens": 142,
+                    },
+                }
+            )
+            ok_env = json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "response": "## Test Adequacy\nLooks good.\nTriage: routine",
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 200,
+                        "output_tokens": 50,
+                        "thinking_tokens": 10,
+                        "total_tokens": 260,
+                    },
+                }
+            )
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli._AGY_EMPTY_RESPONSE_RETRY_DELAY_S", 0.0),
+                mock.patch(
+                    "bitcoin_review_bot.backends.agy_cli.subprocess.Popen",
+                    side_effect=[_make_proc(empty_env, "transient glitch"), _make_proc(ok_env)],
+                ) as popen_mock,
+            ):
+                res_ok = backend.run_stage(req)
+
+            self.assertEqual(popen_mock.call_count, 2)
+            self.assertTrue(res_ok.ok, msg=res_ok.error)
+            self.assertIn("Looks good.", res_ok.body)
+            self.assertEqual(res_ok.usage.total, 402)
+            self.assertEqual(res_ok.rounds_used, 3)
+
+            with (
+                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret12345678901234567890"}, clear=False),
+                mock.patch("bitcoin_review_bot.backends.agy_cli._AGY_EMPTY_RESPONSE_RETRY_DELAY_S", 0.0),
+                mock.patch(
+                    "bitcoin_review_bot.backends.agy_cli.subprocess.Popen",
+                    side_effect=[
+                        _make_proc(empty_env, "stderr note ghp_secret12345678901234567890"),
+                        _make_proc(empty_env, "stderr note ghp_secret12345678901234567890"),
+                    ],
+                ) as popen_mock2,
+            ):
+                res_fail = backend.run_stage(req)
+
+            self.assertEqual(popen_mock2.call_count, 2)
+            self.assertFalse(res_fail.ok)
+            self.assertIn("agy CLI returned an empty response", res_fail.error)
+            self.assertIn("status=SUCCESS", res_fail.error)
+            self.assertIn("rounds=2", res_fail.error)
+            self.assertIn("think_tok=42", res_fail.error)
+            self.assertIn("stderr=", res_fail.error)
+            self.assertIn("[REDACTED]", res_fail.error)
+            self.assertNotIn("ghp_secret12345678901234567890", res_fail.error)
+
+    def test_agy_cli_resumes_conversation_on_denied_actions_and_validates_cid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            repo.mkdir()
+            work.mkdir()
+            cfg = BackendConfig(
+                name="agy_cli_xhigh",
+                kind="agy_cli",
+                model="gemini-4-neon-xhigh",
+                cli_path="agy",
+                sandbox=True,
+            )
+            backend = AgyCliBackend("agy_cli_xhigh", cfg)
+            req = StageRequest(
+                stage_name="Audit B",
+                mode="audit",
+                system_prompt="SYS_PROMPT_ORIGINAL",
+                user_content="USER_DIFF_ORIGINAL",
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=10,
+                soft_timeout_s=20.0,
+                hard_timeout_s=30.0,
+            )
+
+            seen_cmds: list[list[str]] = []
+            seen_prompts: list[str] = []
+
+            def _capture_popen(cmd, **kwargs):  # noqa: ANN001, ANN202
+                seen_cmds.append(list(cmd))
+                stdin_fh = kwargs.get("stdin")
+                if stdin_fh is not None:
+                    raw = stdin_fh.read()
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", errors="replace")
+                    seen_prompts.append(raw)
+                p = mock.MagicMock()
+                p.pid = 22222
+                p.returncode = 0
+                p.poll.return_value = 0
+                if len(seen_cmds) == 1:
+                    p.communicate.return_value = (
+                        json.dumps(
+                            {
+                                "conversation_id": "311bd6d3-d52c-411a-9ac8-1cb6bef68c8a",
+                                "status": "SUCCESS",
+                                "response": "",
+                                "denied_actions": [{"tool": "read_file", "target": "/usr/include/boost"}],
+                                "num_turns": 13,
+                                "usage": {"input_tokens": 500, "output_tokens": 0, "thinking_tokens": 100, "total_tokens": 600},
+                            }
+                        ),
+                        "auto-denied read_file",
+                    )
+                else:
+                    p.communicate.return_value = (
+                        json.dumps(
+                            {
+                                "conversation_id": "311bd6d3-d52c-411a-9ac8-1cb6bef68c8a",
+                                "status": "SUCCESS",
+                                "response": "## Audit B Final\nNo issues.\nTriage: routine",
+                                "num_turns": 1,
+                                "usage": {"input_tokens": 50, "output_tokens": 40, "thinking_tokens": 5, "total_tokens": 90},
+                            }
+                        ),
+                        "",
+                    )
+                return p
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli._AGY_EMPTY_RESPONSE_RETRY_DELAY_S", 0.0),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_capture_popen),
+            ):
+                res = backend.run_stage(req)
+
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertNotIn("--resume", seen_cmds[0])
+            self.assertIn("--resume", seen_cmds[1])
+            resume_idx = seen_cmds[1].index("--resume")
+            self.assertEqual(seen_cmds[1][resume_idx + 1], "311bd6d3-d52c-411a-9ac8-1cb6bef68c8a")
+            self.assertIn("--sandbox", seen_cmds[1])
+            self.assertIn("--settings", seen_cmds[1])
+            self.assertIn("USER_DIFF_ORIGINAL", seen_prompts[0])
+            self.assertNotIn("USER_DIFF_ORIGINAL", seen_prompts[1])
+            self.assertIn("auto-denied", seen_prompts[1])
+            self.assertEqual(res.rounds_used, 14)
+
+            # Unsafe conversation_id starting with '-' must never be passed to --resume
+            bad_cmd = backend.build_command(req, resume_conversation_id="--yolo")
+            self.assertNotIn("--resume", bad_cmd)
+            self.assertNotIn("--yolo", bad_cmd)
 
 
 if __name__ == "__main__":

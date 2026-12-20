@@ -34,6 +34,21 @@ from bitcoin_review_bot.prompt import detect_help_wanted, sanitize_markdown
 
 DEFAULT_AGY_MODEL = "gemini-4-neon-high"
 AGY_MAX_INLINE_PROMPT_BYTES = 24_000
+_AGY_EMPTY_RESPONSE_MAX_RETRIES = 1
+_AGY_EMPTY_RESPONSE_RETRY_DELAY_S = 1.5
+_AGY_EMPTY_RESPONSE_MIN_REMAINING_S = 5.0
+_AGY_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_AGY_DENIED_RESUME_NUDGE = (
+    "Your previous tool call was auto-denied because it targeted a path or action "
+    "outside the read-only repository workspace. Do NOT retry that tool call or read "
+    "host/system paths outside the repository. Write your complete final review "
+    "directly now based on the repository files you already inspected."
+)
+_AGY_DENIED_RESUME_JSON_NUDGE = (
+    "Your previous tool call was auto-denied because it targeted a path or action "
+    "outside the read-only repository workspace. Do NOT retry that tool call or access "
+    "paths outside the repository. Emit ONLY the single required raw JSON object directly now."
+)
 
 _OFFLOAD_SECTION_TAGS: tuple[str, ...] = (
     "diff",
@@ -133,7 +148,7 @@ def _stage_large_prompt_context(
     return _build_manifest(fallback_files), context_dir
 
 AGY_REPO_MCP_PLUGIN_NAME = "bitcoin_repo"
-AGY_REPO_MCP_SERVER_KEY = "ro"
+AGY_REPO_MCP_SERVER_KEY = "ro"  # noqa: S105
 AGY_REPO_MCP_FULL_SERVER_NAME = f"{AGY_REPO_MCP_PLUGIN_NAME}_{AGY_REPO_MCP_SERVER_KEY}"
 
 _READONLY_AGY_SETTINGS: dict[str, Any] = {
@@ -197,7 +212,10 @@ def _stage_readonly_repo_mcp_plugin(cwd_dir: Path, repo_root: Path) -> Path:
     (rules_dir / "AGENTS.md").write_text(
         (
             "# Read-Only Repository Search Tools\n\n"
-            "- Use `read_file` to read files in the repository.\n"
+            "- Use `read_file` ONLY for files inside the repository checkout (or staged context directory). "
+            "NEVER call `read_file` on host/system paths outside the repository (such as `/usr/include/...`, "
+            "`/usr/...`, `/etc/...`, `/tmp/...`, or `/home/...`) — non-workspace reads are auto-denied and "
+            "immediately abort the session.\n"
             f"- Use the read-only MCP server `{AGY_REPO_MCP_FULL_SERVER_NAME}` tools "
             "(`grep_code` and `list_dir`) to search code or list directories in the repository. "
             "Do not call shell commands (`run_command`), which are intentionally disabled.\n"
@@ -327,6 +345,83 @@ def _extract_usage_and_model(
     return usage, resolved_model, rounds
 
 
+def _extract_text_fragment(value: Any) -> str:
+    """Extract non-empty text from a string, dict, or list of text-bearing parts."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("response", "text", "content", "output"):
+            cand = value.get(key)
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip()
+            if isinstance(cand, list):
+                joined = _extract_text_fragment(cand)
+                if joined:
+                    return joined
+        nested = value.get("message")
+        if nested is not None and nested is not value:
+            return _extract_text_fragment(nested)
+        return ""
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                txt = item.get("text") or item.get("content")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _format_empty_agy_diagnostic(
+    data: dict[str, Any],
+    *,
+    usage: TokenUsage,
+    rounds_used: int,
+    stderr_text: str,
+) -> str:
+    """Build a concise, redacted diagnostic string when agy exits 0 with an empty response."""
+    parts: list[str] = []
+    status_val = str(data.get("status") or "").strip()
+    if status_val:
+        parts.append(f"status={status_val}")
+    if rounds_used > 0:
+        parts.append(f"rounds={rounds_used}")
+    if usage.total > 0 or usage.completion > 0 or usage.reasoning > 0:
+        parts.append(f"out_tok={usage.completion}")
+        if usage.reasoning > 0:
+            parts.append(f"think_tok={usage.reasoning}")
+    stop_reason = data.get("stop_reason") or data.get("finish_reason")
+    if isinstance(stop_reason, str) and stop_reason.strip():
+        parts.append(f"stop_reason={stop_reason.strip()[:60]}")
+    denied = data.get("denied_actions")
+    if isinstance(denied, list) and denied:
+        tool_names: list[str] = []
+        for item in denied[:3]:
+            if isinstance(item, dict):
+                tname = item.get("tool") or item.get("name") or item.get("action")
+                if isinstance(tname, str) and tname.strip():
+                    tool_names.append(tname.strip()[:40])
+            elif isinstance(item, str) and item.strip():
+                tool_names.append(item.strip()[:40])
+        if tool_names:
+            parts.append(f"denied_actions={len(denied)}({','.join(tool_names)})")
+        else:
+            parts.append(f"denied_actions={len(denied)}")
+    keys = sorted(str(k) for k in data.keys())
+    if keys:
+        keys_preview = ",".join(keys[:8]) + (",..." if len(keys) > 8 else "")
+        parts.append(f"keys={keys_preview}")
+    stderr_clean = " ".join(redact_secrets(stderr_text).split())
+    if stderr_clean:
+        parts.append(f"stderr={stderr_clean[-200:]}")
+    if not parts:
+        return "agy CLI returned an empty response."
+    return f"agy CLI returned an empty response ({', '.join(parts)})."
+
+
 def _parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any], str, int, int]:
     """Parse either a single JSON object or stream-json NDJSON events from agy stdout.
 
@@ -349,6 +444,7 @@ def _parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any], str, int, int]:
     init_model = ""
     tool_calls = 0
     agent_rounds = 0
+    last_agent_text = ""
     result_envelope: dict[str, Any] | None = None
     for line in lines:
         ev = json.loads(line)
@@ -361,16 +457,34 @@ def _parse_agy_output(raw_stdout: str) -> tuple[dict[str, Any], str, int, int]:
                 init_model = m.strip()
         elif ev_type == "step_update" and isinstance(ev.get("step_update"), dict):
             su = ev["step_update"]
+            step_type = su.get("step_type")
             if su.get("state") == "DONE":
-                if su.get("step_type") == "tool":
+                if step_type == "tool":
                     tool_calls += 1
-                elif su.get("step_type") == "agent_response":
+                elif step_type == "agent_response":
                     agent_rounds += 1
+            if step_type == "agent_response":
+                frag = _extract_text_fragment(su)
+                if frag:
+                    last_agent_text = frag
+        elif ev_type in ("message", "assistant"):
+            role = str(ev.get("role") or (ev.get("message") or {}).get("role") or "").lower()
+            if ev_type == "assistant" or role == "assistant":
+                frag = _extract_text_fragment(ev)
+                if frag:
+                    last_agent_text = frag
         elif ev_type == "result" and isinstance(ev.get("result"), dict):
             result_envelope = ev["result"]
 
     if result_envelope is None:
         raise ValueError("agy CLI stream-json output did not contain a terminal result event.")
+    has_direct_text = any(
+        isinstance(result_envelope.get(k), str) and str(result_envelope.get(k)).strip()
+        for k in ("response", "result", "text", "content")
+    )
+    if not has_direct_text and last_agent_text:
+        result_envelope = dict(result_envelope)
+        result_envelope["response"] = last_agent_text
     return result_envelope, init_model, tool_calls, agent_rounds
 
 
@@ -807,6 +921,7 @@ class AgyCliBackend(ReviewerBackend):
         *,
         settings_path: Path | None = None,
         extra_add_dirs: list[Path] | tuple[Path, ...] = (),
+        resume_conversation_id: str = "",
     ) -> list[str]:
         self._validate_extra_args(self.cfg.extra_args)
         cli_exe = self._resolve_cli_path()
@@ -823,6 +938,13 @@ class AgyCliBackend(ReviewerBackend):
         model_slug = self.cfg.model.strip()
         if model_slug and "--model" not in self.cfg.extra_args:
             cmd.extend(["--model", model_slug])
+        if (
+            resume_conversation_id
+            and _AGY_CONVERSATION_ID_RE.fullmatch(resume_conversation_id)
+            and "--resume" not in self.cfg.extra_args
+            and "-r" not in self.cfg.extra_args
+        ):
+            cmd.extend(["--resume", resume_conversation_id])
         cmd.extend(["--add-dir", str(request.repo_root)])
         for extra_dir in extra_add_dirs:
             cmd.extend(["--add-dir", str(extra_dir)])
@@ -833,6 +955,7 @@ class AgyCliBackend(ReviewerBackend):
 
     def run_stage(self, request: StageRequest) -> StageResult:
         start_time = time.monotonic()
+        deadline = start_time + max(0.1, float(request.hard_timeout_s))
         default_model = self.cfg.model.strip() or DEFAULT_AGY_MODEL
         child_env = build_clean_subprocess_env(
             allowlist_keys=AGY_ENV_ALLOWLIST,
@@ -846,228 +969,331 @@ class AgyCliBackend(ReviewerBackend):
             popen_kwargs["start_new_session"] = True
 
         request.work_dir.mkdir(parents=True, exist_ok=True)
-        with (
-            tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_cwd_") as cwd_dir,
-            tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_prompt_") as prompt_dir,
-        ):
-            _stage_readonly_repo_mcp_plugin(Path(cwd_dir), request.repo_root)
-            prompt_dir_path = Path(prompt_dir)
-            effective_user_content, context_dir = _stage_large_prompt_context(
-                request.system_prompt,
-                request.user_content,
-                prompt_dir_path,
-            )
-            prompt_text = f"{request.system_prompt}\n\n{effective_user_content}"
-            ndjson_payload = (
-                json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False)
-                + "\n"
-            )
-            settings_path = prompt_dir_path / "settings.json"
-            settings_payload = copy.deepcopy(_READONLY_AGY_SETTINGS)
-            settings_payload["useG1Credits"] = bool(self.cfg.use_g1_credits)
-            settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
-            extra_dirs = (context_dir,) if context_dir is not None else ()
-            try:
-                cmd = self.build_command(request, settings_path=settings_path, extra_add_dirs=extra_dirs)
-            except ValueError as exc:
+        total_usage = TokenUsage()
+        total_rounds = 0
+        max_attempts = max(1, _AGY_EMPTY_RESPONSE_MAX_RETRIES + 1)
+        resume_conversation_id = ""
+        is_raw_json_mode = request.mode in ("resolve", "repro_json")
+
+        for attempt in range(max_attempts):
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
                     model=default_model,
                     body="",
-                    usage=TokenUsage(),
+                    usage=total_usage,
                     elapsed_s=time.monotonic() - start_time,
-                    rounds_used=0,
+                    rounds_used=total_rounds,
+                    help_wanted=False,
+                    ok=False,
+                    error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
+                )
+
+            with (
+                tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_cwd_") as cwd_dir,
+                tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_prompt_") as prompt_dir,
+            ):
+                _stage_readonly_repo_mcp_plugin(Path(cwd_dir), request.repo_root)
+                prompt_dir_path = Path(prompt_dir)
+                if resume_conversation_id:
+                    prompt_text = (
+                        _AGY_DENIED_RESUME_JSON_NUDGE
+                        if is_raw_json_mode
+                        else _AGY_DENIED_RESUME_NUDGE
+                    )
+                    context_dir = None
+                else:
+                    effective_user_content, context_dir = _stage_large_prompt_context(
+                        request.system_prompt,
+                        request.user_content,
+                        prompt_dir_path,
+                    )
+                    prompt_text = f"{request.system_prompt}\n\n{effective_user_content}"
+                ndjson_payload = (
+                    json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False)
+                    + "\n"
+                )
+                settings_path = prompt_dir_path / "settings.json"
+                settings_payload = copy.deepcopy(_READONLY_AGY_SETTINGS)
+                settings_payload["useG1Credits"] = bool(self.cfg.use_g1_credits)
+                settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
+                extra_dirs = (context_dir,) if context_dir is not None else ()
+                try:
+                    cmd = self.build_command(
+                        request,
+                        settings_path=settings_path,
+                        extra_add_dirs=extra_dirs,
+                        resume_conversation_id=resume_conversation_id,
+                    )
+                except ValueError as exc:
+                    return StageResult(
+                        stage_name=request.stage_name,
+                        backend_name=self.name,
+                        model=default_model,
+                        body="",
+                        usage=total_usage,
+                        elapsed_s=time.monotonic() - start_time,
+                        rounds_used=total_rounds,
+                        help_wanted=False,
+                        ok=False,
+                        error=redact_secrets(str(exc)),
+                    )
+
+                prompt_path = prompt_dir_path / "prompt.jsonl"
+                prompt_path.write_bytes(ndjson_payload.encode("utf-8", errors="replace"))
+                win_job = _WindowsJobObject() if os.name == "nt" else None
+                job_assigned = False
+                proc: subprocess.Popen[str] | None = None
+                try:
+                    prompt_fh = prompt_path.open("rb")
+                    try:
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=cwd_dir,
+                            env=child_env,
+                            stdin=prompt_fh,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            encoding="utf-8",
+                            errors="replace",
+                            **popen_kwargs,
+                        )
+                    except OSError as exc:
+                        return StageResult(
+                            stage_name=request.stage_name,
+                            backend_name=self.name,
+                            model=default_model,
+                            body="",
+                            usage=total_usage,
+                            elapsed_s=time.monotonic() - start_time,
+                            rounds_used=total_rounds,
+                            help_wanted=False,
+                            ok=False,
+                            error=redact_secrets(f"Failed to launch agy CLI: {exc}"),
+                        )
+                    finally:
+                        prompt_fh.close()
+
+                    if win_job is not None:
+                        job_assigned = win_job.assign(proc)
+
+                    try:
+                        stdout_text, stderr_text = proc.communicate(
+                            timeout=max(0.1, deadline - time.monotonic()),
+                        )
+                    except subprocess.TimeoutExpired:
+                        _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
+                        return StageResult(
+                            stage_name=request.stage_name,
+                            backend_name=self.name,
+                            model=default_model,
+                            body="",
+                            usage=total_usage,
+                            elapsed_s=time.monotonic() - start_time,
+                            rounds_used=total_rounds,
+                            help_wanted=False,
+                            ok=False,
+                            error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
+                        )
+                finally:
+                    poll_fn = getattr(proc, "poll", None)
+                    if proc is not None and callable(poll_fn) and poll_fn() is None:
+                        _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
+                    if win_job is not None:
+                        win_job.close()
+
+            elapsed_s = time.monotonic() - start_time
+            if proc.returncode != 0:
+                err_detail = stderr_text.strip() or stdout_text.strip() or f"exit code {proc.returncode}"
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=default_model,
+                    body="",
+                    usage=total_usage,
+                    elapsed_s=elapsed_s,
+                    rounds_used=total_rounds,
+                    help_wanted=False,
+                    ok=False,
+                    error=redact_secrets(f"agy CLI failed (rc={proc.returncode}): {err_detail}"),
+                )
+
+            raw_stdout = stdout_text.strip()
+            if not raw_stdout:
+                can_retry = (
+                    attempt + 1 < max_attempts
+                    and (deadline - time.monotonic())
+                    >= (_AGY_EMPTY_RESPONSE_MIN_REMAINING_S + _AGY_EMPTY_RESPONSE_RETRY_DELAY_S)
+                )
+                if can_retry:
+                    print(
+                        f"[{request.stage_name} ({self.name})] empty stdout on attempt {attempt + 1}; "
+                        f"retrying once after {_AGY_EMPTY_RESPONSE_RETRY_DELAY_S:.1f}s...",
+                        file=sys.stderr,
+                    )
+                    if _AGY_EMPTY_RESPONSE_RETRY_DELAY_S > 0:
+                        time.sleep(_AGY_EMPTY_RESPONSE_RETRY_DELAY_S)
+                    continue
+                stderr_tail = " ".join(redact_secrets(stderr_text).split())[-200:]
+                err_msg = (
+                    f"agy CLI produced empty stdout (stderr={stderr_tail})."
+                    if stderr_tail
+                    else "agy CLI produced empty stdout."
+                )
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=default_model,
+                    body="",
+                    usage=total_usage,
+                    elapsed_s=elapsed_s,
+                    rounds_used=total_rounds,
+                    help_wanted=False,
+                    ok=False,
+                    error=err_msg,
+                )
+
+            try:
+                data, init_model, stream_tool_calls, stream_rounds = _parse_agy_output(raw_stdout)
+            except json.JSONDecodeError as exc:
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=default_model,
+                    body="",
+                    usage=total_usage,
+                    elapsed_s=elapsed_s,
+                    rounds_used=total_rounds,
+                    help_wanted=False,
+                    ok=False,
+                    error=redact_secrets(f"agy CLI returned malformed JSON: {exc}"),
+                )
+            except (TypeError, ValueError) as exc:
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=default_model,
+                    body="",
+                    usage=total_usage,
+                    elapsed_s=elapsed_s,
+                    rounds_used=total_rounds,
                     help_wanted=False,
                     ok=False,
                     error=redact_secrets(str(exc)),
                 )
 
-            prompt_path = prompt_dir_path / "prompt.jsonl"
-            prompt_path.write_bytes(ndjson_payload.encode("utf-8", errors="replace"))
-            win_job = _WindowsJobObject() if os.name == "nt" else None
-            job_assigned = False
-            proc: subprocess.Popen[str] | None = None
-            try:
-                prompt_fh = prompt_path.open("rb")
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=cwd_dir,
-                        env=child_env,
-                        stdin=prompt_fh,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        encoding="utf-8",
-                        errors="replace",
-                        **popen_kwargs,
+            status_val = str(data.get("status") or "").strip().lower()
+            error_field = data.get("error")
+            if (status_val and status_val not in ("success", "ok")) or error_field:
+                err_msg = str(error_field or f"status={data.get('status')}")
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=default_model,
+                    body="",
+                    usage=total_usage,
+                    elapsed_s=elapsed_s,
+                    rounds_used=total_rounds,
+                    help_wanted=False,
+                    ok=False,
+                    error=redact_secrets(f"agy CLI error: {err_msg}"),
+                )
+
+            usage, resolved_model, rounds_used = _extract_usage_and_model(
+                data,
+                default_model,
+                init_model=init_model,
+                stream_tool_calls=stream_tool_calls,
+                stream_rounds=stream_rounds,
+            )
+            total_usage.add(usage)
+            total_rounds += rounds_used
+
+            raw_resp = (
+                data.get("response")
+                or data.get("result")
+                or data.get("text")
+                or data.get("content")
+                or ""
+            )
+            if not isinstance(raw_resp, str):
+                raw_resp = ""
+            clean_body = (
+                raw_resp.strip()
+                if is_raw_json_mode
+                else sanitize_markdown(raw_resp, repo_root=request.repo_root).strip()
+            )
+            clean_body = redact_secrets(clean_body)
+            if not clean_body:
+                diag_err = _format_empty_agy_diagnostic(
+                    data,
+                    usage=usage,
+                    rounds_used=rounds_used,
+                    stderr_text=stderr_text,
+                )
+                can_retry = (
+                    attempt + 1 < max_attempts
+                    and (deadline - time.monotonic())
+                    >= (_AGY_EMPTY_RESPONSE_MIN_REMAINING_S + _AGY_EMPTY_RESPONSE_RETRY_DELAY_S)
+                )
+                if can_retry:
+                    denied = data.get("denied_actions")
+                    raw_cid = data.get("conversation_id")
+                    if (
+                        isinstance(denied, list)
+                        and denied
+                        and isinstance(raw_cid, str)
+                        and _AGY_CONVERSATION_ID_RE.fullmatch(raw_cid.strip())
+                    ):
+                        resume_conversation_id = raw_cid.strip()
+                        retry_desc = f"Resuming conversation {resume_conversation_id[:12]}..."
+                    else:
+                        resume_conversation_id = ""
+                        retry_desc = "Retrying once"
+                    print(
+                        f"[{request.stage_name} ({self.name})] {diag_err} "
+                        f"{retry_desc} after {_AGY_EMPTY_RESPONSE_RETRY_DELAY_S:.1f}s...",
+                        file=sys.stderr,
                     )
-                except OSError as exc:
-                    return StageResult(
-                        stage_name=request.stage_name,
-                        backend_name=self.name,
-                        model=default_model,
-                        body="",
-                        usage=TokenUsage(),
-                        elapsed_s=time.monotonic() - start_time,
-                        rounds_used=0,
-                        help_wanted=False,
-                        ok=False,
-                        error=redact_secrets(f"Failed to launch agy CLI: {exc}"),
-                    )
-                finally:
-                    prompt_fh.close()
+                    if _AGY_EMPTY_RESPONSE_RETRY_DELAY_S > 0:
+                        time.sleep(_AGY_EMPTY_RESPONSE_RETRY_DELAY_S)
+                    continue
+                return StageResult(
+                    stage_name=request.stage_name,
+                    backend_name=self.name,
+                    model=resolved_model,
+                    body="",
+                    usage=total_usage,
+                    elapsed_s=elapsed_s,
+                    rounds_used=total_rounds,
+                    help_wanted=False,
+                    ok=False,
+                    error=diag_err,
+                )
 
-                if win_job is not None:
-                    job_assigned = win_job.assign(proc)
-
-                try:
-                    stdout_text, stderr_text = proc.communicate(
-                        timeout=request.hard_timeout_s,
-                    )
-                except subprocess.TimeoutExpired:
-                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
-                    return StageResult(
-                        stage_name=request.stage_name,
-                        backend_name=self.name,
-                        model=default_model,
-                        body="",
-                        usage=TokenUsage(),
-                        elapsed_s=time.monotonic() - start_time,
-                        rounds_used=0,
-                        help_wanted=False,
-                        ok=False,
-                        error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
-                    )
-            finally:
-                poll_fn = getattr(proc, "poll", None)
-                if proc is not None and callable(poll_fn) and poll_fn() is None:
-                    _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
-                if win_job is not None:
-                    win_job.close()
-
-        elapsed_s = time.monotonic() - start_time
-        if proc.returncode != 0:
-            err_detail = stderr_text.strip() or stdout_text.strip() or f"exit code {proc.returncode}"
             return StageResult(
                 stage_name=request.stage_name,
                 backend_name=self.name,
-                model=default_model,
-                body="",
-                usage=TokenUsage(),
+                model=resolved_model,
+                body=clean_body,
+                usage=total_usage,
                 elapsed_s=elapsed_s,
-                rounds_used=0,
-                help_wanted=False,
-                ok=False,
-                error=redact_secrets(f"agy CLI failed (rc={proc.returncode}): {err_detail}"),
+                rounds_used=total_rounds,
+                help_wanted=False if is_raw_json_mode else detect_help_wanted(clean_body),
+                ok=True,
             )
 
-        raw_stdout = stdout_text.strip()
-        if not raw_stdout:
-            return StageResult(
-                stage_name=request.stage_name,
-                backend_name=self.name,
-                model=default_model,
-                body="",
-                usage=TokenUsage(),
-                elapsed_s=elapsed_s,
-                rounds_used=0,
-                help_wanted=False,
-                ok=False,
-                error="agy CLI produced empty stdout.",
-            )
-
-        try:
-            data, init_model, stream_tool_calls, stream_rounds = _parse_agy_output(raw_stdout)
-        except json.JSONDecodeError as exc:
-            return StageResult(
-                stage_name=request.stage_name,
-                backend_name=self.name,
-                model=default_model,
-                body="",
-                usage=TokenUsage(),
-                elapsed_s=elapsed_s,
-                rounds_used=0,
-                help_wanted=False,
-                ok=False,
-                error=redact_secrets(f"agy CLI returned malformed JSON: {exc}"),
-            )
-        except (TypeError, ValueError) as exc:
-            return StageResult(
-                stage_name=request.stage_name,
-                backend_name=self.name,
-                model=default_model,
-                body="",
-                usage=TokenUsage(),
-                elapsed_s=elapsed_s,
-                rounds_used=0,
-                help_wanted=False,
-                ok=False,
-                error=redact_secrets(str(exc)),
-            )
-
-        status_val = str(data.get("status") or "").strip().lower()
-        error_field = data.get("error")
-        if (status_val and status_val not in ("success", "ok")) or error_field:
-            err_msg = str(error_field or f"status={data.get('status')}")
-            return StageResult(
-                stage_name=request.stage_name,
-                backend_name=self.name,
-                model=default_model,
-                body="",
-                usage=TokenUsage(),
-                elapsed_s=elapsed_s,
-                rounds_used=0,
-                help_wanted=False,
-                ok=False,
-                error=redact_secrets(f"agy CLI error: {err_msg}"),
-            )
-
-        raw_resp = (
-            data.get("response")
-            or data.get("result")
-            or data.get("text")
-            or data.get("content")
-            or ""
-        )
-        if not isinstance(raw_resp, str):
-            raw_resp = ""
-        is_raw_json_mode = request.mode in ("resolve", "repro_json")
-        clean_body = (
-            raw_resp.strip()
-            if is_raw_json_mode
-            else sanitize_markdown(raw_resp, repo_root=request.repo_root).strip()
-        )
-        clean_body = redact_secrets(clean_body)
-        if not clean_body:
-            return StageResult(
-                stage_name=request.stage_name,
-                backend_name=self.name,
-                model=default_model,
-                body="",
-                usage=TokenUsage(),
-                elapsed_s=elapsed_s,
-                rounds_used=0,
-                help_wanted=False,
-                ok=False,
-                error="agy CLI returned an empty response.",
-            )
-
-        usage, resolved_model, rounds_used = _extract_usage_and_model(
-            data,
-            default_model,
-            init_model=init_model,
-            stream_tool_calls=stream_tool_calls,
-            stream_rounds=stream_rounds,
-        )
         return StageResult(
             stage_name=request.stage_name,
             backend_name=self.name,
-            model=resolved_model,
-            body=clean_body,
-            usage=usage,
-            elapsed_s=elapsed_s,
-            rounds_used=rounds_used,
-            help_wanted=False if is_raw_json_mode else detect_help_wanted(clean_body),
-            ok=True,
+            model=default_model,
+            body="",
+            usage=total_usage,
+            elapsed_s=time.monotonic() - start_time,
+            rounds_used=total_rounds,
+            help_wanted=False,
+            ok=False,
+            error="agy CLI returned an empty response.",
         )
