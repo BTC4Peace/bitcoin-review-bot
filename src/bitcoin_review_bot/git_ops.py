@@ -18,9 +18,10 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _REVIEWED_PR_REF_PREFIX = "refs/audit-reviewed/"
 _REVIEWED_PR_REF_RE = re.compile(r"^refs/audit-reviewed/pr-(\d+)(?:-base)?$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta)\b)",
+    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta|draft_review|citation_mismatches)\b)",
     re.IGNORECASE,
 )
+_UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 MAX_PR_BODY_BYTES = 16_000
 MAX_W_FILE_CONTEXT_BYTES = 12_000
 MAX_W_FILE_CONTEXT_LINES = 250
@@ -509,6 +510,69 @@ def escape_tags(text: str) -> str:
     return _ESCAPE_TAGS_RE.sub(r"&lt;\1", text)
 
 
+def annotate_diff_with_line_numbers(diff_text: str) -> str:
+    """Prefix unified diff hunk lines with exact 1-based HEAD line numbers.
+
+    Context (' ') and added ('+') lines inside standard `@@ -a,b +c,d @@` hunks are
+    prefixed with `<new_line>: ` (matching `read_file`), while removed ('-') lines are
+    prefixed with `  -: ` so models cannot confuse deleted base line numbers with HEAD
+    line numbers. Non-hunk headers and raw snippets without hunk headers pass through
+    unchanged.
+    """
+    if not diff_text or "@@ -" not in diff_text:
+        return diff_text
+
+    out_lines: list[str] = []
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    new_line = 0
+
+    for raw_line in diff_text.splitlines(keepends=True):
+        line_no_nl = raw_line.rstrip("\r\n")
+        eol = raw_line[len(line_no_nl) :]
+
+        if not in_hunk:
+            m_hunk = _UNIFIED_HUNK_HEADER_RE.match(line_no_nl)
+            if m_hunk is not None:
+                old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                new_line = int(m_hunk.group(3))
+                new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+                in_hunk = old_rem > 0 or new_rem > 0
+            out_lines.append(raw_line)
+            continue
+
+        if line_no_nl.startswith(" ") and old_rem > 0 and new_rem > 0:
+            out_lines.append(f"{new_line}: {line_no_nl}{eol}")
+            new_line += 1
+            old_rem -= 1
+            new_rem -= 1
+        elif line_no_nl.startswith("+") and new_rem > 0:
+            out_lines.append(f"{new_line}: {line_no_nl}{eol}")
+            new_line += 1
+            new_rem -= 1
+        elif line_no_nl.startswith("-") and old_rem > 0:
+            out_lines.append(f"  -: {line_no_nl}{eol}")
+            old_rem -= 1
+        elif line_no_nl.startswith("\\"):
+            out_lines.append(raw_line)
+        else:
+            in_hunk = False
+            m_hunk = _UNIFIED_HUNK_HEADER_RE.match(line_no_nl)
+            if m_hunk is not None:
+                old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                new_line = int(m_hunk.group(3))
+                new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+                in_hunk = old_rem > 0 or new_rem > 0
+            out_lines.append(raw_line)
+            continue
+
+        if old_rem <= 0 and new_rem <= 0:
+            in_hunk = False
+
+    return "".join(out_lines)
+
+
 def format_audit_user_content(payload: DiffPayload) -> str:
     """Render untrusted commit metadata, diff stat, and diff wrapped in XML boundaries."""
     cleaned_pr_body = sanitize_pr_body(payload.pr_body)
@@ -525,6 +589,7 @@ def format_audit_user_content(payload: DiffPayload) -> str:
     if cleaned_pr_body and cleaned_pr_body != normalized_commit_body:
         pr_desc_block = f"\nPR description:\n{escape_tags(cleaned_pr_body)}\n"
     commit_msg_label = "Top commit message:" if len(payload.commit_subjects) > 1 else "Commit message:"
+    numbered_diff = annotate_diff_with_line_numbers(payload.diff)
     out = (
         "<commit_metadata>\n"
         f"{pr_title_line}"
@@ -539,7 +604,7 @@ def format_audit_user_content(payload: DiffPayload) -> str:
         f"{escape_tags(payload.diff_stat)}\n"
         "</diff_stat>\n\n"
         f'<diff mode="{html.escape(payload.diff_mode, quote=True)}">\n'
-        f"{escape_tags(payload.diff)}\n"
+        f"{escape_tags(numbered_diff)}\n"
         "</diff>\n"
     )
     if payload.ci_status:

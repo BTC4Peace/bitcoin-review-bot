@@ -2901,6 +2901,169 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(max_agy_active, 1, "Distinct agy_cli backends must serialize on shared lock")
             self.assertTrue(ds_overlapped_with_agy, "deepseek_api should still run concurrently with agy_cli")
 
+    def test_citation_verifier_option_a_repair_fast_path_and_fail_open_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            init_lines = ["// pad\n"] * 20
+            init_lines.append("void InitParameterInteraction() {\n")  # 21
+            init_lines.extend(["    // unrelated\n"] * 10)  # 22..31
+            init_lines.append("    SoftSetBoolArg(\"-listenonion\", false);\n")  # 32
+            init_lines.append("}\n")  # 33
+
+            base_sha = _init_git_repo(
+                clone_dir,
+                {
+                    "src/init.cpp": "".join(init_lines),
+                    "src/node/context.h": (
+                        "struct NodeContext {\n"  # 1
+                        "    int fee_estimator_man;\n"  # 2
+                        "    int tor_controller;\n"  # 3
+                        "};\n"  # 4
+                    ),
+                },
+                "Base",
+            )
+            head_sha = _commit_files(
+                clone_dir,
+                {
+                    "src/init.cpp": "".join(init_lines) + "// touch\n",
+                },
+                "Touch init",
+            )
+            cfg = _make_cfg(clone_dir, work_dir)
+            pr = PullRequestInfo(
+                number=515,
+                title="test: citation repair",
+                url="https://github.com/o/r/pull/515",
+                base_ref="master",
+                head_ref="pr-515",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            clean_review = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n"
+                "- Checks `tor_controller` at `src/node/context.h:3`.\n\n"
+                "<details>\n"
+                "<summary>Cross-Review Reconciliation</summary>\n\n"
+                "- `SoftSetBoolArg(\"-listenonion\", false)` at `src/init.cpp:32`.\n"
+                "</details>\n\n"
+                "Triage: routine"
+            )
+            drifted_review = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n"
+                "- Checks `tor_controller` at `src/node/context.h:2`.\n\n"
+                "<details>\n"
+                "<summary>Cross-Review Reconciliation</summary>\n\n"
+                "- `SoftSetBoolArg(\"-listenonion\", false)` at `src/init.cpp:25`.\n"
+                "</details>\n\n"
+                "Triage: routine"
+            )
+
+            # 1. Zero-cost fast path: clean citations trigger NO repair call
+            stub_a_clean = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b_clean = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", clean_review),
+                ],
+            )
+            res_clean = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_clean, "agy_cli": stub_b_clean},
+                sync_clone=False,
+            )
+            self.assertTrue(res_clean.ok)
+            self.assertEqual(len(stub_b_clean.requests), 2)
+            self.assertNotIn("Judge (Citation Repair)", res_clean.final_markdown)
+
+            # 2. Option A happy path: 2 drifted citations trigger 1-turn repair with snippets -> fixed
+            stub_a_fix = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b_fix = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", drifted_review),
+                    _stage_ok("Judge (Citation Repair)", "agy_cli", clean_review),
+                ],
+            )
+            res_fix = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_fix, "agy_cli": stub_b_fix},
+                sync_clone=False,
+            )
+            self.assertTrue(res_fix.ok)
+            self.assertEqual(len(stub_b_fix.requests), 3)
+            repair_req = stub_b_fix.requests[2]
+            self.assertEqual(repair_req.stage_name, "Judge (Citation Repair)")
+            self.assertEqual(repair_req.max_rounds, 2)
+            self.assertIn("<draft_review>", repair_req.user_content)
+            self.assertIn("<citation_mismatches>", repair_req.user_content)
+            self.assertIn("src/node/context.h:2", repair_req.user_content)
+            self.assertIn("src/init.cpp:25", repair_req.user_content)
+            self.assertIn("32:", repair_req.user_content)
+            self.assertIn("src/node/context.h:3", res_fix.final_markdown)
+            self.assertIn("src/init.cpp:32", res_fix.final_markdown)
+            self.assertIn("| Judge Citation Repair |", res_fix.final_markdown)
+            self.assertIn("citation_repair: fixed 2/2 mismatch(es) (remaining=0)", res_fix.bot_cycle_events)
+
+            # 3. Fail-open guard: repair flipping Triage is rejected and original body is kept
+            flipped_triage_repair = clean_review.replace("Triage: routine", "Triage: help-wanted")
+            stub_a_flip = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b_flip = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", drifted_review),
+                    _stage_ok("Judge (Citation Repair)", "agy_cli", flipped_triage_repair),
+                ],
+            )
+            res_flip = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_flip, "agy_cli": stub_b_flip},
+                sync_clone=False,
+            )
+            self.assertTrue(res_flip.ok)
+            self.assertFalse(res_flip.help_wanted)
+            self.assertIn("src/init.cpp:25", res_flip.final_markdown)
+            self.assertTrue(
+                any("altered Triage: verdict" in ev for ev in res_flip.bot_cycle_events),
+                msg=res_flip.bot_cycle_events,
+            )
+
+            # 4. Fail-open guard: repair backend error keeps original review without failing pipeline
+            stub_a_err = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b_err = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", drifted_review),
+                    _stage_fail("Judge (Citation Repair)", "agy_cli", "transient timeout"),
+                ],
+            )
+            res_err = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_err, "agy_cli": stub_b_err},
+                sync_clone=False,
+            )
+            self.assertTrue(res_err.ok)
+            self.assertIn("src/init.cpp:25", res_err.final_markdown)
+            self.assertIn("citation_repair: failed (fail-open to original)", res_err.bot_cycle_events)
+
 
 if __name__ == "__main__":
     unittest.main()

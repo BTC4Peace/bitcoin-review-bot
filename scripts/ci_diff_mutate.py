@@ -30,8 +30,9 @@ ELIGIBLE_ROOTS: tuple[str, ...] = (
 )
 
 MODULE_TEST_MAP: dict[str, list[str]] = {
-    # src/bitcoin_review_bot/ (28 modules)
+    # src/bitcoin_review_bot/ (29 modules)
     "src/bitcoin_review_bot/audit_worker.py": ["tests/unit/test_audit_worker_client.py"],
+    "src/bitcoin_review_bot/citation_verify.py": ["tests/unit/test_citation_verify.py"],
     "src/bitcoin_review_bot/cli.py": ["tests/unit/test_cli.py"],
     "src/bitcoin_review_bot/config.py": ["tests/unit/test_config.py", "tests/unit/test_deploy_config.py"],
     "src/bitcoin_review_bot/conflict_auditor.py": ["tests/unit/test_conflict_auditor.py"],

@@ -15,7 +15,13 @@ from typing import Any
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
+from bitcoin_review_bot.citation_verify import (
+    CitationIssue,
+    format_citation_mismatches_for_repair,
+    verify_review_citations,
+)
 from bitcoin_review_bot.config import BotConfig
+from bitcoin_review_bot.fs_utils import strip_code_fences, strip_details_blocks
 from bitcoin_review_bot.git_ops import (
     build_diff_context,
     ensure_detached_clone,
@@ -36,11 +42,14 @@ from bitcoin_review_bot.models import (
 from bitcoin_review_bot.prompt import (
     AUDIT_A_LENS,
     AUDIT_B_LENS,
+    CITATION_REPAIR_SYSTEM_PROMPT,
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
     TEST_HARNESS_SYSTEM_PROMPT,
+    _TRIAGE_RE,
+    _VERDICT_RISK_LINE_RE,
     assemble_review_markdown,
     detect_help_wanted,
     ensure_overlap_callout,
@@ -156,6 +165,46 @@ def _resolve_backend(
     if name not in cfg.backends:
         raise ValueError(f"Configured backend {name!r} not found in [backends].")
     return create_backend(name, cfg.backends[name])
+
+
+_HARD_CITATION_KINDS: frozenset[str] = frozenset(
+    {"path_traversal", "missing_file", "invalid_range", "out_of_bounds"}
+)
+
+
+def _validate_citation_repair(
+    original_body: str,
+    repaired_body: str,
+    before_issues: list[CitationIssue],
+    after_issues: list[CitationIssue],
+) -> tuple[bool, str]:
+    """Ensure a 1-turn citation repair preserved review structure/triage and reduced mismatches."""
+    if not repaired_body.strip():
+        return False, "empty repair response"
+    if len(original_body) >= 80 and len(repaired_body) < int(len(original_body) * 0.6):
+        return False, "repaired review unexpectedly truncated"
+
+    orig_visible = strip_code_fences(strip_details_blocks(original_body))
+    rep_visible = strip_code_fences(strip_details_blocks(repaired_body))
+
+    if _VERDICT_RISK_LINE_RE.search(orig_visible) and not _VERDICT_RISK_LINE_RE.search(rep_visible):
+        return False, "dropped > **Risk:** verdict callout"
+
+    orig_triage = _TRIAGE_RE.findall(orig_visible)
+    if orig_triage:
+        rep_triage = _TRIAGE_RE.findall(rep_visible)
+        if not rep_triage:
+            return False, "dropped Triage: line"
+        if detect_help_wanted(repaired_body) != detect_help_wanted(original_body):
+            return False, "altered Triage: verdict"
+
+    before_hard = sum(1 for item in before_issues if item.kind in _HARD_CITATION_KINDS)
+    after_hard = sum(1 for item in after_issues if item.kind in _HARD_CITATION_KINDS)
+    if after_hard > before_hard:
+        return False, f"introduced hard citation error(s) ({before_hard} -> {after_hard})"
+    if len(after_issues) >= len(before_issues):
+        return False, f"did not reduce citation mismatches ({len(before_issues)} -> {len(after_issues)})"
+    return True, ""
 
 
 def _run_stage_safe(
@@ -1356,6 +1405,95 @@ def run_review_pipeline(
         keep_repro_verified=has_verified_repro,
         keep_dynamic_tags=True,
     )
+
+    if judge_res is not None and judge_res.ok and cfg.repository.clone_dir.is_dir():
+        citation_issues = verify_review_citations(
+            clean_body,
+            repo_root=cfg.repository.clone_dir,
+            head_sha=pr.head_sha,
+            diff_text=payload.diff,
+        )
+        if citation_issues:
+            mismatch_block = format_citation_mismatches_for_repair(citation_issues)
+            repair_user = (
+                f"<draft_review>\n{escape_tags(clean_body)}\n</draft_review>\n\n"
+                f"<citation_mismatches>\n{escape_tags(mismatch_block)}\n</citation_mismatches>\n"
+            )
+            req_repair = StageRequest(
+                stage_name="Judge (Citation Repair)",
+                mode="synthesize",
+                system_prompt=CITATION_REPAIR_SYSTEM_PROMPT,
+                user_content=repair_user,
+                repo_root=cfg.repository.clone_dir,
+                work_dir=cfg.repository.work_dir,
+                max_rounds=2,
+                soft_timeout_s=min(90.0, cfg.pipeline.judge_soft_timeout_s),
+                hard_timeout_s=min(120.0, cfg.pipeline.judge_hard_timeout_s),
+            )
+            _log_pipeline(
+                f"PR #{pr.number}: citation verifier detected {len(citation_issues)} mismatch(es); "
+                f"running Judge (Citation Repair) ({cfg.pipeline.judge})...",
+                extra_secrets,
+            )
+            repair_res = _run_stage_safe(backend_judge, req_repair, extra_secrets=extra_secrets)
+            stages.append(
+                (
+                    "Judge (Citation Repair)",
+                    repair_res.model or cfg.pipeline.judge,
+                    repair_res.usage,
+                    repair_res.elapsed_s,
+                    repair_res.rounds_used,
+                )
+            )
+            if repair_res.ok and repair_res.body:
+                repaired_clean = strip_leading_review_preamble(
+                    sanitize_markdown(repair_res.body, repo_root=cfg.repository.clone_dir)
+                ).strip()
+                repaired_clean = strip_provenance_tags(
+                    repaired_clean,
+                    keep_repro_verified=has_verified_repro,
+                    keep_dynamic_tags=True,
+                )
+                after_issues = verify_review_citations(
+                    repaired_clean,
+                    repo_root=cfg.repository.clone_dir,
+                    head_sha=pr.head_sha,
+                    diff_text=payload.diff,
+                )
+                accepted, reject_reason = _validate_citation_repair(
+                    clean_body,
+                    repaired_clean,
+                    citation_issues,
+                    after_issues,
+                )
+                if accepted:
+                    fixed_count = len(citation_issues) - len(after_issues)
+                    clean_body = repaired_clean
+                    cycle_events.append(
+                        f"citation_repair: fixed {fixed_count}/{len(citation_issues)} mismatch(es) "
+                        f"(remaining={len(after_issues)})"
+                    )
+                    _log_pipeline(
+                        f"PR #{pr.number}: {_format_stage_summary('Judge (Citation Repair)', repair_res)} "
+                        f"[fixed {fixed_count}/{len(citation_issues)}]",
+                        extra_secrets,
+                    )
+                else:
+                    cycle_events.append(
+                        f"citation_repair: rejected ({reject_reason}; fail-open to original)"
+                    )
+                    _log_pipeline(
+                        f"PR #{pr.number}: Judge (Citation Repair) rejected ({reject_reason}); "
+                        "keeping original review.",
+                        extra_secrets,
+                    )
+            else:
+                fail_msg = redact_secrets(repair_res.error or "empty response", extra_secrets)
+                cycle_events.append("citation_repair: failed (fail-open to original)")
+                _log_pipeline(
+                    f"PR #{pr.number}: Judge (Citation Repair) failed (fail-open to original): {fail_msg}",
+                    extra_secrets,
+                )
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:

@@ -1,0 +1,896 @@
+"""Deterministic pre-publish citation verification against the reviewed repository checkout."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Literal
+
+from bitcoin_review_bot.fs_utils import is_symlink_or_reparse
+from bitcoin_review_bot.git_ops import run_git
+
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_MAX_CITED_FILE_BYTES = 5 * 1024 * 1024
+_MAX_ISSUES_IN_REPORT = 20
+_MAX_SNIPPET_LINE_CHARS = 180
+
+_KNOWN_PATH_PREFIXES = r"(?:src|test|ci|depends|doc|contrib|cmake|share|\.github)"
+_CITATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])"
+    rf"(?P<path>{_KNOWN_PATH_PREFIXES}/[A-Za-z0-9_./-]*[A-Za-z0-9_-]|CMakeLists\.txt)"
+    r"(?:"
+    r":(?P<colon_start>\d+)(?:[-–](?P<colon_end>\d+))?"
+    r"|#L(?P<hash_start>\d+)(?:[-–]L?(?P<hash_end>\d+))?"
+    r")(?![0-9A-Za-z_])"
+)
+_BLOCKQUOTE_FENCE_RE = re.compile(r"^([ \t]*(?:>[ \t]?)*)[ \t]*(`{3,}|~{3,})")
+_INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
+_QUOTED_LITERAL_RE = re.compile(r'(["\'])([^"\'\r\n]{4,80})\1')
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\.[ \t]+|;[ \t]+|[ \t]+—[ \t]+|[ \t]+\|[ \t]+)")
+_CONJUNCTION_ONLY_RE = re.compile(r"^[ \t`()'\".,/]*(?:and|or|,|/|&|–|-)?[ \t`()'\".,/]*$", re.IGNORECASE)
+_REFUTATION_BEFORE_RE = re.compile(
+    r"\b(?:mis-?cited|wrong\s+line|incorrect(?:ly)?\s+cited|stale\s+(?:line|citation)|"
+    r"shifted|drifted|instead\s+of|corrected\s+from|not\s+at)\b",
+    re.IGNORECASE,
+)
+_REFUTATION_AFTER_RE = re.compile(
+    r"\b(?:actually|should\s+be|is\s+(?:wrong|stale|shifted|drifted|incorrect)|"
+    r"not\s+at|corrected\s+to)\b",
+    re.IGNORECASE,
+)
+_REMOVAL_CUE_RE = re.compile(
+    r"\b(?:remov(?:e|ed|es|ing)|delet(?:e|ed|es|ing)|dropp(?:ed|ing)|"
+    r"prun(?:e|ed|es|ing)|replac(?:e|ed|es|ing)|no\s+longer)\b",
+    re.IGNORECASE,
+)
+_CLI_COMMAND_PREFIX_RE = re.compile(
+    r"^(?:git|ctest|cmake|make|ninja|python3?|pytest|bash|sh|clang|gcc|g\+\+|valgrind|ruff|mypy)\s+",
+    re.IGNORECASE,
+)
+_FILE_LIKE_CODE_RE = re.compile(
+    r"(?:^|/)[A-Za-z0-9_.-]+\.(?:cpp|cc|cxx|c|h|hpp|hh|py|md|mk|cmake|sh|yml|yaml|json|toml|patch|in|txt|ts|js)\b",
+    re.IGNORECASE,
+)
+_DECL_HEADER_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"BOOST_(?:AUTO|FIXTURE)_TEST_(?:CASE|SUITE)\b"
+    r"|FUZZ_TARGET(?:_INIT)?\b"
+    r"|(?:async[ \t]+)?def[ \t]+[A-Za-z_]"
+    r"|(?:class|struct|namespace|enum(?:\s+class)?)[ \t]+[A-Za-z_]"
+    r"|(?:template\s*<[^>]*>\s*)?(?:(?:inline|static|virtual|constexpr|explicit|friend|extern)\s+)*"
+    r"[A-Za-z_~][A-Za-z0-9_:<>*&\s]+\([^;]*\)\s*(?:const\b|noexcept\b|override\b|final\b|->\s*[^{;]+)*\s*\{?[ \t]*$"
+    r")"
+)
+_DIFF_FILE_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
+_DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+_STOPWORD_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "nullptr",
+        "none",
+        "self",
+        "this",
+        "const",
+        "auto",
+        "void",
+        "bool",
+        "char",
+        "int",
+        "long",
+        "short",
+        "float",
+        "double",
+        "unsigned",
+        "signed",
+        "size_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "std",
+        "string",
+        "string_view",
+        "vector",
+        "map",
+        "set",
+        "list",
+        "dict",
+        "tuple",
+        "optional",
+        "unique_ptr",
+        "shared_ptr",
+        "make_unique",
+        "make_shared",
+        "return",
+        "class",
+        "struct",
+        "enum",
+        "namespace",
+        "public",
+        "private",
+        "protected",
+        "static",
+        "inline",
+        "virtual",
+        "override",
+        "final",
+        "constexpr",
+        "noexcept",
+        "explicit",
+        "typename",
+        "template",
+        "using",
+        "typedef",
+        "sizeof",
+        "assert",
+        "try",
+        "catch",
+        "throw",
+        "except",
+        "raise",
+        "import",
+        "from",
+        "def",
+        "async",
+        "await",
+        "yield",
+        "pass",
+        "break",
+        "continue",
+        "while",
+        "for",
+        "else",
+        "elif",
+        "with",
+        "lambda",
+        "not",
+        "and",
+        "or",
+        "bug",
+        "risk",
+        "nit",
+        "follow_up",
+        "help_wanted",
+        "routine",
+        "code_reading",
+        "dynamic_repro",
+        "mutation_survivor",
+        "repro_verified",
+        "head",
+        "base",
+        "master",
+        "main",
+        "diff",
+        "test",
+        "tests",
+        "line",
+        "lines",
+        "file",
+        "files",
+        "todo",
+        "note",
+        "warn",
+        "warning",
+        "info",
+        "debug",
+        "error",
+        "fail",
+        "skip",
+        "skipped",
+        "timeout",
+        "asan",
+        "ubsan",
+        "tsan",
+        "lsan",
+        "json",
+        "http",
+        "https",
+        "html",
+        "utf8",
+        "ascii",
+        "cmake",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CitationIssue:
+    """Single deterministic citation error or symbol-line drift detected in a review draft."""
+
+    kind: Literal[
+        "path_traversal",
+        "missing_file",
+        "invalid_range",
+        "out_of_bounds",
+        "symbol_mismatch",
+    ]
+    rel_path: str
+    start_line: int
+    end_line: int
+    raw_citation: str
+    detail: str
+    cited_snippet: str = ""
+    suggested_lines: tuple[int, ...] = ()
+    suggested_snippet: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _Anchor:
+    text: str
+    is_literal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedCitation:
+    rel_path: str
+    start_line: int
+    end_line: int
+    raw_citation: str
+    clause: str
+    anchors: tuple[_Anchor, ...]
+    is_refutation: bool
+    is_removal: bool
+
+
+def _resolve_repo_read_mode(
+    repo_root: Path | None,
+    head_sha: str,
+) -> Literal["disk", "git_show", "skip"]:
+    if repo_root is None:
+        return "skip"
+    try:
+        if not repo_root.is_dir():
+            return "skip"
+    except OSError:
+        return "skip"
+
+    clean_sha = (head_sha or "").strip()
+    if not clean_sha:
+        return "disk"
+    if not _GIT_SHA_RE.fullmatch(clean_sha):
+        return "skip"
+
+    try:
+        head_proc = run_git(["rev-parse", "HEAD"], cwd=repo_root, check=False, timeout_s=10.0)
+    except (OSError, subprocess.SubprocessError):
+        return "skip"
+
+    if head_proc.returncode != 0:
+        return "skip"
+
+    current_head = head_proc.stdout.strip().lower()
+    target_sha = clean_sha.lower()
+    if current_head and (
+        current_head == target_sha
+        or current_head.startswith(target_sha)
+        or target_sha.startswith(current_head)
+    ):
+        return "disk"
+
+    try:
+        cat_proc = run_git(
+            ["cat-file", "-e", f"{clean_sha}^{{commit}}"],
+            cwd=repo_root,
+            check=False,
+            timeout_s=10.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "skip"
+
+    return "git_show" if cat_proc.returncode == 0 else "skip"
+
+
+def _load_repo_file_lines(
+    rel_path: str,
+    *,
+    repo_root: Path,
+    read_mode: Literal["disk", "git_show"],
+    head_sha: str,
+) -> tuple[list[str] | None, bool, bool]:
+    """Return (lines_or_none, escaped_root, too_large)."""
+    if read_mode == "disk":
+        try:
+            resolved_root = repo_root.resolve()
+            raw_candidate = resolved_root / rel_path
+            if is_symlink_or_reparse(raw_candidate):
+                return None, True, False
+            candidate = raw_candidate.resolve()
+            if not candidate.is_relative_to(resolved_root):
+                return None, True, False
+            if not candidate.is_file():
+                return None, False, False
+            if candidate.stat().st_size > _MAX_CITED_FILE_BYTES:
+                return None, False, True
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+            return text.splitlines(), False, False
+        except OSError:
+            return None, False, False
+
+    try:
+        proc = run_git(
+            ["show", f"{head_sha.strip()}:{rel_path}"],
+            cwd=repo_root,
+            check=False,
+            timeout_s=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, False, False
+    if proc.returncode != 0:
+        return None, False, False
+    if len(proc.stdout.encode("utf-8", errors="replace")) > _MAX_CITED_FILE_BYTES:
+        return None, False, True
+    return proc.stdout.splitlines(), False, False
+
+
+def _parse_diff_removals(diff_text: str) -> tuple[set[str], dict[str, list[tuple[int, str]]]]:
+    """Extract deleted file paths and (approx_new_line, removed_line) entries from a unified diff."""
+    deleted_files: set[str] = set()
+    removed_lines: dict[str, list[tuple[int, str]]] = {}
+    if not diff_text:
+        return deleted_files, removed_lines
+
+    cur_old_path = ""
+    cur_new_path = ""
+    in_hunk = False
+    old_rem = 0
+    new_rem = 0
+    new_line = 0
+
+    for raw_line in diff_text.splitlines():
+        m_hdr = _DIFF_FILE_HEADER_RE.match(raw_line)
+        if m_hdr is not None:
+            cur_old_path = m_hdr.group(1)
+            cur_new_path = m_hdr.group(2)
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if raw_line == "+++ /dev/null" and cur_old_path:
+                deleted_files.add(cur_old_path)
+                continue
+            m_hunk = _DIFF_HUNK_RE.match(raw_line)
+            if m_hunk is not None:
+                old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                new_line = int(m_hunk.group(3))
+                new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+                in_hunk = old_rem > 0 or new_rem > 0
+            continue
+
+        if raw_line.startswith(" ") and old_rem > 0 and new_rem > 0:
+            new_line += 1
+            old_rem -= 1
+            new_rem -= 1
+        elif raw_line.startswith("+") and new_rem > 0:
+            new_line += 1
+            new_rem -= 1
+        elif raw_line.startswith("-") and old_rem > 0:
+            target_path = cur_new_path or cur_old_path
+            if target_path:
+                removed_lines.setdefault(target_path, []).append((new_line, raw_line[1:]))
+            old_rem -= 1
+        elif raw_line.startswith("\\"):
+            pass
+        else:
+            in_hunk = False
+
+        if old_rem <= 0 and new_rem <= 0:
+            in_hunk = False
+
+    return deleted_files, removed_lines
+
+
+def _is_distinctive_identifier(token: str) -> bool:
+    """Return True for code-specific identifiers (CamelCase, snake_case, C-prefixed types)."""
+    if len(token) < 4:
+        return False
+    low = token.lower()
+    if low in _STOPWORD_IDENTIFIERS:
+        return False
+    if "_" in token:
+        # Require at least one letter and avoid leading/trailing-only underscores like __x
+        stripped = token.strip("_")
+        if len(stripped) < 4 or stripped.lower() in _STOPWORD_IDENTIFIERS:
+            return False
+        return "_" in stripped or any(ch.isupper() for ch in stripped)
+    if re.search(r"[a-z][A-Z]", token):
+        return True
+    if re.match(r"^[A-Z]{2,}[a-z]{2,}", token):
+        return True
+    return False
+
+
+def _extract_anchors_from_clause(clause: str) -> tuple[_Anchor, ...]:
+    """Extract verifiable code symbol and quoted string anchors from inline code spans."""
+    anchors: list[_Anchor] = []
+    seen: set[tuple[str, bool]] = set()
+
+    for m_code in _INLINE_CODE_RE.finditer(clause):
+        code = m_code.group(1).strip()
+        if not code or len(code) > 120:
+            continue
+        # Skip spans that are themselves citations, file paths, or shell commands
+        if _CITATION_RE.search(code):
+            continue
+        if _CLI_COMMAND_PREFIX_RE.match(code):
+            continue
+        if "/" in code and _FILE_LIKE_CODE_RE.search(code):
+            continue
+        if code.startswith(("[", "(")) and code.endswith(("]", ")")):
+            continue
+
+        # 1. Quoted string literals inside code expressions, e.g. SoftSetBoolArg("-listenonion", false)
+        for m_lit in _QUOTED_LITERAL_RE.finditer(code):
+            lit_full = m_lit.group(0)
+            lit_inner = m_lit.group(2)
+            if any(ch.isalnum() for ch in lit_inner) and (lit_full, True) not in seen:
+                seen.add((lit_full, True))
+                anchors.append(_Anchor(text=lit_full, is_literal=True))
+
+        # 2. Distinctive identifiers (skip pure file names like util.py)
+        if _FILE_LIKE_CODE_RE.fullmatch(code):
+            continue
+        for m_id in _IDENTIFIER_RE.finditer(code):
+            ident = m_id.group(0)
+            if _is_distinctive_identifier(ident) and (ident, False) not in seen:
+                seen.add((ident, False))
+                anchors.append(_Anchor(text=ident, is_literal=False))
+
+    return tuple(anchors)
+
+
+def _is_inside_url(line: str, pos: int) -> bool:
+    """Return True if index `pos` sits inside an unspaced URL token (http://, https://, file://)."""
+    left = pos
+    while left > 0 and not line[left - 1].isspace() and line[left - 1] not in ("(", "[", "<", "`", '"', "'"):
+        left -= 1
+    prefix = line[left:pos].lower()
+    return "://" in prefix
+
+
+def _strip_html_comments_preserving_lines(text: str) -> str:
+    """Replace HTML comments with spaces while keeping line breaks intact."""
+    return re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+
+
+def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitation]:
+    """Scan review Markdown (including <details>, excluding code fences & HTML comments) for citations."""
+    if not review_markdown:
+        return []
+
+    cleaned = _strip_html_comments_preserving_lines(review_markdown)
+    parsed: list[_ParsedCitation] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_quote_depth = 0
+    in_stats_details = False
+
+    for line in cleaned.splitlines():
+        if in_fence:
+            if fence_quote_depth > 0:
+                leading_quotes = re.match(r"^[ \t]*(?:>[ \t]?)*", line)
+                cur_depth = leading_quotes.group(0).count(">") if leading_quotes else 0
+                if cur_depth < fence_quote_depth:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_quote_depth = 0
+            if in_fence:
+                m_close = _BLOCKQUOTE_FENCE_RE.match(line)
+                if (
+                    m_close is not None
+                    and m_close.group(1).count(">") == fence_quote_depth
+                    and m_close.group(2)[0] == fence_char
+                    and len(m_close.group(2)) >= fence_len
+                    and line[m_close.end() :].strip() == ""
+                ):
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_quote_depth = 0
+                continue
+
+        m_open = _BLOCKQUOTE_FENCE_RE.match(line)
+        if m_open is not None:
+            marker = m_open.group(2)
+            trailing = line[m_open.end() :]
+            if not (marker[0] == "`" and "`" in trailing):
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_quote_depth = m_open.group(1).count(">")
+                continue
+
+        if "Token Usage & Review Stats" in line:
+            in_stats_details = True
+            continue
+        if in_stats_details:
+            if "</details>" in line.lower():
+                in_stats_details = False
+            continue
+
+        matches = [m for m in _CITATION_RE.finditer(line) if not _is_inside_url(line, m.start())]
+        if not matches:
+            continue
+
+        # Group contiguous same-file citations separated only by conjunctions ("and", ",", "/")
+        # so e.g. "`src/init.cpp:801-813` and `src/init.cpp:809` for `SoftSetBoolArg`" share anchors.
+        groups: list[list[re.Match[str]]] = []
+        for match in matches:
+            if groups:
+                prev = groups[-1][-1]
+                between = line[prev.end() : match.start()]
+                if prev.group("path") == match.group("path") and _CONJUNCTION_ONLY_RE.fullmatch(between):
+                    groups[-1].append(match)
+                    continue
+            groups.append([match])
+
+        for g_idx, grp in enumerate(groups):
+            grp_start = grp[0].start()
+            grp_end = grp[-1].end()
+
+            left_limit = groups[g_idx - 1][-1].end() if g_idx > 0 else 0
+            right_limit = groups[g_idx + 1][0].start() if g_idx + 1 < len(groups) else len(line)
+
+            # Tighten clause to nearest sentence/table boundary within [left_limit, right_limit]
+            left_text = line[left_limit:grp_start]
+            last_sep = None
+            for m_sep in _CLAUSE_SPLIT_RE.finditer(left_text):
+                last_sep = m_sep
+            clause_start = left_limit + (last_sep.end() if last_sep is not None else 0)
+            clause_start = max(clause_start, grp_start - 140)
+
+            right_text = line[grp_end:right_limit]
+            first_sep = _CLAUSE_SPLIT_RE.search(right_text)
+            clause_end = grp_end + (first_sep.start() if first_sep is not None else len(right_text))
+            clause_end = min(clause_end, grp_end + 140)
+
+            clause = line[clause_start:clause_end]
+            anchors = _extract_anchors_from_clause(clause)
+
+            rel_path_grp = grp[0].group("path")
+            same_file_other = any(
+                other_g_idx != g_idx and other_grp[0].group("path") == rel_path_grp
+                for other_g_idx, other_grp in enumerate(groups)
+            )
+            before_window = line[max(0, grp_start - 50) : grp_start]
+            after_window = line[grp_end : min(len(line), grp_end + 45)]
+            is_refutation = same_file_other and bool(
+                _REFUTATION_BEFORE_RE.search(before_window)
+                or _REFUTATION_AFTER_RE.search(after_window)
+            )
+            is_removal = bool(_REMOVAL_CUE_RE.search(clause))
+
+            for m in grp:
+                rel_path = m.group("path")
+                raw_start = m.group("colon_start") or m.group("hash_start")
+                raw_end = m.group("colon_end") or m.group("hash_end")
+                if raw_start is None:
+                    continue
+                start_line = int(raw_start)
+                end_line = int(raw_end) if raw_end is not None else start_line
+                parsed.append(
+                    _ParsedCitation(
+                        rel_path=rel_path,
+                        start_line=start_line,
+                        end_line=end_line,
+                        raw_citation=m.group(0),
+                        clause=clause,
+                        anchors=anchors,
+                        is_refutation=is_refutation,
+                        is_removal=is_removal,
+                    )
+                )
+
+    return parsed
+
+
+def _anchor_matches_line(anchor: _Anchor, line_text: str) -> bool:
+    if anchor.is_literal:
+        return anchor.text in line_text
+    return (
+        re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(anchor.text)}(?![A-Za-z0-9_])",
+            line_text,
+        )
+        is not None
+    )
+
+
+def _format_snippet(file_lines: list[str], start_line: int, end_line: int, *, max_lines: int = 4) -> str:
+    lo = max(1, start_line)
+    hi = min(len(file_lines), end_line)
+    if lo > hi:
+        return ""
+    total = hi - lo + 1
+    out: list[str] = []
+    if total <= max_lines:
+        indices = list(range(lo, hi + 1))
+    else:
+        head_n = max(1, max_lines - 1)
+        indices = list(range(lo, lo + head_n)) + [hi]
+    prev_idx = 0
+    for idx in indices:
+        if prev_idx and idx > prev_idx + 1:
+            out.append("    ...")
+        raw = file_lines[idx - 1].rstrip("\r\n")
+        if len(raw) > _MAX_SNIPPET_LINE_CHARS:
+            raw = raw[: _MAX_SNIPPET_LINE_CHARS - 3] + "..."
+        out.append(f"  {idx}: {raw}")
+        prev_idx = idx
+    return "\n".join(out)
+
+
+def verify_review_citations(
+    review_markdown: str,
+    *,
+    repo_root: Path | None,
+    head_sha: str = "",
+    diff_text: str = "",
+) -> list[CitationIssue]:
+    """Deterministically verify file existence, line bounds, and symbol-at-line fidelity.
+
+    Checks citations both outside and inside `<details>` (excluding fenced code blocks,
+    HTML comments, and the stats table). Designed for near-zero false positives:
+    - Files deleted by the PR diff are not flagged as missing.
+    - Enclosing function/class names above a cited body line are not flagged as drifted
+      (except an off-by-1 citation landing on a bare `{` directly below the signature).
+    - Test/function header citations describing symbols inside their body are accepted.
+    - Explicit refutations of an auditor's wrong line paired with the corrected citation
+      on the same line are skipped.
+    """
+    citations = _extract_citations_with_context(review_markdown)
+    if not citations:
+        return []
+
+    read_mode = _resolve_repo_read_mode(repo_root, head_sha)
+    deleted_files, removed_by_file = _parse_diff_removals(diff_text)
+    file_cache: dict[str, tuple[list[str] | None, bool, bool]] = {}
+
+    issues: list[CitationIssue] = []
+    seen_keys: set[tuple[str, str, int, int]] = set()
+
+    def _add_issue(issue: CitationIssue) -> None:
+        key = (issue.kind, issue.rel_path, issue.start_line, issue.end_line)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            issues.append(issue)
+
+    for cit in citations:
+        if cit.is_refutation:
+            continue
+
+        posix_parts = PurePosixPath(cit.rel_path).parts
+        if ".." in posix_parts or cit.rel_path.startswith("/"):
+            _add_issue(
+                CitationIssue(
+                    kind="path_traversal",
+                    rel_path=cit.rel_path,
+                    start_line=cit.start_line,
+                    end_line=cit.end_line,
+                    raw_citation=cit.raw_citation,
+                    detail=f"Citation path `{cit.raw_citation}` contains path traversal.",
+                )
+            )
+            continue
+
+        if cit.start_line < 1 or cit.end_line < cit.start_line:
+            _add_issue(
+                CitationIssue(
+                    kind="invalid_range",
+                    rel_path=cit.rel_path,
+                    start_line=cit.start_line,
+                    end_line=cit.end_line,
+                    raw_citation=cit.raw_citation,
+                    detail=(
+                        f"Citation `{cit.raw_citation}` has an invalid line range "
+                        f"({cit.start_line}..{cit.end_line})."
+                    ),
+                )
+            )
+            continue
+
+        if read_mode == "skip" or repo_root is None:
+            continue
+
+        if cit.rel_path not in file_cache:
+            file_cache[cit.rel_path] = _load_repo_file_lines(
+                cit.rel_path,
+                repo_root=repo_root,
+                read_mode=read_mode,
+                head_sha=head_sha,
+            )
+        file_lines, escaped_root, too_large = file_cache[cit.rel_path]
+
+        if escaped_root:
+            _add_issue(
+                CitationIssue(
+                    kind="path_traversal",
+                    rel_path=cit.rel_path,
+                    start_line=cit.start_line,
+                    end_line=cit.end_line,
+                    raw_citation=cit.raw_citation,
+                    detail=f"Citation `{cit.raw_citation}` escapes the repository root.",
+                )
+            )
+            continue
+
+        if too_large:
+            continue
+
+        if file_lines is None:
+            if cit.rel_path in deleted_files:
+                continue
+            _add_issue(
+                CitationIssue(
+                    kind="missing_file",
+                    rel_path=cit.rel_path,
+                    start_line=cit.start_line,
+                    end_line=cit.end_line,
+                    raw_citation=cit.raw_citation,
+                    detail=f"Cited file `{cit.rel_path}` does not exist at the reviewed commit.",
+                )
+            )
+            continue
+
+        total_lines = len(file_lines)
+        if cit.start_line > total_lines or cit.end_line > total_lines:
+            _add_issue(
+                CitationIssue(
+                    kind="out_of_bounds",
+                    rel_path=cit.rel_path,
+                    start_line=cit.start_line,
+                    end_line=cit.end_line,
+                    raw_citation=cit.raw_citation,
+                    detail=(
+                        f"Citation `{cit.raw_citation}` is out of bounds "
+                        f"(`{cit.rel_path}` has {total_lines} lines)."
+                    ),
+                )
+            )
+            continue
+
+        if not cit.anchors:
+            continue
+
+        cited_slice = file_lines[cit.start_line - 1 : cit.end_line]
+        if any(
+            _anchor_matches_line(anchor, ln_text)
+            for anchor in cit.anchors
+            for ln_text in cited_slice
+        ):
+            continue
+
+        # Single-line declaration header citing a symbol used inside that block/test body
+        if cit.start_line == cit.end_line and _DECL_HEADER_RE.match(file_lines[cit.start_line - 1]):
+            body_end = min(total_lines, cit.start_line + 60)
+            body_slice = file_lines[cit.start_line:body_end]
+            if any(
+                _anchor_matches_line(anchor, ln_text)
+                for anchor in cit.anchors
+                for ln_text in body_slice
+            ):
+                continue
+
+        # Removed symbol in the diff hunk covering this citation
+        if cit.is_removal and cit.rel_path in removed_by_file:
+            nearby_removed = [
+                text
+                for approx_ln, text in removed_by_file[cit.rel_path]
+                if cit.start_line - 15 <= approx_ln <= cit.end_line + 15
+            ]
+            if any(
+                _anchor_matches_line(anchor, rem_text)
+                for anchor in cit.anchors
+                for rem_text in nearby_removed
+            ):
+                continue
+
+        # Check whether any anchor actually lives elsewhere in this exact file
+        mismatched_anchors: list[tuple[int, int, int, _Anchor]] = []
+        # tuple: (distance, occurrence_count, nearest_line, anchor)
+        for anchor in cit.anchors:
+            match_lines = [
+                idx + 1
+                for idx, ln_text in enumerate(file_lines)
+                if _anchor_matches_line(anchor, ln_text)
+            ]
+            if not match_lines:
+                continue
+
+            dist, nearest = min(
+                (
+                    (
+                        0
+                        if cit.start_line <= ln <= cit.end_line
+                        else min(abs(ln - cit.start_line), abs(ln - cit.end_line)),
+                        ln,
+                    )
+                    for ln in match_lines
+                )
+            )
+
+            # Exempt enclosing function/class/namespace declaration headers above the cited body line,
+            # EXCEPT an off-by-1 citation that starts on a bare opening brace directly under the signature.
+            if nearest < cit.start_line and _DECL_HEADER_RE.match(file_lines[nearest - 1]):
+                first_cited_stripped = file_lines[cit.start_line - 1].strip()
+                is_off_by_one_brace = (
+                    cit.start_line == nearest + 1
+                    and first_cited_stripped in ("{", "const", "noexcept", "override", "final")
+                )
+                if not is_off_by_one_brace:
+                    continue
+
+            mismatched_anchors.append((dist, len(match_lines), nearest, anchor))
+
+        if not mismatched_anchors:
+            continue
+
+        # Prioritize most specific (rarest + nearest) drifted anchors
+        mismatched_anchors.sort(key=lambda item: (item[0] > 200, item[1], item[0]))
+        best_dist, _, best_line, _ = mismatched_anchors[0]
+        anchor_labels = ", ".join(f"`{item[3].text}`" for item in mismatched_anchors[:3])
+        suggested_lines = tuple(dict.fromkeys(item[2] for item in mismatched_anchors[:3]))
+
+        cited_snippet = _format_snippet(file_lines, cit.start_line, cit.end_line, max_lines=4)
+        suggested_snippet = _format_snippet(
+            file_lines,
+            max(1, best_line - 1),
+            min(total_lines, best_line + 1),
+            max_lines=3,
+        )
+        _add_issue(
+            CitationIssue(
+                kind="symbol_mismatch",
+                rel_path=cit.rel_path,
+                start_line=cit.start_line,
+                end_line=cit.end_line,
+                raw_citation=cit.raw_citation,
+                detail=(
+                    f"Citation `{cit.raw_citation}` does not contain {anchor_labels} "
+                    f"(nearest match in `{cit.rel_path}` is at line {best_line}, off by {best_dist} line(s))."
+                ),
+                cited_snippet=cited_snippet,
+                suggested_lines=suggested_lines,
+                suggested_snippet=suggested_snippet,
+            )
+        )
+
+    return issues
+
+
+def format_citation_mismatches_for_repair(
+    issues: list[CitationIssue],
+    *,
+    max_issues: int = _MAX_ISSUES_IN_REPORT,
+) -> str:
+    """Render deterministic citation mismatches and ground-truth snippets for a 1-turn Judge repair."""
+    if not issues:
+        return ""
+
+    blocks: list[str] = []
+    shown = issues[: max(1, max_issues)]
+    for idx, issue in enumerate(shown, start=1):
+        lines = [f"{idx}. [{issue.kind}] {issue.detail}"]
+        if issue.cited_snippet:
+            lines.append("   Actual code at cited line(s):")
+            lines.append(issue.cited_snippet)
+        if issue.suggested_snippet:
+            loc = ", ".join(str(n) for n in issue.suggested_lines)
+            lines.append(f"   Nearest match in `{issue.rel_path}` (line {loc}):")
+            lines.append(issue.suggested_snippet)
+        blocks.append("\n".join(lines))
+
+    if len(issues) > len(shown):
+        blocks.append(f"... (+{len(issues) - len(shown)} more citation mismatch(es) omitted)")
+
+    return "\n\n".join(blocks)

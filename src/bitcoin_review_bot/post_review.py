@@ -24,7 +24,7 @@ from bitcoin_review_bot.fs_utils import (
     strip_details_blocks,
     truncate_utf8,
 )
-from bitcoin_review_bot.git_ops import escape_tags, run_git
+from bitcoin_review_bot.git_ops import annotate_diff_with_line_numbers, escape_tags, run_git
 from bitcoin_review_bot.models import (
     DiffPayload,
     DynamicVerificationResult,
@@ -84,6 +84,7 @@ _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b\d{2}_(?:diff|ci_status|static_analysis|historical_bugs|conflict_resolution|"
         r"overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|"
         r"audit_a|audit_b|test_audit|judge_pass1|repro_verification|"
+        r"draft_review|citation_mismatches|"
         r"posted_review|post_review_hygiene|worker_logs|bot_stats)"
         r"\.(?:txt|md)\b",
         re.IGNORECASE,
@@ -982,7 +983,8 @@ def build_post_review_user_content(
 
     if eff_payload is not None and eff_payload.diff:
         diff_mode = eff_payload.diff_mode or "unknown"
-        bounded_diff = _truncate_utf8(eff_payload.diff, max_diff_bytes)
+        numbered_diff = annotate_diff_with_line_numbers(eff_payload.diff)
+        bounded_diff = _truncate_utf8(numbered_diff, max_diff_bytes)
         sections.append(
             f'<diff mode="{html.escape(diff_mode, quote=True)}">\n'
             f"{escape_tags(bounded_diff)}\n"

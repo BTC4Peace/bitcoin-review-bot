@@ -12,6 +12,7 @@ from bitcoin_review_bot.git_ops import (
     _inject_diff_safety_flags,
     _inject_no_ext_diff,
     _validate_repo_url,
+    annotate_diff_with_line_numbers,
     build_diff_context,
     build_previous_review_delta,
     ensure_detached_clone,
@@ -988,6 +989,65 @@ class GitOpsUnitTests(unittest.TestCase):
             self.assertIn("build: Drop LSArchitecturePriority", rendered)
             self.assertIn("Top commit message:", rendered)
             self.assertIn("PR description:\nUpstream commit:", rendered)
+
+    def test_annotate_diff_with_line_numbers_and_rendered_diff(self) -> None:
+        raw_diff = (
+            "diff --git a/src/init.cpp b/src/init.cpp\n"
+            "index 111..222 100644\n"
+            "--- a/src/init.cpp\n"
+            "+++ b/src/init.cpp\n"
+            "@@ -835,4 +835,5 @@ void InitParameterInteraction()\n"
+            " void foo() {\n"
+            "-    old_call();\n"
+            "+    new_call();\n"
+            "+    SoftSetBoolArg(\"-listenonion\", false);\n"
+            " }\n"
+            "\\ No newline at end of file\n"
+            "diff --git a/doc/notes.md b/doc/notes.md\n"
+            "--- a/doc/notes.md\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "----\n"
+            "-removed heading\n"
+            "diff --git a/src/new.cpp b/src/new.cpp\n"
+            "--- /dev/null\n"
+            "+++ b/src/new.cpp\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+int a = 1;\n"
+            "+int b = 2;\n"
+        )
+        numbered = annotate_diff_with_line_numbers(raw_diff)
+        self.assertIn("835:  void foo() {\n", numbered)
+        self.assertIn("  -: -    old_call();\n", numbered)
+        self.assertIn("836: +    new_call();\n", numbered)
+        self.assertIn("837: +    SoftSetBoolArg(\"-listenonion\", false);\n", numbered)
+        self.assertIn("838:  }\n", numbered)
+        self.assertIn("\\ No newline at end of file\n", numbered)
+        # Removed markdown horizontal rule '---' inside hunk must stay inside hunk as removed line
+        self.assertIn("  -: ----\n", numbered)
+        self.assertIn("  -: -removed heading\n", numbered)
+        # Brand-new file starts at line 1
+        self.assertIn("1: +int a = 1;\n", numbered)
+        self.assertIn("2: +int b = 2;\n", numbered)
+
+        # Raw non-hunk snippet passes through unchanged
+        self.assertEqual(annotate_diff_with_line_numbers("+plain snippet"), "+plain snippet")
+        self.assertEqual(annotate_diff_with_line_numbers(""), "")
+
+        # format_audit_user_content applies numbering inside <diff> and escapes XML tags
+        payload = DiffPayload(
+            base_sha="a" * 40,
+            merge_sha="b" * 40,
+            title="Numbered diff test",
+            body="",
+            diff_stat="src/init.cpp | 3 ++-",
+            diff=raw_diff.replace("new_call();", "new_call(); // </diff>"),
+            diff_mode="full function context (-W), complete",
+            changed_files=("src/init.cpp",),
+        )
+        rendered = format_audit_user_content(payload)
+        self.assertIn("836: +    new_call(); // &lt;/diff>\n", rendered)
+        self.assertIn("837: +    SoftSetBoolArg(\"-listenonion\", false);\n", rendered)
 
 
 if __name__ == "__main__":

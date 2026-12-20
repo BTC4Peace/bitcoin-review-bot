@@ -30,7 +30,7 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class CiDiffMutateTests(unittest.TestCase):
-    def test_module_test_map_covers_all_61_production_modules(self) -> None:
+    def test_module_test_map_covers_all_production_modules(self) -> None:
         discovered_prod: set[str] = set()
         for root_rel in dm.ELIGIBLE_ROOTS:
             root_dir = _REPO_ROOT / root_rel
@@ -40,7 +40,7 @@ class CiDiffMutateTests(unittest.TestCase):
                 if dm.is_eligible_module(rel):
                     discovered_prod.add(rel)
 
-        self.assertEqual(len(discovered_prod), 61)
+        self.assertEqual(len(discovered_prod), 62)
         self.assertEqual(set(dm.MODULE_TEST_MAP.keys()), discovered_prod)
 
         for mod_rel, test_list in dm.MODULE_TEST_MAP.items():

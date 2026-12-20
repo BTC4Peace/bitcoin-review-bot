@@ -1,0 +1,305 @@
+"""Unit tests for bitcoin_review_bot.citation_verify."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from bitcoin_review_bot.citation_verify import (
+    format_citation_mismatches_for_repair,
+    verify_review_citations,
+)
+from bitcoin_review_bot.git_ops import run_git
+
+
+def _init_repo(repo: Path, files: dict[str, str], msg: str = "init") -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    run_git(["init"], cwd=repo)
+    run_git(["config", "user.name", "Test"], cwd=repo)
+    run_git(["config", "user.email", "test@example.com"], cwd=repo)
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    run_git(["add", "."], cwd=repo)
+    run_git(["commit", "-m", msg], cwd=repo)
+    return run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+
+def _commit_files(repo: Path, files: dict[str, str], msg: str) -> str:
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    run_git(["add", "."], cwd=repo)
+    run_git(["commit", "-m", msg], cwd=repo)
+    return run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+
+class CitationVerifyTests(unittest.TestCase):
+    def test_catches_pr115_drift_patterns_including_inside_details(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_lines = ["// pad\n"] * 793
+            init_lines.append("void InitParameterInteraction(ArgsManager& args) {\n")  # 794
+            init_lines.extend(["    // -whitebind/-connect block\n"] * 36)  # 795..830
+            init_lines.append("    if (!args.GetBoolArg(\"-listen\", true)) {\n")  # 831
+            init_lines.extend(["        // setup\n"] * 6)  # 832..837
+            init_lines.append("        args.SoftSetBoolArg(\"-listenonion\", false);\n")  # 838
+            init_lines.extend(["    }\n"] * 6)  # 839..844
+
+            ctx_lines = ["// header\n"] * 92
+            ctx_lines.append("    std::unique_ptr<CBlockPolicyEstimator> fee_estimator_man;\n")  # 93
+            ctx_lines.append("    std::unique_ptr<NetGroupManager> netgroupman;\n")  # 94
+            ctx_lines.append("    std::unique_ptr<TorController> tor_controller;\n")  # 95
+
+            net_lines = ["// net\n"] * 625
+            net_lines.append("bool ConnectToSocket(int sock) {\n")  # 626
+            net_lines.extend(["    // body\n"] * 4)  # 627..630
+            net_lines.append("    LogConnectFailure(\n")  # 631
+            net_lines.append("        \"connect failed\",\n")  # 632
+            net_lines.append("        sock);\n")  # 633
+            net_lines.append("    return false;\n")  # 634
+            net_lines.append("    return false;\n")  # 635
+
+            log_lines = ["// logging\n"] * 223
+            log_lines.append("const auto& CategoryLevels() const\n")  # 224
+            log_lines.append("{\n")  # 225
+            log_lines.append("    return m_levels;\n")  # 226
+            log_lines.append("}\n")  # 227
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/init.cpp": "".join(init_lines),
+                    "src/node/context.h": "".join(ctx_lines),
+                    "src/netbase.cpp": "".join(net_lines),
+                    "src/logging.h": "".join(log_lines),
+                },
+            )
+
+            review = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n"
+                "- Checks `tor_controller` at `src/node/context.h:93`.\n"
+                "- `LogConnectFailure` in `ConnectToSocket` (`src/netbase.cpp:635`).\n"
+                "- `CategoryLevels()` (`src/logging.h:225-227`) returns levels.\n\n"
+                "<details>\n"
+                "<summary>Cross-Review Reconciliation</summary>\n\n"
+                "- Verified `SoftSetBoolArg(\"-listenonion\", false)` inside `InitParameterInteraction` "
+                "at `src/init.cpp:801-813` and `src/init.cpp:809`.\n"
+                "</details>\n\n"
+                "Triage: routine\n"
+            )
+
+            issues = verify_review_citations(review, repo_root=repo, head_sha=head_sha)
+            by_raw = {issue.raw_citation: issue for issue in issues}
+
+            self.assertIn("src/node/context.h:93", by_raw)
+            self.assertEqual(by_raw["src/node/context.h:93"].kind, "symbol_mismatch")
+            self.assertIn(95, by_raw["src/node/context.h:93"].suggested_lines)
+
+            self.assertIn("src/netbase.cpp:635", by_raw)
+            self.assertEqual(by_raw["src/netbase.cpp:635"].kind, "symbol_mismatch")
+            self.assertIn(631, by_raw["src/netbase.cpp:635"].suggested_lines)
+
+            self.assertIn("src/logging.h:225-227", by_raw)
+            self.assertEqual(by_raw["src/logging.h:225-227"].kind, "symbol_mismatch")
+            self.assertIn(224, by_raw["src/logging.h:225-227"].suggested_lines)
+
+            self.assertIn("src/init.cpp:801-813", by_raw)
+            self.assertIn("src/init.cpp:809", by_raw)
+            self.assertIn(838, by_raw["src/init.cpp:809"].suggested_lines)
+
+            report = format_citation_mismatches_for_repair(issues)
+            self.assertIn("src/init.cpp:809", report)
+            self.assertIn("838:", report)
+            self.assertIn("tor_controller", report)
+
+            # Once fixed to exact lines, verifier reports zero issues
+            fixed_review = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n"
+                "- Checks `tor_controller` at `src/node/context.h:95`.\n"
+                "- `LogConnectFailure` in `ConnectToSocket` (`src/netbase.cpp:631-633`).\n"
+                "- `CategoryLevels()` (`src/logging.h:224-227`) returns levels.\n\n"
+                "<details>\n"
+                "<summary>Cross-Review Reconciliation</summary>\n\n"
+                "- Verified `SoftSetBoolArg(\"-listenonion\", false)` inside `InitParameterInteraction` "
+                "at `src/init.cpp:831-843` and `src/init.cpp:838`.\n"
+                "</details>\n\n"
+                "Triage: routine\n"
+            )
+            self.assertEqual(verify_review_citations(fixed_review, repo_root=repo, head_sha=head_sha), [])
+
+    def test_hard_errors_bounds_missing_traversal_and_deleted_file_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/val.cpp": "int CheckBlock() {\n    return 1;\n}\n",
+                    "CMakeLists.txt": "cmake_minimum_required(VERSION 3.22)\n",
+                },
+            )
+            diff_with_delete = (
+                "diff --git a/src/removed.cpp b/src/removed.cpp\n"
+                "deleted file mode 100644\n"
+                "--- a/src/removed.cpp\n"
+                "+++ /dev/null\n"
+                "@@ -1,2 +0,0 @@\n"
+                "-void OldRemovedFunc() {}\n"
+            )
+            review = (
+                "- Out of bounds `src/val.cpp:99`.\n"
+                "- Partial out-of-bounds range `src/val.cpp:2-99`.\n"
+                "- Invalid reversed range `src/val.cpp:3-1`.\n"
+                "- Zero line `src/val.cpp:0`.\n"
+                "- Missing file `src/does_not_exist.cpp:5`.\n"
+                "- Deleted in PR `src/removed.cpp:1` (`OldRemovedFunc`).\n"
+                "- Traversal `src/../outside.txt:1`.\n"
+                "- Valid root `CMakeLists.txt:1`.\n"
+            )
+            issues = verify_review_citations(
+                review,
+                repo_root=repo,
+                head_sha=head_sha[:12],
+                diff_text=diff_with_delete,
+            )
+            kinds_by_raw = {i.raw_citation: i.kind for i in issues}
+            self.assertEqual(kinds_by_raw.get("src/val.cpp:99"), "out_of_bounds")
+            self.assertEqual(kinds_by_raw.get("src/val.cpp:2-99"), "out_of_bounds")
+            self.assertEqual(kinds_by_raw.get("src/val.cpp:3-1"), "invalid_range")
+            self.assertEqual(kinds_by_raw.get("src/val.cpp:0"), "invalid_range")
+            self.assertEqual(kinds_by_raw.get("src/does_not_exist.cpp:5"), "missing_file")
+            self.assertEqual(kinds_by_raw.get("src/../outside.txt:1"), "path_traversal")
+            # Deleted file in diff and valid root CMakeLists.txt must NOT be flagged
+            self.assertNotIn("src/removed.cpp:1", kinds_by_raw)
+            self.assertNotIn("CMakeLists.txt:1", kinds_by_raw)
+
+    def test_false_positive_protections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/app.cpp": (
+                        "bool AppInitMain() {\n"  # 1
+                        "    int a = 1;\n"  # 2
+                        "    int b = 2;\n"  # 3
+                        "    return a + b > 0;\n"  # 4
+                        "}\n"  # 5
+                        "void OtherCaller() {\n"  # 6
+                        "    LegacyHelper();\n"  # 7
+                        "}\n"  # 8
+                    ),
+                    "src/test/tor_tests.cpp": (
+                        "BOOST_AUTO_TEST_CASE(connect_failure_logging)\n"  # 1
+                        "{\n"  # 2
+                        "    TorController ctrl;\n"  # 3
+                        "}\n"  # 4
+                    ),
+                    "src/a.cpp": "void HelperAlpha() {}\n",
+                    "src/b.cpp": "void HelperBeta() {}\n",
+                },
+            )
+            diff_text = (
+                "diff --git a/src/app.cpp b/src/app.cpp\n"
+                "--- a/src/app.cpp\n"
+                "+++ b/src/app.cpp\n"
+                "@@ -2,4 +2,3 @@ bool AppInitMain() {\n"
+                "     int a = 1;\n"
+                "-    LegacyHelper();\n"
+                "     int b = 2;\n"
+                "     return a + b > 0;\n"
+            )
+            review = (
+                # 1. Enclosing function name above body line
+                "- Inside `AppInitMain` (`src/app.cpp:4`), return value is positive.\n"
+                # 2. Test case header citing symbol used inside its body
+                "- `src/test/tor_tests.cpp:1` tests `TorController` behavior.\n"
+                # 3. Removed symbol in diff hunk (even though it still exists at line 7)
+                "- Removed `LegacyHelper` at `src/app.cpp:3`.\n"
+                # 4. Cross-file citations on same line do not mix anchors
+                "- `HelperAlpha` (`src/a.cpp:1`) calls `HelperBeta` (`src/b.cpp:1`).\n"
+                # 5. Refuted wrong line (before-only cue) paired with accurate line
+                "- Audit B mis-cited `src/app.cpp:2` for `LegacyHelper` (see `src/app.cpp:7`).\n"
+                # 6. Generic lowercase token is not treated as a distinctive symbol anchor
+                "- Checks `return` value at `src/app.cpp:2`.\n"
+                # 7. URLs, fenced blocks, HTML comments, and stats block are ignored
+                "https://github.com/bitcoin/bitcoin/blob/master/src/app.cpp#L9999\n"
+                "- Upstream link https://github.com/bitcoin/bitcoin/blob/master/src/app.cpp#L9998\n"
+                "<!-- src/missing.cpp:999 -->\n"
+                "```cpp\n"
+                "// src/missing_in_fence.cpp:123\n"
+                "```\n"
+                "<details>\n"
+                "<summary>📊 Token Usage & Review Stats</summary>\n"
+                "src/missing_in_stats.cpp:10\n"
+                "</details>\n"
+            )
+            issues = verify_review_citations(review, repo_root=repo, head_sha=head_sha, diff_text=diff_text)
+            self.assertEqual(issues, [])
+
+            # Citations AFTER </details> of the stats block are still verified
+            after_stats = (
+                "<details>\n"
+                "<summary>📊 Token Usage & Review Stats</summary>\n"
+                "src/ignored_in_stats.cpp:10\n"
+                "</details>\n"
+                "- Real bad citation `src/after_stats_missing.cpp:1`.\n"
+            )
+            after_issues = verify_review_citations(after_stats, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in after_issues], ["src/after_stats_missing.cpp:1"])
+
+            # Refutation guard MUST still catch when the Judge's own "actually" line is ALSO wrong!
+            bad_correction = (
+                "- Audit B mis-cited `src/app.cpp:2`; `LegacyHelper` is actually at `src/app.cpp:4`.\n"
+            )
+            bad_issues = verify_review_citations(bad_correction, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in bad_issues], ["src/app.cpp:4"])
+
+    def test_git_show_mode_reads_target_commit_when_head_differs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            sha1 = _init_repo(
+                repo,
+                {"src/target.cpp": "void TargetSymbol() {}\n"},
+                "c1",
+            )
+            _commit_files(
+                repo,
+                {"src/target.cpp": "// line 1\n// line 2\n// line 3\nvoid TargetSymbol() {}\n"},
+                "c2",
+            )
+            # HEAD is now c2 (line 4), while target head_sha is sha1 (line 1)
+            review_sha1_ok = "- Calls `TargetSymbol` at `src/target.cpp:1`.\n"
+            self.assertEqual(verify_review_citations(review_sha1_ok, repo_root=repo, head_sha=sha1), [])
+
+            review_sha1_bad = "- Calls `TargetSymbol` at `src/target.cpp:4`.\n"
+            issues = verify_review_citations(review_sha1_bad, repo_root=repo, head_sha=sha1)
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0].kind, "out_of_bounds")
+
+    def test_format_citation_mismatches_caps_max_issues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            head_sha = _init_repo(repo, {"src/a.cpp": "int x = 1;\n"})
+            review = "\n".join(f"- Missing `src/missing_{i}.cpp:1`." for i in range(5))
+            issues = verify_review_citations(review, repo_root=repo, head_sha=head_sha)
+            self.assertEqual(len(issues), 5)
+            report = format_citation_mismatches_for_repair(issues, max_issues=2)
+            self.assertIn("1. [missing_file]", report)
+            self.assertIn("2. [missing_file]", report)
+            self.assertIn("+3 more citation mismatch(es) omitted", report)
+
+            exact_report = format_citation_mismatches_for_repair(issues, max_issues=5)
+            self.assertIn("5. [missing_file]", exact_report)
+            self.assertNotIn("omitted", exact_report)
+
+
+if __name__ == "__main__":
+    unittest.main()

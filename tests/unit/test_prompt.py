@@ -12,6 +12,7 @@ from bitcoin_review_bot.post_review import (
     run_deterministic_review_checks,
 )
 from bitcoin_review_bot.prompt import (
+    CITATION_REPAIR_SYSTEM_PROMPT,
     FINAL_ROUND_NUDGE,
     JUDGE_RECONCILE_SYSTEM_PROMPT,
     MAX_GITHUB_COMMENT_CHARS,
@@ -741,6 +742,32 @@ class PromptTests(unittest.TestCase):
         self.assertIn("`leak`", out_link)
         self.assertIn("`[local-file]`", out_link)
         self.assertNotIn("file://", out_link.lower())
+
+    def test_citation_drift_prevention_prompt_rules(self) -> None:
+        for base_prompt in (
+            SYSTEM_PROMPT,
+            PRE_MERGE_SYSTEM_PROMPT,
+            SYNTHESIZER_PROMPT,
+            PRE_MERGE_SYNTHESIZER_PROMPT,
+            TEST_HARNESS_SYSTEM_PROMPT,
+            PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+        ):
+            self.assertIn("1-based HEAD line number", base_prompt)
+            self.assertIn("`N: `", base_prompt)
+
+        for judge_prompt in (SYNTHESIZER_PROMPT, PRE_MERGE_SYNTHESIZER_PROMPT):
+            self.assertIn("Never copy, inherit, or interpolate a `file:line`", judge_prompt)
+            self.assertIn("staged `audit_*.md` context file does NOT verify", judge_prompt)
+
+        for rec_prompt in (
+            JUDGE_RECONCILE_SYSTEM_PROMPT,
+            format_judge_reconcile_prompt(pre_merge=True),
+        ):
+            self.assertIn("Never guess or interpolate `:line` numbers", rec_prompt)
+
+        self.assertIn("<draft_review>", CITATION_REPAIR_SYSTEM_PROMPT)
+        self.assertIn("<citation_mismatches>", CITATION_REPAIR_SYSTEM_PROMPT)
+        self.assertIn("Triage:", CITATION_REPAIR_SYSTEM_PROMPT)
 
 
 if __name__ == "__main__":
