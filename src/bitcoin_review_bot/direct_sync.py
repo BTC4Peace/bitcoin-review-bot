@@ -85,6 +85,18 @@ from bitcoin_review_bot.prompt import (
 )
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _as_str(value: Any) -> str:
+    return value if isinstance(value, str) else ""
 _MERGE_PR_RE = re.compile(r"^Merge\s+(?:bitcoin/bitcoin)?#(\d+)(?:[^0-9]|$)")
 _NEEDS_BACKPORT_RE = re.compile(r"^needs[ -]+backport", re.IGNORECASE)
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
@@ -191,7 +203,7 @@ def _fetch_pr_ci_status(
             pending += 1
             continue
         if conclusion in _CI_FAILURE_CONCLUSIONS:
-            output = run.get("output") if isinstance(run.get("output"), Mapping) else {}
+            output = _as_mapping(run.get("output"))
             out_title = str(output.get("title") or "").strip()
             out_summary = str(output.get("summary") or "").strip()
             failed_items.append((name, conclusion, out_title, out_summary))
@@ -1960,11 +1972,11 @@ def _refresh_open_pr_files_cache(
         pr_num = pr.get("number")
         if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
             continue
-        base_obj = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+        base_obj = _as_mapping(pr.get("base"))
         base_ref = str(base_obj.get("ref") or "").strip()
         if target_base_norm and base_ref and base_ref != target_base_norm:
             continue
-        head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+        head_obj = _as_mapping(pr.get("head"))
         head_sha = str(head_obj.get("sha") or "").strip().lower()
         if not _SHA40_RE.fullmatch(head_sha):
             continue
@@ -2202,9 +2214,9 @@ def format_compact_overlap_line(
         for meta in open_pr_index:
             if not isinstance(meta, Mapping):
                 continue
-            pr_num = meta.get("number")
-            if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
-                index_map[pr_num] = meta
+            raw_pr_num = meta.get("number")
+            if isinstance(raw_pr_num, int) and not isinstance(raw_pr_num, bool) and raw_pr_num > 0:
+                index_map[raw_pr_num] = meta
 
     if not index_map:
         return ""
@@ -2343,22 +2355,22 @@ def _format_overlapping_open_prs(
                 continue
             if pr_num in shown_pr_nums:
                 continue
-            meta = open_pr_index.get(pr_num)
-            if not isinstance(meta, Mapping):
+            anc_meta = open_pr_index.get(pr_num)
+            if not isinstance(anc_meta, Mapping):
                 continue
-            pr_files = sorted(
+            anc_files = sorted(
                 {
                     str(f).strip().replace("\\", "/").lstrip("./")
-                    for f in (meta.get("files") or ())
+                    for f in (anc_meta.get("files") or ())
                     if isinstance(f, str) and str(f).strip()
                 }
             )
             touches_src_header = any(
                 f.startswith("src/") and f.endswith((".h", ".hh", ".hpp", ".hxx"))
-                for f in pr_files
+                for f in anc_files
             )
-            is_draft = bool(meta.get("draft", False))
-            title = str(meta.get("title") or "").strip()
+            is_draft = bool(anc_meta.get("draft", False))
+            title = str(anc_meta.get("title") or "").strip()
             ancestor_rows.append(
                 (
                     1 if is_draft else 0,
@@ -2367,7 +2379,7 @@ def _format_overlapping_open_prs(
                     pr_num,
                     title,
                     is_draft,
-                    pr_files,
+                    anc_files,
                 )
             )
         ancestor_rows.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
@@ -2398,11 +2410,11 @@ def _format_overlapping_open_prs(
             lines.append(
                 "Recent open upstream-ancestor PRs on the target branch (possible header/API prerequisites):"
             )
-        for _, _, distance, pr_num, title, is_draft, pr_files in ancestor_rows:
+        for _, _, distance, pr_num, title, is_draft, anc_files in ancestor_rows:
             state_tag = "Draft" if is_draft else "Ready"
             clean_title = neutralize_github_refs(" ".join(title.split()))[:140]
             key_files = sorted(
-                pr_files,
+                anc_files,
                 key=lambda f: (0 if (f.startswith("src/") and f.endswith((".h", ".hh", ".hpp", ".hxx"))) else 1, f),
             )
             if key_files:
@@ -2444,9 +2456,9 @@ def _find_existing_target_pr(
     trusted_assocs = {a.strip().upper() for a in trusted_author_associations if isinstance(a, str) and a.strip()}
 
     for pr in recent_prs:
-        head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+        head = _as_mapping(pr.get("head"))
         head_ref = str(head.get("ref") or "").strip()
-        head_user = head.get("user") if isinstance(head.get("user"), Mapping) else {}
+        head_user = _as_mapping(head.get("user"))
         head_login = str(head_user.get("login") or "").strip().lower()
         if head_login == owner_low and head_ref:
             ref_low = head_ref.lower()
@@ -2457,7 +2469,7 @@ def _find_existing_target_pr(
             ):
                 return str(pr.get("html_url") or "")
 
-        user = pr.get("user") if isinstance(pr.get("user"), Mapping) else {}
+        user = _as_mapping(pr.get("user"))
         author_login = str(user.get("login") or "").strip().lower()
         author_assoc = str(pr.get("author_association") or "").strip().upper()
         is_trusted_pr = (
@@ -2526,12 +2538,12 @@ def _select_target_pr_queue(
         if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
             continue
 
-        user = pr.get("user") if isinstance(pr.get("user"), Mapping) else {}
+        user = _as_mapping(pr.get("user"))
         author_login = str(user.get("login") or "").strip()
         user_type = str(user.get("type") or "").strip()
         is_bot = user_type.lower() == "bot" or author_login.lower().endswith("[bot]")
 
-        raw_labels = pr.get("labels") if isinstance(pr.get("labels"), list) else []
+        raw_labels = _as_list(pr.get("labels"))
         label_names_low = {
             str(lbl.get("name") or "").strip().lower()
             for lbl in raw_labels
@@ -2543,8 +2555,8 @@ def _select_target_pr_queue(
         if is_bot and not has_needs_audit:
             continue
 
-        head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
-        base = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+        head = _as_mapping(pr.get("head"))
+        base = _as_mapping(pr.get("base"))
         head_sha = str(head.get("sha") or "").strip()
         base_sha = str(base.get("sha") or "").strip()
         base_ref = str(base.get("ref") or "").strip()
@@ -2563,9 +2575,9 @@ def _select_target_pr_queue(
         if _has_active_security_hold(hold_state, pr_number=pr_num):
             continue
 
-        head_repo = head.get("repo") if isinstance(head.get("repo"), Mapping) else {}
+        head_repo = _as_mapping(head.get("repo"))
         head_repo_full = str(head_repo.get("full_name") or "").strip().lower()
-        head_user = head.get("user") if isinstance(head.get("user"), Mapping) else {}
+        head_user = _as_mapping(head.get("user"))
         head_login_low = str(head_user.get("login") or "").strip().lower()
         is_own_fork_pr = bool(
             (head_repo_full and head_repo_full == fork_repo_low)
@@ -3176,11 +3188,11 @@ def _list_open_fork_pr_refs(
         for pr in items:
             if not isinstance(pr, Mapping):
                 continue
-            head = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
+            head = _as_mapping(pr.get("head"))
             head_ref = str(head.get("ref") or "").strip()
-            head_repo = head.get("repo") if isinstance(head.get("repo"), Mapping) else None
+            head_repo = _as_mapping(head.get("repo"))
             head_repo_full = str(head_repo.get("full_name") or "").strip().lower() if head_repo else ""
-            head_user = head.get("user") if isinstance(head.get("user"), Mapping) else {}
+            head_user = _as_mapping(head.get("user"))
             head_owner_low = str(head_user.get("login") or "").strip().lower()
             if head_ref and (
                 head_repo_full == fork_low
@@ -3188,7 +3200,7 @@ def _list_open_fork_pr_refs(
             ):
                 active.add(head_ref)
             if same_repo:
-                base = pr.get("base") if isinstance(pr.get("base"), Mapping) else {}
+                base = _as_mapping(pr.get("base"))
                 base_ref = str(base.get("ref") or "").strip()
                 if base_ref:
                     active.add(base_ref)
@@ -3278,7 +3290,7 @@ def _cleanup_stale_fork_branches(
             continue
 
         if ds.branch_retention_days > 0:
-            git_obj = ref_obj.get("object") if isinstance(ref_obj.get("object"), Mapping) else {}
+            git_obj = _as_mapping(ref_obj.get("object"))
             sha = str(git_obj.get("sha") or "").strip()
             obj_type = str(git_obj.get("type") or "").strip().lower()
             if obj_type != "commit" or not _SHA40_RE.fullmatch(sha):
@@ -3303,7 +3315,7 @@ def _cleanup_stale_fork_branches(
             except json.JSONDecodeError:
                 kept += 1
                 continue
-            committer = commit_obj.get("committer") if isinstance(commit_obj, Mapping) and isinstance(commit_obj.get("committer"), Mapping) else {}
+            committer = _as_mapping(commit_obj.get("committer")) if isinstance(commit_obj, Mapping) else {}
             commit_dt = _parse_github_iso_utc(committer.get("date"))
             if commit_dt is None or commit_dt >= cutoff:
                 kept += 1
@@ -4125,7 +4137,7 @@ def _execute_publish_held_queue(
             continue
 
         source_kind = str(bundle.get("source_kind") or "").strip()
-        meta = bundle.get("publish_metadata") if isinstance(bundle.get("publish_metadata"), Mapping) else {}
+        meta = _as_mapping(bundle.get("publish_metadata"))
         help_wanted = bool(bundle.get("help_wanted", False))
         degraded = bool(bundle.get("degraded", False))
         title_str = str(bundle.get("title") or meta.get("pr_title") or hold_id)
@@ -4337,7 +4349,7 @@ def _execute_publish_held_queue(
                     or (auto_map_cur.get(str(pr_num)) or {}).get("bot_pushed_sha")
                     or ""
                 ).strip()
-                live_head_obj = live_pr.get("head") if isinstance(live_pr.get("head"), Mapping) else {}
+                live_head_obj = _as_mapping(live_pr.get("head"))
                 live_head_sha = str(live_head_obj.get("sha") or "").strip()
                 if expected_bot_sha and live_head_sha.lower() != expected_bot_sha.lower():
                     raise RuntimeError(
@@ -4663,7 +4675,7 @@ def _reconcile_auto_resolved_prs(
             dirty_state = True
             continue
 
-        head_obj = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+        head_obj = _as_mapping(pr_obj.get("head"))
         live_head_sha = str(head_obj.get("sha") or "").strip()
         if live_head_sha.lower() != str(entry["bot_pushed_sha"]).lower():
             _log_info(
@@ -5511,7 +5523,7 @@ def _sync_conflict_tracking_issue(
                     for item in items:
                         if not isinstance(item, Mapping) or "pull_request" in item:
                             continue
-                        user = item.get("user") if isinstance(item.get("user"), Mapping) else {}
+                        user = _as_mapping(item.get("user"))
                         if not _is_trusted_bot_identity(
                             user,
                             expected_bot_user_id=state.get("bot_user_id"),
@@ -6622,14 +6634,14 @@ def run_direct_sync_cycle(
                     completed_or_dropped_p0.add(pr_num)
                     continue
 
-                head = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
-                base = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
+                head = _as_mapping(pr_obj.get("head"))
+                base = _as_mapping(pr_obj.get("base"))
                 head_sha = str(head.get("sha") or "").strip()
                 base_sha = str(base.get("sha") or "").strip()
                 head_ref = str(head.get("ref") or f"pr-{pr_num}").strip()
                 base_ref = str(base.get("ref") or ds.target_base).strip()
                 pr_title_str = str(pr_obj.get("title") or f"PR #{pr_num}")
-                pr_body_str = pr_obj.get("body") if isinstance(pr_obj.get("body"), str) else ""
+                pr_body_str = _as_str(pr_obj.get("body"))
                 pr_html_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
                 if not _SHA40_RE.fullmatch(head_sha) or not _SHA40_RE.fullmatch(base_sha):
                     _log_err(
@@ -7265,7 +7277,7 @@ def run_direct_sync_cycle(
                     ).returncode
                     == 0
                 )
-                if has_cached_resolved:
+                if has_cached_resolved and cached is not None:
                     mode = "auto_resolved"
                     cherry_commit_sha = cached_resolved_sha
                     draft_pr = True
@@ -7764,18 +7776,18 @@ def run_direct_sync_cycle(
                 f"[daily {daily_count}/{ds.max_reviews_per_day}]",
                 all_secrets,
             )
-            created_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
-            if created_pr_num is not None:
+            published_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
+            if published_pr_num is not None:
                 _safe_pin_reviewed_pr_refs(
                     cfg.repository.clone_dir,
-                    created_pr_num,
+                    published_pr_num,
                     effective_audit_head,
                     base_sha=effective_audit_base,
                 )
             effective_notifier.notify_pr_posted(
                 pr_url=pr_url,
                 title=pr_title,
-                pr_number=created_pr_num,
+                pr_number=published_pr_num,
                 is_draft=draft_pr,
                 action="opened",
                 mode=mode,
@@ -7786,7 +7798,7 @@ def run_direct_sync_cycle(
                 cfg,
                 posted_review=audit_markdown,
                 pr_url=pr_url,
-                pr_number=created_pr_num,
+                pr_number=published_pr_num,
                 title=pr_title,
                 head_sha=effective_audit_head,
                 action="opened",
@@ -7851,9 +7863,9 @@ def run_direct_sync_cycle(
                 head_ref = str(head.get("ref") or f"pr-{pr_num}").strip()
                 base_ref = str(base.get("ref") or ds.target_base).strip()
                 pr_title_str = str(pr_obj.get("title") or f"PR #{pr_num}")
-                pr_body_str = pr_obj.get("body") if isinstance(pr_obj.get("body"), str) else ""
+                pr_body_str = _as_str(pr_obj.get("body"))
                 pr_html_url = str(pr_obj.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
-                raw_labels = pr_obj.get("labels") if isinstance(pr_obj.get("labels"), list) else []
+                raw_labels = _as_list(pr_obj.get("labels"))
                 label_names_low = {
                     str(lbl.get("name") or "").strip().lower()
                     for lbl in raw_labels
@@ -8203,7 +8215,7 @@ def run_direct_sync_cycle(
                     continue
 
                 _delete_stale_target_pr_caches(cfg.repository.work_dir, pr_num)
-                pr_entry: dict[str, Any] = {"count": pr_count + 1, "last_head_sha": resolved_head}
+                pr_entry = {"count": pr_count + 1, "last_head_sha": resolved_head}
                 if (
                     isinstance(posted_comment_id, int)
                     and not isinstance(posted_comment_id, bool)

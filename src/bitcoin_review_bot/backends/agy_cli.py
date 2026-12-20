@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-if os.name == "nt":
+if sys.platform == "win32":
     import ctypes
     import ctypes.wintypes as _wintypes
 
@@ -33,6 +33,14 @@ from bitcoin_review_bot.models import TokenUsage
 from bitcoin_review_bot.prompt import detect_help_wanted, sanitize_markdown
 
 DEFAULT_AGY_MODEL = "gemini-4-neon-high"
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
 AGY_MAX_INLINE_PROMPT_BYTES = 24_000
 _AGY_EMPTY_RESPONSE_MAX_RETRIES = 1
 _AGY_EMPTY_RESPONSE_RETRY_DELAY_S = 1.5
@@ -278,8 +286,8 @@ def _extract_usage_and_model(
 ) -> tuple[TokenUsage, str, int]:
     """Parse token usage, model name, and rounds_used from agy JSON / stream-json envelope."""
     resolved_model = init_model.strip() or default_model
-    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
-    models_map = stats.get("models") if isinstance(stats.get("models"), dict) else {}
+    stats = _as_dict(data.get("stats"))
+    models_map = _as_dict(stats.get("models"))
 
     if models_map:
         prompt = cache_hit = completion = reasoning = total = api_calls = tool_calls = 0
@@ -289,16 +297,16 @@ def _extract_usage_and_model(
                 continue
             if not first_model and isinstance(mname, str) and mname.strip():
                 first_model = mname.strip()
-            tok = minfo.get("tokens") if isinstance(minfo.get("tokens"), dict) else {}
+            tok = _as_dict(minfo.get("tokens"))
             prompt += int(tok.get("input") or 0)
             cache_hit += int(tok.get("cached") or 0)
             completion += int(tok.get("candidates") or 0)
             reasoning += int(tok.get("thoughts") or 0)
             total += int(tok.get("total") or 0)
 
-            api_blk = minfo.get("api") if isinstance(minfo.get("api"), dict) else {}
+            api_blk = _as_dict(minfo.get("api"))
             api_calls += int(api_blk.get("totalRequests") or 0)
-            tools_blk = stats.get("tools") if isinstance(stats.get("tools"), dict) else {}
+            tools_blk = _as_dict(stats.get("tools"))
             if not tool_calls and tools_blk:
                 tool_calls = int(tools_blk.get("totalCalls") or 0)
 
@@ -320,7 +328,7 @@ def _extract_usage_and_model(
             api_calls,
         )
 
-    usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    usage_raw = _as_dict(data.get("usage"))
     if isinstance(data.get("model"), str) and data["model"].strip():
         resolved_model = data["model"].strip()
     rounds = max(1, stream_rounds, int(data.get("num_turns") or 0))
@@ -497,7 +505,7 @@ class _WindowsJobObject:
     def __init__(self) -> None:
         self._k32 = None
         self._handle: int | None = None
-        if os.name != "nt":
+        if sys.platform != "win32":
             return
 
         class _IoCounters(ctypes.Structure):
@@ -600,15 +608,15 @@ def _terminate_process_tree(
 ) -> None:
     """Terminate a subprocess and its entire descendant process tree."""
     pid = getattr(proc, "pid", None)
-    valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    pid_int: int | None = pid if (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0) else None
     if os.name == "nt":
         killed = False
         if win_job is not None and job_assigned:
             killed = win_job.terminate()
-        if not killed and valid_pid:
+        if not killed and pid_int is not None:
             try:
                 res = subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    ["taskkill", "/F", "/T", "/PID", str(pid_int)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
@@ -624,8 +632,8 @@ def _terminate_process_tree(
                 pass
     else:
         try:
-            if valid_pid:
-                os.killpg(pid, signal.SIGKILL)
+            if pid_int is not None:
+                os.killpg(pid_int, signal.SIGKILL)
             else:
                 proc.kill()
         except OSError:
@@ -661,7 +669,7 @@ def _select_agy_quota_groups(groups: list[dict[str, Any]], model: str) -> list[d
     for grp in groups:
         gname = str(grp.get("name") or "").lower()
         gdesc = str(grp.get("description") or "").lower()
-        buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+        buckets = _as_list(grp.get("buckets"))
         bucket_ids = [str(b.get("id") or "").lower() for b in buckets if isinstance(b, dict)]
 
         if is_gemini and ("gemini" in gname or any(bid.startswith("gemini-") for bid in bucket_ids)):
@@ -795,8 +803,8 @@ class AgyCliBackend(ReviewerBackend):
                 reason=redact_secrets(f"agy usage error: {err_msg}"),
             )
 
-        cmd_blk = data.get("command") if isinstance(data.get("command"), dict) else {}
-        cmd_data = cmd_blk.get("data") if isinstance(cmd_blk.get("data"), dict) else {}
+        cmd_blk = _as_dict(data.get("command"))
+        cmd_data = _as_dict(cmd_blk.get("data"))
         raw_groups = cmd_data.get("groups")
         groups = [g for g in raw_groups if isinstance(g, dict)] if isinstance(raw_groups, list) else []
 
@@ -820,7 +828,7 @@ class AgyCliBackend(ReviewerBackend):
         for grp in groups:
             gname = str(grp.get("name") or "Unknown").strip()
             is_active = gname in matched_names
-            buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+            buckets = _as_list(grp.get("buckets"))
             bucket_strs: list[str] = []
 
             for bucket in buckets:

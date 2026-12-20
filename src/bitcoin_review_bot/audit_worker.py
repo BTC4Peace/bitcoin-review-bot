@@ -33,6 +33,14 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS = 3
 
 
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _as_opt_mapping(value: Any) -> Mapping[str, Any] | None:
+    return value if isinstance(value, Mapping) else None
+
+
 def _is_transient_poll_error(err_text: str) -> bool:
     """Return True if a polling error is a transient network or 429/5xx HTTP failure."""
     m = _HTTP_CODE_RE.match(err_text.strip())
@@ -285,11 +293,11 @@ def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 24_0
                             if not isinstance(site, Mapping):
                                 continue
                             sfile = str(site.get("file") or "")
-                            sline = _safe_int(site.get("line", 0))
+                            site_line = _safe_int(site.get("line", 0))
                             is_test = bool(site.get("is_test", False))
                             stext = " ".join(str(site.get("text") or "").split())
                             tag = "[test]" if is_test else "[prod]"
-                            loc = f"`{sfile}:{sline}`" if sfile else f"line {sline}"
+                            loc = f"`{sfile}:{site_line}`" if sfile else f"line {site_line}"
                             snippet_part = f": `{stext}`" if stext else ""
                             lines.append(f"  - {tag} {loc}{snippet_part}")
 
@@ -389,7 +397,7 @@ def format_dynamic_verification(
             lines.append(f"    {ln}")
         lines.append(f"    {fence}")
 
-    build_map = data.get("build") if isinstance(data.get("build"), Mapping) else {}
+    build_map = _as_mapping(data.get("build"))
     build_ran = bool(build_map.get("ran", False))
     build_ok = bool(build_map.get("ok", True))
     skipped_no_cpp = bool(build_map.get("skipped_no_cpp_changes", False))
@@ -420,7 +428,7 @@ def format_dynamic_verification(
         lines.append("- **Build**: `FAIL`")
         _append_tail("Error tail", build_map.get("error_tail"))
 
-    fuzz_build_map = data.get("fuzz_build") if isinstance(data.get("fuzz_build"), Mapping) else {}
+    fuzz_build_map = _as_mapping(data.get("fuzz_build"))
     if bool(fuzz_build_map.get("ran", False)):
         fb_ok = bool(fuzz_build_map.get("ok", False))
         fb_elapsed = _safe_float(fuzz_build_map.get("elapsed_s", 0.0))
@@ -428,12 +436,12 @@ def format_dynamic_verification(
         if not fb_ok:
             _append_tail("Fuzz build error tail", fuzz_build_map.get("error_tail"))
 
-    suites_map = data.get("suites") if isinstance(data.get("suites"), Mapping) else {}
+    suites_map = _as_mapping(data.get("suites"))
     summary_bits: list[str] = []
     if build_diff_warnings_count > 0:
         summary_bits.append(f"build {build_diff_warnings_count} warn")
 
-    ctest = suites_map.get("ctest_all") if isinstance(suites_map.get("ctest_all"), Mapping) else None
+    ctest = _as_opt_mapping(suites_map.get("ctest_all"))
     if ctest and bool(ctest.get("ran", False)):
         c_ok = bool(ctest.get("ok", False))
         c_to = bool(ctest.get("timed_out", False))
@@ -452,7 +460,7 @@ def format_dynamic_verification(
             _append_tail("ctest_all failure tail", ctest.get("failure_tail"))
         summary_bits.append(f"ctest {c_pass}/{c_tot}" + (" (TIMEOUT)" if c_to else ""))
 
-    unit_s = suites_map.get("unit_stress") if isinstance(suites_map.get("unit_stress"), Mapping) else None
+    unit_s = _as_opt_mapping(suites_map.get("unit_stress"))
     if unit_s and bool(unit_s.get("ran", False)):
         u_ok = bool(unit_s.get("ok", False))
         u_to = bool(unit_s.get("timed_out", False))
@@ -475,7 +483,7 @@ def format_dynamic_verification(
         suite_word = "suite" if len(u_list) == 1 else "suites"
         summary_bits.append(f"unit {u_runs}x ({len(u_list)} {suite_word})" + (" (TIMEOUT)" if u_to else ""))
 
-    func_all = suites_map.get("functional_all") if isinstance(suites_map.get("functional_all"), Mapping) else None
+    func_all = _as_opt_mapping(suites_map.get("functional_all"))
     if func_all and bool(func_all.get("ran", False)):
         f_ok = bool(func_all.get("ok", False))
         f_to = bool(func_all.get("timed_out", False))
@@ -519,7 +527,7 @@ def format_dynamic_verification(
         lines.append(f"- **functional_all**: `SKIPPED` ({f_skip_reason})")
         summary_bits.append("func 0 candidate scripts (skipped)")
 
-    flake = suites_map.get("flake_stress") if isinstance(suites_map.get("flake_stress"), Mapping) else None
+    flake = _as_opt_mapping(suites_map.get("flake_stress"))
     if flake and bool(flake.get("ran", False)):
         fl_ok = bool(flake.get("ok", False))
         fl_to = bool(flake.get("timed_out", False))
@@ -549,7 +557,7 @@ def format_dynamic_verification(
         script_word = "script" if len(fl_list) == 1 else "scripts"
         summary_bits.append(f"flake {fl_runs}x ({len(fl_list)} {script_word})" + (" (TIMEOUT)" if fl_to else ""))
 
-    fuzz = suites_map.get("fuzz_smoke") if isinstance(suites_map.get("fuzz_smoke"), Mapping) else None
+    fuzz = _as_opt_mapping(suites_map.get("fuzz_smoke"))
     if fuzz and bool(fuzz.get("ran", False)):
         fz_ok = bool(fuzz.get("ok", False))
         fz_to = bool(fuzz.get("timed_out", False))
@@ -631,7 +639,7 @@ def format_dynamic_verification(
         lines.append(f"- **fuzz_smoke**: `SKIPPED` ({skip_reason}{skipped_note})")
         summary_bits.append("fuzz 0 reachable targets (skipped)")
 
-    fc = suites_map.get("fuzz_coverage") if isinstance(suites_map.get("fuzz_coverage"), Mapping) else None
+    fc = _as_opt_mapping(suites_map.get("fuzz_coverage"))
     if fc and bool(fc.get("ran", False)):
         c_tot = _safe_int(fc.get("changed_lines_total", 0))
         if c_tot > 0:
@@ -639,7 +647,7 @@ def format_dynamic_verification(
             c_pct = _safe_float(fc.get("coverage_pct", 0.0))
             summary_bits.append(f"cov {c_cov}/{c_tot} ({c_pct:.0f}%)")
 
-    tsan = suites_map.get("tsan_verify") if isinstance(suites_map.get("tsan_verify"), Mapping) else None
+    tsan = _as_opt_mapping(suites_map.get("tsan_verify"))
     if tsan and bool(tsan.get("ran", False)):
         t_ok = bool(tsan.get("ok", False))
         t_to = bool(tsan.get("timed_out", False))
@@ -667,7 +675,7 @@ def format_dynamic_verification(
             + (" (TIMEOUT)" if t_to else (" (FAIL)" if not t_ok else ""))
         )
 
-    nw = suites_map.get("nowallet_compile") if isinstance(suites_map.get("nowallet_compile"), Mapping) else None
+    nw = _as_opt_mapping(suites_map.get("nowallet_compile"))
     if nw and bool(nw.get("ran", False)):
         nw_ok = bool(nw.get("ok", False))
         nw_to = bool(nw.get("timed_out", False))
@@ -680,7 +688,7 @@ def format_dynamic_verification(
             _append_tail("nowallet_compile error tail", nw.get("error_tail"))
         summary_bits.append(f"nowallet {'TIMEOUT' if nw_to else ('ok' if nw_ok else 'FAIL')}")
 
-    gc = suites_map.get("gcc_compile") if isinstance(suites_map.get("gcc_compile"), Mapping) else None
+    gc = _as_opt_mapping(suites_map.get("gcc_compile"))
     if gc and bool(gc.get("ran", False)):
         gc_ok = bool(gc.get("ok", False))
         gc_to = bool(gc.get("timed_out", False))
@@ -693,7 +701,7 @@ def format_dynamic_verification(
             _append_tail("gcc_compile error tail", gc.get("error_tail"))
         summary_bits.append(f"gcc {'TIMEOUT' if gc_to else ('ok' if gc_ok else 'FAIL')}")
 
-    vg = suites_map.get("valgrind_fuzz") if isinstance(suites_map.get("valgrind_fuzz"), Mapping) else None
+    vg = _as_opt_mapping(suites_map.get("valgrind_fuzz"))
     if vg and bool(vg.get("ran", False)):
         vg_ok = bool(vg.get("ok", False))
         vg_to = bool(vg.get("timed_out", False))
@@ -735,7 +743,7 @@ def format_dynamic_verification(
         lines.append(f"- **valgrind_fuzz**: `SKIPPED` ({vg_skip_reason})")
         summary_bits.append("valgrind 0 new seeds (skipped)")
 
-    tidy = suites_map.get("clang_tidy") if isinstance(suites_map.get("clang_tidy"), Mapping) else None
+    tidy = _as_opt_mapping(suites_map.get("clang_tidy"))
     if tidy and bool(tidy.get("ran", False)):
         td_ok = bool(tidy.get("ok", True))
         td_to = bool(tidy.get("timed_out", False))
@@ -764,7 +772,7 @@ def format_dynamic_verification(
                 lines.append(f"  - {loc}{chk_part}: {d_msg}")
         summary_bits.append(f"clang-tidy {td_warns} warn" + (" (TIMEOUT)" if td_to else ""))
 
-    bench = suites_map.get("bench_sanity") if isinstance(suites_map.get("bench_sanity"), Mapping) else None
+    bench = _as_opt_mapping(suites_map.get("bench_sanity"))
     if bench and bool(bench.get("ran", False)):
         bn_ok = bool(bench.get("ok", False))
         bn_to = bool(bench.get("timed_out", False))
@@ -775,7 +783,7 @@ def format_dynamic_verification(
             _append_tail("bench_sanity failure tail", bench.get("failure_tail"))
         summary_bits.append(f"bench {'TIMEOUT' if bn_to else ('ok' if bn_ok else 'FAIL')}")
 
-    lint = suites_map.get("lint_check") if isinstance(suites_map.get("lint_check"), Mapping) else None
+    lint = _as_opt_mapping(suites_map.get("lint_check"))
     if lint and bool(lint.get("ran", False)):
         ln_ok = bool(lint.get("ok", False))
         ln_to = bool(lint.get("timed_out", False))
@@ -948,11 +956,12 @@ def format_fuzz_coverage(
     raw_checked = cov.get("targets_checked")
     raw_filtered = cov.get("targets_filtered_out")
     raw_reaching = cov.get("targets_reaching_changed_files")
-    has_checked = (
-        isinstance(raw_checked, Sequence)
-        and not isinstance(raw_checked, (str, bytes, bytearray))
-        and bool(raw_checked)
+    checked_list = (
+        list(raw_checked)
+        if isinstance(raw_checked, Sequence) and not isinstance(raw_checked, (str, bytes, bytearray))
+        else []
     )
+    has_checked = bool(checked_list)
     reaching_list = (
         [str(t).strip() for t in raw_reaching if str(t).strip()]
         if isinstance(raw_reaching, Sequence) and not isinstance(raw_reaching, (str, bytes, bytearray))
@@ -968,13 +977,13 @@ def format_fuzz_coverage(
         f"coverage={covered}/{total} ({pct:.1f}%)",
     ]
     if has_checked:
-        summary_parts.append(f"reachable={len(reaching_list)}/{len(raw_checked)}")
+        summary_parts.append(f"reachable={len(reaching_list)}/{len(checked_list)}")
     summary_parts.append(f"elapsed={elapsed_s:.1f}s")
     if timed_out:
         summary_parts.append("timed_out=true")
     lines: list[str] = [f"Summary: {'; '.join(summary_parts)}"]
     if has_checked and bool(cov.get("prefilter_complete", False)):
-        checked_n = len(raw_checked)
+        checked_n = len(checked_list)
         pf_line = (
             f"Reachability pre-filter: {len(reaching_list)}/{checked_n} candidate target(s) reached changed files"
         )
@@ -1213,7 +1222,7 @@ class AuditWorkerClient:
                             parsed = None
                     if isinstance(parsed, Mapping):
                         status_val = str(parsed.get("status") or "").lower()
-                        rag_obj = parsed.get("rag") if isinstance(parsed.get("rag"), Mapping) else {}
+                        rag_obj = _as_mapping(parsed.get("rag"))
                         rag_state = str(rag_obj.get("state") or "").lower()
                         is_indexing = status_val == "indexing" or rag_state == "indexing"
                         rag_err = str(rag_obj.get("error") or parsed.get("error") or "").strip()
@@ -1239,7 +1248,7 @@ class AuditWorkerClient:
 
         ready = bool(data.get("ready", False))
         status = str(data.get("status") or "").lower()
-        rag = data.get("rag") if isinstance(data.get("rag"), Mapping) else {}
+        rag = _as_mapping(data.get("rag"))
         rag_state = str(rag.get("state") or "").lower()
         records = _safe_int(rag.get("records", 0))
         embedder = str(rag.get("embedder") or "unknown")
@@ -1795,7 +1804,7 @@ class AuditWorkerClient:
                 return _timeout_result(queued_only=(run_deadline is None))
             time.sleep(min(poll_interval, remaining_after))
 
-        build_map = job_data.get("build") if isinstance(job_data.get("build"), Mapping) else {}
+        build_map = _as_mapping(job_data.get("build"))
         build_ok = bool(build_map.get("ok", True))
         compile_error = ""
         if not build_ok:
@@ -1807,13 +1816,11 @@ class AuditWorkerClient:
             )
             compile_error = redact_secrets(raw_compile, [token])
 
-        fuzz_build_map = (
-            job_data.get("fuzz_build") if isinstance(job_data.get("fuzz_build"), Mapping) else {}
-        )
+        fuzz_build_map = _as_mapping(job_data.get("fuzz_build"))
         fuzz_build_bad = bool(fuzz_build_map.get("ran", False)) and not bool(
             fuzz_build_map.get("ok", False)
         )
-        suites_map = job_data.get("suites") if isinstance(job_data.get("suites"), Mapping) else {}
+        suites_map = _as_mapping(job_data.get("suites"))
         any_suite_bad = any(
             isinstance(s_obj, Mapping)
             and bool(s_obj.get("ran", False))
@@ -1846,7 +1853,7 @@ class AuditWorkerClient:
         mutation_markdown = redact_secrets(mutation_raw, [token])
         coverage_markdown = redact_secrets(coverage_raw, [token])
 
-        mut_suite = suites_map.get("mutation_test") if isinstance(suites_map.get("mutation_test"), Mapping) else {}
+        mut_suite = _as_mapping(suites_map.get("mutation_test"))
         survivors_count = 0
         if bool(mut_suite.get("ran", False)):
             raw_surv_list = mut_suite.get("survivors")
@@ -1857,7 +1864,7 @@ class AuditWorkerClient:
             )
             survivors_count = _safe_int(mut_suite.get("survived", fallback_surv))
 
-        cov_suite = suites_map.get("fuzz_coverage") if isinstance(suites_map.get("fuzz_coverage"), Mapping) else {}
+        cov_suite = _as_mapping(suites_map.get("fuzz_coverage"))
         uncovered_lines_count = 0
         if bool(cov_suite.get("ran", False)):
             c_total = _safe_int(cov_suite.get("changed_lines_total", 0))
@@ -1867,13 +1874,11 @@ class AuditWorkerClient:
             else:
                 raw_hunks = cov_suite.get("uncovered_hunks")
                 if isinstance(raw_hunks, Sequence) and not isinstance(raw_hunks, (str, bytes, bytearray)):
-                    uncovered_lines_count = sum(
-                        len(h.get("lines"))
-                        for h in raw_hunks
-                        if isinstance(h, Mapping)
-                        and isinstance(h.get("lines"), Sequence)
-                        and not isinstance(h.get("lines"), (str, bytes, bytearray))
-                    )
+                    for h in raw_hunks:
+                        if isinstance(h, Mapping):
+                            h_lines = h.get("lines")
+                            if isinstance(h_lines, Sequence) and not isinstance(h_lines, (str, bytes, bytearray)):
+                                uncovered_lines_count += len(h_lines)
 
         elapsed_s = _safe_float(job_data.get("elapsed_s", 0.0))
         worker_log_summary = redact_secrets(
@@ -2280,8 +2285,8 @@ class AuditWorkerClient:
                 error=redact_secrets(raw_err, secrets),
             )
 
-        head_raw = repro_raw.get("head_result") if isinstance(repro_raw.get("head_result"), Mapping) else {}
-        base_raw = repro_raw.get("base_result") if isinstance(repro_raw.get("base_result"), Mapping) else {}
+        head_raw = _as_mapping(repro_raw.get("head_result"))
+        base_raw = _as_mapping(repro_raw.get("base_result"))
 
         return WorkerReproResult(
             ok=True,

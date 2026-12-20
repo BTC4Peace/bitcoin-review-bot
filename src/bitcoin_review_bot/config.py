@@ -1383,7 +1383,7 @@ def apply_pipeline_overrides(
     judge: str | None = None,
 ) -> BotConfig:
     """Return a BotConfig with validated runtime overrides for audit_a/audit_b/judge."""
-    updates: dict[str, str] = {}
+    updates: dict[str, Any] = {}
     for role, flag, raw in (
         ("audit_a", "--audit-a", audit_a),
         ("audit_b", "--audit-b", audit_b),

@@ -297,6 +297,7 @@ def _instantiate_bug_index(bug_index_cls: Any, index_dir: Path, embedder: Any) -
     if hasattr(bug_index_cls, "create") and callable(bug_index_cls.create):
         return bug_index_cls.create(embedder)
 
+    params: Mapping[str, inspect.Parameter]
     try:
         sig = inspect.signature(bug_index_cls)
         params = sig.parameters

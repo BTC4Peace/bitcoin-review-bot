@@ -3638,7 +3638,9 @@ class DynamicRunner:
                 )
             suite_results["flake_stress"] = flake_res
             if flake_res.get("ran"):
-                _log_suite_done("flake_stress", flake_res, f"{len(flake_res.get('results', []))} script(s)")
+                flake_results = flake_res.get("results")
+                flake_count = len(flake_results) if isinstance(flake_results, list) else 0
+                _log_suite_done("flake_stress", flake_res, f"{flake_count} script(s)")
             if flake_to:
                 any_timeout = True
 
@@ -4021,7 +4023,7 @@ class DynamicRunner:
                     "failure_tail": mem_reason,
                 }
                 fuzz_to = False
-                valid_from_smoke = []
+                valid_from_smoke: list[str] = []
             else:
                 _notify("suite_start", "fuzz_smoke", f"{len(selected_fuzz_targets)} target(s)")
                 logger.info(
@@ -4064,7 +4066,9 @@ class DynamicRunner:
                 )
                 valid_fuzz_targets = []
             if fs_res.get("ran"):
-                _log_suite_done("fuzz_smoke", fs_res, f"{len(fs_res.get('results', []))} target(s)")
+                fs_results = fs_res.get("results")
+                fs_count = len(fs_results) if isinstance(fs_results, list) else 0
+                _log_suite_done("fuzz_smoke", fs_res, f"{fs_count} target(s)")
             if fuzz_to:
                 any_timeout = True
 

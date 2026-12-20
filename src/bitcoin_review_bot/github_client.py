@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -386,7 +386,7 @@ class GitHubClient:
         payload: Any = None,
         *,
         retry: bool = False,
-        accept_statuses: tuple[int, ...] = (),
+        accept_statuses: Collection[int] = (),
     ) -> tuple[int, str]:
         url = f"{self._rest_base_url()}/{path.lstrip('/')}"
         headers = {

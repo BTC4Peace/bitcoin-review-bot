@@ -690,7 +690,7 @@ def serve_until_stopped(
 ) -> None:
     """Serve HTTP requests until stop_event or SIGINT/SIGTERM, then shut down cleanly."""
     signaled = False
-    installed_handlers: list[tuple[int, object]] = []
+    installed_handlers: list[tuple[int, Any]] = []
 
     if install_signals and threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:

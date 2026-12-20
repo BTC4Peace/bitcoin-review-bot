@@ -787,6 +787,8 @@ def build_previous_review_delta(
                             )
 
                 if not diff_block and p_head.lower() != n_head.lower():
+                    stat_proc: subprocess.CompletedProcess[str] | None = None
+                    patch_proc: subprocess.CompletedProcess[str] | None = None
                     try:
                         stat_proc = run_git(
                             ["-c", "core.quotePath=false", "diff", "--stat", f"{p_head}..{n_head}"],

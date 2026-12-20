@@ -33,6 +33,14 @@ MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _RETRY_AFTER_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
 # Explicit environment allowlist for the `agy` CLI subprocess.
 # Note: fuzz/build subprocesses use clean_fuzz_env() which strips XDG_* and sets HOME=/nonexistent;
 # only the `agy` CLI process itself receives XDG_* for its own OAuth/session state.
@@ -629,17 +637,9 @@ class OpenAICompatAuthorBackend(BaseAuthorBackend):
             )
 
         raw_text = str(msg.get("content") or "").strip()
-        usage_raw = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
-        prompt_details = (
-            usage_raw.get("prompt_tokens_details")
-            if isinstance(usage_raw.get("prompt_tokens_details"), dict)
-            else {}
-        )
-        completion_details = (
-            usage_raw.get("completion_tokens_details")
-            if isinstance(usage_raw.get("completion_tokens_details"), dict)
-            else {}
-        )
+        usage_raw = _as_dict(resp.get("usage"))
+        prompt_details = _as_dict(usage_raw.get("prompt_tokens_details"))
+        completion_details = _as_dict(usage_raw.get("completion_tokens_details"))
         prompt_tokens = int(usage_raw.get("prompt_tokens") or 0)
         cache_hit = int(
             usage_raw.get("prompt_cache_hit_tokens")
@@ -702,7 +702,7 @@ def _select_agy_quota_groups(groups: list[dict[str, Any]], model: str) -> list[d
     for grp in groups:
         gname = str(grp.get("name") or "").lower()
         gdesc = str(grp.get("description") or "").lower()
-        buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+        buckets = _as_list(grp.get("buckets"))
         bucket_ids = [str(b.get("id") or "").lower() for b in buckets if isinstance(b, dict)]
 
         if is_gemini and ("gemini" in gname or any(bid.startswith("gemini-") for bid in bucket_ids)):
@@ -894,8 +894,8 @@ class AgyCliAuthorBackend(BaseAuthorBackend):
                 reason=redact_secrets(f"agy usage error: {err_msg}"),
             )
 
-        cmd_blk = data.get("command") if isinstance(data.get("command"), dict) else {}
-        cmd_data = cmd_blk.get("data") if isinstance(cmd_blk.get("data"), dict) else {}
+        cmd_blk = _as_dict(data.get("command"))
+        cmd_data = _as_dict(cmd_blk.get("data"))
         raw_groups = cmd_data.get("groups")
         groups = [g for g in raw_groups if isinstance(g, dict)] if isinstance(raw_groups, list) else []
 
@@ -919,7 +919,7 @@ class AgyCliAuthorBackend(BaseAuthorBackend):
         for grp in groups:
             gname = str(grp.get("name") or "Unknown").strip()
             is_active = gname in matched_names
-            buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+            buckets = _as_list(grp.get("buckets"))
             bucket_strs: list[str] = []
             for bucket in buckets:
                 if not isinstance(bucket, dict):
@@ -1163,7 +1163,7 @@ class AgyCliAuthorBackend(BaseAuthorBackend):
                 error="agy CLI returned an empty response.",
             )
 
-        usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        usage_raw = _as_dict(data.get("usage"))
         raw_in = int(usage_raw.get("input_tokens") or usage_raw.get("prompt_tokens") or 0)
         cached = int(usage_raw.get("cache_read_tokens") or usage_raw.get("cached_tokens") or 0)
         prompt_tokens = raw_in + cached if "cache_read_tokens" in usage_raw else raw_in

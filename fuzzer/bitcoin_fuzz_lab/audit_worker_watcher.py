@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from email.message import Message
 from typing import Any
 
 from bitcoin_fuzz_lab.config import FuzzerConfig, load_auth_token, validate_service_url
@@ -195,7 +196,7 @@ class AuditWorkerWatcher:
             code = int(status_code)
             if code >= 400:
                 raise urllib.error.HTTPError(
-                    url, code, f"HTTP {code}", {}, None
+                    url, code, f"HTTP {code}", Message(), None
                 )
             if isinstance(raw_body, Mapping):
                 return dict(raw_body)

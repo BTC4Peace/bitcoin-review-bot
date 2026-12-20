@@ -242,7 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if command == "clear-cache":
         scheduler = FuzzLabScheduler(cfg)
-        res = scheduler.clear_cache(
+        clear_res = scheduler.clear_cache(
             clear_ephyra_build=bool(ns.ephyra_build),
             clear_fuzz_nosan_build=bool(ns.fuzz_nosan_build),
             clear_fuzz_san_build=bool(ns.fuzz_san_build),
@@ -255,7 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             clear_crashes=bool(ns.crashes),
             clear_custom_harnesses=bool(ns.custom_harnesses),
         )
-        _print_json(res)
+        _print_json(clear_res)
         return 0
 
     parser.print_help()

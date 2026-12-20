@@ -10,6 +10,10 @@ from bitcoin_review_bot.http_client import HTTP_TIMEOUT_SECONDS, post_json
 from bitcoin_review_bot.providers.base import BaseProvider, TokenUsage, ToolCall, TurnResult
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _to_openai_tools(tool_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     tools = []
     for spec in tool_specs:
@@ -98,17 +102,9 @@ class OpenAICompatProvider(BaseProvider):
         if resp.get("error"):
             raise RuntimeError(f"{self._provider_name} API error: {resp['error']}")
 
-        usage_raw = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
-        prompt_details = (
-            usage_raw.get("prompt_tokens_details")
-            if isinstance(usage_raw.get("prompt_tokens_details"), dict)
-            else {}
-        )
-        completion_details = (
-            usage_raw.get("completion_tokens_details")
-            if isinstance(usage_raw.get("completion_tokens_details"), dict)
-            else {}
-        )
+        usage_raw = _as_dict(resp.get("usage"))
+        prompt_details = _as_dict(usage_raw.get("prompt_tokens_details"))
+        completion_details = _as_dict(usage_raw.get("completion_tokens_details"))
         cache_hit = int(
             usage_raw.get("prompt_cache_hit_tokens")
             or prompt_details.get("cached_tokens")
@@ -139,7 +135,7 @@ class OpenAICompatProvider(BaseProvider):
             for tc in raw_tcs:
                 if not isinstance(tc, dict):
                     continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                fn = _as_dict(tc.get("function"))
                 parsed_tcs.append(
                     ToolCall(
                         id=str(tc.get("id") or ""),

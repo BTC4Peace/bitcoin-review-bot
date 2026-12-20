@@ -584,7 +584,7 @@ def _cmd_poll_loop(
 
     stop = stop_event if stop_event is not None else threading.Event()
     signaled = False
-    installed_handlers: list[tuple[int, object]] = []
+    installed_handlers: list[tuple[int, Any]] = []
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:
             nonlocal signaled
@@ -615,7 +615,7 @@ def _cmd_poll_loop(
         stop.set()
         for sig, prev in installed_handlers:
             try:
-                signal.signal(sig, prev)  # type: ignore[arg-type]
+                signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
 
@@ -707,7 +707,7 @@ def _cmd_sync_upstream_once(
         _log_stderr("Another review cycle holds review.lock; skipping sync-upstream.", secrets)
         return 0
 
-    installed_sigterm: tuple[int, object] | None = None
+    installed_sigterm: tuple[int, Any] | None = None
     if _install_sigterm and threading.current_thread() is threading.main_thread():
         sigterm = getattr(signal, "SIGTERM", None)
         if sigterm is not None:
@@ -744,7 +744,7 @@ def _cmd_sync_upstream_once(
         if installed_sigterm is not None:
             sig, prev = installed_sigterm
             try:
-                signal.signal(sig, prev)  # type: ignore[arg-type]
+                signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
         lock.release()
@@ -769,7 +769,7 @@ def _cmd_sync_upstream_loop(
 
     stop = stop_event if stop_event is not None else threading.Event()
     signaled = False
-    installed_handlers: list[tuple[int, object]] = []
+    installed_handlers: list[tuple[int, Any]] = []
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum: int, _frame: object) -> None:
             nonlocal signaled
@@ -810,7 +810,7 @@ def _cmd_sync_upstream_loop(
         stop.set()
         for sig, prev in installed_handlers:
             try:
-                signal.signal(sig, prev)  # type: ignore[arg-type]
+                signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
 

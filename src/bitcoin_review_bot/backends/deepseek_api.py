@@ -350,7 +350,7 @@ class DeepSeekApiBackend(ReviewerBackend):
                     win_job.close()
 
             elapsed_s = time.monotonic() - start_time
-            data: dict[str, object] = {}
+            data: dict[str, Any] = {}
             if out_json.is_file():
                 try:
                     loaded = json.loads(out_json.read_text(encoding="utf-8"))
@@ -396,7 +396,8 @@ class DeepSeekApiBackend(ReviewerBackend):
                     error=f"{self.name} produced an empty review response.",
                 )
 
-            usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            raw_usage = data.get("usage")
+            usage_raw: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
             usage = TokenUsage(
                 prompt=int(usage_raw.get("prompt") or 0),
                 cache_hit=int(usage_raw.get("cache_hit") or 0),

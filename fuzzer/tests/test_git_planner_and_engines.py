@@ -416,6 +416,29 @@ class EnginesTests(unittest.TestCase):
             env_t1 = m_run.call_args.kwargs["env"]
             self.assertNotIn("CLUSTER_WORKER_MODE", env_t1)
 
+    def test_ephyra_engine_tier2_worker_build_failure_returns_slot_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            ephyra_dir = root / "ephyra"
+            (ephyra_dir / "cluster-mempool" / "tests").mkdir(parents=True)
+            (ephyra_dir / "cluster-mempool" / "tests" / "mempool_cluster.rs").write_text("// test\n", encoding="utf-8")
+            (data_dir / "build_ephyra_san" / "lib").mkdir(parents=True)
+            cfg = FuzzerConfig(data_dir=data_dir, ephyra_dir=ephyra_dir, slot_duration_s=30)
+
+            with mock.patch(
+                "bitcoin_fuzz_lab.engines.ephyra_engine._ensure_ephyra_tier2_workers",
+                return_value=(False, "tier2 worker compile failed"),
+            ):
+                res = run_ephyra_slot(cfg, target="mempool_cluster", target_sha="b" * 40, seed=42)
+
+            self.assertFalse(res.ok)
+            self.assertEqual(res.engine, "ephyra")
+            self.assertEqual(res.target, "mempool_cluster")
+            self.assertEqual(res.skipped_reason, "tier2_workers_failed")
+            self.assertEqual(res.details.get("error"), "tier2 worker compile failed")
+            self.assertGreaterEqual(res.duration_s, 0.0)
+
     def test_afl_libfuzzer_and_honggfuzz_seccomp_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

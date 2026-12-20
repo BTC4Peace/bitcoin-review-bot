@@ -234,13 +234,13 @@ def _emit_ephyra_coverage(
         preempt_event=preempt_event,
         stop_event=stop_event,
     )
-    pct: float | None = None
+    exported_pct: float | None = None
     if exp_res.returncode == 0 and exp_res.output.strip():
         try:
             cov_json = json.loads(exp_res.output)
             if isinstance(cov_json, dict):
                 json_path.write_text(json.dumps(cov_json), encoding="utf-8")
-                pct = _extract_llvm_cov_line_pct(cov_json)
+                exported_pct = _extract_llvm_cov_line_pct(cov_json)
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -263,7 +263,7 @@ def _emit_ephyra_coverage(
         preempt_event=preempt_event,
         stop_event=stop_event,
     )
-    return pct
+    return exported_pct
 
 
 def _safe_symlink(link_path: Path, target_path: Path) -> None:
@@ -452,8 +452,9 @@ def run_ephyra_slot(
                     engine="ephyra",
                     target=safe_target,
                     ok=False,
-                    elapsed_s=round(time.monotonic() - started, 3),
-                    error=workers_err,
+                    duration_s=round(time.monotonic() - started, 3),
+                    skipped_reason="tier2_workers_failed",
+                    details={"error": workers_err},
                 )
 
     cmd = ["cargo", "test", "--release", "--offline"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import math
 import os
+import sys
 import time
 from pathlib import Path
 from types import TracebackType
@@ -65,7 +66,7 @@ class FileLock:
             else None
         )
         try:
-            if _is_windows():
+            if _is_windows() and sys.platform == "win32":
                 import msvcrt
 
                 while True:
@@ -130,7 +131,7 @@ class FileLock:
         if fd is None:
             return
         try:
-            if _is_windows():
+            if _is_windows() and sys.platform == "win32":
                 import msvcrt
 
                 os.lseek(fd, 0, os.SEEK_SET)

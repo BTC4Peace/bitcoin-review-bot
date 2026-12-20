@@ -942,10 +942,10 @@ def load_config(
         ("llm_min_quota_5h", "FUZZ_LAB_LLM_MIN_QUOTA_5H", 0.0, 1.0),
         ("llm_min_quota_weekly", "FUZZ_LAB_LLM_MIN_QUOTA_WEEKLY", 0.0, 1.0),
     )
-    for field_name, env_name, min_v, max_v in float_env_overrides:
+    for field_name, env_name, f_min_v, f_max_v in float_env_overrides:
         if env_name in env_map and env_map[env_name].strip() != "":
             parsed_flt = _parse_env_float(env_map[env_name], env_name)
-            values[field_name] = _as_float_range(parsed_flt, field_name, min_v, max_v)
+            values[field_name] = _as_float_range(parsed_flt, field_name, f_min_v, f_max_v)
 
     opt_path_env_overrides: tuple[tuple[str, str], ...] = (
         ("audit_worker_token_file", "FUZZ_LAB_AUDIT_WORKER_TOKEN_FILE"),

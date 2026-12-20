@@ -57,7 +57,7 @@ def _validate_resolved_ips(hostname: str, port: int) -> None:
         raise ValueError(f"webhook host {hostname!r} resolved to no addresses.")
     for info in addr_infos:
         sockaddr = info[4]
-        raw_ip = sockaddr[0] if sockaddr else ""
+        raw_ip = str(sockaddr[0]) if sockaddr else ""
         # Strip IPv6 scope ID if present (e.g., fe80::1%eth0)
         if "%" in raw_ip:
             raw_ip = raw_ip.split("%", 1)[0]

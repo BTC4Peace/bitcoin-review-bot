@@ -66,7 +66,7 @@ def decode_credential_blob(raw: bytes) -> str:
 
 @functools.lru_cache(maxsize=1)
 def _get_advapi32() -> Any:
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
     advapi32.CredReadW.argtypes = [
         ctypes.c_wchar_p,
         ctypes.c_uint32,
@@ -93,10 +93,10 @@ def read_windows_credential(target_name: str, *, _advapi32: Any | None = None) -
     advapi32 = _get_advapi32() if _advapi32 is None else _advapi32
     cred_ptr = _PCREDENTIALW()
     if _advapi32 is None:
-        ctypes.set_last_error(0)
+        ctypes.set_last_error(0)  # type: ignore[attr-defined]
     ok = advapi32.CredReadW(target_name, CRED_TYPE_GENERIC, 0, ctypes.byref(cred_ptr))
     if not ok or not cred_ptr:
-        if _advapi32 is None and ctypes.get_last_error() in _UNAVAILABLE_WIN_ERRORS:
+        if _advapi32 is None and ctypes.get_last_error() in _UNAVAILABLE_WIN_ERRORS:  # type: ignore[attr-defined]
             _cred_mgr_unavailable = True
         return ""
     try:

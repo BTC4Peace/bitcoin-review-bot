@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
@@ -694,7 +695,7 @@ def run_review_pipeline(
             if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
             else None
         )
-        analyze_extra_kw: dict[str, object] = (
+        analyze_extra_kw: dict[str, Any] = (
             {"patch_text": worker_patch_text} if worker_patch_text else {}
         )
         try:
@@ -824,7 +825,7 @@ def run_review_pipeline(
                 if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
                 else None
             )
-            dyn_extra_kw: dict[str, object] = (
+            dyn_extra_kw: dict[str, Any] = (
                 {"patch_text": dynamic_patch_text} if dynamic_patch_text else {}
             )
             try:
@@ -894,7 +895,7 @@ def run_review_pipeline(
         )
 
     if dyn_res is not None and dyn_res.ran:
-        dyn_updates: dict[str, str] = {}
+        dyn_updates: dict[str, Any] = {}
         if dyn_res.markdown:
             dyn_updates["dynamic_verification"] = dyn_res.markdown
         if dyn_res.mutation_markdown:

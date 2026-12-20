@@ -59,12 +59,12 @@ def build_clean_subprocess_env(
     return cleaned
 
 
-def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
+def redact_secrets(text: str, secrets: Sequence[str] | None = ()) -> str:
     """Replace any non-empty secret strings in text with [REDACTED]."""
     if not text:
         return text
     out = text
-    candidates = [s for s in secrets if isinstance(s, str) and s]
+    candidates = [s for s in (secrets or ()) if isinstance(s, str) and s]
     for env_key in STRIPPED_SECRET_ENV_KEYS:
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
