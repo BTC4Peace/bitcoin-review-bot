@@ -16,10 +16,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-if sys.platform == "win32":
-    import ctypes
-    import ctypes.wintypes as _wintypes
-
 from bitcoin_review_bot.backends.base import (
     PreflightResult,
     ReviewerBackend,
@@ -503,75 +499,76 @@ class _WindowsJobObject:
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 
     def __init__(self) -> None:
-        self._k32 = None
+        self._k32: Any = None
         self._handle: int | None = None
-        if sys.platform != "win32":
-            return
+        if sys.platform == "win32":
+            import ctypes
+            import ctypes.wintypes as _wintypes
 
-        class _IoCounters(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_uint64),
-                ("WriteOperationCount", ctypes.c_uint64),
-                ("OtherOperationCount", ctypes.c_uint64),
-                ("ReadTransferCount", ctypes.c_uint64),
-                ("WriteTransferCount", ctypes.c_uint64),
-                ("OtherTransferCount", ctypes.c_uint64),
-            ]
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
 
-        class _BasicLimitInfo(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", _wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", _wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", _wintypes.DWORD),
-                ("SchedulingClass", _wintypes.DWORD),
-            ]
+            class _BasicLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", _wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", _wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", _wintypes.DWORD),
+                    ("SchedulingClass", _wintypes.DWORD),
+                ]
 
-        class _ExtendedLimitInfo(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _BasicLimitInfo),
-                ("IoInfo", _IoCounters),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
+            class _ExtendedLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimitInfo),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
 
-        try:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.CreateJobObjectW.argtypes = [_wintypes.LPVOID, _wintypes.LPCWSTR]
-            k32.CreateJobObjectW.restype = _wintypes.HANDLE
-            k32.SetInformationJobObject.argtypes = [_wintypes.HANDLE, ctypes.c_int, _wintypes.LPVOID, _wintypes.DWORD]
-            k32.SetInformationJobObject.restype = _wintypes.BOOL
-            k32.AssignProcessToJobObject.argtypes = [_wintypes.HANDLE, _wintypes.HANDLE]
-            k32.AssignProcessToJobObject.restype = _wintypes.BOOL
-            k32.TerminateJobObject.argtypes = [_wintypes.HANDLE, _wintypes.UINT]
-            k32.TerminateJobObject.restype = _wintypes.BOOL
-            k32.CloseHandle.argtypes = [_wintypes.HANDLE]
-            k32.CloseHandle.restype = _wintypes.BOOL
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CreateJobObjectW.argtypes = [_wintypes.LPVOID, _wintypes.LPCWSTR]
+                k32.CreateJobObjectW.restype = _wintypes.HANDLE
+                k32.SetInformationJobObject.argtypes = [_wintypes.HANDLE, ctypes.c_int, _wintypes.LPVOID, _wintypes.DWORD]
+                k32.SetInformationJobObject.restype = _wintypes.BOOL
+                k32.AssignProcessToJobObject.argtypes = [_wintypes.HANDLE, _wintypes.HANDLE]
+                k32.AssignProcessToJobObject.restype = _wintypes.BOOL
+                k32.TerminateJobObject.argtypes = [_wintypes.HANDLE, _wintypes.UINT]
+                k32.TerminateJobObject.restype = _wintypes.BOOL
+                k32.CloseHandle.argtypes = [_wintypes.HANDLE]
+                k32.CloseHandle.restype = _wintypes.BOOL
 
-            handle = k32.CreateJobObjectW(None, None)
-            if not handle:
-                return
-            info = _ExtendedLimitInfo()
-            info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not k32.SetInformationJobObject(
-                handle,
-                self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                ctypes.byref(info),
-                ctypes.sizeof(info),
-            ):
-                k32.CloseHandle(handle)
-                return
-            self._k32 = k32
-            self._handle = handle
-        except OSError:
-            self._k32 = None
-            self._handle = None
+                handle = k32.CreateJobObjectW(None, None)
+                if not handle:
+                    return
+                info = _ExtendedLimitInfo()
+                info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not k32.SetInformationJobObject(
+                    handle,
+                    self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ctypes.byref(info),
+                    ctypes.sizeof(info),
+                ):
+                    k32.CloseHandle(handle)
+                    return
+                self._k32 = k32
+                self._handle = handle
+            except OSError:
+                self._k32 = None
+                self._handle = None
 
     def assign(self, proc: subprocess.Popen[str]) -> bool:
         if self._k32 is None or not self._handle:
