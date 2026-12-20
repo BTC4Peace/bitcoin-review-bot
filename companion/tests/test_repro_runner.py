@@ -1779,6 +1779,51 @@ class TestFuzzInputReproMode(unittest.TestCase):
                 stop.set()
                 thread.join(timeout=5.0)
 
+    def test_has_symlink_component_and_match_raw_string_end_boundaries(self) -> None:
+        from bitcoin_audit_worker.repro_runner import (
+            _has_symlink_component,
+            _match_raw_string_end,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            nested = root / "src" / "test" / "unit_tests.cpp"
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_text("// ok\n", encoding="utf-8")
+
+            # Clean path below root -> False (kills cur==root and return False mutations)
+            self.assertFalse(_has_symlink_component(nested, root))
+            # Path outside root reaches filesystem root (parent == cur) -> False
+            other_root = root / "unrelated_subtree"
+            other_root.mkdir()
+            self.assertFalse(_has_symlink_component(nested, other_root))
+
+            # Symlink intermediate directory or file -> True (deterministic via mock + real link if permitted)
+            real_link_checked = False
+            link_path = root / "src" / "sym_link.cpp"
+            try:
+                os.symlink(str(nested), str(link_path))
+                real_link_checked = True
+            except OSError:
+                pass
+            if real_link_checked:
+                self.assertTrue(_has_symlink_component(link_path, root))
+
+            orig_is_symlink = Path.is_symlink
+
+            def _fake_is_symlink(p: Path) -> bool:
+                if p == nested.parent:
+                    return True
+                return orig_is_symlink(p)
+
+            with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=_fake_is_symlink):
+                self.assertTrue(_has_symlink_component(nested, root))
+
+        # _match_raw_string_end rejects identifier-prefixed R"(...)" (alnum or '_')
+        self.assertIsNone(_match_raw_string_end('fooR"(hi)"', 3))
+        self.assertIsNone(_match_raw_string_end('_R"(hi)"', 1))
+        self.assertEqual(_match_raw_string_end(' R"(hi)"', 1), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -389,6 +389,25 @@ class CiDiffMutateTests(unittest.TestCase):
             dm.main(["--full", "nonexistent/module.py"])
         self.assertEqual(ctx2.exception.code, 2)
 
+    def test_select_mutants_even_spans_full_module(self) -> None:
+        mutants = [
+            dm.MutantSpec(
+                rel_path="src/bitcoin_review_bot/prompt.py",
+                line=i + 1,
+                col=0,
+                operator="compare",
+                before="a == b",
+                after="a != b",
+                node_id=i,
+            )
+            for i in range(200)
+        ]
+        picked = dm.select_mutants_even(mutants, 5)
+        self.assertEqual([m.line for m in picked], [1, 50, 100, 150, 200])
+        self.assertEqual([m.line for m in dm.select_mutants_even(mutants, 1)], [1])
+        self.assertEqual(len(dm.select_mutants_even(mutants, 500)), 200)
+        self.assertEqual(dm.select_mutants_even(mutants, 0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

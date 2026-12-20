@@ -872,7 +872,10 @@ def neutralize_github_refs(text: str, *, neutralize_bare_refs: bool = False) -> 
 
 def _normalize_file_url_path(file_url: str) -> tuple[str, str]:
     """Extract normalized POSIX-like path and optional #fragment from a file:// URL."""
-    parsed = urlsplit(file_url)
+    try:
+        parsed = urlsplit(file_url)
+    except ValueError:
+        return "", ""
     path_str = unquote(parsed.path or "")
     # Windows file:///C:/Users/... yields '/C:/Users/...'
     if re.match(r"^/[A-Za-z]:/", path_str):

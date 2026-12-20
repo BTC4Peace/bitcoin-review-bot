@@ -891,6 +891,51 @@ class ReproVerifyTests(unittest.TestCase):
             self.assertEqual(loaded["repro_results"][1]["fuzz_target"], "script_ops")
             self.assertEqual(loaded["repro_results"][1]["input_b64"], "QUJDRA==")
 
+    def test_phase3a_failure_markers_and_markdown_fencing_boundaries(self) -> None:
+        from bitcoin_review_bot.models import DynamicVerificationResult
+        from bitcoin_review_bot.repro_verify import (
+            _extract_phase3a_failure_markers,
+            _fence_for_text,
+            _wrap_inline_code_safe,
+        )
+
+        # Fencing must exceed longest backtick run by +1
+        self.assertEqual(_fence_for_text("plain"), "```")
+        self.assertEqual(_fence_for_text("has ``` inside"), "````")
+
+        # Inline code wrapper pads empty/leading/trailing backtick or space
+        self.assertEqual(_wrap_inline_code_safe(""), "`  `")
+        self.assertEqual(_wrap_inline_code_safe("`leading"), "`` `leading ``")
+        self.assertEqual(_wrap_inline_code_safe("normal"), "`normal`")
+
+        # Not ran or all_passed -> empty marker sets
+        self.assertEqual(_extract_phase3a_failure_markers(None), (set(), set(), set()))
+        not_ran = DynamicVerificationResult(ok=True, ran=False, all_passed=False, markdown="- **build**: `FAIL`")
+        self.assertEqual(_extract_phase3a_failure_markers(not_ran), (set(), set(), set()))
+        all_ok = DynamicVerificationResult(ok=True, ran=True, all_passed=True, markdown="- **build**: `FAIL`")
+        self.assertEqual(_extract_phase3a_failure_markers(all_ok), (set(), set(), set()))
+
+        # Ran + failed extracts build, suites, and >= 3-char failed IDs (ignoring 2-char IDs)
+        failed = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            markdown=(
+                "- **build**: `FAIL`\n"
+                "- **ctest_all**: `FAIL`\n"
+                "- `ab`: `FAIL`\n"
+                "- `abc`: `FAIL`\n"
+                "- Failed tests: `tx_tests`, `xy`\n"
+            ),
+        )
+        suites, ids, _files = _extract_phase3a_failure_markers(failed)
+        self.assertIn("build", suites)
+        self.assertIn("ctest_all", suites)
+        self.assertIn("abc", ids)
+        self.assertIn("tx_tests", ids)
+        self.assertNotIn("ab", ids)
+        self.assertNotIn("xy", ids)
+
 
 if __name__ == "__main__":
     unittest.main()

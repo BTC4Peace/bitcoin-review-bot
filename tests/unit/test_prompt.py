@@ -732,6 +732,16 @@ class PromptTests(unittest.TestCase):
         prepended = ensure_overlap_callout(plain, "#43 (`src/net.h`)")
         self.assertTrue(prepended.startswith("> **Overlaps:** #43 (`src/net.h`)\n\n## Summary"))
 
+    def test_sanitize_markdown_handles_malformed_ipv6_file_urls(self) -> None:
+        # Regression for Hypothesis counterexample: `FILE://[` triggered ValueError in urlsplit()
+        out_bare = sanitize_markdown("See FILE://[ for details")
+        self.assertEqual(out_bare, "See [local-path-redacted] for details")
+
+        out_link = sanitize_markdown("See [leak](file://[::invalid) and [ ](FILE://[)")
+        self.assertIn("`leak`", out_link)
+        self.assertIn("`[local-file]`", out_link)
+        self.assertNotIn("file://", out_link.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

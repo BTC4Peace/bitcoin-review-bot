@@ -668,6 +668,19 @@ def select_mutants_round_robin(mutants: list[MutantSpec], max_mutants: int) -> l
     return selected
 
 
+def select_mutants_even(mutants: list[MutantSpec], max_mutants: int) -> list[MutantSpec]:
+    """Deterministically sample up to max_mutants evenly across a sorted mutant list."""
+    if max_mutants <= 0 or not mutants:
+        return []
+    ordered = sorted(mutants, key=lambda s: (s.rel_path, s.line, s.col, s.node_id, s.op_index))
+    total = len(ordered)
+    if total <= max_mutants:
+        return ordered
+    if max_mutants == 1:
+        return [ordered[0]]
+    return [ordered[(i * (total - 1)) // (max_mutants - 1)] for i in range(max_mutants)]
+
+
 def _build_pythonpath_env(pkg_root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER"] = "1"
@@ -964,7 +977,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    selected = select_mutants_round_robin(all_mutants, args.max_mutants)
+    selected = (
+        select_mutants_even(all_mutants, args.max_mutants)
+        if full_rel
+        else select_mutants_round_robin(all_mutants, args.max_mutants)
+    )
     active_file_tests = {m.rel_path: file_tests[m.rel_path] for m in selected}
 
     baseline_ok, baseline_err = check_baselines(repo_root, active_file_tests, args.timeout)

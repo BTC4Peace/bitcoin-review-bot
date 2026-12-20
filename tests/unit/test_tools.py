@@ -217,6 +217,49 @@ class ToolsTests(unittest.TestCase):
             self.assertEqual(out, "Error: grep timed out.")
             self.assertLess(elapsed, 2.0)
 
+    def test_resolve_repo_path_and_read_file_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            sub = repo / "sub"
+            sub.mkdir()
+            ok = sub / "ok.txt"
+            ok.write_text("\n".join(f"line {i}" for i in range(1, 251)) + "\n", encoding="utf-8")
+
+            # Empty path segments ('//') and '.' segments normalize cleanly
+            self.assertEqual(resolve_repo_path(repo, "./sub//ok.txt"), ok)
+            # In-repo '..' is allowed; escaping root is rejected
+            self.assertEqual(resolve_repo_path(repo, "sub/../sub/ok.txt"), ok)
+            with self.assertRaises(ValueError):
+                resolve_repo_path(repo, "../escape.txt")
+            with self.assertRaises(ValueError):
+                resolve_repo_path(repo, "sub/../../escape.txt")
+
+            # Nonexistent path inside repo returns path without failing
+            missing = resolve_repo_path(repo, "sub/does_not_exist.txt")
+            self.assertEqual(missing, repo / "sub" / "does_not_exist.txt")
+
+            # Default read window is 200 lines (start + 199)
+            out_default = tool_read_file(repo, {"path": "sub/ok.txt"})
+            self.assertIn("(lines 1-200 of 250)", out_default)
+            self.assertIn("200: line 200", out_default)
+            self.assertNotIn("201: line 201", out_default)
+
+            # end_line < start_line clamps to single line at start_line
+            out_clamped = tool_read_file(repo, {"path": "sub/ok.txt", "start_line": 10, "end_line": 5})
+            self.assertIn("(lines 10-10 of 250)", out_clamped)
+            self.assertIn("10: line 10", out_clamped)
+
+            # Exact MAX_FILE_BYTES boundary allowed; MAX_FILE_BYTES + 1 rejected
+            small = repo / "exact.txt"
+            small.write_bytes(b"A" * 64)
+            with mock.patch("bitcoin_review_bot.tools.MAX_FILE_BYTES", 64):
+                ok_exact = tool_read_file(repo, {"path": "exact.txt"})
+                self.assertIn("1: " + ("A" * 64), ok_exact)
+            small.write_bytes(b"A" * 65)
+            with mock.patch("bitcoin_review_bot.tools.MAX_FILE_BYTES", 64):
+                over_limit = tool_read_file(repo, {"path": "exact.txt"})
+                self.assertIn("read limit", over_limit)
+
 
 if __name__ == "__main__":
     unittest.main()

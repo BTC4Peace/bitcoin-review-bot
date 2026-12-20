@@ -1928,6 +1928,32 @@ class AuditWorkerClientTests(unittest.TestCase):
             self.assertEqual(res.fuzz_target, "tx_pool")
             self.assertEqual(res.outcome, "REPRODUCED_REGRESSION")
 
+    def test_is_transient_poll_error_status_boundaries(self) -> None:
+        from bitcoin_review_bot.audit_worker import _is_transient_poll_error
+
+        # Transient HTTP 429 & 5xx
+        for transient in (
+            "HTTP 429: too many requests",
+            "HTTP 500: internal server error",
+            "HTTP 502: bad gateway",
+            "HTTP 503: service unavailable",
+            "HTTP 599: custom server error",
+            "URLError: connection reset by peer",
+            "timed out",
+        ):
+            self.assertTrue(_is_transient_poll_error(transient), msg=transient)
+
+        # Non-transient 4xx and out-of-range status codes
+        for permanent in (
+            "HTTP 400: bad request",
+            "HTTP 401: unauthorized",
+            "HTTP 403: forbidden",
+            "HTTP 404: not found",
+            "HTTP 499: client closed",
+            "HTTP 600: out of 5xx range",
+        ):
+            self.assertFalse(_is_transient_poll_error(permanent), msg=permanent)
+
 
 if __name__ == "__main__":
     unittest.main()

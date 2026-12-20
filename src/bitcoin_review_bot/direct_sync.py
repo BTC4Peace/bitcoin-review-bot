@@ -2717,7 +2717,10 @@ def _is_own_collapsible_review_comment(
 
     issue_url = str(comment.get("issue_url") or "").strip()
     expected_suffix = f"/repos/{target_repo.lower()}/issues/{pr_number}"
-    issue_path = urlsplit(issue_url).path.rstrip("/").lower()
+    try:
+        issue_path = urlsplit(issue_url).path.rstrip("/").lower()
+    except ValueError:
+        return False
     if not issue_path.endswith(expected_suffix):
         return False
 

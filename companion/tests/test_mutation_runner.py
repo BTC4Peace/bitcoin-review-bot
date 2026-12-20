@@ -997,6 +997,36 @@ class TestMutationRunner(unittest.TestCase):
             self.assertEqual(res_low_t["survived"], 1)
             self.assertEqual(len([c for c in seen_cmds if c[:2] == ["cmake", "-S"]]), 1)
 
+    def test_is_safe_unit_suite_and_production_cpp_path_guards(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import (
+            _is_safe_unit_suite,
+            is_production_cpp_path,
+        )
+
+        # Valid unit suite names
+        for good in ("validation_tests", "txgraph_tests/basic", "a", "foo-bar_1"):
+            self.assertTrue(_is_safe_unit_suite(good), msg=good)
+
+        # Unsafe / malformed unit suite names (kills each branch in _is_safe_unit_suite)
+        for bad in (
+            "",
+            "   ",
+            "-flag",
+            "val;id",
+            "foo bar",
+            "a..b",
+            "../escape",
+            "suite//sub",
+            "validation_tests/",
+        ):
+            self.assertFalse(_is_safe_unit_suite(bad), msg=bad)
+
+        self.assertFalse(is_production_cpp_path(""))
+        self.assertFalse(is_production_cpp_path("   "))
+        self.assertFalse(is_production_cpp_path("src/script.py"))
+        self.assertFalse(is_production_cpp_path("src/test/validation_tests.cpp"))
+        self.assertTrue(is_production_cpp_path("./src/validation.cpp"))
+
 
 if __name__ == "__main__":
     unittest.main()
