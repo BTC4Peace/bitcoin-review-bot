@@ -1,6 +1,6 @@
 # bitcoin-review-bot
 
-Automated Bitcoin Core code review, dynamic verification, PoC reproduction, and continuous fuzzing suite for Linux, Windows, Docker, and StartOS.
+Automated Bitcoin code review, dynamic verification, PoC reproduction, and continuous fuzzing suite.
 
 The repository contains three services that work together or independently:
 
