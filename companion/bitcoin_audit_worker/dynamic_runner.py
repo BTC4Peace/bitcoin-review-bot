@@ -5299,9 +5299,16 @@ class DynamicJobManager:
                 if existing is not None:
                     existing["status"] = "running"
 
-            def _on_progress(event: str, suite_name: str, detail: str, meta: dict[str, Any] | None) -> None:
+            def _on_progress(
+                event: str,
+                suite_name: str,
+                detail: str,
+                meta: dict[str, Any] | None,
+                *,
+                _job_id: str = job_id,
+            ) -> None:
                 with self._lock:
-                    if self._active_job_progress is None or self._active_job_id != job_id:
+                    if self._active_job_progress is None or self._active_job_id != _job_id:
                         return
                     if event == "suite_start":
                         self._active_job_progress["current_suite"] = suite_name

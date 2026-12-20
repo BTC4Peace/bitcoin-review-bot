@@ -4239,11 +4239,19 @@ def _execute_publish_held_queue(
                     created_pr_num_holder: list[int] = []
                     posted_comment_id_holder: list[int | None] = []
 
-                    def _on_created_held(created_num: int, _created_url: str) -> None:
-                        created_pr_num_holder.append(created_num)
+                    def _on_created_held(
+                        created_num: int,
+                        _created_url: str,
+                        _holder: list[int] = created_pr_num_holder,
+                    ) -> None:
+                        _holder.append(created_num)
 
-                    def _on_comment_held(_num: int, cid: int | None) -> None:
-                        posted_comment_id_holder.append(cid)
+                    def _on_comment_held(
+                        _num: int,
+                        cid: int | None,
+                        _holder: list[int | None] = posted_comment_id_holder,
+                    ) -> None:
+                        _holder.append(cid)
 
                     published_pr_url = _publish_branch_and_pr(
                         cfg,
@@ -6176,11 +6184,19 @@ def _reconcile_pending_conflicts(
         created_pr_num_box: list[int] = []
         posted_comment_id_box: list[int | None] = [None]
 
-        def _on_created(num: int, _url: str) -> None:
-            created_pr_num_box.append(num)
+        def _on_created(
+            num: int,
+            _url: str,
+            _box: list[int] = created_pr_num_box,
+        ) -> None:
+            _box.append(num)
 
-        def _on_comment(_num: int, cid: int | None) -> None:
-            posted_comment_id_box[0] = cid
+        def _on_comment(
+            _num: int,
+            cid: int | None,
+            _box: list[int | None] = posted_comment_id_box,
+        ) -> None:
+            _box[0] = cid
 
         try:
             pr_url = _publish_branch_and_pr(
@@ -7667,14 +7683,24 @@ def run_direct_sync_cycle(
             created_pr_num_holder: list[int] = []
             posted_comment_id_holder: list[int | None] = []
 
-            def _record_created_pr(created_num: int, created_url: str) -> None:
-                created_pr_num_holder.append(created_num)
-                cached_record["created_pr_number"] = created_num
-                cached_record["created_pr_url"] = created_url
-                _save_pending_audit(cache_path, cached_record)
+            def _record_created_pr(
+                created_num: int,
+                created_url: str,
+                _holder: list[int] = created_pr_num_holder,
+                _record: dict[str, Any] = cached_record,
+                _cpath: Path = cache_path,
+            ) -> None:
+                _holder.append(created_num)
+                _record["created_pr_number"] = created_num
+                _record["created_pr_url"] = created_url
+                _save_pending_audit(_cpath, _record)
 
-            def _record_posted_comment(_num: int, cid: int | None) -> None:
-                posted_comment_id_holder.append(cid)
+            def _record_posted_comment(
+                _num: int,
+                cid: int | None,
+                _holder: list[int | None] = posted_comment_id_holder,
+            ) -> None:
+                _holder.append(cid)
 
             try:
                 pr_url = _publish_branch_and_pr(

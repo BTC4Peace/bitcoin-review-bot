@@ -402,8 +402,15 @@ class DiscordEmbedAndPostReviewTests(unittest.TestCase):
         for verdict, expected_color in POST_REVIEW_VERDICT_COLORS.items():
             sent: list[dict[str, Any]] = []
 
-            def fake_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
-                sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
+            def fake_post(
+                url: str,
+                body: bytes,
+                *,
+                headers: dict[str, str],
+                timeout: float,
+                _sent: list[dict[str, Any]] = sent,
+            ) -> int:
+                _sent.append({"url": url, "payload": json.loads(body.decode("utf-8"))})
                 return 204
 
             notifier = DiscordWebhookNotifier(

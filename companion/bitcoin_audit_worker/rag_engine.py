@@ -202,7 +202,7 @@ class _SentenceTransformerAdapter:
 
     def __init__(self, model_name: str) -> None:
         st_mod = importlib.import_module("sentence_transformers")
-        st_cls = getattr(st_mod, "SentenceTransformer")
+        st_cls = st_mod.SentenceTransformer
         self._model = st_cls(model_name)
         self.model_name = model_name
 
@@ -294,7 +294,7 @@ def _call_is_indexable(
 
 
 def _instantiate_bug_index(bug_index_cls: Any, index_dir: Path, embedder: Any) -> Any:
-    if hasattr(bug_index_cls, "create") and callable(getattr(bug_index_cls, "create")):
+    if hasattr(bug_index_cls, "create") and callable(bug_index_cls.create):
         return bug_index_cls.create(embedder)
 
     try:
@@ -312,7 +312,7 @@ def _instantiate_bug_index(bug_index_cls: Any, index_dir: Path, embedder: Any) -
     if "path" in params:
         return bug_index_cls(path=index_dir)
     if "dim" in params and hasattr(embedder, "dim"):
-        return bug_index_cls(dim=getattr(embedder, "dim"))
+        return bug_index_cls(dim=embedder.dim)
     return bug_index_cls()
 
 

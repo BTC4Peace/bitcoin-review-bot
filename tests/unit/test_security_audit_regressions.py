@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1458,7 +1459,11 @@ class PromptJsonXmlAndPostReviewRegressionTests(unittest.TestCase):
             repo = Path(td)
             big = repo / "big.cpp"
             big.write_bytes(b"a\n")
-            fake_stat = mock.MagicMock(st_size=_MAX_CITED_FILE_BYTES + 10)
+            fake_stat = mock.MagicMock(
+                st_size=_MAX_CITED_FILE_BYTES + 10,
+                st_mode=stat.S_IFREG | 0o644,
+                st_file_attributes=0,
+            )
             with mock.patch.object(Path, "stat", return_value=fake_stat):
                 lines, escaped = _get_file_line_count("big.cpp", repo_root=repo, read_mode="disk", head_sha="a" * 40)
             self.assertEqual((lines, escaped), (-1, False))

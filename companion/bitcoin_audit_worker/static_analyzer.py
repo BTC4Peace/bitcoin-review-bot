@@ -231,7 +231,7 @@ def _to_int_list(value: Any, *, max_lines: int = 200) -> list[int]:
 def _resolve_planner_callables() -> tuple[Callable[..., Any], Any, Any, Any]:
     """Import build_context, PlannerConfig, ContextLimits, and PRMetadata defensively."""
     analysis_mod = importlib.import_module("mutation_planner.analysis")
-    build_context = getattr(analysis_mod, "build_context")
+    build_context = analysis_mod.build_context
 
     planner_config_cls = getattr(analysis_mod, "PlannerConfig", None)
     context_limits_cls = getattr(analysis_mod, "ContextLimits", None)
