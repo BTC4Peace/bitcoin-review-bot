@@ -13,6 +13,83 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      bot_docker: ${{ steps.detect.outputs.bot_docker }}
+      startos_bot: ${{ steps.detect.outputs.startos_bot }}
+      startos_worker: ${{ steps.detect.outputs.startos_worker }}
+      startos_fuzzer: ${{ steps.detect.outputs.startos_fuzzer }}
+      any_startos: ${{ steps.detect.outputs.any_startos }}
+    steps:
+      - name: Checkout repository (full history for path filtering)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed surfaces
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bot_docker="false"
+          startos_bot="false"
+          startos_worker="false"
+          startos_fuzzer="false"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            bot_docker="true"
+            startos_bot="true"
+            startos_worker="true"
+            startos_fuzzer="true"
+          else
+            BASE_SHA=""
+            if [ -n "${PR_BASE_SHA:-}" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE_SHA="$PR_BASE_SHA"
+            elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              BASE_SHA="$PUSH_BEFORE_SHA"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              BASE_SHA=$(git rev-parse HEAD~1)
+            else
+              BASE_SHA=$(git rev-parse HEAD)
+            fi
+
+            CHANGED=$(git diff --name-only "$BASE_SHA" HEAD || true)
+            echo "Changed files since ${BASE_SHA}:"
+            printf '%s\n' "$CHANGED"
+
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(src/|pyproject\.toml$|README\.md$|deploy/docker/Dockerfile\.bot$|deploy/startos/entrypoint\.sh$|scripts/smoke_check_bot_container\.sh$|\.github/workflows/tests\.yml$)'; then
+              bot_docker="true"
+            fi
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(deploy/startos/|\.github/workflows/tests\.yml$)'; then
+              startos_bot="true"
+            fi
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(deploy/startos-worker/|\.github/workflows/tests\.yml$)'; then
+              startos_worker="true"
+            fi
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(deploy/startos-fuzzer/|\.github/workflows/tests\.yml$)'; then
+              startos_fuzzer="true"
+            fi
+          fi
+
+          any_startos="false"
+          if [ "$startos_bot" = "true" ] || [ "$startos_worker" = "true" ] || [ "$startos_fuzzer" = "true" ]; then
+            any_startos="true"
+          fi
+
+          {
+            echo "bot_docker=${bot_docker}"
+            echo "startos_bot=${startos_bot}"
+            echo "startos_worker=${startos_worker}"
+            echo "startos_fuzzer=${startos_fuzzer}"
+            echo "any_startos=${any_startos}"
+          } >> "$GITHUB_OUTPUT"
+
   static-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -33,7 +110,7 @@ jobs:
       - name: Install static analysis tools
         shell: bash
         run: |
-          pip install ruff mypy pyyaml
+          pip install ruff==0.17.8 mypy==2.5.0 pyyaml==6.0.5
 
       - name: Validate workflow YAML and zero-dependency manifests
         shell: bash
@@ -71,20 +148,36 @@ jobs:
         run: |
           ruff check src companion fuzzer tests scripts
 
-      - name: Type-check with mypy (advisory)
+      - name: Lint shell scripts with shellcheck (blocking)
+        shell: bash
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck
+          fi
+          shellcheck \
+            deploy/startos/entrypoint.sh \
+            deploy/startos-worker/entrypoint.sh \
+            deploy/startos-fuzzer/entrypoint.sh \
+            scripts/smoke_check_bot_container.sh \
+            companion/scripts/smoke_check_container.sh \
+            fuzzer/scripts/smoke_check_container.sh
+
+      - name: Type-check with mypy (blocking)
         shell: bash
         run: |
           set +e
           MYPY_OUT=$(mypy --ignore-missing-imports --show-error-codes src/bitcoin_review_bot companion/bitcoin_audit_worker fuzzer/bitcoin_fuzz_lab 2>&1)
           MYPY_RC=$?
           set -e
+          printf '%s\n' "$MYPY_OUT"
           {
-            echo "## Advisory Type Check (\`mypy\`)"
+            echo "## Type Check (\`mypy\`)"
             echo ""
             if [ "$MYPY_RC" -eq 0 ]; then
               echo "Status: **PASS** (exit code 0)"
             else
-              echo "Status: **ADVISORY FINDINGS** (exit code ${MYPY_RC}; non-blocking)"
+              echo "Status: **FAIL** (exit code ${MYPY_RC})"
             fi
             echo ""
             echo "<details>"
@@ -97,7 +190,61 @@ jobs:
             echo "</details>"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
-          exit 0
+          exit "$MYPY_RC"
+
+  docker-bot-smoke:
+    needs: changes
+    if: needs.changes.outputs.bot_docker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Dockerfile.bot and run container smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -f deploy/docker/Dockerfile.bot -t bitcoin-review-bot:ci-smoke .
+          docker run --rm --user bot --entrypoint /bin/bash \
+            -v "${GITHUB_WORKSPACE}/scripts/smoke_check_bot_container.sh:/tmp/smoke_check_bot_container.sh:ro" \
+            bitcoin-review-bot:ci-smoke -c "tr -d '\r' < /tmp/smoke_check_bot_container.sh | bash"
+
+  startos-typecheck:
+    needs: changes
+    if: needs.changes.outputs.any_startos == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Type-check changed StartOS packages
+        env:
+          CHECK_BOT: ${{ needs.changes.outputs.startos_bot }}
+          CHECK_WORKER: ${{ needs.changes.outputs.startos_worker }}
+          CHECK_FUZZER: ${{ needs.changes.outputs.startos_fuzzer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_pkg() {
+            local dir="$1"
+            echo "=== Type-checking ${dir} ==="
+            (
+              cd "$dir"
+              npm install --no-audit --no-fund
+              npx tsc --noEmit
+            )
+          }
+          if [ "$CHECK_BOT" = "true" ]; then
+            check_pkg deploy/startos
+          fi
+          if [ "$CHECK_WORKER" = "true" ]; then
+            check_pkg deploy/startos-worker
+          fi
+          if [ "$CHECK_FUZZER" = "true" ]; then
+            check_pkg deploy/startos-fuzzer
+          fi
 
   unit-and-e2e:
     runs-on: ubuntu-latest
@@ -158,7 +305,7 @@ jobs:
       - name: Install coverage
         shell: bash
         run: |
-          pip install coverage
+          pip install coverage==7.18.0
 
       - name: Run branch coverage across unit suites
         shell: bash
@@ -202,7 +349,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis
+          pip install hypothesis==6.177.1
 
       - name: Run deterministic property and contract suite
         shell: bash
@@ -224,7 +371,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis
+          pip install hypothesis==6.177.1
 
       - name: Run deep randomized property fuzzing
         shell: bash

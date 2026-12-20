@@ -47,6 +47,7 @@ if [ "$(id -u)" = "0" ]; then
     done
 
     # Create subdirectories and clean stale tmp dirs strictly as `fuzzer` (never as root)
+    # shellcheck disable=SC2016
     gosu fuzzer bash -euo pipefail -c '
         mkdir -p "$@"
         find /data/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true

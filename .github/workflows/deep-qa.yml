@@ -70,6 +70,8 @@ jobs:
               "src/bitcoin_review_bot/post_review.py"
               "src/bitcoin_review_bot/audit_worker.py"
               "companion/bitcoin_audit_worker/mutation_runner.py"
+              "src/bitcoin_review_bot/backends/agy_cli.py"
+              "companion/bitcoin_audit_worker/server.py"
             )
           fi
 
@@ -93,7 +95,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis
+          pip install hypothesis==6.177.1
 
       - name: Run extended nightly property fuzzing
         shell: bash
