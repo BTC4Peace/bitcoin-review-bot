@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 from bitcoin_fuzz_lab.config import FuzzerConfig, validate_target_name
 from bitcoin_fuzz_lab.crash_vault import CrashVault

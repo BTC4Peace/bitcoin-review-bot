@@ -244,7 +244,7 @@ class GitHubClient:
     """Outer-only GitHub client (`gh` CLI primary, stdlib HTTPS REST fallback)."""
 
     owner_repo: str
-    token_env: str = "GH_TOKEN"
+    token_env: str = "GH_TOKEN"  # noqa: S105
     gh_path: str = ""
     work_dir: Path | None = None
     timeout_s: float = 30.0
@@ -697,7 +697,7 @@ def list_pending_prs(
     owner_repo: str,
     queue_label: str,
     *,
-    token_env: str = "GH_TOKEN",
+    token_env: str = "GH_TOKEN",  # noqa: S107
 ) -> list[PullRequestInfo]:
     """List open non-cross-repository PRs carrying `queue_label`."""
     return GitHubClient(owner_repo=owner_repo, token_env=token_env).list_pending_prs(queue_label)
@@ -707,7 +707,7 @@ def get_pr(
     owner_repo: str,
     pr_number: int,
     *,
-    token_env: str = "GH_TOKEN",
+    token_env: str = "GH_TOKEN",  # noqa: S107
 ) -> PullRequestInfo:
     """Fetch metadata for a single PR."""
     return GitHubClient(owner_repo=owner_repo, token_env=token_env).get_pr(pr_number)
@@ -718,7 +718,7 @@ def post_pr_comment(
     pr_number: int,
     body: str,
     *,
-    token_env: str = "GH_TOKEN",
+    token_env: str = "GH_TOKEN",  # noqa: S107
 ) -> None:
     """Post a review comment on a PR."""
     GitHubClient(owner_repo=owner_repo, token_env=token_env).post_pr_comment(pr_number, body)
@@ -730,7 +730,7 @@ def ensure_label(
     *,
     color: str = "",
     description: str = "",
-    token_env: str = "GH_TOKEN",
+    token_env: str = "GH_TOKEN",  # noqa: S107
 ) -> None:
     """Ensure a repository label exists."""
     GitHubClient(owner_repo=owner_repo, token_env=token_env).ensure_label(
@@ -746,7 +746,7 @@ def update_pr_labels(
     *,
     add: Sequence[str] = (),
     remove: Sequence[str] = (),
-    token_env: str = "GH_TOKEN",
+    token_env: str = "GH_TOKEN",  # noqa: S107
 ) -> None:
     """Update labels on a PR."""
     GitHubClient(owner_repo=owner_repo, token_env=token_env).update_pr_labels(

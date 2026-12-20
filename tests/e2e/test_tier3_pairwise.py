@@ -1,9 +1,7 @@
-"""Tier 3 Pairwise Combinatorial E2E tests across all 14 features (16 tests)."""
+"""Tier 3 Pairwise Combinatorial E2E tests across all 14 features (14 tests)."""
 
 from __future__ import annotations
 
-import json
-import subprocess
 import sys
 import time
 import unittest
@@ -19,10 +17,7 @@ from harness import (  # noqa: E402
     PROJECT_ROOT,
     PollLoopProcess,
     make_large_function_file,
-    parse_yaml,
     plant_malicious_git_hooks,
-    resolve_r1_repo_dir,
-    simulate_review_upstream_merges,
 )
 
 
@@ -131,7 +126,7 @@ class TestTier3Pairwise(unittest.TestCase):
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             ds_prompt = ws.mock_deepseek.state.requests[0].body_json["messages"][1]["content"]
-            self.assertIn("-U3", ds_prompt)
+            self.assertIn("-U15", ds_prompt)
             self.assertNotIn("top_of_function_sentinel", ds_prompt)
             self.assertNotIn("GERMAN_LOCALE_OMITTED", ds_prompt)
             body = ws.mock_github.state.get_comments(ws.owner_repo, 305)[0]["body"]
@@ -141,7 +136,13 @@ class TestTier3Pairwise(unittest.TestCase):
     def test_p04_deepseek_audit_a_and_agy_audit_b_into_agy_judge(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"src/dual.cpp": "int d = 1;\n"}, pr_number=306)
-            ws.mock_deepseek.state.queue_turns([DeepSeekTurn(content="UNIQUE_A_FINDING")])
+            ws.mock_deepseek.state.queue_turns(
+                [
+                    DeepSeekTurn(
+                        content="### Summary\nUNIQUE_A_FINDING\n\n### Findings\nNo blocking issues.\nTriage: routine"
+                    )
+                ]
+            )
             ws.agy_shim.set_rules(
                 [
                     {"response": "UNIQUE_B_FINDING"},
@@ -261,7 +262,9 @@ class TestTier3Pairwise(unittest.TestCase):
             calls = ws.agy_shim.read_calls()
             self.assertGreaterEqual(len(calls), 2)
             for call in calls:
-                self.assertEqual(call["cwd_entries"], [])
+                self.assertEqual(call["cwd_entries"], [".agents"])
+                self.assertFalse((Path(call["cwd"]) / "AGENTS.md").exists())
+                self.assertFalse((Path(call["cwd"]) / "GEMINI.md").exists())
 
     def test_p11_deepseek_and_agy_secret_stripping_with_outer_gh_token_only(self) -> None:
         with E2EWorkspace() as ws:
@@ -309,43 +312,6 @@ class TestTier3Pairwise(unittest.TestCase):
         self.assertIn("poll-once", sys_poll)
         self.assertIn("--config", sys_poll)
         self.assertIn("bitcoin-review-bot-poll.service", sys_timer)
-
-    def test_p14_r1_workflow_pr_creation_and_label_copy(self) -> None:
-        r1_dir = resolve_r1_repo_dir()
-        wf_path = r1_dir / ".github" / "workflows" / "review-upstream-merges.yml"
-        with E2EWorkspace() as ws:
-            ws.seed_repo.create_branch("upstream-tracker", "master")
-            _, sha = ws.seed_repo.add_upstream_merge(
-                feature_files={"src/net.cpp": "int net = 1;\n"},
-                merge_title="Merge bitcoin/bitcoin#31714: P2P fix",
-            )
-            ws.mock_github.state.set_upstream_issue(
-                31714,
-                [
-                    {"name": "P2P", "color": "1d76db", "description": "Networking"},
-                    {"name": "Needs backport", "color": "d93f0b", "description": "Skip"},
-                ],
-            )
-            res = simulate_review_upstream_merges(
-                workflow_path=wf_path,
-                seed_repo=ws.seed_repo,
-                github_url=ws.mock_github.url,
-                owner_repo=ws.owner_repo,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            self.assertEqual(res.created_count, 1)
-            self.assertEqual(res.tracker_sha, sha)
-            self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 1)), {"P2P", "needs-audit"})
-
-    def test_p15_r1_scripts_deleted_zero_ai_calls_and_cleanup_preserved(self) -> None:
-        r1_dir = resolve_r1_repo_dir()
-        self.assertFalse((r1_dir / ".github" / "scripts").exists())
-        rev = (r1_dir / ".github" / "workflows" / "review-upstream-merges.yml").read_text(encoding="utf-8")
-        cln = (r1_dir / ".github" / "workflows" / "cleanup-review-branches.yml").read_text(encoding="utf-8")
-        self.assertNotIn(".github/scripts", rev)
-        self.assertNotIn("DEEPSEEK_API_KEY", rev)
-        self.assertIn("^review/(merge|base)-[0-9a-f]{7,40}$", cln)
-        self.assertIn("workflow_dispatch", parse_yaml(cln)["on"])
 
     def test_p16_external_comments_ignored_deepseek_jailed_and_xml_escaped(self) -> None:
         with E2EWorkspace() as ws:

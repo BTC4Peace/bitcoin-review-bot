@@ -960,7 +960,8 @@ def _resolve_and_compile_check(
     dyn_res, oversize_err = _run_draft_compile(resolution)
     if oversize_err is not None:
         return oversize_err, None
-    assert dyn_res is not None
+    if dyn_res is None:
+        raise RuntimeError("_run_draft_compile returned neither a result nor an oversize error")
 
     if dyn_res.ran and not dyn_res.build_ok:
         feedback = dyn_res.compile_error or dyn_res.failure_summary or "Compilation failed on Draft PR patch."
@@ -1000,7 +1001,8 @@ def _resolve_and_compile_check(
         dyn_res_retry, oversize_retry_err = _run_draft_compile(retry_res)
         if oversize_retry_err is not None:
             return oversize_retry_err, None
-        assert dyn_res_retry is not None
+        if dyn_res_retry is None:
+            raise RuntimeError("_run_draft_compile retry returned neither a result nor an oversize error")
         if dyn_res_retry.ran and not dyn_res_retry.build_ok:
             _cleanup_clone(cfg.repository.clone_dir)
             err_tail = (
@@ -2328,7 +2330,8 @@ def _format_overlapping_open_prs(
 
     ancestor_rows: list[tuple[int, int, int, int, str, bool, list[str]]] = []
     if has_ancestor_lookup and max_ancestor_prs > 0:
-        assert clone_dir is not None
+        if clone_dir is None:
+            raise RuntimeError("clone_dir must not be None when ancestor lookup is enabled")
         ancestor_pairs = find_upstream_ancestor_prs(
             clone_dir,
             upstream_base_sha,

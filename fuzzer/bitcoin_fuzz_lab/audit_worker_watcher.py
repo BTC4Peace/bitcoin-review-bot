@@ -126,7 +126,8 @@ class AuditWorkerWatcher:
     def _call_custom_http_get(
         self, url: str, headers: dict[str, str], timeout_s: float
     ) -> Any:
-        assert self._http_get_fn is not None
+        if self._http_get_fn is None:
+            raise RuntimeError("HTTP get callable is not configured")
         try:
             sig = inspect.signature(self._http_get_fn)
             params = sig.parameters

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import re
 import subprocess
 import tempfile
 import unittest
@@ -25,7 +23,6 @@ from bitcoin_review_bot.models import (
     StageRequest,
     StageResult,
     TokenUsage,
-    WorkerAnalysisResult,
 )
 from bitcoin_review_bot.post_review import (
     POST_REVIEW_AUDITOR_PROMPT,

@@ -87,16 +87,16 @@ def _inject_diff_safety_flags(args: Sequence[str]) -> list[str]:
     out = list(args)
     idx = 0
     while idx < len(out):
-        token = out[idx]
-        if token == "--":
+        arg = out[idx]
+        if arg == "--":
             return out
-        if token in _GIT_OPTS_WITH_VALUE:
+        if arg in _GIT_OPTS_WITH_VALUE:
             idx += 2
             continue
-        if token.startswith("-"):
+        if arg.startswith("-"):
             idx += 1
             continue
-        if token in _GIT_DIFF_SUBCOMMANDS:
+        if arg in _GIT_DIFF_SUBCOMMANDS:
             try:
                 end_opts = out.index("--", idx + 1)
             except ValueError:

@@ -1,0 +1,265 @@
+name: Tests & Self-Assurance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Bytecode compile check
+        shell: bash
+        run: |
+          python -m compileall -q src companion fuzzer tests scripts
+
+      - name: Install static analysis tools
+        shell: bash
+        run: |
+          pip install ruff mypy pyyaml
+
+      - name: Validate workflow YAML and zero-dependency manifests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib
+          import tomllib
+          import yaml
+
+          workflows = sorted(pathlib.Path(".github/workflows").glob("*.yml"))
+          assert workflows, "No workflow YAML files found"
+          for wf in workflows:
+              data = yaml.safe_load(wf.read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{wf} did not parse to a mapping"
+              assert "permissions" in data, f"{wf} missing top-level permissions"
+              if wf.name in {"tests.yml", "deep-qa.yml"}:
+                  assert data["permissions"] == {"contents": "read"}, (
+                      f"{wf} must specify permissions: contents: read, got {data['permissions']!r}"
+                  )
+
+          for pkg_toml in (
+              pathlib.Path("pyproject.toml"),
+              pathlib.Path("companion/pyproject.toml"),
+              pathlib.Path("fuzzer/pyproject.toml"),
+          ):
+              parsed = tomllib.loads(pkg_toml.read_text(encoding="utf-8"))
+              deps = parsed["project"]["dependencies"]
+              assert deps == [], f"{pkg_toml} must have dependencies = [], got {deps!r}"
+
+          print(f"Validated {len(workflows)} workflow YAML files and 3 pyproject.toml manifests.")
+          PY
+
+      - name: Lint with ruff (blocking)
+        shell: bash
+        run: |
+          ruff check src companion fuzzer tests scripts
+
+      - name: Type-check with mypy (advisory)
+        shell: bash
+        run: |
+          set +e
+          MYPY_OUT=$(mypy --ignore-missing-imports --show-error-codes src/bitcoin_review_bot companion/bitcoin_audit_worker fuzzer/bitcoin_fuzz_lab 2>&1)
+          MYPY_RC=$?
+          set -e
+          {
+            echo "## Advisory Type Check (\`mypy\`)"
+            echo ""
+            if [ "$MYPY_RC" -eq 0 ]; then
+              echo "Status: **PASS** (exit code 0)"
+            else
+              echo "Status: **ADVISORY FINDINGS** (exit code ${MYPY_RC}; non-blocking)"
+            fi
+            echo ""
+            echo "<details>"
+            echo "<summary>mypy output</summary>"
+            echo ""
+            echo '~~~~text'
+            printf '%s\n' "$MYPY_OUT"
+            echo '~~~~'
+            echo ""
+            echo "</details>"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+  unit-and-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+    env:
+      BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER: '1'
+      GIT_AUTHOR_NAME: 'CI'
+      GIT_AUTHOR_EMAIL: 'ci@example.invalid'
+      GIT_COMMITTER_NAME: 'CI'
+      GIT_COMMITTER_EMAIL: 'ci@example.invalid'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run bot unit tests
+        shell: bash
+        run: |
+          PYTHONPATH=src python -m unittest discover -s tests/unit -p "test_*.py" -v
+
+      - name: Run companion unit tests
+        shell: bash
+        run: |
+          PYTHONPATH=companion python -m unittest discover -s companion/tests -p "test_*.py" -v
+
+      - name: Run fuzzer unit tests
+        shell: bash
+        run: |
+          PYTHONPATH=fuzzer python -m unittest discover -s fuzzer/tests -p "test_*.py" -v
+
+      - name: Run self-contained E2E suite
+        shell: bash
+        run: |
+          python scripts/run_ci_e2e.py --workers 4
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository (full history for diff coverage)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install coverage
+        shell: bash
+        run: |
+          pip install coverage
+
+      - name: Run branch coverage across unit suites
+        shell: bash
+        run: |
+          COVERAGE_FILE=.coverage.unit PYTHONPATH=src BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1 python -m coverage run --branch --source=src/bitcoin_review_bot -m unittest discover -s tests/unit -p "test_*.py"
+          COVERAGE_FILE=.coverage.companion PYTHONPATH=companion python -m coverage run --branch --source=companion/bitcoin_audit_worker -m unittest discover -s companion/tests -p "test_*.py"
+          COVERAGE_FILE=.coverage.fuzzer PYTHONPATH=fuzzer python -m coverage run --branch --source=fuzzer/bitcoin_fuzz_lab -m unittest discover -s fuzzer/tests -p "test_*.py"
+          python -m coverage combine .coverage.unit .coverage.companion .coverage.fuzzer
+          python -m coverage json -o coverage.json
+
+      - name: Publish coverage summary (advisory)
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        shell: bash
+        run: |
+          BASE_SHA=""
+          if [ -n "${PR_BASE_SHA:-}" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA=$(git rev-parse HEAD~1)
+          else
+            BASE_SHA=$(git rev-parse HEAD)
+          fi
+          python scripts/ci_coverage_summary.py --coverage-json coverage.json --base "$BASE_SHA" --head HEAD --summary-file "$GITHUB_STEP_SUMMARY"
+
+  property-and-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install hypothesis
+        shell: bash
+        run: |
+          pip install hypothesis
+
+      - name: Run deterministic property and contract suite
+        shell: bash
+        run: |
+          HYPOTHESIS_PROFILE=ci_fast PYTHONPATH=src:companion:fuzzer BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1 python -m unittest discover -s tests/property -p "test_*.py" -v
+
+  deep-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install hypothesis
+        shell: bash
+        run: |
+          pip install hypothesis
+
+      - name: Run deep randomized property fuzzing
+        shell: bash
+        run: |
+          HYPOTHESIS_PROFILE=ci_deep PYTHONPATH=src:companion:fuzzer BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1 python -m unittest discover -s tests/property -p "test_property_*.py" -v
+
+  diff-mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full history for diff mutation)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run diff-scoped AST mutation testing (advisory)
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER: '1'
+        shell: bash
+        run: |
+          BASE_SHA=""
+          if [ -n "${PR_BASE_SHA:-}" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA=$(git rev-parse HEAD~1)
+          else
+            BASE_SHA=$(git rev-parse HEAD)
+          fi
+          python scripts/ci_diff_mutate.py --base "$BASE_SHA" --head HEAD --max-mutants 30 --workers 4 --summary-file "$GITHUB_STEP_SUMMARY"

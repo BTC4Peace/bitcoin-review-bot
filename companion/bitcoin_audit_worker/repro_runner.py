@@ -1708,7 +1708,6 @@ def run_repro_verification(
     base_result = _empty_phase_result()
     patch_applied = False
     base_checked_out = False
-    rebuilt_at_base = False
     rebuilt_fuzz_at_base = False
     repro_command = ""
 
@@ -2375,7 +2374,6 @@ def run_repro_verification(
                     effective_changed=effective_changed,
                 )
 
-            rebuilt_at_base = True
             b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
                 wt=wt,
                 build_dir=build_dir,
@@ -2436,7 +2434,6 @@ def run_repro_verification(
                 )
             should_rebuild_daemon = (not effective_changed) or _touches_cpp_or_cmake(effective_changed)
             if should_rebuild_daemon:
-                rebuilt_at_base = True
                 b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
                     wt=wt,
                     build_dir=build_dir,

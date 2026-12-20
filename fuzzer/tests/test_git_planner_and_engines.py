@@ -21,7 +21,6 @@ from bitcoin_fuzz_lab.engines.honggfuzz_engine import (
 )
 from bitcoin_fuzz_lab.engines.libfuzzer_engine import run_libfuzzer_slot
 from bitcoin_fuzz_lab.engines.replay_engine import (
-    probe_lsan_supported,
     reset_lsan_probe_cache,
     run_replay_slot,
 )

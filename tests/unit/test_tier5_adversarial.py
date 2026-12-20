@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import urllib.error
 import urllib.request
@@ -35,7 +34,7 @@ _SRC_DIR = Path(__file__).resolve().parents[2] / "src"
 
 _BASE_TOML = """
 [repository]
-owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+owner_repo = "example-owner/bitcoin-fork"
 clone_dir = "./clones/bitcoin"
 work_dir = "./work"
 

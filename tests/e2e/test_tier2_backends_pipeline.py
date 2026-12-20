@@ -218,7 +218,11 @@ class TestTier2BackendsPipeline(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"Large prompt failed on Windows: {proc.stderr}")
             calls = ws.agy_shim.read_calls()
             self.assertEqual(len(calls), 2)
-            self.assertGreater(len(calls[0]["prompt"]), 40_000)
+            prompt_text = calls[0]["prompt"]
+            self.assertIn("<staged_context_files>", prompt_text)
+            self.assertIn("01_diff.txt", prompt_text)
+            self.assertLessEqual(len(prompt_text.encode("utf-8")), 24_576)
+            self.assertTrue(all(len(a) < 8192 for a in calls[0]["argv"]))
 
     def test_f10_agy_cannot_load_poisoned_agents_md_or_gemini_md_in_repo(self) -> None:
         with E2EWorkspace() as ws:
@@ -236,7 +240,7 @@ class TestTier2BackendsPipeline(unittest.TestCase):
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             for call in ws.agy_shim.read_calls():
-                self.assertEqual(call["cwd_entries"], [])
+                self.assertEqual(call["cwd_entries"], [".agents"])
                 self.assertFalse((Path(call["cwd"]) / "AGENTS.md").exists())
                 self.assertFalse((Path(call["cwd"]) / "GEMINI.md").exists())
 

@@ -145,7 +145,7 @@ def main():
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     base_url = cfg["github_url"]
     cert_pem = cfg.get("cert_pem", "")
-    default_repo = cfg.get("default_repo", "BTC4Peace/bitcoin-agentic-workflow")
+    default_repo = cfg.get("default_repo", "example-owner/bitcoin-fork")
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     argv = sys.argv[1:]
@@ -361,7 +361,7 @@ class GhShim:
         *,
         github_url: str,
         cert_pem: Path | None = None,
-        default_repo: str = "BTC4Peace/bitcoin-agentic-workflow",
+        default_repo: str = "example-owner/bitcoin-fork",
     ) -> None:
         self.bin_dir = Path(bin_dir).resolve()
         self.state_dir = Path(state_dir).resolve()

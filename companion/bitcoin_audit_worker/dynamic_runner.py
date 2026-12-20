@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -34,20 +33,15 @@ from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.proc_utils import (
     DEFAULT_CHILD_OOM_SCORE_ADJ,
     DEFAULT_MAX_CAPTURE_BYTES,
-    OOM_GUARD_RETURN_CODE,
+    OOM_GUARD_RETURN_CODE,  # noqa: F401
     RAM_WATCHDOG_POLL_S,
-    _effective_ram_limits_mb,
+    _effective_ram_limits_mb,  # noqa: F401
     _kill_process_group,
     _tail_utf8,
     configure_ram_guard,
-    get_active_child_pids,
-    get_ram_guard_config,
     read_host_memory_mb,
     read_process_group_rss_mb,
-    read_process_groups_rss_mb,
-    register_active_child_pid,
     scrub_subprocess_env,
-    unregister_active_child_pid,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 from bitcoin_audit_worker.telemetry import TelemetryRecorder, format_snapshot_inline
@@ -651,7 +645,7 @@ _IWYU_FWD_DECL_RE = re.compile(
 _IWYU_NS_OPEN_RE = re.compile(rf"^namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{{\s*{_TRAIL_COMMENT}$")
 _IWYU_NS_CLOSE_RE = re.compile(rf"^\}}\s*{_TRAIL_COMMENT}$")
 _IWYU_NS_CLOSE_LABELED_RE = re.compile(
-    rf"^\}}\s*(?://\s*namespace\b.*|/\*\s*namespace\b(?:(?!\*/).)*\*/)$"
+    r"^\}\s*(?://\s*namespace\b.*|/\*\s*namespace\b(?:(?!\*/).)*\*/)$"
 )
 _IWYU_SINGLE_COMMENT_RE = re.compile(rf"^(?://.*|{_BLOCK_COMMENT_NONGREEDY})$")
 

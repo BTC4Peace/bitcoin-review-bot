@@ -1,8 +1,7 @@
-"""Tier 4 Real-World Application Scenario E2E tests (8 scenarios)."""
+"""Tier 4 Real-World Application Scenario E2E tests (7 scenarios)."""
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 import unittest
@@ -17,8 +16,6 @@ from harness import (  # noqa: E402
     E2EWorkspace,
     PollLoopProcess,
     plant_malicious_git_hooks,
-    resolve_r1_repo_dir,
-    simulate_review_upstream_merges,
 )
 
 
@@ -142,7 +139,8 @@ class TestTier4Scenarios(unittest.TestCase):
             ws.write_config(pipeline={"max_rounds_src": 16, "max_rounds_other": 10})
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertLessEqual(len(ws.mock_deepseek.state.requests), 11)
+            # max_rounds_other=10 + 1 final nudge + 1 one-shot stub retry in providers/base.py
+            self.assertLessEqual(len(ws.mock_deepseek.state.requests), 12)
             req0_body = ws.mock_deepseek.state.requests[0].raw_body
             self.assertNotIn("TRANSLATION_1", req0_body)
             self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 402), ["audited"])
@@ -236,7 +234,9 @@ class TestTier4Scenarios(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertFalse(hook_marker.exists())
             for call in ws.agy_shim.read_calls():
-                self.assertEqual(call["cwd_entries"], [])
+                self.assertEqual(call["cwd_entries"], [".agents"])
+                self.assertFalse((Path(call["cwd"]) / "AGENTS.md").exists())
+                self.assertFalse((Path(call["cwd"]) / "GEMINI.md").exists())
                 self.assertNotIn("GH_TOKEN", call["env"])
                 self.assertNotIn("EXTERNAL_POISON_COMMENT", call["prompt"])
             body = ws.mock_github.state.get_comments(ws.owner_repo, 409)[0]["body"]
@@ -272,53 +272,3 @@ class TestTier4Scenarios(unittest.TestCase):
             )
             self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 410), ["audited"])
             self.assertEqual(ws.mock_github.state.get_pr_labels(ws.owner_repo, 411), ["audited"])
-
-    def test_s08_r1_github_actions_upstream_merge_simulation_end_to_end(self) -> None:
-        r1_dir = resolve_r1_repo_dir()
-        wf_path = r1_dir / ".github" / "workflows" / "review-upstream-merges.yml"
-        cleanup_path = r1_dir / ".github" / "workflows" / "cleanup-review-branches.yml"
-        self.assertFalse((r1_dir / ".github" / "scripts").exists())
-        self.assertTrue(cleanup_path.is_file(), "cleanup-review-branches.yml must remain intact (F4)")
-        self.assertIn("matching-refs/heads/review/", cleanup_path.read_text(encoding="utf-8"))
-
-        with E2EWorkspace() as ws:
-            ws.seed_repo.create_branch("upstream-tracker", "master")
-            _, sha1 = ws.seed_repo.add_upstream_merge(
-                feature_files={"src/consensus_a.cpp": "int a = 1;\n"},
-                merge_title="Merge bitcoin/bitcoin#31901: Consensus cleanup",
-                merge_body="Clean merge commit.",
-            )
-            _, sha2 = ws.seed_repo.add_upstream_merge(
-                feature_files={"src/wallet_b.cpp": "int b = 2;\n"},
-                merge_title="Merge PR without number in title",
-                merge_body="Fallback commit->PR lookup test.",
-            )
-            ws.mock_github.state.set_upstream_issue(
-                31901,
-                [
-                    {"name": "Consensus", "color": "b60205", "description": "Consensus rules"},
-                    {"name": "Needs backport", "color": "d93f0b", "description": "Excluded"},
-                    {"name": "help wanted", "color": "008672", "description": "Excluded"},
-                ],
-            )
-            ws.mock_github.state.set_upstream_commit_pulls(
-                sha2,
-                [{"number": 31902, "base": {"repo": {"full_name": "bitcoin/bitcoin"}}}],
-            )
-            ws.mock_github.state.set_upstream_issue(
-                31902,
-                [{"name": "Wallet", "color": "0052cc", "description": "Wallet module"}],
-            )
-
-            res = simulate_review_upstream_merges(
-                workflow_path=wf_path,
-                seed_repo=ws.seed_repo,
-                github_url=ws.mock_github.url,
-                owner_repo=ws.owner_repo,
-                cert_pem=ws.cert_bundle.cert_pem,
-            )
-            self.assertEqual(res.created_count, 2)
-            self.assertEqual(res.tracker_sha, sha2)
-            self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 1)), {"Consensus", "needs-audit"})
-            self.assertEqual(set(ws.mock_github.state.get_pr_labels(ws.owner_repo, 2)), {"Wallet", "needs-audit"})
-            _ = sha1

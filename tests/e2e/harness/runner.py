@@ -22,14 +22,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SRC_DIR = PROJECT_ROOT / "src"
 
 
-def resolve_r1_repo_dir() -> Path:
-    """Resolve the local bitcoin-agentic-workflow repository path."""
-    env_dir = os.environ.get("BITCOIN_AGENTIC_WORKFLOW_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir).resolve()
-    return (PROJECT_ROOT.parent / "bitcoin-agentic-workflow").resolve()
-
-
 def _toml_val(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
@@ -106,7 +98,7 @@ class PollLoopProcess:
 class E2EWorkspace:
     """Self-contained opaque-box environment with HTTPS mocks, shims, certs, and seed git repo."""
 
-    def __init__(self, *, owner_repo: str = "BTC4Peace/bitcoin-agentic-workflow") -> None:
+    def __init__(self, *, owner_repo: str = "example-owner/bitcoin-fork") -> None:
         self.owner_repo = owner_repo
         self._tmpdir = tempfile.TemporaryDirectory(prefix="brb_e2e_")
         self.root = Path(self._tmpdir.name).resolve()

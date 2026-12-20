@@ -10,12 +10,14 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from bitcoin_review_bot.cli import main
-from bitcoin_review_bot.config import AuditWorkerConfig, ConfigError, DirectSyncConfig, WebhookConfig, load_config
+from bitcoin_review_bot.config import AuditWorkerConfig, BotConfig, ConfigError, DirectSyncConfig, WebhookConfig, load_config
 from bitcoin_review_bot.direct_sync import (
     _balance_details_tags,
     _call_pipeline_runner,
@@ -53,7 +55,13 @@ from bitcoin_review_bot.github_app import (
     sign_rs256_jwt,
 )
 from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
-from bitcoin_review_bot.models import DynamicVerificationResult, PipelineResult, PostReviewReport, TokenUsage
+from bitcoin_review_bot.models import (
+    DynamicVerificationResult,
+    PipelineResult,
+    PostReviewReport,
+    PullRequestInfo,
+    TokenUsage,
+)
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 from bitcoin_review_bot.prompt import (
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
@@ -6247,7 +6255,7 @@ class DirectSyncTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             clone_dir = Path(tmp) / "clone"
-            c0 = _init_repo(clone_dir, {"README.md": "init\n"}, "base")
+            _init_repo(clone_dir, {"README.md": "init\n"}, "base")
             c_anc = _commit(clone_dir, {"src/net.h": "struct Net {};\n"}, "ancestor PR #43")
             c_up_base = _commit(clone_dir, {"src/other.cpp": "int o = 1;\n"}, "upstream base")
             c_blocked = _commit(clone_dir, {"src/init.cpp": "int i = 1;\n"}, "blocked")

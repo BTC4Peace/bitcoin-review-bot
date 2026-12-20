@@ -363,6 +363,18 @@ class WorkerHTTPServer(ThreadingHTTPServer):
         try:
             request.settimeout(1.0)
             request.sendall(resp)
+            try:
+                request.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                request.settimeout(0.05)
+                for _ in range(2):
+                    chunk = request.recv(4096)
+                    if not chunk:
+                        break
+            except OSError:
+                pass
         except OSError:
             pass
         finally:
@@ -1150,7 +1162,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 self._send_json(400, {"error": "Request JSON must be an object"})
                 return
-            for key, default in list(clear_flags.items()):
+            for key in list(clear_flags):
                 if key in body:
                     if not isinstance(body[key], bool):
                         self._send_json(400, {"error": f"{key!r} must be a boolean"})
@@ -1507,7 +1519,6 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-        token = self.server.current_auth_token()
         pr_meta: dict[str, Any] = {"title": pr_title}
         if pr_number is not None:
             pr_meta["number"] = pr_number

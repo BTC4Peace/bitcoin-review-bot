@@ -682,7 +682,6 @@ def run_clang_tidy(
     deadline: float,
 ) -> tuple[dict[str, Any], bool]:
     """Run diff-scoped clang-tidy using compile_commands.json and --line-filter (advisory)."""
-    started = time.monotonic()
     build_dir = Path(config.build_dir)
     compile_db_path = build_dir / "compile_commands.json"
     if not compile_db_path.is_file():

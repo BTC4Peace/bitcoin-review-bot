@@ -477,6 +477,32 @@ _PROSE_TOKEN_WITH_BARE_RE = re.compile(
 _TRAILING_URL_PUNCT = ".,;:!?"
 
 
+def _unclosed_backtick_lens(text: str) -> frozenset[int]:
+    """Return backtick run lengths in `text` that remain unclosed under CommonMark scanning."""
+    unclosed: set[int] = set()
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("`", "[", "\\"):
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            tick_len = j - i
+            close_end = _find_closing_backticks(text, j, tick_len)
+            if close_end != -1:
+                i = close_end
+            else:
+                unclosed.add(tick_len)
+                i = j
+            continue
+        i += 1
+    return frozenset(unclosed)
+
+
 def _wrap_inline_code(value: str, *, avoid_tick_lens: frozenset[int] = frozenset()) -> str:
     """Wrap text in a CommonMark-safe inline code span avoiding colliding backtick lengths."""
     used = {len(m.group(0)) for m in re.finditer(r"`+", value)} | set(avoid_tick_lens)
@@ -600,6 +626,8 @@ def _neutralize_prose_chunk(
     *,
     avoid_tick_lens: frozenset[int] = frozenset(),
     neutralize_bare_refs: bool = False,
+    prev_char: str = "",
+    next_char: str = "",
 ) -> str:
     """Neutralize GitHub issue/PR URLs, cross-repo #refs, @mentions, and optional bare #N/GH-N refs."""
     pattern = _PROSE_TOKEN_WITH_BARE_RE if neutralize_bare_refs else _PROSE_TOKEN_RE
@@ -655,7 +683,30 @@ def _neutralize_prose_chunk(
 
         return match.group(0)
 
-    return pattern.sub(_repl, chunk)
+    out_parts: list[str] = []
+    cur = chunk
+    cur_prev = prev_char
+    while cur:
+        match = pattern.search(cur)
+        if match is None:
+            out_parts.append(cur)
+            break
+        prefix = cur[: match.start()]
+        if prefix:
+            out_parts.append(prefix)
+            cur_prev = prefix[-1]
+        rep = _repl(match)
+        tail = cur[match.end() :]
+        following = tail[0] if tail else next_char
+        if rep.startswith("`") and cur_prev == "`":
+            rep = " " + rep
+        if rep.endswith("`") and following == "`":
+            rep = rep + " "
+        out_parts.append(rep)
+        if rep:
+            cur_prev = rep[-1]
+        cur = tail
+    return "".join(out_parts)
 
 
 def _neutralize_inline(
@@ -669,15 +720,19 @@ def _neutralize_inline(
     i = 0
     prose_start = 0
     out: list[str] = []
-    seen_unclosed: set[int] = set(avoid_tick_lens)
+    seen_unclosed: set[int] = set(avoid_tick_lens) | set(_unclosed_backtick_lens(text))
 
     def _flush_prose(end: int) -> None:
         if end > prose_start:
+            prev_c = out[-1][-1] if (out and out[-1]) else (text[prose_start - 1] if prose_start > 0 else "")
+            next_c = text[end] if end < n else ""
             out.append(
                 _neutralize_prose_chunk(
                     text[prose_start:end],
                     avoid_tick_lens=frozenset(seen_unclosed),
                     neutralize_bare_refs=neutralize_bare_refs,
+                    prev_char=prev_c,
+                    next_char=next_c,
                 )
             )
 
@@ -715,7 +770,14 @@ def _neutralize_inline(
                     stripped_label = label.strip().strip("`").strip()
                     wrapped_dest = _wrap_inline_code(dest, avoid_tick_lens=avoid)
                     if not clean_label.strip() or stripped_label.lower() == dest.lower():
-                        out.append(wrapped_dest)
+                        prev_c = out[-1][-1] if (out and out[-1]) else ""
+                        next_c = text[end_idx] if end_idx < n else ""
+                        rep = wrapped_dest
+                        if rep.startswith("`") and prev_c == "`":
+                            rep = " " + rep
+                        if rep.endswith("`") and next_c == "`":
+                            rep = rep + " "
+                        out.append(rep)
                     else:
                         out.append(f"{clean_label} ({wrapped_dest})")
                 else:
@@ -787,11 +849,23 @@ def neutralize_github_refs(text: str, *, neutralize_bare_refs: bool = False) -> 
         m_ref = _MD_REF_DEF_GH_RE.match(line)
         if m_ref:
             prefix, ref_id, url, eol = m_ref.group(1), m_ref.group(2), m_ref.group(3), m_ref.group(4)
-            clean_id = _neutralize_inline(ref_id, neutralize_bare_refs=neutralize_bare_refs)
-            out_lines.append(f"{prefix}[{clean_id}] ({_wrap_inline_code(url)}){eol}")
-            continue
+            ref_unclosed = _unclosed_backtick_lens(ref_id)
+            clean_id = _neutralize_inline(
+                ref_id,
+                avoid_tick_lens=ref_unclosed,
+                neutralize_bare_refs=neutralize_bare_refs,
+            )
+            wrapped_url = _wrap_inline_code(url, avoid_tick_lens=ref_unclosed)
+            cur_line = f"{prefix}[{clean_id}] ({wrapped_url}){eol}"
+        else:
+            cur_line = line
 
-        out_lines.append(_neutralize_inline(line, neutralize_bare_refs=neutralize_bare_refs))
+        for _ in range(4):
+            next_line = _neutralize_inline(cur_line, neutralize_bare_refs=neutralize_bare_refs)
+            if next_line == cur_line:
+                break
+            cur_line = next_line
+        out_lines.append(cur_line)
 
     return "".join(out_lines)
 

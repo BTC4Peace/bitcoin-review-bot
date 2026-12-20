@@ -282,7 +282,8 @@ class WorkerWebhookNotifier:
     def _call_custom_post(
         self, url: str, headers: dict[str, str], body: bytes
     ) -> int:
-        assert self._http_post_fn is not None
+        if self._http_post_fn is None:
+            raise RuntimeError("HTTP post callable is not configured")
         sig: inspect.Signature | None = None
         try:
             sig = inspect.signature(self._http_post_fn)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import sys
 import tempfile
 import threading
 import time
@@ -406,7 +405,7 @@ class TestFuzzDeepRunner(unittest.TestCase):
     def test_idle_fuzzer_controller_preempt_and_eval_harness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             cfg = DynamicConfig(
                 worktree_dir=root / "wt",
                 build_dir=root / "build",

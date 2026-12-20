@@ -379,7 +379,7 @@ class OpenAICompatAuthorBackend(BaseAuthorBackend):
         kind: str = "deepseek_api",
         api_url: str = DEFAULT_DEEPSEEK_API_URL,
         model: str = DEFAULT_DEEPSEEK_MODEL,
-        api_key_env: str = "DEEPSEEK_API_KEY",
+        api_key_env: str = "DEEPSEEK_API_KEY",  # noqa: S107
         min_balance: float = 1.00,
         api_key: str = "",
         environ: Mapping[str, str] | None = None,
@@ -405,7 +405,7 @@ class OpenAICompatAuthorBackend(BaseAuthorBackend):
         if self._explicit_api_key:
             return self._explicit_api_key
         val = (self._environ.get(self.api_key_env) or "").strip()
-        if not val and self.api_key_env != "DEEPSEEK_API_KEY" and self.kind == "deepseek_api":
+        if not val and self.api_key_env != "DEEPSEEK_API_KEY" and self.kind == "deepseek_api":  # noqa: S105
             val = (self._environ.get("DEEPSEEK_API_KEY") or "").strip()
         return val
 

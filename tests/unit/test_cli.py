@@ -25,7 +25,7 @@ def _write_test_config(root: Path) -> Path:
     cfg_path.write_text(
         f"""
 [repository]
-owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+owner_repo = "example-owner/bitcoin-fork"
 clone_dir = "{(root / 'clone').as_posix()}"
 work_dir = "{(root / 'work').as_posix()}"
 github_token_env = "GH_TOKEN"
@@ -58,7 +58,7 @@ def _make_pr(
     return PullRequestInfo(
         number=number,
         title=f"PR #{number}",
-        url=f"https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/{number}",
+        url=f"https://github.com/example-owner/bitcoin-fork/pull/{number}",
         base_ref="review/base-1",
         head_ref="review/merge-1",
         base_sha=base_sha,
@@ -367,7 +367,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             mock_comment.assert_called_once()
             mock_labels.assert_called_once_with(
-                "BTC4Peace/bitcoin-agentic-workflow",
+                "example-owner/bitcoin-fork",
                 41,
                 add=["audited"],
                 remove=[],
@@ -625,8 +625,8 @@ app_private_key_path = "{pem.as_posix()}"
             cfg_path = _write_test_config(root)
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8").replace(
-                    'owner_repo = "BTC4Peace/bitcoin-agentic-workflow"',
-                    'owner_repo = "BTC4Peace/bitcoin-agentic-workflow"\nreviewed_label = ""\nhelp_wanted_label = ""',
+                    'owner_repo = "example-owner/bitcoin-fork"',
+                    'owner_repo = "example-owner/bitcoin-fork"\nreviewed_label = ""\nhelp_wanted_label = ""',
                 ),
                 encoding="utf-8",
             )
@@ -637,7 +637,7 @@ app_private_key_path = "{pem.as_posix()}"
             pr = PullRequestInfo(
                 number=77,
                 title="Test blank help wanted label",
-                url="https://github.com/BTC4Peace/bitcoin-agentic-workflow/pull/77",
+                url="https://github.com/example-owner/bitcoin-fork/pull/77",
                 base_ref="master",
                 head_ref="pr-77",
                 base_sha="a" * 40,

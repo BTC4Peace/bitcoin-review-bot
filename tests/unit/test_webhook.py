@@ -11,15 +11,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from bitcoin_review_bot.config import ConfigError, DirectSyncConfig, WebhookConfig, load_config, resolve_webhook_url
+from bitcoin_review_bot.config import ConfigError, DirectSyncConfig, load_config, resolve_webhook_url
 from bitcoin_review_bot.direct_sync import (
     _notify_pr_detected_once,
     _sync_conflict_tracking_issue,
     _update_quota_alert_state,
     load_direct_sync_state,
-    save_direct_sync_state,
 )
-from bitcoin_review_bot.models import PipelineResult, PostReviewReport, PreflightResult, PullRequestInfo, TokenUsage
+from bitcoin_review_bot.models import PostReviewReport, PreflightResult, PullRequestInfo, TokenUsage
 from bitcoin_review_bot.pipeline import run_review_pipeline
 from bitcoin_review_bot.webhook import (
     POST_REVIEW_VERDICT_COLORS,

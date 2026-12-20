@@ -191,7 +191,7 @@ class FuzzerConfig:
     # [audit_worker]
     audit_worker_url: str = ""
     audit_worker_token_file: Path | None = None
-    audit_worker_token_env: str = "AUDIT_WORKER_API_KEY"
+    audit_worker_token_env: str = "AUDIT_WORKER_API_KEY"  # noqa: S105
     audit_worker_poll_s: float = 5.0
 
     # [server]
@@ -199,7 +199,7 @@ class FuzzerConfig:
     http_port: int = 8790
     auth_mode: str = "bearer"
     api_token_file: Path | None = None
-    api_token_env: str = "FUZZ_LAB_API_KEY"
+    api_token_env: str = "FUZZ_LAB_API_KEY"  # noqa: S105
     gateway_ip: str = ""
 
     # [webhook]
@@ -212,7 +212,7 @@ class FuzzerConfig:
     llm_backend: str = "deepseek_api"
     llm_model: str = "deepseek-reasoner"
     llm_api_url: str = "https://api.deepseek.com/chat/completions"
-    llm_api_key_env: str = "DEEPSEEK_API_KEY"
+    llm_api_key_env: str = "DEEPSEEK_API_KEY"  # noqa: S105
     llm_agy_cli_path: str = "/usr/local/bin/agy"
     llm_max_rounds: int = 8
     llm_max_usd: float = 3.00

@@ -35,7 +35,7 @@ class MockPR:
     is_cross_repository: bool = False
     state: str = "open"
     labels: list[str] = field(default_factory=list)
-    owner_repo: str = "BTC4Peace/bitcoin-agentic-workflow"
+    owner_repo: str = "example-owner/bitcoin-fork"
 
 
 class MockGitHubState:
@@ -59,7 +59,7 @@ class MockGitHubState:
     def add_pr(
         self,
         *,
-        owner_repo: str = "BTC4Peace/bitcoin-agentic-workflow",
+        owner_repo: str = "example-owner/bitcoin-fork",
         number: int | None = None,
         title: str,
         body: str = "",
@@ -401,7 +401,7 @@ def _make_handler(state: MockGitHubState) -> type[BaseHTTPRequestHandler]:
                     m_repo = re.search(r'owner\s*:\s*"([^"]+)"\s*,\s*name\s*:\s*"([^"]+)"', query_text)
                     if m_repo:
                         owner, name = m_repo.group(1), m_repo.group(2)
-                owner_repo = f"{owner}/{name}" if owner and name else "BTC4Peace/bitcoin-agentic-workflow"
+                owner_repo = f"{owner}/{name}" if owner and name else "example-owner/bitcoin-fork"
 
                 with state.lock:
                     prs = list(state.prs.get(owner_repo, {}).values())

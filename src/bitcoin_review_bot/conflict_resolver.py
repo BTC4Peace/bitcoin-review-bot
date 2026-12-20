@@ -10,7 +10,6 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from bitcoin_review_bot.backends.base import ReviewerBackend, redact_secrets
 from bitcoin_review_bot.fs_utils import is_symlink_or_reparse, truncate_utf8

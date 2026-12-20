@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import http.client
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -13,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from bitcoin_audit_worker import __version__
@@ -488,7 +488,7 @@ class TestDynamicRunnerSuites(unittest.TestCase):
 
     def test_pure_python_fast_path_symlink_refresh_and_flake_stress(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            _root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner = self._make_setup(tmp)
+            _root, upstream, base_sha, _head_sha, pr_sha, cfg, _gm, runner = self._make_setup(tmp)
             # Commit a new functional test in upstream
             func_dir = upstream / "test" / "functional"
             func_dir.mkdir(parents=True, exist_ok=True)
@@ -560,7 +560,7 @@ class TestDynamicRunnerSuites(unittest.TestCase):
 
     def test_full_suites_unit_qt_functional_fuzz_and_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            _root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner = self._make_setup(
+            _root, upstream, _base_sha, head_sha, pr_sha, cfg, _gm, runner = self._make_setup(
                 tmp,
                 functional_scope="full",
             )
@@ -655,7 +655,7 @@ class TestDynamicRunnerSuites(unittest.TestCase):
 
     def test_zero_tests_failure_and_timeout_forces_all_passed_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            _root, upstream, base_sha, head_sha, pr_sha, cfg, gm, runner = self._make_setup(
+            _root, upstream, base_sha, head_sha, pr_sha, _cfg, _gm, runner = self._make_setup(
                 tmp,
                 functional_scope="full",
             )
@@ -1038,7 +1038,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         # Draft PR fail-fast on nowallet_compile skips slow suites
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() { return 55; }\n", encoding="utf-8")
             patch_text = run_git(["diff"], cwd=upstream).stdout
             run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
@@ -1223,7 +1223,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(idle_resp["state"], "idle")
 
-                code, bad_idle = _http_call(port, "POST", "/v1/dynamic/fuzz/idle", headers=auth_hdr, body=json.dumps({"action": "bogus"}).encode("utf-8"))
+                code, _bad_idle = _http_call(port, "POST", "/v1/dynamic/fuzz/idle", headers=auth_hdr, body=json.dumps({"action": "bogus"}).encode("utf-8"))
                 self.assertEqual(code, 400)
 
                 # 3. Priority queue ordering: submit 1st (blocks on gate), then low, then high -> high runs before low
@@ -1447,7 +1447,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, _head_sha, pr_sha = _create_local_repo(root)
             # Commit a newer C++ change followed by a pure-Python functional test change
             (upstream / "src" / "validation.cpp").write_text("// newer ipc fix\nint val() { return 2; }\n", encoding="utf-8")
             run_git(["add", "."], cwd=upstream)
@@ -1600,7 +1600,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertIsNone(WorkerRequestHandler._QUIET_POLL_RE.match('"GET /v1/health HTTP/1.1" 500 -'))
 
             # 3. End-to-end POST /v1/dynamic/dry-run + /v1/health last_completed_job suite timings
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             bugs_path = root / "bugs.jsonl"
             _write_bugs_jsonl(bugs_path)
             secret = "dry-run-secret"
@@ -2834,7 +2834,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, base_sha, _head_sha, pr_sha = _create_local_repo(root)
             func_dir = upstream / "test" / "functional"
             func_dir.mkdir(parents=True, exist_ok=True)
             (func_dir / "mempool_limit.py").write_text("print('ok')\n", encoding="utf-8")

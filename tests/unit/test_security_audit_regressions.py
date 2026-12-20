@@ -37,7 +37,6 @@ from bitcoin_review_bot.config import (
     DirectSyncConfig,
     PipelineConfig,
     RepositoryConfig,
-    WebhookConfig,
     load_config,
 )
 from bitcoin_review_bot.conflict_resolver import (

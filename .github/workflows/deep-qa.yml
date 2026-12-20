@@ -1,0 +1,101 @@
+name: Deep QA (Weekly & Manual)
+
+on:
+  schedule:
+    - cron: '0 6 * * 0'
+  workflow_dispatch:
+    inputs:
+      target_module:
+        description: 'Optional module path (empty = default security-critical set)'
+        required: false
+        default: ''
+        type: string
+      max_mutants_per_module:
+        description: 'Max mutants per module'
+        required: false
+        default: '80'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-deep-qa-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-module-mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run full-module AST mutation testing
+        env:
+          INPUT_TARGET_MODULE: ${{ inputs.target_module }}
+          INPUT_MAX_MUTANTS: ${{ inputs.max_mutants_per_module }}
+          BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAX_MUTANTS="${INPUT_MAX_MUTANTS:-80}"
+          if [ -z "$MAX_MUTANTS" ]; then
+            MAX_MUTANTS="80"
+          fi
+          if ! [[ "$MAX_MUTANTS" =~ ^[0-9]+$ ]] || [ "$MAX_MUTANTS" -le 0 ]; then
+            echo "::error::max_mutants_per_module must be a positive integer."
+            exit 1
+          fi
+
+          TARGET_MOD="${INPUT_TARGET_MODULE:-}"
+          if [ -n "$TARGET_MOD" ]; then
+            if [[ "$TARGET_MOD" == /* ]] || [[ "$TARGET_MOD" == *".."* ]] || [[ "$TARGET_MOD" != *.py ]] || [ ! -f "$TARGET_MOD" ]; then
+              echo "::error::target_module must be an existing relative .py file inside the repository."
+              exit 1
+            fi
+            MODULES=("$TARGET_MOD")
+          else
+            MODULES=(
+              "companion/bitcoin_audit_worker/repro_runner.py"
+              "src/bitcoin_review_bot/repro_verify.py"
+              "src/bitcoin_review_bot/repo_mcp_server.py"
+              "src/bitcoin_review_bot/tools.py"
+              "src/bitcoin_review_bot/prompt.py"
+              "src/bitcoin_review_bot/post_review.py"
+              "src/bitcoin_review_bot/audit_worker.py"
+              "companion/bitcoin_audit_worker/mutation_runner.py"
+            )
+          fi
+
+          for mod in "${MODULES[@]}"; do
+            echo "=== Full-module mutation: ${mod} (max ${MAX_MUTANTS}) ==="
+            python scripts/ci_diff_mutate.py --full "$mod" --max-mutants "$MAX_MUTANTS" --workers 4 --summary-file "$GITHUB_STEP_SUMMARY"
+          done
+
+  extended-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install hypothesis
+        shell: bash
+        run: |
+          pip install hypothesis
+
+      - name: Run extended nightly property fuzzing
+        shell: bash
+        run: |
+          HYPOTHESIS_PROFILE=ci_nightly PYTHONPATH=src:companion:fuzzer BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1 python -m unittest discover -s tests/property -p "test_property_*.py" -v

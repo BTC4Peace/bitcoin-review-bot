@@ -82,7 +82,7 @@ class PRBranchPair:
 class SeedRepo:
     """Manages a local non-bare git repository prepared for HTTPS dumb-serving."""
 
-    def __init__(self, repo_dir: Path, owner_repo: str = "BTC4Peace/bitcoin-agentic-workflow") -> None:
+    def __init__(self, repo_dir: Path, owner_repo: str = "example-owner/bitcoin-fork") -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.owner_repo = owner_repo
         self.git_dir = self.repo_dir / ".git"

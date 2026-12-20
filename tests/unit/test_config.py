@@ -44,7 +44,7 @@ def _write_toml(directory: Path, content: str, name: str = "config.toml") -> Pat
 
 _BASE_VALID_TOML = """
 [repository]
-owner_repo = "BTC4Peace/bitcoin-agentic-workflow"
+owner_repo = "example-owner/bitcoin-fork"
 clone_dir = "./clones/bitcoin"
 work_dir = "./work"
 
@@ -78,12 +78,12 @@ class ConfigTests(unittest.TestCase):
 
             cfg = load_config(cfg_path)
             self.assertIsInstance(cfg, BotConfig)
-            self.assertEqual(cfg.repository.owner_repo, "BTC4Peace/bitcoin-agentic-workflow")
+            self.assertEqual(cfg.repository.owner_repo, "example-owner/bitcoin-fork")
             self.assertEqual(cfg.repository.clone_dir, (cfg_dir / "clones" / "bitcoin").resolve())
             self.assertEqual(cfg.repository.work_dir, (cfg_dir / "work").resolve())
             self.assertEqual(
                 cfg.repository.clone_url,
-                "https://github.com/BTC4Peace/bitcoin-agentic-workflow.git",
+                "https://github.com/example-owner/bitcoin-fork.git",
             )
             self.assertEqual(cfg.repository.queue_label, "needs-audit")
             self.assertEqual(cfg.repository.reviewed_label, "audited")
@@ -112,7 +112,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             toml_text = _BASE_VALID_TOML.replace(
-                'owner_repo = "BTC4Peace/bitcoin-agentic-workflow"',
+                'owner_repo = "example-owner/bitcoin-fork"',
                 'owner_repo = "user.name/repo.js"',
             ).replace(
                 'clone_dir = "./clones/bitcoin"',
@@ -215,11 +215,11 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cases = [
-                ("owner_repo", _BASE_VALID_TOML.replace("BTC4Peace/bitcoin-agentic-workflow", "not_a_repo")),
-                ("owner_repo_dotdot_owner", _BASE_VALID_TOML.replace("BTC4Peace/bitcoin-agentic-workflow", "../evil")),
-                ("owner_repo_dots", _BASE_VALID_TOML.replace("BTC4Peace/bitcoin-agentic-workflow", "./.")),
-                ("owner_repo_dotdot_repo", _BASE_VALID_TOML.replace("BTC4Peace/bitcoin-agentic-workflow", "foo/..")),
-                ("owner_repo_dot_repo", _BASE_VALID_TOML.replace("BTC4Peace/bitcoin-agentic-workflow", "foo/.")),
+                ("owner_repo", _BASE_VALID_TOML.replace("example-owner/bitcoin-fork", "not_a_repo")),
+                ("owner_repo_dotdot_owner", _BASE_VALID_TOML.replace("example-owner/bitcoin-fork", "../evil")),
+                ("owner_repo_dots", _BASE_VALID_TOML.replace("example-owner/bitcoin-fork", "./.")),
+                ("owner_repo_dotdot_repo", _BASE_VALID_TOML.replace("example-owner/bitcoin-fork", "foo/..")),
+                ("owner_repo_dot_repo", _BASE_VALID_TOML.replace("example-owner/bitcoin-fork", "foo/.")),
                 ("clone_url_flag", _BASE_VALID_TOML.replace('work_dir = "./work"', 'work_dir = "./work"\nclone_url = "--upload-pack=evil"')),
                 ("clone_url_ext", _BASE_VALID_TOML.replace('work_dir = "./work"', 'work_dir = "./work"\nclone_url = "ext::sh -c evil"')),
                 ("clone_url_fd_double", _BASE_VALID_TOML.replace('work_dir = "./work"', 'work_dir = "./work"\nclone_url = "fd::17,18"')),
@@ -407,7 +407,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(report.rounds_used, 0)
         self.assertIsNone(report.report_path)
         self.assertEqual(report.error, "")
-        with self.assertRaises(Exception):
+        with self.assertRaises(AttributeError):
             report.verdict = "flaw"  # type: ignore[misc]
 
         worker_repro = WorkerReproResult(
@@ -430,7 +430,7 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertTrue(worker_repro.ok)
         self.assertEqual(worker_repro.outcome, "REPRODUCED_REGRESSION")
-        with self.assertRaises(Exception):
+        with self.assertRaises(AttributeError):
             worker_repro.outcome = "NOT_REPRODUCED"  # type: ignore[misc]
 
         finding_res = ReproFindingResult(

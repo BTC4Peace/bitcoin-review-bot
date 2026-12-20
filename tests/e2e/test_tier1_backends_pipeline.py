@@ -156,7 +156,8 @@ class TestTier1BackendsPipeline(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             for call in ws.agy_shim.read_calls():
                 self.assertNotEqual(Path(call["cwd"]).resolve(), ws.clone_dir.resolve())
-                self.assertEqual(call["cwd_entries"], [])
+                self.assertEqual(call["cwd_entries"], [".agents"])
+                self.assertFalse((Path(call["cwd"]) / "AGENTS.md").exists())
 
     def test_f10_agy_strips_gh_token_and_sibling_api_keys(self) -> None:
         with E2EWorkspace() as ws:
@@ -212,7 +213,13 @@ class TestTier1BackendsPipeline(unittest.TestCase):
     def test_f11_runs_audit_a_audit_b_then_judge_in_order(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"src/order.cpp": "int o = 1;\n"}, pr_number=111)
-            ws.mock_deepseek.state.queue_turns([DeepSeekTurn(content="SENTINEL_AUDIT_A")])
+            ws.mock_deepseek.state.queue_turns(
+                [
+                    DeepSeekTurn(
+                        content="### Summary\nSENTINEL_AUDIT_A\n\n### Findings\nNo blocking issues.\nTriage: routine"
+                    )
+                ]
+            )
             ws.agy_shim.set_rules(
                 [
                     {"response": "SENTINEL_AUDIT_B"},
@@ -239,9 +246,9 @@ class TestTier1BackendsPipeline(unittest.TestCase):
             ws.write_config(pipeline={"max_rounds_src": 16, "max_rounds_other": 10})
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            # Audit A should execute up to 16 tool-capable turns (never stopped at 10)
+            # Audit A executes up to 16 tool-capable turns (never stopped at 10) + 1 final nudge + 1 one-shot stub retry in providers/base.py
             self.assertGreater(len(ws.mock_deepseek.state.requests), 10)
-            self.assertLessEqual(len(ws.mock_deepseek.state.requests), 17)
+            self.assertLessEqual(len(ws.mock_deepseek.state.requests), 18)
 
     def test_f11_non_src_change_uses_max_rounds_other_10_and_8(self) -> None:
         with E2EWorkspace() as ws:
@@ -254,7 +261,8 @@ class TestTier1BackendsPipeline(unittest.TestCase):
             ws.write_config(pipeline={"max_rounds_src": 16, "max_rounds_other": 10})
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertLessEqual(len(ws.mock_deepseek.state.requests), 11)
+            # max_rounds_other=10 + 1 final nudge + 1 one-shot stub retry in providers/base.py
+            self.assertLessEqual(len(ws.mock_deepseek.state.requests), 12)
 
     def test_f11_ignores_external_pr_comments(self) -> None:
         with E2EWorkspace() as ws:

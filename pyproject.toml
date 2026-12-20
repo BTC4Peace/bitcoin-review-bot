@@ -14,3 +14,23 @@ bitcoin-review-bot = "bitcoin_review_bot.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "S"]
+ignore = [
+    "S104",  # Container 0.0.0.0 bind defaults in server.py / config.py
+    "S110",  # Intentional best-effort cleanup try/except/pass
+    "S112",  # Intentional best-effort cleanup try/except/continue
+    "S310",  # urllib.request.urlopen validated explicitly in stdlib HTTP client
+    "S404",  # subprocess module import (list-form invocations only)
+    "S603",  # subprocess list-form calls (shell=True S602 remains enabled)
+    "S607",  # Partial executable path (git/gh/cmake/python)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S103", "S105", "S106", "S107", "S108", "S311", "S314", "S405", "S608"]
+"companion/tests/**" = ["S101", "S103", "S105", "S106", "S107", "S108", "S311", "S608"]
+"fuzzer/tests/**" = ["S101", "S103", "S105", "S106", "S107", "S108", "S311", "S608"]

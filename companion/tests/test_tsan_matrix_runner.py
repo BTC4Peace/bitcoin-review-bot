@@ -164,7 +164,7 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
     def test_clang_tidy_header_mapping_line_filter_and_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "src" / "validation.h").write_text("int ConnectBlock();\n", encoding="utf-8")
             run_git(["add", "."], cwd=upstream)
             run_git(["commit", "-m", "edit header"], cwd=upstream)
@@ -367,7 +367,7 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
     def test_clang_tidy_parallel_shards_and_preserves_partial_warnings_on_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "src" / "a.cpp").write_text("int fa() { return 1; }\n", encoding="utf-8")
             (upstream / "src" / "b.cpp").write_text("int fb() { return 2; }\n", encoding="utf-8")
             run_git(["add", "."], cwd=upstream)

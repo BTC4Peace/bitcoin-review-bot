@@ -200,7 +200,8 @@ class TestTier2ConfigGitPrompt(unittest.TestCase):
             self.assertEqual(personal_file.read_text(encoding="utf-8"), "do-not-touch-personal-secret")
             for call in ws.agy_shim.read_calls():
                 self.assertNotEqual(Path(call["cwd"]).resolve(), ws.caller_cwd.resolve())
-                self.assertEqual(call["cwd_entries"], [])
+                self.assertEqual(call["cwd_entries"], [".agents"])
+                self.assertFalse((Path(call["cwd"]) / "AGENTS.md").exists())
 
     # --- F7 (5 tests) ---
     def test_f7_huge_diff_exceeding_200kb_on_U3_truncates_cleanly_at_limit(self) -> None:

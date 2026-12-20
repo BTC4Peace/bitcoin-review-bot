@@ -390,7 +390,8 @@ class DiscordWebhookNotifier:
     def _call_custom_post_raw(
         self, url: str, headers: dict[str, str], body: bytes
     ) -> tuple[int, Any]:
-        assert self._http_post_fn is not None
+        if self._http_post_fn is None:
+            raise RuntimeError("HTTP post callable is not configured")
         try:
             sig = inspect.signature(self._http_post_fn)
             params = sig.parameters

@@ -315,7 +315,7 @@ class TestTier5Adversarial(unittest.TestCase):
     def test_t5_deepseek_stubborn_tool_calls_on_nudge_falls_back_gracefully_to_audit_b(self) -> None:
         with E2EWorkspace() as ws:
             _setup_pr(ws, merge_files={"doc/guide.md": "Docs change\n"}, pr_number=509)
-            # Queue stubborn tool_calls beyond max_rounds_other (2) + final nudge round (1) = 3 turns
+            # Queue stubborn tool_calls beyond max_rounds_other (2) + final nudge (1) + one-shot empty/stub retry (1) = 4 requests
             ws.mock_deepseek.state.queue_turns(
                 [DeepSeekTurn(tool_calls=[{"name": "list_dir", "arguments": {"path": "."}}]) for _ in range(5)]
             )
@@ -324,7 +324,7 @@ class TestTier5Adversarial(unittest.TestCase):
 
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertEqual(len(ws.mock_deepseek.state.requests), 3)
+            self.assertEqual(len(ws.mock_deepseek.state.requests), 4)
             comments = ws.mock_github.state.get_comments(ws.owner_repo, 509)
             self.assertEqual(len(comments), 1)
             body = comments[0]["body"]

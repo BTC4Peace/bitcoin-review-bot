@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import unittest
@@ -13,7 +12,6 @@ if str(_E2E_DIR) not in sys.path:
     sys.path.insert(0, str(_E2E_DIR))
 
 from harness import (  # noqa: E402
-    DeepSeekTurn,
     E2EWorkspace,
     make_large_function_file,
     plant_malicious_git_hooks,
@@ -242,7 +240,7 @@ class TestTier1ConfigGitPrompt(unittest.TestCase):
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             user_prompt = ws.mock_deepseek.state.requests[0].body_json["messages"][1]["content"]
-            self.assertIn("-U3", user_prompt)
+            self.assertIn("-U15", user_prompt)
             self.assertNotIn("top_of_function_sentinel", user_prompt)
 
     def test_f7_excludes_qt_locale_ts_files_from_diff(self) -> None:

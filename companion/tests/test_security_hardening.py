@@ -6,7 +6,6 @@ import base64
 import http.client
 import json
 import logging
-import math
 import os
 import socket
 import subprocess

@@ -199,7 +199,7 @@ class RepositoryConfig:
     diff_exclude_paths: tuple[str, ...] = (":!src/qt/locale/*.ts",)
     max_diff_bytes: int = 200_000
     max_draft_bytes: int = 60_000
-    github_token_env: str = "GH_TOKEN"
+    github_token_env: str = "GH_TOKEN"  # noqa: S105
 
 
 @dataclass(frozen=True, slots=True)

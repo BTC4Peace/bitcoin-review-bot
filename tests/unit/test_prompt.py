@@ -349,6 +349,30 @@ class PromptTests(unittest.TestCase):
         # Idempotent under neutralize_bare_refs=True
         self.assertEqual(neutralize_github_refs(bare_out, neutralize_bare_refs=True), bare_out)
 
+    def test_neutralize_github_refs_backtick_adjacency_and_idempotency_edge_cases(self) -> None:
+        cases = (
+            ("a/b#1`", "``a/b#1`` `", "``a/b#1`` `"),
+            ("`a/b#1", "` ``a/b#1``", "` ``a/b#1``"),
+            ("[`foo](https://example.com) @bar", "[`foo](https://example.com) ``@bar``", "[`foo](https://example.com) ``@bar``"),
+            ("`foo`a/b#1", "`foo` `a/b#1`", "`foo` `a/b#1`"),
+            ("@a/b#1", "`@a/b`#1", "`@a/b` `#1`"),
+            ("a/b#1@foo", "`a/b#1` `@foo`", "`a/b#1` `@foo`"),
+            (
+                "[ref-`1]: https://github.com/o/r/issues/1",
+                "[ref-`1] (``https://github.com/o/r/issues/1``)",
+                "[ref-`1] (``https://github.com/o/r/issues/1``)",
+            ),
+        )
+        for sample, expected_default, expected_bare in cases:
+            for neutralize_bare, expected in ((False, expected_default), (True, expected_bare)):
+                with self.subTest(sample=sample, neutralize_bare_refs=neutralize_bare):
+                    out1 = neutralize_github_refs(sample, neutralize_bare_refs=neutralize_bare)
+                    self.assertEqual(out1, expected)
+                    out2 = neutralize_github_refs(out1, neutralize_bare_refs=neutralize_bare)
+                    self.assertEqual(out2, out1)
+            san1 = sanitize_markdown(sample)
+            self.assertEqual(sanitize_markdown(san1), san1)
+
     def test_detect_help_wanted(self) -> None:
         self.assertTrue(detect_help_wanted("6. Verdict\nTriage: help-wanted\n"))
         self.assertFalse(detect_help_wanted("6. Verdict\nTriage: routine\n"))

@@ -25,7 +25,6 @@ except ImportError:
 
 from bitcoin_audit_worker import __version__, fuzz_deep_runner
 from bitcoin_audit_worker.dynamic_runner import (
-    ADVISORY_DYNAMIC_SUITES,
     DYNAMIC_SUITES,
     DynamicJobManager,
     DynamicRunner,
@@ -920,7 +919,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
             root = Path(tmp)
             ctx = self._start_worker(root)
             try:
-                cfg = ctx["cfg"]
+                _ = ctx["cfg"]
                 # Unauthorized requests fail closed with 401
                 code_unauth, _ = _http_get_json(ctx["port"], "/v1/dynamic/fuzz/crashes", "wrong-token")
                 self.assertEqual(code_unauth, 401)
@@ -1169,7 +1168,7 @@ class TestDynamicContractLoopback(unittest.TestCase):
             ctx = self._start_worker(root)
             try:
                 dm = ctx["dm"]
-                cfg = ctx["cfg"]
+                _ = ctx["cfg"]
                 # Mark worker ready + warmed and simulate an active idle fuzzer
                 with dm._lock:
                     dm._state = "ready"

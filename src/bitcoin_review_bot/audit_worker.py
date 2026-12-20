@@ -1622,7 +1622,8 @@ class AuditWorkerClient:
                         submit_resp = _submit_dynamic_job()
                     except Exception as retry_exc:
                         res_retry = _handle_submit_exception(retry_exc)
-                        assert res_retry is not None
+                        if res_retry is None:
+                            raise RuntimeError("Unexpected None from _handle_submit_exception") from retry_exc
                         return res_retry
                 else:
                     return DynamicVerificationResult(
@@ -1634,7 +1635,8 @@ class AuditWorkerClient:
                     )
             else:
                 res_err = _handle_submit_exception(exc)
-                assert res_err is not None
+                if res_err is None:
+                    raise RuntimeError("Unexpected None from _handle_submit_exception") from exc
                 return res_err
 
         job_id = str(submit_resp.get("job_id") or "").strip()

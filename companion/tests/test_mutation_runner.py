@@ -99,7 +99,7 @@ class TestMutationRunner(unittest.TestCase):
     def test_extract_diff_changed_lines_and_lcov_writer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, _pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, _pr_sha = _create_local_repo(root)
 
             # Modify production file and nested test file
             (upstream / "src" / "ipc" / "test").mkdir(parents=True, exist_ok=True)
@@ -150,7 +150,7 @@ class TestMutationRunner(unittest.TestCase):
     def test_run_mutation_test_caps_survivors_and_patch_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, _head_sha, pr_sha = _create_local_repo(root)
             (upstream / "src" / "util").mkdir(parents=True, exist_ok=True)
             (upstream / "src" / "util" / "helper.cpp").write_text("int h() { return 1; }\n", encoding="utf-8")
             run_git(["add", "."], cwd=upstream)
@@ -301,7 +301,7 @@ class TestMutationRunner(unittest.TestCase):
     def test_mutation_lcov_starvation_fix_and_functional_kill_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
             (upstream / "test" / "functional" / "rpc_whitelist.py").write_text("print('ok')\n", encoding="utf-8")
             (upstream / "src" / "httprpc.cpp").write_text(
@@ -573,7 +573,7 @@ class TestMutationRunner(unittest.TestCase):
     def test_stage2_functional_kill_pass_promotes_survivors_and_respects_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
             (upstream / "test" / "functional" / "feature_fast_a.py").write_text("print('a')\n", encoding="utf-8")
             (upstream / "test" / "functional" / "feature_fast_b.py").write_text("print('b')\n", encoding="utf-8")
@@ -630,7 +630,7 @@ class TestMutationRunner(unittest.TestCase):
                             )
                             """
                         )
-                        for idx, d in enumerate(real_diffs + [real_diffs[0]]):
+                        for d in real_diffs + [real_diffs[0]]:
                             conn.execute(
                                 "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
                                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -729,7 +729,7 @@ class TestMutationRunner(unittest.TestCase):
     def test_stage2_oom_timeout_apply_fail_and_build_fail_do_not_kill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
             (upstream / "test" / "functional" / "feature_fast.py").write_text("print('ok')\n", encoding="utf-8")
             (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() {\n    return 1;\n}\n", encoding="utf-8")
@@ -907,7 +907,7 @@ class TestMutationRunner(unittest.TestCase):
     def test_stage2_skip_conditions_and_stage1_functional_kill_split(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
             (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
             (upstream / "test" / "functional" / "rpc_whitelist.py").write_text("print('ok')\n", encoding="utf-8")
             (upstream / "src" / "httprpc.cpp").write_text("int line_1 = 1;\n", encoding="utf-8")

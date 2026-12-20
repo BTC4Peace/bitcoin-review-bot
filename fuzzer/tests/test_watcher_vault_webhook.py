@@ -281,7 +281,7 @@ class CrashVaultAndWebhookTests(unittest.TestCase):
             trace_line = "UNIQUE_STACK_TRACE_LINE_NEVER_TRANSMIT"
 
             with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": secret_tok}, clear=False):
-                rec, is_new = vault.record_crash(
+                rec, _ = vault.record_crash(
                     engine="libfuzzer",
                     target="block_deserialize",
                     target_sha="c" * 40,

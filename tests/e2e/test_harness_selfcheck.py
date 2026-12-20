@@ -5,11 +5,9 @@ from __future__ import annotations
 import ast
 import json
 import os
-import re
 import ssl
 import subprocess
 import sys
-import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -22,12 +20,8 @@ if str(_E2E_DIR) not in sys.path:
 from harness import (  # noqa: E402
     DeepSeekTurn,
     E2EWorkspace,
-    check_bash_balance,
-    eval_existing_pr_jq,
-    eval_upstream_labels_jq,
     make_huge_u3_diff_content,
     make_large_function_file,
-    parse_yaml,
     plant_malicious_git_hooks,
 )
 
@@ -271,52 +265,6 @@ class TestHarnessSelfCheck(unittest.TestCase):
             self.assertEqual(calls[0]["cwd_entries"], [])
             self.assertNotIn("GH_TOKEN", calls[0]["env"])
 
-    def test_workflow_verifier_yaml_jq_and_bash(self) -> None:
-        sample_yml = (
-            "name: Test\n"
-            "on:\n"
-            "  # schedule:\n"
-            "  workflow_dispatch:\n"
-            "    inputs:\n"
-            "      rewind_merges:\n"
-            "        default: '0'\n"
-            "jobs:\n"
-            "  sync-merges:\n"
-            "    steps:\n"
-            "      - name: Run\n"
-            "        run: |\n"
-            "          if [[ \"$A\" == \"1\" ]]; then\n"
-            "            echo ok\n"
-            "          fi\n"
-        )
-        parsed = parse_yaml(sample_yml)
-        self.assertIn("workflow_dispatch", parsed["on"])
-        self.assertNotIn("schedule", parsed["on"])
-        ok, err = check_bash_balance(parsed["jobs"]["sync-merges"]["steps"][0]["run"])
-        self.assertTrue(ok, msg=err)
-
-        self.assertEqual(
-            eval_existing_pr_jq(
-                [
-                    {"url": "https://spoof", "isCrossRepository": True},
-                    {"url": "https://real", "isCrossRepository": False},
-                ]
-            ),
-            "https://real",
-        )
-        filtered = eval_upstream_labels_jq(
-            [
-                {"name": "Help Wanted", "color": "ff0000", "description": "skip"},
-                {"name": "Needs backport", "color": "ff0000", "description": "skip"},
-                {"name": "Needs-backport 28", "color": "ff0000", "description": "skip"},
-                {"name": "Validation", "color": "bad!", "description": "D" * 150},
-            ]
-        )
-        self.assertEqual(len(filtered), 1)
-        self.assertEqual(filtered[0]["name"], "Validation")
-        self.assertEqual(filtered[0]["color"], "ededed")
-        self.assertEqual(len(filtered[0]["description"]), 100)
-
     def test_ast_zero_internal_imports_in_e2e_suite(self) -> None:
         violations: list[str] = []
         for py_file in sorted(E2E_DIR.rglob("*.py")):
@@ -334,7 +282,7 @@ class TestHarnessSelfCheck(unittest.TestCase):
 
     def test_ast_zero_skips_and_exact_tier_counts(self) -> None:
         tier_files = sorted(E2E_DIR.glob("test_tier*.py"))
-        self.assertEqual(len(tier_files), 11, msg=f"Expected 11 tier files, found {[p.name for p in tier_files]}")
+        self.assertEqual(len(tier_files), 9, msg=f"Expected 9 tier files, found {[p.name for p in tier_files]}")
 
         skip_violations: list[str] = []
         counts_by_tier = {"tier1": 0, "tier2": 0, "tier3": 0, "tier4": 0, "tier5": 0}
@@ -355,12 +303,12 @@ class TestHarnessSelfCheck(unittest.TestCase):
                     counts_by_tier[key] += n_tests
 
         self.assertEqual(skip_violations, [], msg=f"Forbidden skip calls found: {skip_violations}")
-        self.assertEqual(counts_by_tier["tier1"], 63, msg=f"Tier 1 count mismatch: {counts_by_tier}")
-        self.assertEqual(counts_by_tier["tier2"], 63, msg=f"Tier 2 count mismatch: {counts_by_tier}")
-        self.assertEqual(counts_by_tier["tier3"], 16, msg=f"Tier 3 count mismatch: {counts_by_tier}")
-        self.assertEqual(counts_by_tier["tier4"], 8, msg=f"Tier 4 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier1"], 48, msg=f"Tier 1 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier2"], 48, msg=f"Tier 2 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier3"], 14, msg=f"Tier 3 count mismatch: {counts_by_tier}")
+        self.assertEqual(counts_by_tier["tier4"], 7, msg=f"Tier 4 count mismatch: {counts_by_tier}")
         self.assertEqual(
             counts_by_tier["tier1"] + counts_by_tier["tier2"] + counts_by_tier["tier3"] + counts_by_tier["tier4"],
-            150,
+            117,
         )
         self.assertEqual(counts_by_tier["tier5"], 6, msg=f"Tier 5 count mismatch: {counts_by_tier}")

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -14,10 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from bitcoin_review_bot.fs_utils import is_symlink_or_reparse, truncate_utf8
-
-if os.name == "nt":
-    import ctypes
-    import ctypes.wintypes as _wintypes
 
 MAX_TOOL_OUTPUT_BYTES = 16_000
 MAX_READ_LINES = 300

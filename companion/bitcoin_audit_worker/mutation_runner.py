@@ -8,7 +8,6 @@ import re
 import shlex
 import shutil
 import sqlite3
-import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence

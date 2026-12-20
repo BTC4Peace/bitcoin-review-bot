@@ -15,7 +15,6 @@ import os
 import re
 import tempfile
 import threading
-import time
 from collections import deque
 from collections.abc import Mapping
 from pathlib import Path

@@ -21,7 +21,7 @@ from bitcoin_fuzz_lab.engines.base import EngineSlotResult
 from bitcoin_fuzz_lab.git_builder import BuildResult
 from bitcoin_fuzz_lab.llm_author.providers import BaseAuthorBackend, CreditCheckResult
 from bitcoin_fuzz_lab.scheduler import FuzzLabScheduler, OverrideRequest
-from bitcoin_fuzz_lab.server import FuzzLabHTTPServer, FuzzLabRequestHandler, build_server
+from bitcoin_fuzz_lab.server import FuzzLabHTTPServer, build_server
 from bitcoin_fuzz_lab.target_planner import TargetDescriptor
 
 

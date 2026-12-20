@@ -820,7 +820,7 @@ class TestReproCalibrationMatrix(unittest.TestCase):
 class TestSecurityFloorAndSanitizerEnv(unittest.TestCase):
     def test_classify_repro_security_floor_rules(self) -> None:
         # 1. PRE_EXISTING in src/ -> True
-        sec, reason, sig = classify_repro_security_floor(
+        sec, reason, _sig = classify_repro_security_floor(
             "PRE_EXISTING",
             head_output="error: check false failed",
             changed_files=["src/wallet/spend.cpp"],
