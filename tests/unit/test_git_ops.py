@@ -1049,6 +1049,28 @@ class GitOpsUnitTests(unittest.TestCase):
         self.assertIn("836: +    new_call(); // &lt;/diff>\n", rendered)
         self.assertIn("837: +    SoftSetBoolArg(\"-listenonion\", false);\n", rendered)
 
+        # Truncated diffs stay strictly within the raw truncated byte budget after line-numbering
+        trunc_payload = DiffPayload(
+            base_sha="a" * 40,
+            merge_sha="b" * 40,
+            title="Truncated numbered diff",
+            body="",
+            diff_stat="src/init.cpp | 3 ++-",
+            diff=raw_diff,
+            diff_mode="compact unified diff (-U3), TRUNCATED from 9999 to 400 bytes",
+            changed_files=("src/init.cpp",),
+            truncated=True,
+            original_diff_bytes=9999,
+        )
+        trunc_rendered = format_audit_user_content(trunc_payload)
+        d_start = trunc_rendered.index("<diff ")
+        d_body_start = trunc_rendered.index("\n", d_start) + 1
+        d_end = trunc_rendered.rindex("\n</diff>")
+        self.assertLessEqual(
+            len(trunc_rendered[d_body_start:d_end].encode("utf-8")),
+            len(raw_diff.encode("utf-8")),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

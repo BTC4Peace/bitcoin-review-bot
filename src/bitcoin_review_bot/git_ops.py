@@ -590,6 +590,9 @@ def format_audit_user_content(payload: DiffPayload) -> str:
         pr_desc_block = f"\nPR description:\n{escape_tags(cleaned_pr_body)}\n"
     commit_msg_label = "Top commit message:" if len(payload.commit_subjects) > 1 else "Commit message:"
     numbered_diff = annotate_diff_with_line_numbers(payload.diff)
+    if payload.truncated and payload.diff:
+        raw_cap = len(payload.diff.encode("utf-8", errors="replace"))
+        numbered_diff, _, _ = _truncate_utf8_bytes(numbered_diff, raw_cap)
     out = (
         "<commit_metadata>\n"
         f"{pr_title_line}"
