@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -48,6 +50,7 @@ _OFFLOAD_SECTION_TAGS: tuple[str, ...] = (
     "test_audit",
     "judge_pass1",
     "repro_verification",
+    "previous_review_delta",
     "posted_review",
     "post_review_hygiene",
     "worker_logs",
@@ -129,6 +132,10 @@ def _stage_large_prompt_context(
     fallback_files = [(fallback_path, "full_context", len(raw_all))]
     return _build_manifest(fallback_files), context_dir
 
+AGY_REPO_MCP_PLUGIN_NAME = "bitcoin_repo"
+AGY_REPO_MCP_SERVER_KEY = "ro"
+AGY_REPO_MCP_FULL_SERVER_NAME = f"{AGY_REPO_MCP_PLUGIN_NAME}_{AGY_REPO_MCP_SERVER_KEY}"
+
 _READONLY_AGY_SETTINGS: dict[str, Any] = {
     "toolPermission": "request-review",
     "agentMode": "",
@@ -136,17 +143,70 @@ _READONLY_AGY_SETTINGS: dict[str, Any] = {
     "disableSlashCommands": True,
     "useG1Credits": False,
     "permissions": {
-        "allow": [],
+        "allow": [
+            f"mcp({AGY_REPO_MCP_FULL_SERVER_NAME}/grep_code)",
+            f"mcp({AGY_REPO_MCP_FULL_SERVER_NAME}/list_dir)",
+        ],
         "deny": [
             "command(*)",
             "write_file(*)",
             "read_url(*)",
             "execute_url(*)",
             "download_url(*)",
-            "mcp(*)",
         ],
     },
 }
+
+
+def _stage_readonly_repo_mcp_plugin(cwd_dir: Path, repo_root: Path) -> Path:
+    """Stage an ephemeral workspace-local agy plugin exposing read-only grep_code and list_dir."""
+    plugin_dir = cwd_dir / ".agents" / "plugins" / AGY_REPO_MCP_PLUGIN_NAME
+    rules_dir = plugin_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+
+    pkg_parent = str(Path(__file__).resolve().parents[2])
+    resolved_repo = str(Path(repo_root).resolve())
+
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps({"name": AGY_REPO_MCP_PLUGIN_NAME}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "mcp_config.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    AGY_REPO_MCP_SERVER_KEY: {
+                        "command": sys.executable,
+                        "args": [
+                            "-m",
+                            "bitcoin_review_bot.repo_mcp_server",
+                            "--repo-root",
+                            resolved_repo,
+                        ],
+                        "env": {
+                            "PYTHONPATH": pkg_parent,
+                        },
+                    }
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (rules_dir / "AGENTS.md").write_text(
+        (
+            "# Read-Only Repository Search Tools\n\n"
+            "- Use `read_file` to read files in the repository.\n"
+            f"- Use the read-only MCP server `{AGY_REPO_MCP_FULL_SERVER_NAME}` tools "
+            "(`grep_code` and `list_dir`) to search code or list directories in the repository. "
+            "Do not call shell commands (`run_command`), which are intentionally disabled.\n"
+            "- Do not mention internal sandbox, shell, or tool restrictions in public review "
+            "comments or reconciliation notes unless a genuine verification gap affects PR risk.\n"
+        ),
+        encoding="utf-8",
+    )
+    return plugin_dir
 
 AGY_ENV_ALLOWLIST: tuple[str, ...] = (
     "PATH",
@@ -790,6 +850,7 @@ class AgyCliBackend(ReviewerBackend):
             tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_cwd_") as cwd_dir,
             tempfile.TemporaryDirectory(dir=request.work_dir, prefix="agy_prompt_") as prompt_dir,
         ):
+            _stage_readonly_repo_mcp_plugin(Path(cwd_dir), request.repo_root)
             prompt_dir_path = Path(prompt_dir)
             effective_user_content, context_dir = _stage_large_prompt_context(
                 request.system_prompt,
@@ -802,7 +863,7 @@ class AgyCliBackend(ReviewerBackend):
                 + "\n"
             )
             settings_path = prompt_dir_path / "settings.json"
-            settings_payload = dict(_READONLY_AGY_SETTINGS)
+            settings_payload = copy.deepcopy(_READONLY_AGY_SETTINGS)
             settings_payload["useG1Credits"] = bool(self.cfg.use_g1_credits)
             settings_path.write_text(json.dumps(settings_payload), encoding="utf-8")
             extra_dirs = (context_dir,) if context_dir is not None else ()

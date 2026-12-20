@@ -423,7 +423,7 @@ sys.exit(cfg.get("exit_code", 0))
             self.assertEqual(res.usage.reasoning, 100)
 
             call0 = json.loads(log_jsonl.read_text(encoding="utf-8").splitlines()[0])
-            self.assertEqual(call0["cwd_entries"], [])
+            self.assertEqual(call0["cwd_entries"], [".agents"])
             self.assertNotEqual(Path(call0["cwd"]).resolve(), repo.resolve())
             self.assertGreater(call0["stdin_len"], 46_000)
             self.assertIn("--input-format", call0["argv"])
@@ -556,7 +556,7 @@ sys.stdout.write(json.dumps({{"status": "success", "response": f"read {{len(prom
             received_msg = json.loads(received_file.read_text(encoding="utf-8").strip())
             self.assertEqual(received_msg["event"], "user")
             self.assertEqual(received_msg["message"]["content"], expected_prompt)
-            self.assertEqual(json.loads(cwd_entries_file.read_text(encoding="utf-8")), [])
+            self.assertEqual(json.loads(cwd_entries_file.read_text(encoding="utf-8")), [".agents"])
 
     def test_agy_cli_stages_oversized_prompt_sections_via_add_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -637,7 +637,7 @@ sys.stdout.write(json.dumps({{"status": "success", "response": "reconciled"}}))
             self.assertIn("<diff_stat>", msg_content)
             self.assertIn("<staged_context_files>", msg_content)
             self.assertIn("NEVER cite `read_file` line numbers", msg_content)
-            self.assertEqual(cap["cwd_files"], [])
+            self.assertEqual(cap["cwd_files"], [".agents"])
             # Both repo_root and context dir were passed via repeatable --add-dir
             self.assertGreaterEqual(len(cap["add_dirs"]), 2)
             self.assertEqual(cap["add_dirs"][0], str(repo))
@@ -851,7 +851,7 @@ child.wait()
             _stage_large_prompt_context,
         )
 
-        for tag in ("judge_pass1", "repro_verification"):
+        for tag in ("judge_pass1", "repro_verification", "previous_review_delta"):
             self.assertIn(tag, _OFFLOAD_SECTION_TAGS)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -859,7 +859,8 @@ child.wait()
             prompt_dir.mkdir()
             user_content = (
                 f"<judge_pass1>\n{'J' * 15000}\n</judge_pass1>\n\n"
-                f"<repro_verification>\n{'V' * 15000}\n</repro_verification>\n"
+                f"<repro_verification>\n{'V' * 15000}\n</repro_verification>\n\n"
+                f"<previous_review_delta>\n{'D' * 10000}\n</previous_review_delta>\n"
             )
             compact, ctx_dir = _stage_large_prompt_context("SYS", user_content, prompt_dir)
             self.assertIsNotNone(ctx_dir)
@@ -870,10 +871,57 @@ child.wait()
                 [
                     "01_judge_pass1.md",
                     "02_repro_verification.md",
+                    "03_previous_review_delta.md",
                 ],
             )
             self.assertIn("<staged_context_files>", compact)
             self.assertLessEqual(len(compact.encode("utf-8")), 24_000)
+
+    def test_agy_cli_stages_readonly_repo_mcp_plugin_and_allow_rules(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import (
+            AGY_REPO_MCP_FULL_SERVER_NAME,
+            _READONLY_AGY_SETTINGS,
+            _stage_readonly_repo_mcp_plugin,
+        )
+
+        # Verify strict fail-closed permissions: allow ONLY bitcoin_repo_ro grep_code & list_dir
+        self.assertEqual(_READONLY_AGY_SETTINGS["toolPermission"], "request-review")
+        self.assertEqual(
+            _READONLY_AGY_SETTINGS["permissions"]["allow"],
+            [
+                f"mcp({AGY_REPO_MCP_FULL_SERVER_NAME}/grep_code)",
+                f"mcp({AGY_REPO_MCP_FULL_SERVER_NAME}/list_dir)",
+            ],
+        )
+        for denied in ("command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)"):
+            self.assertIn(denied, _READONLY_AGY_SETTINGS["permissions"]["deny"])
+        self.assertNotIn("mcp(*)", _READONLY_AGY_SETTINGS["permissions"]["deny"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd_dir = root / "cwd"
+            repo_dir = root / "repo"
+            cwd_dir.mkdir()
+            repo_dir.mkdir()
+
+            pdir = _stage_readonly_repo_mcp_plugin(cwd_dir, repo_dir)
+            self.assertEqual(pdir, cwd_dir / ".agents" / "plugins" / "bitcoin_repo")
+            pjson = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(pjson["name"], "bitcoin_repo")
+
+            mjson = json.loads((pdir / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(list(mjson["mcpServers"].keys()), ["ro"])
+            srv_cfg = mjson["mcpServers"]["ro"]
+            self.assertIn("-m", srv_cfg["args"])
+            self.assertIn("bitcoin_review_bot.repo_mcp_server", srv_cfg["args"])
+            self.assertIn(str(repo_dir.resolve()), srv_cfg["args"])
+            self.assertIn("PYTHONPATH", srv_cfg["env"])
+
+            rules_md = (pdir / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn(AGY_REPO_MCP_FULL_SERVER_NAME, rules_md)
+            self.assertIn("grep_code", rules_md)
+            self.assertIn("list_dir", rules_md)
+            self.assertIn("Never mention internal sandbox" if "Never" in rules_md else "Do not mention internal sandbox", rules_md)
 
 
 if __name__ == "__main__":

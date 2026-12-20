@@ -110,7 +110,7 @@ Structure your final audit in Markdown for fast human scanning without dropping 
 
   - **`[Nit]`** ...
   </details>
-- **Collapsible Cross-Audit Reconciliation** — Place the meta reconciliation (what auditors confirmed, what was caught by a single auditor including `<test_audit>` when present and verified, and what was dropped/downgraded/corrected) inside a collapsed HTML block:
+- **Collapsible Cross-Audit Reconciliation** — Place the meta reconciliation (what auditors confirmed, what was caught by a single auditor including `<test_audit>` when present and verified, and what was dropped/downgraded/corrected) inside a collapsed HTML block (do not mention internal sandbox, shell, or tool restrictions unless a genuine verification gap affects PR risk):
   <details>
   <summary>Cross-Audit Reconciliation</summary>
 
@@ -206,7 +206,7 @@ Structure your final review in Markdown for fast human scanning without dropping
 
   - **`[Nit]`** ...
   </details>
-- **Collapsible Cross-Review Reconciliation** — Place the meta reconciliation (what auditors confirmed, what was caught by a single auditor including `<test_audit>` when present and verified, and what was dropped/downgraded/corrected) inside a collapsed HTML block:
+- **Collapsible Cross-Review Reconciliation** — Place the meta reconciliation (what auditors confirmed, what was caught by a single auditor including `<test_audit>` when present and verified, and what was dropped/downgraded/corrected) inside a collapsed HTML block (do not mention internal sandbox, shell, or tool restrictions unless a genuine verification gap affects PR risk):
   <details>
   <summary>Cross-Review Reconciliation</summary>
 
