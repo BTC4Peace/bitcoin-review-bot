@@ -67,7 +67,28 @@ def _wait_for(predicate, *, timeout_s: float = 12.0, msg: str = "", wp: PollLoop
 
 
 def _build_path_without_gh(ws: E2EWorkspace) -> str:
-    """Build a minimal PATH containing git and python, excluding ws.bin_dir and any directory with `gh`."""
+    """Build a minimal PATH containing git and python, excluding ws.bin_dir and any `gh` binary."""
+    if os.name != "nt":
+        # On Linux runners (e.g. ubuntu-latest), /usr/bin contains both `git` and `gh`.
+        # Stage a private symlink bin dir with only the required tools so `gh` is absent
+        # without dropping `git` from PATH.
+        no_gh_dir = ws.root / "bin_no_gh"
+        no_gh_dir.mkdir(parents=True, exist_ok=True)
+        for tool_name, fallback in (
+            ("git", None),
+            ("sh", None),
+            ("env", None),
+            ("python3", sys.executable),
+            ("python", sys.executable),
+        ):
+            resolved = shutil.which(tool_name) or fallback
+            if not resolved:
+                continue
+            link_path = no_gh_dir / tool_name
+            if not link_path.exists():
+                os.symlink(str(Path(resolved).resolve()), str(link_path))
+        return str(no_gh_dir)
+
     dirs: list[str] = []
     git_exe = shutil.which("git")
     if git_exe:
@@ -75,15 +96,10 @@ def _build_path_without_gh(ws: E2EWorkspace) -> str:
     py_dir = str(Path(sys.executable).resolve().parent)
     if py_dir not in dirs:
         dirs.append(py_dir)
-    if os.name == "nt":
-        sysroot = os.environ.get("SYSTEMROOT", r"C:\Windows")
-        sys32 = str(Path(sysroot) / "System32")
-        if sys32 not in dirs:
-            dirs.append(sys32)
-    else:
-        for posix_dir in ("/usr/bin", "/bin"):
-            if posix_dir not in dirs and Path(posix_dir).is_dir():
-                dirs.append(posix_dir)
+    sysroot = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    sys32 = str(Path(sysroot) / "System32")
+    if sys32 not in dirs:
+        dirs.append(sys32)
 
     filtered: list[str] = []
     bin_resolved = ws.bin_dir.resolve()

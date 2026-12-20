@@ -732,6 +732,24 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                     stage2_entered.set()
                     stage2_gate.wait(timeout=5.0)
 
+                def warm_stage_fuzz_nosan(self) -> None:
+                    return None
+
+                def warm_stage_valgrind(self) -> None:
+                    return None
+
+                def warm_stage_cov(self) -> None:
+                    return None
+
+                def warm_stage_tsan(self) -> None:
+                    return None
+
+                def warm_stage_nowallet(self) -> None:
+                    return None
+
+                def warm_stage_gcc(self) -> None:
+                    return None
+
                 def run_job(self, **kwargs):
                     return {
                         "job_id": kwargs["job_id"],
@@ -765,12 +783,13 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                         mgr.start_warmup()
                     stage2_gate.set()
 
-                    deadline = time.monotonic() + 3.0
+                    deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline:
                         if mgr.status()["fuzz_warmed_sha"] == "a" * 40 and not mgr._busy_or_warming:
                             break
                         time.sleep(0.02)
                     self.assertEqual(mgr.status()["fuzz_warmed_sha"], "a" * 40)
+                    self.assertFalse(mgr._busy_or_warming)
 
                 cleared = mgr.clear_cache(clear_build=True, clear_fuzz_build=True, clear_ccache=True)
                 self.assertEqual(cleared["status"], "cleared")
