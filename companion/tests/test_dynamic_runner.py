@@ -785,7 +785,9 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
 
                     deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline:
-                        if mgr.status()["fuzz_warmed_sha"] == "a" * 40 and not mgr._busy_or_warming:
+                        with mgr._lock:
+                            done = (mgr._fuzz_warmed_sha == "a" * 40) and (not mgr._busy_or_warming)
+                        if done:
                             break
                         time.sleep(0.02)
                     self.assertEqual(mgr.status()["fuzz_warmed_sha"], "a" * 40)

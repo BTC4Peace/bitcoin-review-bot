@@ -11,8 +11,18 @@ ld.lld --version
 rustc --version
 cargo --version
 ephyra --help >/dev/null
-! ldd /usr/local/bin/afl-fuzz | grep -q "not found"
-! ldd /usr/local/bin/honggfuzz | grep -q "not found"
+afl_ldd="$(ldd /usr/local/bin/afl-fuzz)"
+if printf '%s\n' "$afl_ldd" | grep -q "not found"; then
+    echo "ERROR: afl-fuzz has missing shared libraries:" >&2
+    printf '%s\n' "$afl_ldd" >&2
+    exit 1
+fi
+hfuzz_ldd="$(ldd /usr/local/bin/honggfuzz)"
+if printf '%s\n' "$hfuzz_ldd" | grep -q "not found"; then
+    echo "ERROR: honggfuzz has missing shared libraries:" >&2
+    printf '%s\n' "$hfuzz_ldd" >&2
+    exit 1
+fi
 (afl-fuzz -h 2>&1 || true) | grep -qi "afl-fuzz"
 afl-clang-lto --version
 afl-clang-lto++ --version

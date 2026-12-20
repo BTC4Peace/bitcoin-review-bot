@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
@@ -36,6 +37,15 @@ DEFAULT_MAX_LINES = 5000
 DEFAULT_TRIM_TO_LINES = 4000
 MAX_TELEMETRY_LOAD_BYTES = 10 * 1024 * 1024
 MAX_TELEMETRY_LINE_CHARS = 16 * 1024
+_DEFAULT_HWMON_ROOT = Path("/sys/class/hwmon")
+_DEFAULT_THERMAL_ROOT = Path("/sys/class/thermal")
+_HOST_SENSOR_CACHE_TTL_S = 2.0
+_HOST_SENSOR_SLOW_CACHE_TTL_S = 60.0
+_SLOW_SENSOR_SCAN_THRESHOLD_S = 0.15
+_HOST_SENSOR_CACHE_LOCK = threading.Lock()
+_HOST_SENSOR_CACHE: (
+    tuple[float, tuple[float | None, str, float | None, float | None, dict[str, float]]] | None
+) = None
 
 
 def _as_finite_float(val: Any) -> float | None:
@@ -114,10 +124,21 @@ def _read_meminfo_mb() -> tuple[float | None, float | None]:
 
 def _read_all_temp_sensors(
     *,
-    hwmon_root: Path = Path("/sys/class/hwmon"),
-    thermal_root: Path = Path("/sys/class/thermal"),
+    hwmon_root: Path = _DEFAULT_HWMON_ROOT,
+    thermal_root: Path = _DEFAULT_THERMAL_ROOT,
 ) -> tuple[float | None, str, float | None, float | None, dict[str, float]]:
     """Return (cpu_temp_c, cpu_sensor, nvme_temp_c, sys_max_temp_c, sensors_map)."""
+    global _HOST_SENSOR_CACHE
+    is_default_host = (hwmon_root == _DEFAULT_HWMON_ROOT) and (thermal_root == _DEFAULT_THERMAL_ROOT)
+    if is_default_host:
+        now = time.monotonic()
+        with _HOST_SENSOR_CACHE_LOCK:
+            cached = _HOST_SENSOR_CACHE
+            if cached is not None and now < cached[0]:
+                c_cpu, c_sensor, c_nvme, c_sys, c_map = cached[1]
+                return c_cpu, c_sensor, c_nvme, c_sys, dict(c_map)
+
+    scan_started = time.monotonic()
     sensors: dict[str, float] = {}
     cpu_candidates: list[tuple[float, str]] = []
     nvme_candidates: list[float] = []
@@ -207,7 +228,20 @@ def _read_all_temp_sensors(
 
     nvme_temp_c = max(nvme_candidates) if nvme_candidates else None
     sys_max_temp_c = max(all_temps) if all_temps else None
-    return cpu_temp_c, cpu_sensor, nvme_temp_c, sys_max_temp_c, sensors
+    result = (cpu_temp_c, cpu_sensor, nvme_temp_c, sys_max_temp_c, sensors)
+    if is_default_host:
+        scan_elapsed = time.monotonic() - scan_started
+        ttl = (
+            _HOST_SENSOR_SLOW_CACHE_TTL_S
+            if scan_elapsed >= _SLOW_SENSOR_SCAN_THRESHOLD_S
+            else _HOST_SENSOR_CACHE_TTL_S
+        )
+        with _HOST_SENSOR_CACHE_LOCK:
+            _HOST_SENSOR_CACHE = (
+                time.monotonic() + ttl,
+                (cpu_temp_c, cpu_sensor, nvme_temp_c, sys_max_temp_c, dict(sensors)),
+            )
+    return result
 
 
 def read_system_snapshot(
