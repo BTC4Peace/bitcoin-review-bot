@@ -255,7 +255,10 @@ class TestTier4Scenarios(unittest.TestCase):
             # 1. Startup poll reviews PR #410
             _wait_for_poll_loop(
                 wp,
-                lambda: len(ws.mock_github.state.get_comments(ws.owner_repo, 410)) == 1,
+                lambda: (
+                    len(ws.mock_github.state.get_comments(ws.owner_repo, 410)) == 1
+                    and ws.mock_github.state.get_pr_labels(ws.owner_repo, 410) == ["audited"]
+                ),
                 timeout_s=15.0,
                 msg="Startup poll reviewed PR #410",
             )
@@ -265,7 +268,7 @@ class TestTier4Scenarios(unittest.TestCase):
                 wp,
                 lambda: (
                     len(ws.mock_github.state.get_comments(ws.owner_repo, 411)) == 1
-                    and "audited" in ws.mock_github.state.get_pr_labels(ws.owner_repo, 411)
+                    and ws.mock_github.state.get_pr_labels(ws.owner_repo, 411) == ["audited"]
                 ),
                 timeout_s=15.0,
                 msg="Interval poll reviewed and labeled newly added PR #411",
