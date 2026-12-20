@@ -664,6 +664,7 @@ def run_review_pipeline(
         pr.head_sha,
         max_diff_bytes=cfg.repository.max_diff_bytes,
         exclude_paths=cfg.repository.diff_exclude_paths,
+        pr_title=pr.title,
         pr_body=pr.body,
     )
 

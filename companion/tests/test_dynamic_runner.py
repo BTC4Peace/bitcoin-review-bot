@@ -210,6 +210,14 @@ class TestParsersAndHelpers(unittest.TestCase):
             "framework_or_util",
         )
         self.assertEqual(
+            classify_changed_files(["depends/README.md", "share/qt/Info.plist.in"]),
+            "docs",
+        )
+        self.assertEqual(
+            classify_changed_files(["share/pixmaps/bitcoin.ico", "share/examples/bitcoin.conf", "share/setup.nsi.in"]),
+            "docs",
+        )
+        self.assertEqual(
             classify_changed_files(["src/test/fuzz/tx_pool.cpp"]),
             "fuzz_only",
         )

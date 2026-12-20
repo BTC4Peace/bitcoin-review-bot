@@ -933,6 +933,62 @@ class GitOpsUnitTests(unittest.TestCase):
             self.assertIn("... [truncated]", capped)
             self.assertLess(len(capped.encode("utf-8")), 600)
 
+    def test_build_diff_context_multi_commit_includes_pr_title_and_commit_subjects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            run_git(["init"], cwd=repo)
+            run_git(["config", "user.name", "Test"], cwd=repo)
+            run_git(["config", "user.email", "test@example.com"], cwd=repo)
+
+            (repo / "share" / "qt").mkdir(parents=True)
+            (repo / "depends").mkdir(parents=True)
+            (repo / "share" / "qt" / "Info.plist.in").write_text("<plist>old</plist>\n", encoding="utf-8")
+            (repo / "depends" / "README.md").write_text("old docs\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(["commit", "-m", "initial"], cwd=repo)
+            base_sha = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            (repo / "share" / "qt" / "Info.plist.in").write_text("<plist version=\"1.0\">v1</plist>\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(["commit", "-m", "build: refactor: Use plist 1.0 boilerplate"], cwd=repo)
+
+            (repo / "share" / "qt" / "Info.plist.in").write_text("<plist version=\"1.0\">clean</plist>\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(["commit", "-m", "build: Drop LSArchitecturePriority"], cwd=repo)
+
+            (repo / "depends" / "README.md").write_text("| host | cmd |\n", encoding="utf-8")
+            run_git(["add", "."], cwd=repo)
+            run_git(["commit", "-m", "doc: refactor: Compress depends build instructions into table"], cwd=repo)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            payload = build_diff_context(
+                repo,
+                base_sha,
+                head_sha,
+                pr_title="[Review] Merge upstream PR 37256: build: Drop LSArchitecturePriority from Apple plist",
+                pr_body="Upstream commit: https://github.com/bitcoin/bitcoin/commit/fa1cd87f\n\nMisc build changes.",
+            )
+            self.assertEqual(
+                payload.pr_title,
+                "[Review] Merge upstream PR 37256: build: Drop LSArchitecturePriority from Apple plist",
+            )
+            self.assertEqual(len(payload.commit_subjects), 3)
+            self.assertIn("build: refactor: Use plist 1.0 boilerplate", payload.commit_subjects[0])
+            self.assertIn("build: Drop LSArchitecturePriority", payload.commit_subjects[1])
+            self.assertIn("doc: refactor: Compress depends build instructions into table", payload.commit_subjects[2])
+
+            rendered = format_audit_user_content(payload)
+            self.assertIn(
+                "PR title: [Review] Merge upstream PR 37256: build: Drop LSArchitecturePriority from Apple plist",
+                rendered,
+            )
+            self.assertIn("Commits in range:", rendered)
+            self.assertIn("build: refactor: Use plist 1.0 boilerplate", rendered)
+            self.assertIn("build: Drop LSArchitecturePriority", rendered)
+            self.assertIn("Top commit message:", rendered)
+            self.assertIn("PR description:\nUpstream commit:", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

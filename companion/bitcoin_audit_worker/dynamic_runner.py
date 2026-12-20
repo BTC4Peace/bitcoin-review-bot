@@ -731,6 +731,11 @@ def _is_doc_or_non_code_path(path: str) -> bool:
     name = path.rsplit("/", 1)[-1]
     if path.startswith(("doc/", ".github/", "test/lint/", "ci/", "depends/")):
         return True
+    if (
+        path.startswith(("share/examples/", "share/pixmaps/", "share/qt/"))
+        or path == "share/setup.nsi.in"
+    ):
+        return True
     if lowered.endswith(".md"):
         return True
     if name.startswith(("README", "COPYING", "SECURITY")):
@@ -773,7 +778,7 @@ def _is_framework_util_or_share_path(path: str) -> bool:
                 "test/functional/data/",
                 "test/functional/mocks/",
                 "test/util/",
-                "share/",
+                "share/rpcauth/",
                 *_CONTRIB_FUNCTIONAL_TESTED_PREFIXES,
             )
         )

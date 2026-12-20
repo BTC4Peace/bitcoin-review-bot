@@ -2212,6 +2212,8 @@ def format_compact_overlap_line(
         for f in changed_files
         if isinstance(f, str) and str(f).strip()
     }
+    if not norm_changed:
+        return ""
 
     ancestor_dist: dict[int, int] = {}
     if (
@@ -2230,9 +2232,6 @@ def format_compact_overlap_line(
         except Exception:
             ancestor_dist = {}
 
-    if not norm_changed and not ancestor_dist:
-        return ""
-
     rows: list[tuple[int, int, int, int, list[str]]] = []
     for pr_num, meta in index_map.items():
         if exclude_pr_number is not None and pr_num == exclude_pr_number:
@@ -2245,25 +2244,17 @@ def format_compact_overlap_line(
                 if isinstance(f, str) and str(f).strip()
             }
         )
-        overlap = sorted(norm_changed & set(pr_files)) if norm_changed else []
-        is_anc = pr_num in ancestor_dist
-        if not overlap and not is_anc:
+        overlap = sorted(norm_changed & set(pr_files))
+        if not overlap:
             continue
-        display_files = (
-            overlap
-            if overlap
-            else sorted(
-                pr_files,
-                key=lambda f: (0 if (f.startswith("src/") and f.endswith((".h", ".hh", ".hpp", ".hxx"))) else 1, f),
-            )
-        )
+        is_anc = pr_num in ancestor_dist
         rows.append(
             (
                 0 if is_anc else 1,
                 -len(overlap),
                 ancestor_dist.get(pr_num, 0),
                 pr_num,
-                display_files,
+                overlap,
             )
         )
 
@@ -4782,6 +4773,7 @@ def _reconcile_auto_resolved_prs(
             base_sha=target_base_sha,
             head_sha=clean_push_sha,
             is_cross_repository=False,
+            body=str(pr_obj.get("body") or ""),
         )
         try:
             effective_worker = _resolve_worker_client(cfg, worker_client)
@@ -6008,6 +6000,7 @@ def _reconcile_pending_conflicts(
             base_sha=effective_audit_base,
             head_sha=effective_audit_head,
             is_cross_repository=False,
+            body=pr_body,
         )
         target_patch_text = ""
         target_changed_files: list[str] = []
@@ -7462,6 +7455,7 @@ def run_direct_sync_cycle(
                     base_sha=effective_audit_base,
                     head_sha=effective_audit_head,
                     is_cross_repository=False,
+                    body=pr_body,
                 )
                 target_patch_text = ""
                 target_changed_files: list[str] = []

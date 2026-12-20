@@ -43,7 +43,9 @@ class DiffPayload:
     changed_files: tuple[str, ...] = ()
     truncated: bool = False
     original_diff_bytes: int = 0
+    pr_title: str = ""
     pr_body: str = ""
+    commit_subjects: tuple[str, ...] = ()
     static_analysis: str = ""
     historical_bugs: str = ""
     ci_status: str = ""

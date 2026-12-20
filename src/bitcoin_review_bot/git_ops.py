@@ -400,6 +400,7 @@ def build_diff_context(
     *,
     max_diff_bytes: int = 200_000,
     exclude_paths: Sequence[str] = (":!src/qt/locale/*.ts",),
+    pr_title: str = "",
     pr_body: str = "",
     max_pr_body_bytes: int = MAX_PR_BODY_BYTES,
     max_w_file_bytes: int = MAX_W_FILE_CONTEXT_BYTES,
@@ -416,6 +417,19 @@ def build_diff_context(
 
     title = run_git(["log", "-1", "--format=%s", validated_merge], cwd=repo_dir).stdout.rstrip("\r\n")
     body = run_git(["log", "-1", "--format=%b", validated_merge], cwd=repo_dir).stdout.rstrip("\r\n")
+    commit_subjects: list[str] = []
+    log_range = run_git(
+        ["log", "--reverse", "--format=%h %s", "-n", "26", rev_range],
+        cwd=repo_dir,
+        check=False,
+    )
+    if log_range.returncode == 0 and log_range.stdout.strip():
+        raw_subjects = [ln.strip() for ln in log_range.stdout.splitlines() if ln.strip()]
+        if len(raw_subjects) > 1:
+            if len(raw_subjects) > 25:
+                commit_subjects = [*raw_subjects[:25], "... (+more commits)"]
+            else:
+                commit_subjects = raw_subjects
 
     pathspecs = [".", *exclude_paths]
     name_only = run_git(
@@ -484,7 +498,9 @@ def build_diff_context(
         changed_files=changed_files,
         truncated=truncated,
         original_diff_bytes=original_diff_bytes,
+        pr_title=(pr_title or "").strip(),
         pr_body=sanitize_pr_body(pr_body, max_bytes=max_pr_body_bytes),
+        commit_subjects=tuple(commit_subjects),
     )
 
 
@@ -497,14 +513,25 @@ def format_audit_user_content(payload: DiffPayload) -> str:
     """Render untrusted commit metadata, diff stat, and diff wrapped in XML boundaries."""
     cleaned_pr_body = sanitize_pr_body(payload.pr_body)
     normalized_commit_body = payload.body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    pr_title_line = ""
+    cleaned_pr_title = (payload.pr_title or "").strip()
+    if cleaned_pr_title and cleaned_pr_title != payload.title.strip():
+        pr_title_line = f"PR title: {escape_tags(cleaned_pr_title)}\n"
+    commits_block = ""
+    if len(payload.commit_subjects) > 1:
+        bullet_lines = "\n".join(f"- {escape_tags(item)}" for item in payload.commit_subjects)
+        commits_block = f"\nCommits in range:\n{bullet_lines}\n"
     pr_desc_block = ""
     if cleaned_pr_body and cleaned_pr_body != normalized_commit_body:
         pr_desc_block = f"\nPR description:\n{escape_tags(cleaned_pr_body)}\n"
+    commit_msg_label = "Top commit message:" if len(payload.commit_subjects) > 1 else "Commit message:"
     out = (
         "<commit_metadata>\n"
+        f"{pr_title_line}"
         f"Commit: {payload.merge_sha}\n"
-        f"Title: {escape_tags(payload.title)}\n\n"
-        "Commit message:\n"
+        f"Title: {escape_tags(payload.title)}\n"
+        f"{commits_block}\n"
+        f"{commit_msg_label}\n"
         f"{escape_tags(payload.body)}\n"
         f"{pr_desc_block}"
         "</commit_metadata>\n\n"

@@ -1176,8 +1176,9 @@ class DirectSyncTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(posted_target_prs, [(11, False), (13, False), (15, True)])
-            # Contributor PR descriptions are forwarded cleanly (None coerced to ""), upstream stays empty
-            self.assertEqual(seen_bodies[0], "")
+            # Contributor PR descriptions are forwarded cleanly (None coerced to "");
+            # P1 upstream PRs forward their synthesized upstream PR body so cherry-picked commits keep full PR context.
+            self.assertIn("Upstream commit: https://github.com/bitcoin/bitcoin/commit/", seen_bodies[0])
             self.assertEqual(seen_bodies[11], "State min I2P router versions in doc/i2p.md.")
             self.assertEqual(seen_bodies[13], "")
             self.assertEqual(seen_bodies[15], "")
@@ -6310,9 +6311,19 @@ class DirectSyncTests(unittest.TestCase):
                 "#58 (`src/init.cpp`, +2 files), #61 (`src/init.cpp`, +1 file) (+2 more)",
             )
 
-            # Empty when no overlaps
+            # Empty when no overlaps (even when ancestor PRs exist on upstream_base_sha)
             self.assertEqual(
                 format_compact_overlap_line(open_pr_index, ["doc/unrelated.md"]),
+                "",
+            )
+            self.assertEqual(
+                format_compact_overlap_line(
+                    open_pr_index,
+                    ["depends/README.md", "share/qt/Info.plist.in"],
+                    clone_dir=clone_dir,
+                    upstream_base_sha=c_up_base,
+                    blocked_sha=c_blocked,
+                ),
                 "",
             )
 

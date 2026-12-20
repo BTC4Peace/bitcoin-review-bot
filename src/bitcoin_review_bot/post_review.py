@@ -99,8 +99,12 @@ _FINDING_BULLET_START_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_LIST_START_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
-_CITATION_RE = re.compile(r"((?:src|test)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)")
-_TRAVERSAL_CITATION_RE = re.compile(r"((?:src|test)/[A-Za-z0-9_./-]*\.\.[A-Za-z0-9_./-]*):(\d+)")
+_CITATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])((?:src|test|ci)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)"
+)
+_TRAVERSAL_CITATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])((?:src|test|ci)/[A-Za-z0-9_./-]*\.\.[A-Za-z0-9_./-]*):(\d+)"
+)
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _ZERO_REACHABLE_FUZZ_RE = re.compile(

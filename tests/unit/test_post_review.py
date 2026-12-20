@@ -383,6 +383,40 @@ class PostReviewTests(unittest.TestCase):
             )
             self.assertEqual(flags_unknown_sha, [])
 
+    def test_deterministic_checks_ci_test_citations_not_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            sha1, _ = _init_repo_with_two_commits(repo)
+            _ = sha1
+            ci_test_dir = repo / "ci" / "test"
+            ci_test_dir.mkdir(parents=True)
+            (ci_test_dir / "00_setup_env_mac_native.sh").write_text(
+                "\n".join(f"# line {i}" for i in range(1, 21)) + "\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "ci/test/00_setup_env_mac_native.sh")
+            _git(repo, "commit", "-m", "add ci test script")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+
+            review_ok = (
+                "> **Risk:** Low | **Triage:** `routine`\n\n"
+                "- **`[Risk]`** Check `ci/test/00_setup_env_mac_native.sh:10` and `doc/test/example.sh:3`.\n\n"
+                "Triage: routine\n"
+            )
+            flags_ok = run_deterministic_review_checks(review_ok, repo_root=repo, head_sha=head_sha)
+            self.assertEqual(flags_ok, [])
+
+            review_missing_ci = (
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n\n"
+                "- **`[Risk]`** Missing script at `ci/test/missing_mac.sh:5`.\n\n"
+                "Triage: help-wanted\n"
+            )
+            flags_missing = run_deterministic_review_checks(
+                review_missing_ci, repo_root=repo, head_sha=head_sha
+            )
+            self.assertEqual(len(flags_missing), 1, flags_missing)
+            self.assertIn("`ci/test/missing_mac.sh:5`", flags_missing[0])
+
     def test_deterministic_checks_pipeline_and_dynamic_anomalies(self) -> None:
         clean_body = "> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine\n"
         pipe_res = PipelineResult(
