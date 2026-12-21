@@ -162,8 +162,10 @@ def build_tsan_cmake_configure_cmd(
         "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
         "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        # Keep full -g (never -g1/-gline-tables-only) so TSan suppression rules
+        # match qualified ClassName::MethodName frames on inlined methods.
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
         "-DSANITIZERS=thread",
         "-DBUILD_GUI=OFF",
         "-DENABLE_WALLET=ON",

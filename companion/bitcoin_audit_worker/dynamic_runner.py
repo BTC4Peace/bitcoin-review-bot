@@ -988,8 +988,11 @@ def build_primary_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-ftrivial-auto-var-init=pattern",
         "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=pattern",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        # Keep full -g (never -g1/-gline-tables-only) on sanitizer builds: Clang
+        # -gline-tables-only omits ClassName:: DIEs on inlined methods, breaking
+        # test/sanitizer_suppressions/ubsan ClassName::MethodName matching.
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DSANITIZERS={config.sanitizers}",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DDEBUG_LOCKCONTENTION -DRPC_DOC_CHECK -DABORT_ON_FAILED_ASSUME",
@@ -1031,8 +1034,10 @@ def build_fuzz_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-ftrivial-auto-var-init=pattern",
         "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=pattern",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        # Keep full -g (never -g1/-gline-tables-only) so UBSan suppression rules
+        # match qualified ClassName::MethodName frames on inlined methods.
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
         "-DBUILD_FOR_FUZZING=ON",
         "-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DABORT_ON_FAILED_ASSUME",

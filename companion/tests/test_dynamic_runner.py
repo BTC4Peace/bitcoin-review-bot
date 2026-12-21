@@ -395,14 +395,16 @@ class TestParsersAndHelpers(unittest.TestCase):
             self.assertIn("-DWITH_ZMQ=ON", primary_cmd)
             self.assertIn(f"-DSANITIZERS={cfg.sanitizers}", primary_cmd)
             self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", primary_cmd)
-            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", primary_cmd)
-            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", primary_cmd)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
+            self.assertFalse(any("-g1" in arg or "-gline-tables-only" in arg for arg in primary_cmd))
 
             fuzz_cmd = build_fuzz_cmake_configure_cmd(cfg.worktree_dir, cfg.fuzz_build_dir, cfg)
             self.assertIn("-DBUILD_FOR_FUZZING=ON", fuzz_cmd)
             self.assertIn("-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer", fuzz_cmd)
-            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", fuzz_cmd)
-            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", fuzz_cmd)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", fuzz_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", fuzz_cmd)
+            self.assertFalse(any("-g1" in arg or "-gline-tables-only" in arg for arg in fuzz_cmd))
 
     def test_cmake_build_commands_pass_explicit_jobs_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
