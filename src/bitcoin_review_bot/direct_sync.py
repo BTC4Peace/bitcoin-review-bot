@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import inspect
 import json
@@ -837,8 +838,32 @@ def _normalize_auto_resolved_prs(raw_map: Any) -> dict[str, dict[str, Any]]:
         raw_cid = val.get("last_comment_id")
         if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
             entry["last_comment_id"] = raw_cid
+        last_checked = str(val.get("last_checked_base_sha") or "").strip()
+        if last_checked and _SHA40_RE.fullmatch(last_checked):
+            entry["last_checked_base_sha"] = last_checked
+        if bool(val.get("needs_recheck", False)):
+            entry["needs_recheck"] = True
+        if bool(val.get("compile_failed", False)):
+            entry["compile_failed"] = True
+        compile_err_files = _normalize_repo_rel_paths(val.get("compile_error_files"), max_items=20)
+        if compile_err_files:
+            entry["compile_error_files"] = compile_err_files
         cleaned[key] = entry
     return cleaned
+
+
+def _normalize_auto_resolved_ignored_prs(raw_items: Any) -> list[str]:
+    if not isinstance(raw_items, (list, tuple, set, frozenset)):
+        return []
+    found: set[int] = set()
+    for item in raw_items:
+        if isinstance(item, int) and not isinstance(item, bool) and item > 0:
+            found.add(item)
+        elif isinstance(item, str):
+            s = item.strip()
+            if s.isdigit() and int(s) > 0:
+                found.add(int(s))
+    return [str(n) for n in sorted(found)[:500]]
 
 
 _CONFLICT_TRACKER_MARKER = "<!-- review-bot-conflict-tracker -->"
@@ -1330,6 +1355,11 @@ def load_direct_sync_state(path: Path) -> dict[str, Any]:
     raw_bot_login = str(raw.get("bot_login") or "").strip()
     if raw_bot_login:
         result_state["bot_login"] = raw_bot_login
+    ignored_auto = _normalize_auto_resolved_ignored_prs(raw.get("auto_resolved_ignored_prs"))
+    if ignored_auto:
+        result_state["auto_resolved_ignored_prs"] = ignored_auto
+    if bool(raw.get("auto_resolved_backfill_done", False)):
+        result_state["auto_resolved_backfill_done"] = True
     return result_state
 
 
@@ -1361,6 +1391,11 @@ def save_direct_sync_state(path: Path, state: Mapping[str, Any]) -> None:
     raw_bot_login = str(state.get("bot_login") or "").strip()
     if raw_bot_login:
         payload["bot_login"] = raw_bot_login
+    ignored_auto = _normalize_auto_resolved_ignored_prs(state.get("auto_resolved_ignored_prs"))
+    if ignored_auto:
+        payload["auto_resolved_ignored_prs"] = ignored_auto
+    if bool(state.get("auto_resolved_backfill_done", False)):
+        payload["auto_resolved_backfill_done"] = True
     atomic_write_json(path, payload, mode=0o600)
 
 
@@ -1880,10 +1915,16 @@ def _publish_branch_and_pr(
     return pr_url
 
 
+_MAX_OPEN_PR_SCAN_PAGES = 5
+_MAX_AUTO_DROP_COMMENT_SCAN_PAGES = 5
+
+
 def _load_recent_target_prs(
     rest_client: GitHubClient,
     read_token: str,
     target_repo: str,
+    *,
+    out_error: list[bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch recent PRs (open and closed) on target_repo for branch-prefix-agnostic dedup."""
     try:
@@ -1899,6 +1940,8 @@ def _load_recent_target_prs(
                 return [item for item in parsed if isinstance(item, dict)]
     except (GitHubClientError, json.JSONDecodeError):
         pass
+    if out_error is not None:
+        out_error.append(True)
     return []
 
 
@@ -1913,22 +1956,73 @@ def _load_open_target_prs(
     fallback_recent_prs: Sequence[Mapping[str, Any]] = (),
     *,
     dry_run: bool = False,
+    recent_fetch_failed: bool = False,
+    out_complete: list[bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Return currently open PRs on target_repo without burning extra API calls when state=all is complete."""
-    if not dry_run and len(fallback_recent_prs) >= 100:
-        try:
-            status, raw = rest_client._rest_request(
-                "GET",
-                f"/repos/{target_repo}/pulls?state=open&sort=created&direction=desc&per_page=100",
-                read_token,
-                retry=False,
-            )
-            if status == 200:
+    del dry_run  # Read-only GETs must behave consistently in live and --dry-run runs.
+    if recent_fetch_failed:
+        if out_complete is not None:
+            out_complete.append(False)
+        return []
+
+    if len(fallback_recent_prs) >= 100:
+        collected: list[dict[str, Any]] = []
+        seen_nums: set[int] = set()
+        complete = False
+        for page in range(1, _MAX_OPEN_PR_SCAN_PAGES + 1):
+            page_suffix = "" if page == 1 else f"&page={page}"
+            try:
+                status, raw = rest_client._rest_request(
+                    "GET",
+                    f"/repos/{target_repo}/pulls?state=open&sort=created&direction=desc&per_page=100{page_suffix}",
+                    read_token,
+                    retry=False,
+                )
+            except GitHubClientError:
+                complete = False
+                break
+            if status != 200:
+                complete = False
+                break
+            try:
                 parsed = json.loads(raw)
-                if isinstance(parsed, list):
-                    return [item for item in parsed if isinstance(item, dict)]
-        except (GitHubClientError, json.JSONDecodeError):
-            pass
+            except json.JSONDecodeError:
+                complete = False
+                break
+            if not isinstance(parsed, list):
+                complete = False
+                break
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                pnum = item.get("number")
+                if isinstance(pnum, int) and not isinstance(pnum, bool) and pnum > 0:
+                    if pnum in seen_nums:
+                        continue
+                    seen_nums.add(pnum)
+                collected.append(item)
+            if len(parsed) < 100:
+                complete = True
+                break
+
+        if not complete:
+            for pr in fallback_recent_prs:
+                if not isinstance(pr, Mapping) or str(pr.get("state") or "").lower() != "open":
+                    continue
+                pnum = pr.get("number")
+                if isinstance(pnum, int) and not isinstance(pnum, bool) and pnum > 0:
+                    if pnum in seen_nums:
+                        continue
+                    seen_nums.add(pnum)
+                collected.append(dict(pr))
+
+        if out_complete is not None:
+            out_complete.append(complete)
+        return collected
+
+    if out_complete is not None:
+        out_complete.append(True)
     return [
         dict(pr)
         for pr in fallback_recent_prs
@@ -4306,6 +4400,8 @@ def _execute_publish_held_queue(
                             "conflict_files": conflict_files_list,
                             "pr_title": pr_title,
                         }
+                        if _SHA40_RE.fullmatch(stored_target_base):
+                            auto_entry["last_checked_base_sha"] = stored_target_base
                         if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
                             auto_entry["last_comment_id"] = posted_comment_id_holder[0]
                         state.setdefault("auto_resolved_prs", {})[str(published_pr_num)] = auto_entry
@@ -4407,6 +4503,10 @@ def _execute_publish_held_queue(
                 auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
                 auto_map.pop(str(pr_num), None)
                 state["auto_resolved_prs"] = auto_map
+                if is_draft and not promoted:
+                    ignored_held = set(_normalize_auto_resolved_ignored_prs(state.get("auto_resolved_ignored_prs")))
+                    ignored_held.add(str(pr_num))
+                    state["auto_resolved_ignored_prs"] = _normalize_auto_resolved_ignored_prs(list(ignored_held))
                 pr_reviews_auto = _normalize_pr_reviews(state.get("pr_reviews"))
                 if str(pr_num) in pr_reviews_auto:
                     rec_auto = dict(pr_reviews_auto[str(pr_num)])
@@ -4584,6 +4684,377 @@ def _execute_publish_held_queue(
     return all_ok, conflicts_changed
 
 
+_AUTO_RESOLVED_DRAFT_BANNER = "**Draft PR (auto-resolved merge conflict):**"
+_AUTO_RESOLVED_BANNER_FILES_RE = re.compile(
+    r"\b(?:conflicted|auto-resolved)\s+in\s+((?:`[^`\r\n]+`(?:\s*,\s*)?)+)",
+    re.IGNORECASE,
+)
+_AUTO_RESOLVED_BRANCH_RE = re.compile(r"(?:^|/)pr-[0-9a-fA-F]{7,40}$", re.IGNORECASE)
+_AUTO_DROP_DROPPED_BANNER = "> ✅ **Auto-resolved conflict dropped:**"
+_AUTO_DROP_EMPTY_PREFIX = "> ℹ️ Upstream changes from "
+_AUTO_DROP_EMPTY_SUFFIX = " are now already present on "
+
+
+def _is_safe_git_branch_ref(ref: str) -> bool:
+    if not ref or ref.startswith("-") or ref.endswith(".") or ref.endswith(".lock"):
+        return False
+    if ".." in ref or "@{" in ref or "//" in ref or "\\" in ref:
+        return False
+    if ref.startswith("/") or ref.endswith("/"):
+        return False
+    return not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "~^:?*[" for ch in ref)
+
+
+def _extract_auto_resolved_conflict_files_from_body(pr_body: str) -> list[str]:
+    """Extract conflicted repo-relative paths from either legacy or current Draft PR banners."""
+    if not pr_body or _AUTO_RESOLVED_DRAFT_BANNER not in pr_body:
+        return []
+    for raw_line in pr_body.splitlines():
+        if _AUTO_RESOLVED_DRAFT_BANNER not in raw_line:
+            continue
+        m = _AUTO_RESOLVED_BANNER_FILES_RE.search(raw_line)
+        if not m:
+            return []
+        raw_paths = re.findall(r"`([^`\r\n]+)`", m.group(1))
+        return _normalize_repo_rel_paths(raw_paths, max_items=20)
+    return []
+
+
+def _verify_auto_resolved_draft_pr_comments(
+    rest_client: GitHubClient,
+    token: str,
+    target_repo: str,
+    pr_number: int,
+    live_head_sha: str,
+    *,
+    expected_bot_user_id: int | None = None,
+    expected_bot_login: str = "",
+    fork_owner: str = "",
+    allow_unpinned_bot: bool = False,
+) -> tuple[str, int | None]:
+    """Verify via own-bot review comments that an untracked Draft PR is untouched and un-dropped.
+
+    Returns (verdict, latest_comment_id) where verdict is:
+    - "verified": trusted bot review marker(s) exist for `pr_number`, all match `live_head_sha`,
+      no already-dropped / already-present bot comment exists, and comment scan was not truncated.
+    - "ignore": definitive evidence that a human pushed commits (marker head mismatch) or that
+      auto-drop already handled this PR.
+    - "no_marker": comments loaded cleanly but no verifiable trusted bot marker was found
+      (or comment history exceeded scan cap without a definitive ignore signal; fail closed).
+    - "error": transient API/parse failure (fail closed and signal backfill retry next cycle).
+    """
+    live_short = live_head_sha.strip()[:12].lower()
+    if not live_short:
+        return "no_marker", None
+
+    has_pinned_bot = (
+        isinstance(expected_bot_user_id, int)
+        and not isinstance(expected_bot_user_id, bool)
+        and expected_bot_user_id > 0
+    ) or bool(expected_bot_login.strip())
+    fork_low = fork_owner.strip().lower()
+
+    seen_marker_heads: list[str] = []
+    latest_uncollapsed_cid: int | None = None
+    latest_any_cid: int | None = None
+    truncated_comments = False
+
+    for page in range(1, _MAX_AUTO_DROP_COMMENT_SCAN_PAGES + 1):
+        try:
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{target_repo}/issues/{pr_number}/comments?per_page=100&page={page}",
+                token,
+                retry=False,
+                accept_statuses=frozenset({404}),
+            )
+        except GitHubClientError:
+            return "error", None
+        if status != 200:
+            return "error", None
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            return "error", None
+        if not isinstance(items, list):
+            return "error", None
+        if not items:
+            break
+
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            user = item.get("user")
+            if not isinstance(user, Mapping):
+                continue
+            if not has_pinned_bot and not allow_unpinned_bot:
+                # Never trust arbitrary third-party Bots when no bot identity is pinned.
+                if not fork_low or str(user.get("login") or "").strip().lower() != fork_low:
+                    continue
+            elif not _is_trusted_bot_identity(
+                user,
+                expected_bot_user_id=expected_bot_user_id,
+                expected_bot_login=expected_bot_login,
+                fork_owner=fork_owner,
+            ):
+                continue
+            body = item.get("body")
+            if not isinstance(body, str) or not body.strip():
+                continue
+            if _AUTO_DROP_DROPPED_BANNER in body or (
+                _AUTO_DROP_EMPTY_PREFIX in body and _AUTO_DROP_EMPTY_SUFFIX in body
+            ):
+                return "ignore", None
+            m = next(
+                (mm for mm in _REVIEW_MARKER_RE.finditer(body) if int(mm.group(1)) == pr_number),
+                None,
+            )
+            if m is not None:
+                marker_head = m.group(2)[:12].lower()
+                seen_marker_heads.append(marker_head)
+                cid = item.get("id")
+                valid_cid = cid if (isinstance(cid, int) and not isinstance(cid, bool) and cid > 0) else None
+                if valid_cid is not None:
+                    latest_any_cid = valid_cid
+                    if not _SUPERSEDED_MARKER_RE.match(body):
+                        latest_uncollapsed_cid = valid_cid
+
+        if len(items) < 100:
+            break
+        if page == _MAX_AUTO_DROP_COMMENT_SCAN_PAGES:
+            truncated_comments = True
+
+    if any(not live_short.startswith(head_m) for head_m in seen_marker_heads):
+        return "ignore", None
+    if truncated_comments or not seen_marker_heads:
+        return "no_marker", None
+    return "verified", (latest_uncollapsed_cid or latest_any_cid)
+
+
+def _has_auto_resolved_prs_to_check(
+    auto_map: Mapping[str, Mapping[str, Any]],
+    *,
+    prev_target_base_sha: str,
+    target_base_sha: str,
+    state: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if any tracked auto-resolved Draft PR still needs checking against target_base_sha."""
+    old_base = prev_target_base_sha.strip().lower()
+    cur_base = target_base_sha.strip().lower()
+    for pr_key, entry in auto_map.items():
+        if not isinstance(entry, Mapping):
+            continue
+        if state is not None and pr_key.isdigit():
+            if _has_active_security_hold(
+                state,
+                pr_number=int(pr_key),
+                upstream_sha=str(entry.get("upstream_head_sha") or ""),
+            ):
+                continue
+        if bool(entry.get("needs_recheck", False)):
+            return True
+        entry_prev = str(entry.get("last_checked_base_sha") or old_base or "").strip().lower()
+        if not entry_prev or entry_prev != cur_base:
+            return True
+    return False
+
+
+def _backfill_auto_resolved_prs(
+    cfg: BotConfig,
+    ds: DirectSyncConfig,
+    *,
+    open_target_prs: Sequence[Mapping[str, Any]],
+    rest_client: GitHubClient,
+    read_token: str,
+    fork_owner: str,
+    state: dict[str, Any],
+    dry_run: bool,
+    secrets: Sequence[str],
+    open_prs_complete: bool = True,
+    out_transient_error: list[bool] | None = None,
+) -> bool:
+    """Rediscover untracked own-bot auto-resolved Draft PRs from GitHub without overwriting manual pushes.
+
+    Returns True if state (auto_resolved_prs or auto_resolved_ignored_prs) was mutated.
+    """
+    auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
+    state["auto_resolved_prs"] = auto_map
+    ignored_before = _normalize_auto_resolved_ignored_prs(state.get("auto_resolved_ignored_prs"))
+    ignored_set = set(ignored_before)
+    dirty = False
+
+    if not open_target_prs:
+        return False
+
+    # Prune ignored PR keys that are no longer open Draft PRs (only when the open-PR list is complete).
+    if open_prs_complete and ignored_set:
+        open_draft_keys: set[str] = set()
+        for pr in open_target_prs:
+            if not isinstance(pr, Mapping):
+                continue
+            pr_num = pr.get("number")
+            if (
+                isinstance(pr_num, int)
+                and not isinstance(pr_num, bool)
+                and pr_num > 0
+                and str(pr.get("state") or "open").lower() == "open"
+                and pr.get("draft") is True
+            ):
+                open_draft_keys.add(str(pr_num))
+        pruned_ignored = ignored_set & open_draft_keys
+        if pruned_ignored != ignored_set:
+            ignored_set = pruned_ignored
+            dirty = True
+
+    fork_repo_low = ds.fork_repo.strip().lower()
+    target_base_norm = ds.target_base.strip()
+    raw_bot_uid = state.get("bot_user_id")
+    state_bot_uid: int | None = (
+        raw_bot_uid
+        if isinstance(raw_bot_uid, int) and not isinstance(raw_bot_uid, bool) and raw_bot_uid > 0
+        else None
+    )
+    state_bot_login = str(state.get("bot_login") or "").strip()
+
+    for pr in open_target_prs:
+        if not isinstance(pr, Mapping):
+            continue
+        if str(pr.get("state") or "open").lower() != "open" or pr.get("draft") is not True:
+            continue
+        pr_num = pr.get("number")
+        if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
+            continue
+        pr_key = str(pr_num)
+        if pr_key in auto_map or pr_key in ignored_set:
+            continue
+
+        base_obj = _as_mapping(pr.get("base"))
+        base_ref = str(base_obj.get("ref") or "").strip()
+        if target_base_norm and base_ref != target_base_norm:
+            continue
+
+        head_obj = _as_mapping(pr.get("head"))
+        live_head_sha = str(head_obj.get("sha") or "").strip()
+        head_ref = str(head_obj.get("ref") or "").strip()
+        if not _SHA40_RE.fullmatch(live_head_sha) or not _is_safe_git_branch_ref(head_ref):
+            continue
+
+        head_repo = _as_mapping(head_obj.get("repo"))
+        head_repo_full = str(head_repo.get("full_name") or "").strip().lower()
+        if not head_repo_full or head_repo_full != fork_repo_low:
+            continue
+
+        if not (head_ref.startswith(ds.branch_prefix) or bool(_AUTO_RESOLVED_BRANCH_RE.search(head_ref))):
+            continue
+
+        pr_user = _as_mapping(pr.get("user"))
+        if not pr_user or not _is_trusted_bot_identity(
+            pr_user,
+            expected_bot_user_id=state_bot_uid,
+            expected_bot_login=state_bot_login,
+            fork_owner=fork_owner,
+        ):
+            continue
+
+        pr_body = str(pr.get("body") or "")
+        if _AUTO_RESOLVED_DRAFT_BANNER not in pr_body:
+            continue
+
+        up_head = extract_upstream_sha_from_pr(pr, cfg.repository.clone_dir)
+        if not _SHA40_RE.fullmatch(up_head):
+            continue
+
+        if _has_active_security_hold(state, pr_number=pr_num, upstream_sha=up_head):
+            continue
+
+        head_probe = run_git(
+            ["rev-parse", "--verify", f"{up_head}^{{commit}}"],
+            cwd=cfg.repository.clone_dir,
+            check=False,
+        )
+        if head_probe.returncode != 0:
+            continue
+        resolved_up_head = head_probe.stdout.strip()
+        base_probe = run_git(
+            ["rev-parse", "--verify", f"{resolved_up_head}^1"],
+            cwd=cfg.repository.clone_dir,
+            check=False,
+        )
+        if base_probe.returncode != 0:
+            continue
+        up_base = base_probe.stdout.strip()
+        if not _SHA40_RE.fullmatch(resolved_up_head) or not _SHA40_RE.fullmatch(up_base):
+            continue
+
+        # Bind comment-author check to state bot identity, or the PR's own Bot author when state has no bot ID yet.
+        comment_bot_uid = state_bot_uid
+        comment_bot_login = state_bot_login
+        if comment_bot_uid is None and not comment_bot_login:
+            if str(pr_user.get("type") or "").strip().lower() == "bot":
+                pr_uid = pr_user.get("id")
+                if isinstance(pr_uid, int) and not isinstance(pr_uid, bool) and pr_uid > 0:
+                    comment_bot_uid = pr_uid
+                pr_login = str(pr_user.get("login") or "").strip()
+                if pr_login:
+                    comment_bot_login = pr_login
+
+        verdict, verified_cid = _verify_auto_resolved_draft_pr_comments(
+            rest_client,
+            read_token,
+            ds.target_repo,
+            pr_num,
+            live_head_sha,
+            expected_bot_user_id=comment_bot_uid,
+            expected_bot_login=comment_bot_login,
+            fork_owner=fork_owner,
+        )
+        if verdict == "error":
+            if out_transient_error is not None:
+                out_transient_error.append(True)
+            continue
+        if verdict == "ignore":
+            ignored_set.add(pr_key)
+            dirty = True
+            _log_info(
+                f"Auto-drop backfill: skipping Draft PR #{pr_num} (manual push or already handled).",
+                secrets,
+            )
+            continue
+        if verdict != "verified":
+            continue
+
+        cfiles = _extract_auto_resolved_conflict_files_from_body(pr_body)
+        entry: dict[str, Any] = {
+            "upstream_base_sha": up_base,
+            "upstream_head_sha": resolved_up_head,
+            "mirror_branch": head_ref,
+            "bot_pushed_sha": live_head_sha,
+            "conflict_files": cfiles,
+            "pr_title": str(pr.get("title") or f"PR #{pr_num}").strip(),
+            "needs_recheck": True,
+        }
+        if verified_cid is not None:
+            entry["last_comment_id"] = verified_cid
+        auto_map[pr_key] = entry
+        dirty = True
+        prefix = "[dry-run] " if dry_run else ""
+        _log_info(
+            f"{prefix}Auto-drop backfill: recovered untracked Draft PR #{pr_num} "
+            f"({resolved_up_head[:12]}, head={live_head_sha[:12]}, files={len(cfiles)}).",
+            secrets,
+        )
+
+    normalized_ignored = _normalize_auto_resolved_ignored_prs(list(ignored_set))
+    if normalized_ignored:
+        state["auto_resolved_ignored_prs"] = normalized_ignored
+    else:
+        state.pop("auto_resolved_ignored_prs", None)
+    if normalized_ignored != ignored_before:
+        dirty = True
+    state["auto_resolved_prs"] = auto_map
+    return dirty
+
+
 def _reconcile_auto_resolved_prs(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -4605,39 +5076,98 @@ def _reconcile_auto_resolved_prs(
     worker_client: AuditWorkerClient | None = None,
     open_pr_index: Mapping[int, Mapping[str, Any]] | None = None,
     notifier: DiscordWebhookNotifier | None = None,
+    open_target_prs: Sequence[Mapping[str, Any]] = (),
+    fork_owner: str = "",
+    open_prs_complete: bool = True,
+    out_backfill_incomplete: list[bool] | None = None,
 ) -> tuple[int, int, bool, bool]:
     """Auto-drop synthetic conflict resolutions on open Draft PRs once master advances cleanly.
 
     Returns (updated_daily_count, updated_processed_new, preflight_blocked, deferred).
     """
+    if dry_run:
+        state = copy.deepcopy(state)
+
+    dirty_state = False
+    backfill_err_box: list[bool] = []
+    if open_target_prs:
+        effective_fork_owner = fork_owner.strip() or ds.fork_repo.split("/", 1)[0]
+        if _backfill_auto_resolved_prs(
+            cfg,
+            ds,
+            open_target_prs=open_target_prs,
+            rest_client=rest_client,
+            read_token=read_token,
+            fork_owner=effective_fork_owner,
+            state=state,
+            dry_run=dry_run,
+            secrets=secrets,
+            open_prs_complete=open_prs_complete,
+            out_transient_error=backfill_err_box,
+        ):
+            dirty_state = True
+    if backfill_err_box and out_backfill_incomplete is not None:
+        out_backfill_incomplete.append(True)
+
     auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
     state["auto_resolved_prs"] = auto_map
+    ignored_set = set(_normalize_auto_resolved_ignored_prs(state.get("auto_resolved_ignored_prs")))
     if not auto_map:
-        return daily_count, processed_new, False, False
+        if not dry_run and dirty_state:
+            save_direct_sync_state(state_path, state)
+        return daily_count, processed_new, False, bool(backfill_err_box)
 
     old_base = prev_target_base_sha.strip()
-    if old_base and old_base.lower() == target_base_sha.lower():
-        return daily_count, processed_new, False, False
+    changed_files_cache: dict[str, set[str]] = {}
 
-    changed_on_master: set[str] = set()
-    if old_base and _SHA40_RE.fullmatch(old_base):
-        probe = run_git(["cat-file", "-e", f"{old_base}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False)
+    def _get_changed_files_since(base_sha: str) -> set[str]:
+        key = base_sha.strip().lower()
+        if not key or not _SHA40_RE.fullmatch(key) or key == target_base_sha.strip().lower():
+            return set()
+        if key in changed_files_cache:
+            return changed_files_cache[key]
+        changed: set[str] = set()
+        probe = run_git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=cfg.repository.clone_dir, check=False)
         if probe.returncode == 0:
             diff_out = run_git(
-                ["-c", "core.quotePath=false", "diff", "--name-only", f"{old_base}..{target_base_sha}"],
+                ["-c", "core.quotePath=false", "diff", "--name-only", f"{base_sha}..{target_base_sha}"],
                 cwd=cfg.repository.clone_dir,
                 check=False,
             ).stdout
-            changed_on_master = {ln.strip() for ln in diff_out.splitlines() if ln.strip()}
+            changed = {ln.strip() for ln in diff_out.splitlines() if ln.strip()}
+        changed_files_cache[key] = changed
+        return changed
+
+    def _mark_entry_checked(ent: dict[str, Any]) -> None:
+        nonlocal dirty_state
+        if str(ent.get("last_checked_base_sha") or "").strip().lower() != target_base_sha.lower() or ent.get(
+            "needs_recheck"
+        ):
+            ent["last_checked_base_sha"] = target_base_sha
+            ent.pop("needs_recheck", None)
+            dirty_state = True
+
+    def _sync_ignored_to_state() -> None:
+        normalized_ig = _normalize_auto_resolved_ignored_prs(list(ignored_set))
+        if normalized_ig:
+            state["auto_resolved_ignored_prs"] = normalized_ig
+        else:
+            state.pop("auto_resolved_ignored_prs", None)
 
     preflight_blocked = False
-    deferred = False
-    dirty_state = False
+    deferred = bool(backfill_err_box)
 
-    for pr_key in list(auto_map.keys()):
+    for pr_key in sorted(list(auto_map.keys()), key=int):
         entry = auto_map[pr_key]
         pr_num = int(pr_key)
+        force_check = bool(entry.get("needs_recheck", False))
+        entry_prev_base = str(entry.get("last_checked_base_sha") or old_base or "").strip()
+        if not force_check and entry_prev_base and entry_prev_base.lower() == target_base_sha.lower():
+            continue
+
         cfiles = set(entry.get("conflict_files") or [])
+        watch_files = cfiles | set(entry.get("compile_error_files") or [])
+        had_compile_fail = bool(entry.get("compile_failed", False))
         if _has_active_security_hold(state, pr_number=pr_num, upstream_sha=entry.get("upstream_head_sha", "")):
             continue
 
@@ -4655,23 +5185,29 @@ def _reconcile_auto_resolved_prs(
                 f"Auto-drop: failed to inspect PR #{pr_num}: {_format_exc(exc)}",
                 secrets,
             )
+            deferred = True
             continue
 
         if p_status == 404:
             auto_map.pop(pr_key, None)
+            ignored_set.discard(pr_key)
             dirty_state = True
             continue
         if p_status != 200:
+            deferred = True
             continue
         try:
             pr_obj = json.loads(p_raw)
         except json.JSONDecodeError:
+            deferred = True
             continue
         if not isinstance(pr_obj, Mapping):
+            deferred = True
             continue
 
         if str(pr_obj.get("state") or "").lower() != "open":
             auto_map.pop(pr_key, None)
+            ignored_set.discard(pr_key)
             dirty_state = True
             continue
 
@@ -4684,12 +5220,23 @@ def _reconcile_auto_resolved_prs(
                 secrets,
             )
             auto_map.pop(pr_key, None)
+            ignored_set.add(pr_key)
             dirty_state = True
             continue
 
-        # Skip unrelated merges on master unless conflict_files overlap changed_on_master.
-        if changed_on_master and cfiles and not (changed_on_master & cfiles):
-            continue
+        # Skip unrelated merges on master unless watched files (or C++/build files after compile fail) changed.
+        if not force_check:
+            changed_on_master = _get_changed_files_since(entry_prev_base)
+            if changed_on_master:
+                if had_compile_fail:
+                    if not (changed_on_master & watch_files) and not any(
+                        _CPP_OR_BUILD_FILE_RE.search(f) for f in changed_on_master
+                    ):
+                        _mark_entry_checked(entry)
+                        continue
+                elif watch_files and not (changed_on_master & watch_files):
+                    _mark_entry_checked(entry)
+                    continue
 
         up_base = entry["upstream_base_sha"]
         up_head = entry["upstream_head_sha"]
@@ -4703,15 +5250,28 @@ def _reconcile_auto_resolved_prs(
             == 0
         )
         if not (has_up_head and has_up_base):
+            _mark_entry_checked(entry)
             continue
 
-        clean_mode, clean_commit_sha, _, _ = _prepare_mirror_commit(
+        clean_mode, clean_commit_sha, _, clean_msg = _prepare_mirror_commit(
             cfg.repository.clone_dir,
             base_sha=up_base,
             head_sha=up_head,
             target_base_sha=target_base_sha,
         )
         if clean_mode == "conflict":
+            detected_files = _normalize_repo_rel_paths(
+                [ln.strip() for ln in clean_msg.splitlines() if ln.strip()],
+                max_items=20,
+            )
+            if detected_files and detected_files != entry.get("conflict_files"):
+                entry["conflict_files"] = detected_files
+                dirty_state = True
+            if entry.pop("compile_failed", None) is not None:
+                dirty_state = True
+            if entry.pop("compile_error_files", None) is not None:
+                dirty_state = True
+            _mark_entry_checked(entry)
             continue
 
         if clean_mode == "empty":
@@ -4737,6 +5297,7 @@ def _reconcile_auto_resolved_prs(
                 except Exception:
                     pass
                 auto_map.pop(pr_key, None)
+                ignored_set.add(pr_key)
                 dirty_state = True
             continue
 
@@ -4768,6 +5329,7 @@ def _reconcile_auto_resolved_prs(
             deferred = True
             continue
         if preflight_blocked:
+            deferred = True
             continue
 
         # Run fresh Phase 1 audit on the clean commits BEFORE force-pushing.
@@ -4925,6 +5487,14 @@ def _reconcile_auto_resolved_prs(
                 f"against updated {ds.target_base}; keeping Draft PR until prerequisites merge.",
                 secrets,
             )
+            diag_files = extract_compiler_diagnostic_files(audit_res.target_compile_error or audit_res.error or "")
+            entry["compile_failed"] = True
+            if diag_files:
+                entry["compile_error_files"] = diag_files
+            else:
+                entry.pop("compile_error_files", None)
+            dirty_state = True
+            _mark_entry_checked(entry)
             continue
 
         if not audit_res.ok or not audit_res.final_markdown.strip():
@@ -5027,7 +5597,7 @@ def _reconcile_auto_resolved_prs(
             f"onto `{ds.target_base}` (`{target_base_sha[:12]}`). Replaced branch with unmodified upstream commits "
             "and ran a fresh audit below.\n\n"
         )
-        _post_upstream_pr_comment_and_labels(
+        posted_drop_cid = _post_upstream_pr_comment_and_labels(
             cfg,
             ds,
             app_token=tok,
@@ -5059,6 +5629,22 @@ def _reconcile_auto_resolved_prs(
         daily_count = _increment_daily_review_count(state)
         processed_new += 1
         auto_map.pop(pr_key, None)
+        if pr_obj.get("draft") is True and not promoted:
+            ignored_set.add(pr_key)
+        else:
+            ignored_set.discard(pr_key)
+        _sync_ignored_to_state()
+        pr_reviews_auto = _normalize_pr_reviews(state.get("pr_reviews"))
+        if pr_key in pr_reviews_auto:
+            rec_auto = dict(pr_reviews_auto[pr_key])
+            rec_auto.pop("security_hold", None)
+            rec_auto["last_head_sha"] = clean_push_sha
+            rec_auto["last_reviewed_head_sha"] = clean_push_sha
+            rec_auto["last_reviewed_base_sha"] = target_base_sha
+            if isinstance(posted_drop_cid, int) and not isinstance(posted_drop_cid, bool) and posted_drop_cid > 0:
+                rec_auto["last_comment_id"] = posted_drop_cid
+            pr_reviews_auto[pr_key] = rec_auto
+            state["pr_reviews"] = pr_reviews_auto
         dirty_state = True
         save_direct_sync_state(state_path, state)
         _safe_pin_reviewed_pr_refs(
@@ -5099,6 +5685,7 @@ def _reconcile_auto_resolved_prs(
             secrets=secrets,
         )
 
+    _sync_ignored_to_state()
     if not dry_run and dirty_state:
         save_direct_sync_state(state_path, state)
 
@@ -6250,6 +6837,7 @@ def _reconcile_pending_conflicts(
                 "bot_pushed_sha": cherry_commit_sha,
                 "conflict_files": list(conflict_files_list),
                 "pr_title": pr_title,
+                "last_checked_base_sha": target_base_sha,
             }
             if posted_comment_id_box[0] is not None:
                 auto_entry["last_comment_id"] = posted_comment_id_box[0]
@@ -6412,7 +7000,15 @@ def run_direct_sync_cycle(
     pending_conflicts_map = _normalize_pending_conflicts(state.get("pending_conflicts"))
     state["pending_conflicts"] = pending_conflicts_map
     base_advanced = prev_target_base_sha.lower() != target_base_sha.lower()
-    has_auto_resolved_to_check = bool(auto_resolved_map) and base_advanced
+    has_auto_resolved_to_check = _has_auto_resolved_prs_to_check(
+        auto_resolved_map,
+        prev_target_base_sha=prev_target_base_sha,
+        target_base_sha=target_base_sha,
+        state=state,
+    )
+    needs_auto_resolved_backfill = ds.auto_resolve_conflicts and (
+        not bool(state.get("auto_resolved_backfill_done", False)) or base_advanced
+    )
     has_pending_conflicts_to_check = bool(pending_conflicts_map) and (
         base_advanced or _has_unretried_subtree_conflict(cfg.repository.clone_dir, pending_conflicts_map)
     )
@@ -6426,6 +7022,7 @@ def run_direct_sync_cycle(
     elif (
         not ds.review_target_prs
         and not has_auto_resolved_to_check
+        and not needs_auto_resolved_backfill
         and not has_pending_conflicts_to_check
         and not manual_requests
         and not publish_held_requests
@@ -6497,14 +7094,24 @@ def run_direct_sync_cycle(
     #   on the GitHub App).
     # - Consumes the PAT user's REST API rate-limit bucket (1 GET per sync cycle).
     read_token = fork_token
-    recent_target_prs = _load_recent_target_prs(rest_client, read_token, ds.target_repo)
+    recent_pr_errors: list[bool] = []
+    recent_target_prs = _load_recent_target_prs(
+        rest_client,
+        read_token,
+        ds.target_repo,
+        out_error=recent_pr_errors,
+    )
+    open_prs_complete_box: list[bool] = []
     open_target_prs = _load_open_target_prs(
         rest_client,
         read_token,
         ds.target_repo,
         fallback_recent_prs=recent_target_prs,
         dry_run=dry_run,
+        recent_fetch_failed=bool(recent_pr_errors),
+        out_complete=open_prs_complete_box,
     )
+    open_prs_complete = bool(open_prs_complete_box and open_prs_complete_box[-1])
     open_pr_index = _refresh_open_pr_files_cache(
         cfg.repository.work_dir,
         rest_client,
@@ -6515,7 +7122,7 @@ def run_direct_sync_cycle(
         dry_run=dry_run,
         clone_dir=cfg.repository.clone_dir,
     )
-    if not dry_run and (open_target_prs or recent_target_prs):
+    if not dry_run and open_prs_complete and (open_target_prs or recent_target_prs):
         open_pr_nums = {
             int(pr["number"])
             for pr in open_target_prs
@@ -6950,6 +7557,7 @@ def run_direct_sync_cycle(
                     _save_manual_rereview_queue_unlocked(cfg.repository.work_dir, still_pending)
 
         # --- Auto-dropper: check open auto-resolved Draft PRs when target_base_sha advances ---
+        backfill_incomplete_box: list[bool] = []
         daily_count, processed_new, drop_preflight_blocked, drop_deferred = _reconcile_auto_resolved_prs(
             cfg,
             ds,
@@ -6970,9 +7578,24 @@ def run_direct_sync_cycle(
             worker_client=effective_worker,
             open_pr_index=open_pr_index,
             notifier=effective_notifier,
+            open_target_prs=open_target_prs,
+            fork_owner=fork_owner,
+            open_prs_complete=open_prs_complete,
+            out_backfill_incomplete=backfill_incomplete_box,
         )
         if drop_preflight_blocked:
             preflight_blocked = True
+        if ds.auto_resolve_conflicts and not open_prs_complete:
+            drop_deferred = True
+        if (
+            not dry_run
+            and ds.auto_resolve_conflicts
+            and open_prs_complete
+            and not backfill_incomplete_box
+            and not bool(state.get("auto_resolved_backfill_done", False))
+        ):
+            state["auto_resolved_backfill_done"] = True
+            save_direct_sync_state(state_path, state)
 
         # --- Pending conflicts auto-retry: re-check skipped conflicts when target_base_sha advances ---
         (
@@ -7124,6 +7747,7 @@ def run_direct_sync_cycle(
                         "bot_pushed_sha": str(cached["resolved_head_sha"]),
                         "conflict_files": list(cached.get("conflict_files") or []),
                         "pr_title": pr_title,
+                        "needs_recheck": True,
                     }
                     if resumed_comment_id is not None:
                         auto_entry["last_comment_id"] = resumed_comment_id
@@ -7759,6 +8383,7 @@ def run_direct_sync_cycle(
                     "bot_pushed_sha": cherry_commit_sha,
                     "conflict_files": conflict_files_list,
                     "pr_title": pr_title,
+                    "last_checked_base_sha": target_base_sha,
                 }
                 if posted_comment_id_holder and posted_comment_id_holder[0] is not None:
                     auto_entry["last_comment_id"] = posted_comment_id_holder[0]

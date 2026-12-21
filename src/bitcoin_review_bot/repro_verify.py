@@ -261,8 +261,10 @@ def _clean_finding_title(first_line_rest: str, severity: str) -> str:
     if not cleaned:
         return f"{severity} finding"
     if len(cleaned) > 160:
-        return _balance_inline_backticks(cleaned[:157].rstrip(), suffix="...")
-    return _balance_inline_backticks(cleaned)
+        balanced = _balance_inline_backticks(cleaned[:157].rstrip(), suffix="...")
+        return balanced if balanced and balanced != "..." else f"{severity} finding"
+    balanced = _balance_inline_backticks(cleaned)
+    return balanced if balanced else f"{severity} finding"
 
 
 def extract_candidate_repro_findings(

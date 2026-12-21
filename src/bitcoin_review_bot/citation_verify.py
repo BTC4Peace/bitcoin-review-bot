@@ -511,6 +511,17 @@ def _strip_html_comments_preserving_lines(text: str) -> str:
     return re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
 
 
+def _citation_group_bounds(line: str, grp_matches: list[re.Match[str]]) -> tuple[int, int]:
+    """Return [start, end) of a citation group on `line`, including immediately enclosing backticks."""
+    g_s = grp_matches[0].start()
+    g_e = grp_matches[-1].end()
+    if g_s > 0 and line[g_s - 1] == "`":
+        g_s -= 1
+    if g_e < len(line) and line[g_e] == "`":
+        g_e += 1
+    return g_s, g_e
+
+
 def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitation]:
     """Scan review Markdown (including <details>, excluding code fences & HTML comments) for citations."""
     if not review_markdown:
@@ -588,16 +599,7 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                     continue
             groups.append([match])
 
-        def _group_bounds(grp_matches: list[re.Match[str]]) -> tuple[int, int]:
-            g_s = grp_matches[0].start()
-            g_e = grp_matches[-1].end()
-            if g_s > 0 and line[g_s - 1] == "`":
-                g_s -= 1
-            if g_e < len(line) and line[g_e] == "`":
-                g_e += 1
-            return g_s, g_e
-
-        grp_bounds = [_group_bounds(g) for g in groups]
+        grp_bounds = [_citation_group_bounds(line, g) for g in groups]
         prev_group_rel_path = ""
         prev_group_anchors: tuple[_Anchor, ...] = ()
         for g_idx, grp in enumerate(groups):

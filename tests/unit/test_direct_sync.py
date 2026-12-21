@@ -19,13 +19,17 @@ from unittest import mock
 from bitcoin_review_bot.cli import main
 from bitcoin_review_bot.config import AuditWorkerConfig, BotConfig, ConfigError, DirectSyncConfig, WebhookConfig, load_config
 from bitcoin_review_bot.direct_sync import (
+    _backfill_auto_resolved_prs,
     _balance_details_tags,
     _call_pipeline_runner,
     _cleanup_stale_fork_branches,
+    _extract_auto_resolved_conflict_files_from_body,
     _extract_upstream_pr_labels,
     _fetch_pr_ci_status,
     _format_exc,
+    _has_auto_resolved_prs_to_check,
     _is_own_collapsible_review_comment,
+    _load_open_target_prs,
     _load_pending_audit,
     _pending_target_pr_cache_path,
     _pending_upstream_cache_path,
@@ -40,6 +44,7 @@ from bitcoin_review_bot.direct_sync import (
     _sanitize_commit_message_refs,
     _sanitize_upstream_pr_title,
     _save_pending_audit,
+    _verify_auto_resolved_draft_pr_comments,
     _wrap_superseded_review_body,
     enqueue_manual_rereview,
     load_direct_sync_state,
@@ -6630,6 +6635,1246 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(captured_calls[0]["pr_number"], 11)
             self.assertEqual(captured_calls[0]["overlap_summary"], "#43 (`src/net.h`)")
             self.assertIn("No code changes since previously reviewed commit", captured_calls[0]["previous_review_delta"])
+
+    def test_auto_resolved_backfill_recovers_and_drops_when_base_already_advanced(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(
+                clone_dir,
+                {
+                    "src/fuzz.cpp": "int f() {\n    return 0;\n}\n",
+                    "src/still.cpp": "int s() {\n    return 0;\n}\n",
+                },
+                "base",
+            )
+            # Upstream branch: prereq for #56 -> PR #56 -> prereq for #54 -> PR #54
+            c_prereq_56 = _commit(clone_dir, {"src/fuzz.cpp": "int f() {\n    return 1;\n}\n"}, "Merge #10: prereq 56")
+            c_pr_56 = _commit(clone_dir, {"src/fuzz.cpp": "int f() {\n    return 2;\n}\n"}, "Merge #35911: PR 56")
+            c_prereq_54 = _commit(clone_dir, {"src/still.cpp": "int s() {\n    return 1;\n}\n"}, "Merge #11: prereq 54")
+            c_pr_54 = _commit(clone_dir, {"src/still.cpp": "int s() {\n    return 2;\n}\n"}, "Merge #36997: PR 54")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_pr_54], cwd=clone_dir)
+
+            # Target master has ALREADY advanced to c_prereq_56 (PR #56 now clean, PR #54 still conflicts)
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    auto_resolve_conflicts=True,
+                    review_target_prs=False,
+                    cleanup_fork_branches=False,
+                ),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+            # State already at last_target_base_sha == c_prereq_56, with BOTH #56 and #54 missing!
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": c_pr_54,
+                    "last_target_base_sha": c_prereq_56,
+                    "auto_resolved_prs": {},
+                    "bot_user_id": 555,
+                    "bot_login": "review-bot[bot]",
+                },
+            )
+
+            bot_sha_56 = "1" * 40
+            bot_sha_54 = "2" * 40
+            pr56_obj: dict[str, Any] = {
+                "number": 56,
+                "state": "open",
+                "draft": True,
+                "node_id": "PR_NODE_56",
+                "title": "[Review] Merge upstream PR 35911",
+                "html_url": "https://github.com/example-org/example-repo/pull/56",
+                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                "base": {"ref": "master", "sha": c_prereq_56},  # REST API moves base.sha to current master!
+                "head": {
+                    "ref": f"audit/pr-{c_pr_56[:12]}",  # legacy branch prefix differs from ds.branch_prefix
+                    "sha": bot_sha_56,
+                    "repo": {"full_name": "example-user/example-workflow"},
+                },
+                "body": (
+                    f"> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto "
+                    f"`example-org/example-repo:master` (`{c0[:12]}`) conflicted in `src/fuzz.cpp`. "
+                    "Hunk-only AI conflict resolution was applied and audited below.\n\n"
+                    f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_pr_56}\n"
+                ),
+            }
+            pr54_obj: dict[str, Any] = {
+                "number": 54,
+                "state": "open",
+                "draft": True,
+                "node_id": "PR_NODE_54",
+                "title": "[Review] Merge upstream PR 36997",
+                "html_url": "https://github.com/example-org/example-repo/pull/54",
+                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                "base": {"ref": "master", "sha": c_prereq_56},
+                "head": {
+                    "ref": f"mirror/pr-{c_pr_54[:12]}",
+                    "sha": bot_sha_54,
+                    "repo": {"full_name": "example-user/example-workflow"},
+                },
+                "body": (
+                    f"> ⚠️ **Draft PR (auto-resolved merge conflict):** 1 commit auto-resolved in `src/still.cpp` "
+                    f"against `example-org/example-repo:master` (`{c0[:12]}`) via hunk-only AI conflict resolution.\n\n"
+                    f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_pr_54}\n"
+                ),
+            }
+            comments_by_pr: dict[int, list[dict[str, Any]]] = {
+                56: [
+                    {
+                        "id": 7771,
+                        "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/56",
+                        "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                        "body": f"<!-- review-bot-review pr=56 head={bot_sha_56[:12]} -->\nInitial Draft 56 review",
+                    }
+                ],
+                54: [
+                    {
+                        "id": 7772,
+                        "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/54",
+                        "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                        "body": f"<!-- review-bot-review pr=54 head={bot_sha_54[:12]} -->\nInitial Draft 54 review",
+                    }
+                ],
+            }
+            comments_by_id: dict[int, dict[str, Any]] = {
+                7771: comments_by_pr[56][0],
+                7772: comments_by_pr[54][0],
+            }
+            rest_calls: list[tuple[str, str]] = []
+            push_calls: list[list[str]] = []
+            pipeline_calls: list[int] = []
+            next_cid = [8000]
+
+            def _fake_rest(self_client, method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+                rest_calls.append((method, path))
+                if method == "GET" and "/pulls?" in path:
+                    return 200, json.dumps([pr56_obj, pr54_obj])
+                if method == "GET" and path.endswith("/pulls/56"):
+                    return 200, json.dumps(pr56_obj)
+                if method == "GET" and path.endswith("/pulls/54"):
+                    return 200, json.dumps(pr54_obj)
+                if method == "GET" and "/pulls/56/files" in path:
+                    return 200, json.dumps([{"filename": "src/fuzz.cpp"}])
+                if method == "GET" and "/pulls/54/files" in path:
+                    return 200, json.dumps([{"filename": "src/still.cpp"}])
+                if method == "GET" and "/issues/56/comments" in path:
+                    return 200, json.dumps(comments_by_pr[56])
+                if method == "GET" and "/issues/54/comments" in path:
+                    return 200, json.dumps(comments_by_pr[54])
+                if method == "GET" and "/issues/comments/" in path:
+                    cid = int(path.rsplit("/", 1)[-1])
+                    if cid in comments_by_id:
+                        return 200, json.dumps(comments_by_id[cid])
+                    return 404, "{}"
+                if method == "PATCH" and "/issues/comments/" in path:
+                    cid = int(path.rsplit("/", 1)[-1])
+                    if cid in comments_by_id and isinstance(payload, dict):
+                        comments_by_id[cid]["body"] = payload["body"]
+                        return 200, json.dumps(comments_by_id[cid])
+                    return 404, "{}"
+                if method == "POST" and "/issues/56/comments" in path:
+                    next_cid[0] += 1
+                    rec = {
+                        "id": next_cid[0],
+                        "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/56",
+                        "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                        "body": (payload or {}).get("body", ""),
+                    }
+                    comments_by_pr[56].append(rec)
+                    comments_by_id[rec["id"]] = rec
+                    return 201, json.dumps(rec)
+                if method == "POST" and "/issues/54/comments" in path:
+                    next_cid[0] += 1
+                    rec = {
+                        "id": next_cid[0],
+                        "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/54",
+                        "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                        "body": (payload or {}).get("body", ""),
+                    }
+                    comments_by_pr[54].append(rec)
+                    comments_by_id[rec["id"]] = rec
+                    return 201, json.dumps(rec)
+                if method == "POST" and path == "/graphql":
+                    nid = ((payload or {}).get("variables") or {}).get("id")
+                    if nid == "PR_NODE_56":
+                        pr56_obj["draft"] = False
+                    elif nid == "PR_NODE_54":
+                        pr54_obj["draft"] = False
+                    return 200, json.dumps({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}})
+                return 200, "[]"
+
+            real_run_git = run_git
+
+            def _patched_run_git(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    push_calls.append(list(args))
+                    refspec = args[-1]
+                    pushed_sha = refspec.split(":", 1)[0]
+                    if c_pr_56[:12] in refspec:
+                        pr56_obj["head"]["sha"] = pushed_sha
+                    elif c_pr_54[:12] in refspec:
+                        pr54_obj["head"]["sha"] = pushed_sha
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            def _fake_pipeline(cfg_arg, pr_arg, **kwargs):  # noqa: ANN001
+                pipeline_calls.append(pr_arg.number)
+                return PipelineResult(pr_number=pr_arg.number, final_markdown="Fresh clean audit.\nTriage: routine", ok=True)
+
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+
+            # 0. dry_run=True discovers PR #56 & logs would-drop without writing state or force-pushing
+            dry_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_pr_54, c_prereq_56)),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", dry_out),
+            ):
+                ok_dry = run_direct_sync_cycle(cfg, max_prs=5, dry_run=True, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok_dry)
+            self.assertIn("[dry-run] Auto-drop: PR #56", dry_out.getvalue())
+            self.assertEqual(push_calls, [])
+            self.assertEqual(pipeline_calls, [])
+            self.assertEqual(load_direct_sync_state(st_path)["auto_resolved_prs"], {})
+
+            # 1. Live Cycle 1 (same base SHA!): backfills #56 & #54, immediately drops #56, tracks #54
+            rest_calls.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_pr_54, c_prereq_56)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok1 = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok1)
+            self.assertEqual(pipeline_calls, [56])
+            self.assertEqual(len(push_calls), 1)
+            self.assertIn(f"refs/heads/audit/pr-{c_pr_56[:12]}", push_calls[0][-1])
+            self.assertFalse(pr56_obj["draft"])
+            self.assertTrue(pr54_obj["draft"])
+            self.assertIn("<details>", comments_by_id[7771]["body"])  # prior review collapsed
+            self.assertIn("Auto-resolved conflict dropped:", comments_by_pr[56][-1]["body"])
+
+            st1 = load_direct_sync_state(st_path)
+            self.assertNotIn("56", st1["auto_resolved_prs"])
+            self.assertIn("54", st1["auto_resolved_prs"])
+            self.assertEqual(st1["auto_resolved_prs"]["54"]["last_checked_base_sha"], c_prereq_56)
+            self.assertNotIn("needs_recheck", st1["auto_resolved_prs"]["54"])
+            self.assertEqual(st1["auto_resolved_prs"]["54"]["conflict_files"], ["src/still.cpp"])
+            self.assertEqual(st1["auto_resolved_prs"]["54"]["last_comment_id"], 7772)
+            self.assertTrue(st1.get("auto_resolved_backfill_done"))
+
+            # 2. Live Cycle 2 (master unchanged at c_prereq_56): zero REST calls for #54, zero audits
+            rest_calls.clear()
+            push_calls.clear()
+            pipeline_calls.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_pr_54, c_prereq_56)),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok2 = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok2)
+            self.assertEqual(rest_calls, [])
+            self.assertEqual(pipeline_calls, [])
+            self.assertEqual(push_calls, [])
+
+            # 3. Live Cycle 3 (master advances to c_prereq_54): PR #54 now drops & promotes!
+            pr54_obj["base"]["sha"] = c_prereq_54
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_pr_54, c_prereq_54)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok3 = run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_fake_pipeline)
+            self.assertTrue(ok3)
+            self.assertEqual(pipeline_calls, [54])
+            self.assertFalse(pr54_obj["draft"])
+            self.assertIn("<details>", comments_by_id[7772]["body"])
+            self.assertEqual(load_direct_sync_state(st_path)["auto_resolved_prs"], {})
+
+    def test_auto_resolved_backfill_safety_guards_against_human_commits_spoofing_and_loops(self) -> None:
+        # 1. Banner file extractor handles both legacy & current formats and rejects traversal
+        self.assertEqual(
+            _extract_auto_resolved_conflict_files_from_body(
+                "> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto `o/r:master` (`abcdef012345`) "
+                "conflicted in `src/bitcoind.cpp`, `src/test/fuzz/fuzz.cpp`. Hunk-only AI conflict resolution."
+            ),
+            ["src/bitcoind.cpp", "src/test/fuzz/fuzz.cpp"],
+        )
+        self.assertEqual(
+            _extract_auto_resolved_conflict_files_from_body(
+                "> ⚠️ **Draft PR (auto-resolved merge conflict):** 2 of 4 commits auto-resolved in "
+                "`ci/test/03_test_script.sh`, `../evil.cpp` against `o/r:master` (`abcdef012345`) via scoped AI."
+            ),
+            ["ci/test/03_test_script.sh"],
+        )
+        self.assertEqual(
+            _extract_auto_resolved_conflict_files_from_body(
+                "> ⚠️ **Draft PR (auto-resolved merge conflict):** 1 commit auto-resolved in conflicted files against `o/r:master`."
+            ),
+            [],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            _init_repo(clone_dir, {"src/a.cpp": "v0\n"}, "base")
+            c_up = _commit(clone_dir, {"src/a.cpp": "v1\n"}, "upstream pr")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+
+            bot_sha = "a" * 40
+            human_sha = "b" * 40
+            banner_body = (
+                "> ⚠️ **Draft PR (auto-resolved merge conflict):** 1 commit auto-resolved in `src/a.cpp` "
+                "against `example-org/example-repo:master` (`000000000000`).\n\n"
+                f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up}\n"
+            )
+
+            def _mk_pr(
+                num: int,
+                *,
+                head_sha: str = bot_sha,
+                repo_full: str = "example-user/example-workflow",
+                user: dict[str, Any] | None = None,
+                head_ref: str = "",
+                draft: bool = True,
+            ) -> dict[str, Any]:
+                return {
+                    "number": num,
+                    "state": "open",
+                    "draft": draft,
+                    "title": f"PR #{num}",
+                    "user": user or {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                    "base": {"ref": "master", "sha": c_up},
+                    "head": {
+                        "ref": head_ref or f"mirror/pr-{c_up[:12]}",
+                        "sha": head_sha,
+                        "repo": {"full_name": repo_full},
+                    },
+                    "body": banner_body,
+                }
+
+            prs = [
+                _mk_pr(101, head_sha=human_sha),  # human pushed after initial bot review
+                _mk_pr(102, head_sha=human_sha),  # human pushed + manual re-review on human_sha
+                _mk_pr(103, head_sha=bot_sha),    # already dropped (GraphQL promote failed)
+                _mk_pr(104, head_sha=bot_sha),    # already present on master comment
+                _mk_pr(105, head_sha=bot_sha, repo_full="attacker/bitcoin"),  # foreign fork spoof
+                _mk_pr(106, head_sha=bot_sha),    # third-party bot comment spoof (no bot_user_id in state!)
+                _mk_pr(107, head_sha=bot_sha),    # active security hold
+                _mk_pr(108, head_sha=bot_sha),    # untouched bot commit + manual re-review + human chat comment -> OK!
+                _mk_pr(109, head_sha=bot_sha),    # transient HTTP 502 on comments -> fail closed, NOT ignored
+            ]
+            comments_map: dict[int, tuple[int, str]] = {
+                101: (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 1011,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=101 head={bot_sha[:12]} -->\nInitial",
+                            }
+                        ]
+                    ),
+                ),
+                102: (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 1021,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": (
+                                    "<!-- review-bot-superseded -->\n<details><summary>Superseded</summary>\n"
+                                    f"<!-- review-bot-review pr=102 head={bot_sha[:12]} -->\nOld</details>"
+                                ),
+                            },
+                            {
+                                "id": 1022,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=102 head={human_sha[:12]} -->\nRe-reviewed human",
+                            },
+                        ]
+                    ),
+                ),
+                103: (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 1031,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": (
+                                    f"<!-- review-bot-review pr=103 head={bot_sha[:12]} -->\n"
+                                    "> ✅ **Auto-resolved conflict dropped:** Replaced branch."
+                                ),
+                            }
+                        ]
+                    ),
+                ),
+                104: (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 1041,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=104 head={bot_sha[:12]} -->\nInitial",
+                            },
+                            {
+                                "id": 1042,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": "> ℹ️ Upstream changes from `aaaaaaaaaaaa` are now already present on `master` (`bbbbbbbbbbbb`).",
+                            },
+                        ]
+                    ),
+                ),
+                106: (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 1061,
+                                "user": {"id": 999, "login": "other-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=106 head={bot_sha[:12]} -->\nSpoofed",
+                            }
+                        ]
+                    ),
+                ),
+                108: (
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 1081,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": (
+                                    "<!-- review-bot-superseded -->\n<details><summary>Superseded</summary>\n"
+                                    f"<!-- review-bot-review pr=108 head={bot_sha[:12]} -->\nOld</details>"
+                                ),
+                            },
+                            {
+                                "id": 1082,
+                                "user": {"id": 42, "login": "example-user", "type": "User"},
+                                "body": "Wait, I wonder if these changes are now already present on master?",
+                            },
+                            {
+                                "id": 1083,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=108 head={bot_sha[:12]} -->\nFresh manual re-review",
+                            },
+                        ]
+                    ),
+                ),
+                109: (502, "Bad Gateway"),
+            }
+            fetched_comment_prs: list[int] = []
+
+            def _fake_rest(method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+                if method == "GET" and "/issues/" in path and "/comments" in path:
+                    num = int(path.split("/issues/", 1)[1].split("/", 1)[0])
+                    fetched_comment_prs.append(num)
+                    return comments_map.get(num, (200, "[]"))
+                return 200, "[]"
+
+            rest_mock = mock.MagicMock(_rest_request=mock.MagicMock(side_effect=_fake_rest))
+            state: dict[str, Any] = {
+                "auto_resolved_prs": {},
+                "auto_resolved_ignored_prs": ["999"],  # closed PR -> should be pruned
+                "held_security_reviews": [
+                    {
+                        "hold_id": "hold-107",
+                        "source_kind": "auto_drop",
+                        "pr_number": 107,
+                        "upstream_sha": c_up,
+                        "published": False,
+                    }
+                ],
+            }
+            with mock.patch("sys.stdout", io.StringIO()):
+                dirty = _backfill_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    open_target_prs=prs,
+                    rest_client=rest_mock,
+                    read_token="ghp_tok",
+                    fork_owner="example-user",
+                    state=state,
+                    dry_run=False,
+                    secrets=(),
+                )
+            self.assertTrue(dirty)
+            # Only PR #108 passed all checks, with latest uncollapsed comment ID 1083
+            self.assertEqual(list(state["auto_resolved_prs"].keys()), ["108"])
+            self.assertEqual(state["auto_resolved_prs"]["108"]["last_comment_id"], 1083)
+            self.assertTrue(state["auto_resolved_prs"]["108"]["needs_recheck"])
+            # Foreign fork (#105) and held (#107) never even hit /comments
+            self.assertNotIn(105, fetched_comment_prs)
+            self.assertNotIn(107, fetched_comment_prs)
+            # Human-modified (#101, #102) and already-handled (#103, #104) are ignored; #999 pruned; #109 NOT ignored
+            self.assertEqual(state["auto_resolved_ignored_prs"], ["101", "102", "103", "104"])
+
+            # Empty open_target_prs (API error) MUST NOT prune auto_resolved_ignored_prs
+            dirty_empty = _backfill_auto_resolved_prs(
+                cfg,
+                cfg.direct_sync,
+                open_target_prs=[],
+                rest_client=rest_mock,
+                read_token="ghp_tok",
+                fork_owner="example-user",
+                state=state,
+                dry_run=False,
+                secrets=(),
+            )
+            self.assertFalse(dirty_empty)
+            self.assertEqual(state["auto_resolved_ignored_prs"], ["101", "102", "103", "104"])
+
+    def test_auto_dropper_per_pr_deferral_compile_fail_recovery_and_transient_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(
+                clone_dir,
+                {"src/a.cpp": "int a() { return 0; }\n", "src/header.h": "int h();\n", "doc/notes.md": "v0\n"},
+                "base",
+            )
+            c_a = _commit(clone_dir, {"src/a.cpp": "int a() { return 1; }\n"}, "prereq a")
+            c_doc = _commit(clone_dir, {"doc/notes.md": "v1\n"}, "doc only")
+            c_hdr = _commit(clone_dir, {"src/header.h": "int h(); int h2();\n"}, "add header symbol")
+            # Upstream PR commits off c_a
+            run_git(["checkout", "--detach", "--force", c_a], cwd=clone_dir)
+            c_up_55 = _commit(clone_dir, {"src/a.cpp": "int a() { return 55; }\n"}, "pr 55")
+            run_git(["checkout", "--detach", "--force", c_a], cwd=clone_dir)
+            c_up_56 = _commit(clone_dir, {"src/a.cpp": "int a() { return 56; }\n"}, "pr 56")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            st_path = state_file_path(cfg.repository.work_dir)
+
+            real_run_git = run_git
+
+            def _skip_push(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            # Part A: Two ready entries (#56 inserted before #55) with limit=1 -> drops #55 first, defers #56, then #56 drops on same base!
+            # Also GraphQL promote failure on #55 records "55" in auto_resolved_ignored_prs!
+            bot_sha = "c" * 40
+            state_a: dict[str, Any] = {
+                "auto_resolved_prs": {
+                    "56": {
+                        "upstream_base_sha": c_a,
+                        "upstream_head_sha": c_up_56,
+                        "mirror_branch": "mirror/pr-56",
+                        "bot_pushed_sha": bot_sha,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "PR 56",
+                        "needs_recheck": True,
+                    },
+                    "55": {
+                        "upstream_base_sha": c_a,
+                        "upstream_head_sha": c_up_55,
+                        "mirror_branch": "mirror/pr-55",
+                        "bot_pushed_sha": bot_sha,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "PR 55",
+                        "needs_recheck": True,
+                    },
+                }
+            }
+            dropped_order: list[int] = []
+
+            def _rest_a(method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+                if method == "GET" and path.endswith("/pulls/55"):
+                    return 200, json.dumps({"number": 55, "state": "open", "draft": True, "node_id": "N55", "head": {"sha": bot_sha}})
+                if method == "GET" and path.endswith("/pulls/56"):
+                    return 200, json.dumps({"number": 56, "state": "open", "draft": True, "node_id": "N56", "head": {"sha": bot_sha}})
+                if method == "POST" and "/comments" in path:
+                    return 201, json.dumps({"id": 9001, "user": {"id": 555, "type": "Bot"}})
+                if method == "POST" and path == "/graphql":
+                    nid = ((payload or {}).get("variables") or {}).get("id")
+                    if nid == "N55":
+                        return 200, json.dumps({"errors": [{"message": "transient graphql fail"}]})
+                    return 200, json.dumps({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}})
+                return 200, "[]"
+
+            rest_mock_a = mock.MagicMock(_rest_request=mock.MagicMock(side_effect=_rest_a))
+
+            def _pipe_a(c, p, **kw):  # noqa: ANN001
+                dropped_order.append(p.number)
+                return PipelineResult(pr_number=p.number, final_markdown="Clean.\nTriage: routine", ok=True)
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_skip_push),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                dc1, pn1, _, def1 = _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_a,
+                    target_base_sha=c_a,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_a,
+                    state=state_a,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=1,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_a,
+                )
+            self.assertEqual((dc1, pn1, def1), (1, 1, True))
+            self.assertEqual(dropped_order, [55])
+            st_mid = load_direct_sync_state(st_path)
+            self.assertNotIn("55", st_mid["auto_resolved_prs"])
+            self.assertIn("55", st_mid.get("auto_resolved_ignored_prs", []))  # promote failed -> ignored
+            self.assertIn("56", st_mid["auto_resolved_prs"])
+            self.assertTrue(st_mid["auto_resolved_prs"]["56"].get("needs_recheck"))
+
+            # Next cycle at SAME c_a immediately drops #56!
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_skip_push),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                dc2, pn2, _, def2 = _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_a,
+                    target_base_sha=c_a,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_a,
+                    state=st_mid,
+                    state_path=st_path,
+                    daily_count=int(st_mid["daily_reviews"]["count"]),
+                    processed_new=0,
+                    limit=1,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_a,
+                )
+            self.assertEqual((dc2, pn2, def2), (2, 1, False))
+            self.assertEqual(dropped_order, [55, 56])
+            self.assertEqual(load_direct_sync_state(st_path)["auto_resolved_prs"], {})
+
+            # Part B: target_compile_failed records compile_error_files & retries when src/header.h merges (not doc/notes.md!)
+            state_b: dict[str, Any] = {
+                "auto_resolved_prs": {
+                    "60": {
+                        "upstream_base_sha": c_a,
+                        "upstream_head_sha": c_up_55,
+                        "mirror_branch": "mirror/pr-60",
+                        "bot_pushed_sha": bot_sha,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "PR 60",
+                        "last_checked_base_sha": c0,
+                    }
+                }
+            }
+            rest_mock_b = mock.MagicMock(
+                _rest_request=mock.MagicMock(
+                    side_effect=lambda method, path, token, payload=None, retry=False, accept_statuses=frozenset(): (
+                        (200, json.dumps({"number": 60, "state": "open", "draft": True, "node_id": "N60", "head": {"sha": bot_sha}}))
+                        if method == "GET" and path.endswith("/pulls/60")
+                        else (201, json.dumps({"id": 9100, "user": {"id": 555, "type": "Bot"}}))
+                        if method == "POST" and "/comments" in path
+                        else (200, json.dumps({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}))
+                        if method == "POST" and path == "/graphql"
+                        else (200, "[]")
+                    )
+                )
+            )
+            b_pipe_calls: list[str] = []
+
+            def _pipe_b_fail(c, p, **kw):  # noqa: ANN001
+                b_pipe_calls.append("fail")
+                return PipelineResult(
+                    pr_number=p.number,
+                    ok=False,
+                    target_compile_failed=True,
+                    target_compile_error="src/header.h:10:5: error: use of undeclared identifier 'h2'",
+                )
+
+            def _pipe_b_ok(c, p, **kw):  # noqa: ANN001
+                b_pipe_calls.append("ok")
+                return PipelineResult(pr_number=p.number, ok=True, final_markdown="Clean.\nTriage: routine")
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_skip_push),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                # B1: src/a.cpp merged -> cherry-pick clean, compile fails citing src/header.h
+                _, _, _, def_b1 = _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c0,
+                    target_base_sha=c_a,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_b,
+                    state=state_b,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_b_fail,
+                )
+                self.assertFalse(def_b1)
+                self.assertEqual(b_pipe_calls, ["fail"])
+                e60 = load_direct_sync_state(st_path)["auto_resolved_prs"]["60"]
+                self.assertTrue(e60["compile_failed"])
+                self.assertEqual(e60["compile_error_files"], ["src/header.h"])
+                self.assertEqual(e60["last_checked_base_sha"], c_a)
+
+                # B2: doc-only master advance -> skipped (no compile retry)
+                _, _, _, def_b2 = _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_a,
+                    target_base_sha=c_doc,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_b,
+                    state=load_direct_sync_state(st_path),
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_b_ok,
+                )
+                self.assertFalse(def_b2)
+                self.assertEqual(b_pipe_calls, ["fail"])
+                self.assertEqual(load_direct_sync_state(st_path)["auto_resolved_prs"]["60"]["last_checked_base_sha"], c_doc)
+
+                # B3: src/header.h merges (NOT src/a.cpp!) -> retries & drops PR #60!
+                _, pn_b3, _, def_b3 = _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_doc,
+                    target_base_sha=c_hdr,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_b,
+                    state=load_direct_sync_state(st_path),
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_b_ok,
+                )
+                self.assertEqual((pn_b3, def_b3), (1, False))
+                self.assertEqual(b_pipe_calls, ["fail", "ok"])
+                self.assertEqual(load_direct_sync_state(st_path)["auto_resolved_prs"], {})
+
+            # Part C: Transient HTTP 502 on GET /pulls/61 defers without advancing last_checked_base_sha
+            state_c: dict[str, Any] = {
+                "auto_resolved_prs": {
+                    "61": {
+                        "upstream_base_sha": c_a,
+                        "upstream_head_sha": c_up_55,
+                        "mirror_branch": "mirror/pr-61",
+                        "bot_pushed_sha": bot_sha,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "PR 61",
+                        "last_checked_base_sha": c0,
+                    }
+                }
+            }
+            rest_mock_502 = mock.MagicMock(_rest_request=mock.MagicMock(return_value=(502, "Bad Gateway")))
+            with mock.patch("sys.stdout", io.StringIO()):
+                _, pn_c, _, def_c = _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c0,
+                    target_base_sha=c_a,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_502,
+                    state=state_c,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_b_ok,
+                )
+            self.assertEqual((pn_c, def_c), (0, True))
+            self.assertEqual(state_c["auto_resolved_prs"]["61"]["last_checked_base_sha"], c0)
+
+            # Part D: dry_run=True MUST NOT mutate caller's state dict in-place
+            state_d_before = {
+                "auto_resolved_prs": {
+                    "61": {
+                        "upstream_base_sha": c_a,
+                        "upstream_head_sha": c_up_55,
+                        "mirror_branch": "mirror/pr-61",
+                        "bot_pushed_sha": bot_sha,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "PR 61",
+                        "needs_recheck": True,
+                    }
+                }
+            }
+            state_d_snapshot = json.loads(json.dumps(state_d_before))
+            rest_mock_d = mock.MagicMock(
+                _rest_request=mock.MagicMock(
+                    return_value=(
+                        200,
+                        json.dumps({"number": 61, "state": "open", "draft": True, "head": {"sha": "d" * 40}}),
+                    )
+                )
+            )
+            with mock.patch("sys.stdout", io.StringIO()):
+                _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c_a,
+                    target_base_sha=c_a,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_d,
+                    state=state_d_before,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=True,
+                    secrets=(),
+                    pipeline_runner=_pipe_b_ok,
+                )
+            self.assertEqual(state_d_before, state_d_snapshot)
+
+            # Part E: Repeated compile failure without extractable diagnostic files clears stale compile_error_files
+            state_e: dict[str, Any] = {
+                "auto_resolved_prs": {
+                    "60": {
+                        "upstream_base_sha": c_a,
+                        "upstream_head_sha": c_up_55,
+                        "mirror_branch": "mirror/pr-60",
+                        "bot_pushed_sha": bot_sha,
+                        "conflict_files": ["src/a.cpp"],
+                        "pr_title": "PR 60",
+                        "compile_failed": True,
+                        "compile_error_files": ["src/old_stale.h"],
+                        "last_checked_base_sha": c0,
+                    }
+                }
+            }
+
+            def _pipe_e_linker_fail(c, p, **kw):  # noqa: ANN001
+                return PipelineResult(
+                    pr_number=p.number,
+                    ok=False,
+                    target_compile_failed=True,
+                    target_compile_error="ld: undefined reference to symbol_x",
+                )
+
+            with mock.patch("sys.stdout", io.StringIO()):
+                _reconcile_auto_resolved_prs(
+                    cfg,
+                    cfg.direct_sync,
+                    prev_target_base_sha=c0,
+                    target_base_sha=c_hdr,
+                    fork_token="ghp_tok",
+                    read_token="ghp_tok",
+                    get_app_token=lambda: "ghs_tok",
+                    rest_client=rest_mock_b,
+                    state=state_e,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    limit=5,
+                    dry_run=False,
+                    secrets=(),
+                    pipeline_runner=_pipe_e_linker_fail,
+                )
+            e60_cleared = load_direct_sync_state(st_path)["auto_resolved_prs"]["60"]
+            self.assertTrue(e60_cleared["compile_failed"])
+            self.assertNotIn("compile_error_files", e60_cleared)
+
+    def test_auto_resolved_backfill_retries_after_transient_errors_paginates_and_guards_unpinned_bots(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        # 1. _load_open_target_prs paginates even in dry_run=True when recent PRs >= 100, and reports completeness
+        recent_100 = [{"number": 200 - i, "state": "closed"} for i in range(100)]
+        page1_open = [{"number": 200 - i, "state": "open"} for i in range(100)]
+        page2_open = [{"number": 56, "state": "open", "draft": True}, {"number": 54, "state": "open", "draft": True}]
+        seen_open_paths: list[str] = []
+
+        def _fake_open_pages(method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+            seen_open_paths.append(path)
+            if "&page=2" in path:
+                return 200, json.dumps(page2_open)
+            return 200, json.dumps(page1_open)
+
+        rc_pages = mock.MagicMock(_rest_request=mock.MagicMock(side_effect=_fake_open_pages))
+        complete_dry: list[bool] = []
+        loaded_dry = _load_open_target_prs(
+            rc_pages,
+            "tok",
+            "org/repo",
+            fallback_recent_prs=recent_100,
+            dry_run=True,
+            out_complete=complete_dry,
+        )
+        self.assertEqual(complete_dry, [True])
+        self.assertEqual(len(loaded_dry), 102)
+        self.assertIn(56, {p["number"] for p in loaded_dry})
+        self.assertEqual(len(seen_open_paths), 2)
+
+        # Page 2 HTTP 502 -> reports complete=False and merges fallback without losing page 1
+        def _fake_open_page2_fail(method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+            if "&page=2" in path:
+                return 502, "Bad Gateway"
+            return 200, json.dumps(page1_open)
+
+        rc_page2_fail = mock.MagicMock(_rest_request=mock.MagicMock(side_effect=_fake_open_page2_fail))
+        complete_fail: list[bool] = []
+        _load_open_target_prs(
+            rc_page2_fail,
+            "tok",
+            "org/repo",
+            fallback_recent_prs=recent_100,
+            dry_run=False,
+            out_complete=complete_fail,
+        )
+        self.assertEqual(complete_fail, [False])
+
+        # 2. _verify_auto_resolved_draft_pr_comments:
+        #    (a) rejects unpinned third-party bot spoofing when PR author is fork_owner (no bot_user_id/bot_login)
+        #    (b) accepts shortened 8-hex marker prefix matching live_head_sha
+        #    (c) fails closed ("no_marker") when comment pagination is truncated at 5 full pages (500 comments)
+        live_sha = "abcdef1234567890" + ("0" * 24)
+        rc_unpinned_spoof = mock.MagicMock(
+            _rest_request=mock.MagicMock(
+                return_value=(
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 5001,
+                                "user": {"id": 999, "login": "evil-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=70 head={live_sha[:12]} -->\nSpoof",
+                            }
+                        ]
+                    ),
+                )
+            )
+        )
+        self.assertEqual(
+            _verify_auto_resolved_draft_pr_comments(
+                rc_unpinned_spoof,
+                "tok",
+                "org/repo",
+                70,
+                live_sha,
+                expected_bot_user_id=None,
+                expected_bot_login="",
+                fork_owner="example-user",
+            ),
+            ("no_marker", None),
+        )
+
+        rc_short_marker = mock.MagicMock(
+            _rest_request=mock.MagicMock(
+                return_value=(
+                    200,
+                    json.dumps(
+                        [
+                            {
+                                "id": 5002,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=71 head={live_sha[:8]} -->\nShort head marker",
+                            }
+                        ]
+                    ),
+                )
+            )
+        )
+        self.assertEqual(
+            _verify_auto_resolved_draft_pr_comments(
+                rc_short_marker,
+                "tok",
+                "org/repo",
+                71,
+                live_sha,
+                expected_bot_user_id=555,
+                expected_bot_login="review-bot[bot]",
+                fork_owner="example-user",
+            ),
+            ("verified", 5002),
+        )
+
+        full_page_comments = [
+            {
+                "id": 6000 + i,
+                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                "body": f"<!-- review-bot-review pr=72 head={live_sha[:12]} -->\nChat" if i == 0 else "noise",
+            }
+            for i in range(100)
+        ]
+        rc_truncated = mock.MagicMock(_rest_request=mock.MagicMock(return_value=(200, json.dumps(full_page_comments))))
+        self.assertEqual(
+            _verify_auto_resolved_draft_pr_comments(
+                rc_truncated,
+                "tok",
+                "org/repo",
+                72,
+                live_sha,
+                expected_bot_user_id=555,
+                expected_bot_login="review-bot[bot]",
+                fork_owner="example-user",
+            ),
+            ("no_marker", None),
+        )
+
+        # 3. _has_auto_resolved_prs_to_check skips entries under an active security hold (no idle spin loop)
+        held_state = {
+            "held_security_reviews": [
+                {"hold_id": "h-85", "source_kind": "auto_drop", "pr_number": 85, "upstream_sha": "a" * 40, "published": False}
+            ]
+        }
+        held_auto_map = {
+            "85": {
+                "upstream_base_sha": "1" * 40,
+                "upstream_head_sha": "a" * 40,
+                "mirror_branch": "mirror/pr-85",
+                "bot_pushed_sha": "2" * 40,
+                "conflict_files": ["src/a.cpp"],
+                "needs_recheck": True,
+            }
+        }
+        self.assertFalse(
+            _has_auto_resolved_prs_to_check(
+                held_auto_map,
+                prev_target_base_sha="3" * 40,
+                target_base_sha="3" * 40,
+                state=held_state,
+            )
+        )
+
+        # 4. End-to-end backfill retry after transient /pulls 502 and /comments 502 + pr_reviews update on drop
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/fuzz.cpp": "int f() {\n    return 0;\n}\n"}, "base")
+            c_prereq = _commit(clone_dir, {"src/fuzz.cpp": "int f() {\n    return 1;\n}\n"}, "prereq")
+            c_up = _commit(clone_dir, {"src/fuzz.cpp": "int f() {\n    return 2;\n}\n"}, "upstream pr")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_up], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    auto_resolve_conflicts=True,
+                    review_target_prs=False,
+                    cleanup_fork_branches=False,
+                ),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+            bot_sha = "e" * 40
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": c_up,
+                    "last_target_base_sha": c_prereq,
+                    "auto_resolved_prs": {},
+                    "pr_reviews": {"56": {"count": 1, "last_head_sha": bot_sha, "last_comment_id": 7700}},
+                    "bot_user_id": 555,
+                    "bot_login": "review-bot[bot]",
+                },
+            )
+
+            pr56 = {
+                "number": 56,
+                "state": "open",
+                "draft": True,
+                "node_id": "N56",
+                "title": "[Review] Merge upstream PR 35911",
+                "html_url": "https://github.com/example-org/example-repo/pull/56",
+                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                "base": {"ref": "master", "sha": c_prereq},
+                "head": {
+                    "ref": f"audit/pr-{c_up[:12]}",
+                    "sha": bot_sha,
+                    "repo": {"full_name": "example-user/example-workflow"},
+                },
+                "body": (
+                    f"> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto "
+                    f"`example-org/example-repo:master` (`{c0[:12]}`) conflicted in `src/fuzz.cpp`.\n\n"
+                    f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up}\n"
+                ),
+            }
+            phase = ["pulls_502"]
+            pushed_shas: list[str] = []
+
+            def _rest_retry(self_client, method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+                if method == "GET" and "/pulls?" in path:
+                    if phase[0] == "pulls_502":
+                        return 502, "Bad Gateway"
+                    return 200, json.dumps([pr56])
+                if method == "GET" and "/issues/56/comments" in path:
+                    if phase[0] == "comments_502":
+                        return 502, "Bad Gateway"
+                    return 200, json.dumps(
+                        [
+                            {
+                                "id": 7700,
+                                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+                                "body": f"<!-- review-bot-review pr=56 head={bot_sha[:12]} -->\nInit",
+                            }
+                        ]
+                    )
+                if method == "GET" and path.endswith("/pulls/56"):
+                    return 200, json.dumps(pr56)
+                if method == "POST" and "/issues/56/comments" in path:
+                    return 201, json.dumps({"id": 8800, "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"}})
+                if method == "POST" and path == "/graphql":
+                    pr56["draft"] = False
+                    return 200, json.dumps({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}})
+                return 200, "[]"
+
+            real_run_git = run_git
+
+            def _git_capture(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    pushed_shas.append(args[-1].split(":", 1)[0])
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            env = {"GH_TOKEN": "ghp_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+
+            # Cycle 1: /pulls returns 502 -> auto_resolved_backfill_done MUST stay False!
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c_prereq)),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _rest_retry),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=lambda c, p, **kw: PipelineResult(pr_number=p.number, ok=True, final_markdown="ok\nTriage: routine"))
+            self.assertFalse(load_direct_sync_state(st_path).get("auto_resolved_backfill_done", False))
+
+            # Cycle 2: /pulls succeeds, /comments returns 502 -> auto_resolved_backfill_done STILL False!
+            phase[0] = "comments_502"
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c_prereq)),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _rest_retry),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=lambda c, p, **kw: PipelineResult(pr_number=p.number, ok=True, final_markdown="ok\nTriage: routine"))
+            st_c2 = load_direct_sync_state(st_path)
+            self.assertFalse(st_c2.get("auto_resolved_backfill_done", False))
+            self.assertNotIn("56", st_c2.get("auto_resolved_ignored_prs", []))
+
+            # Cycle 3 (same base SHA!): GitHub recovers -> backfills & drops PR #56, updates pr_reviews, sets backfill_done=True!
+            phase[0] = "ok"
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c_prereq)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _rest_retry),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_git_capture),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=lambda c, p, **kw: PipelineResult(pr_number=p.number, ok=True, final_markdown="Fresh.\nTriage: routine"))
+            st_c3 = load_direct_sync_state(st_path)
+            self.assertTrue(st_c3.get("auto_resolved_backfill_done"))
+            self.assertEqual(st_c3["auto_resolved_prs"], {})
+            self.assertEqual(len(pushed_shas), 1)
+            self.assertFalse(pr56["draft"])
+            self.assertEqual(st_c3["pr_reviews"]["56"]["last_head_sha"], pushed_shas[0])
+            self.assertEqual(st_c3["pr_reviews"]["56"]["last_reviewed_head_sha"], pushed_shas[0])
+            self.assertEqual(st_c3["pr_reviews"]["56"]["last_reviewed_base_sha"], c_prereq)
+            self.assertEqual(st_c3["pr_reviews"]["56"]["last_comment_id"], 8800)
 
 
 if __name__ == "__main__":

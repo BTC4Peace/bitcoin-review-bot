@@ -977,6 +977,9 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertIn("`send` and `walletcreatefundedpsbt`", heading)
         self.assertEqual(heading.count("`") % 2, 0)
 
+        # Lone backtick must fall back cleanly to non-empty severity title
+        self.assertEqual(_clean_finding_title("`", "Bug"), "Bug finding")
+
 
 if __name__ == "__main__":
     unittest.main()
