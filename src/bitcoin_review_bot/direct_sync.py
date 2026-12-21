@@ -4490,6 +4490,20 @@ def _execute_publish_held_queue(
                     state=state,
                 )
 
+                raw_live_body = str(live_pr.get("body") or "")
+                cleaned_live_body = str(meta.get("clean_pr_body") or "") or _strip_auto_resolved_draft_banner(
+                    raw_live_body
+                )
+                if cleaned_live_body and cleaned_live_body != raw_live_body:
+                    _update_pr_body(
+                        rest_client,
+                        tok,
+                        ds.target_repo,
+                        pr_num,
+                        cleaned_live_body,
+                        secrets=secrets,
+                    )
+
                 promoted = False
                 if is_draft:
                     promoted = _promote_draft_pr_to_ready(
@@ -4718,6 +4732,120 @@ def _extract_auto_resolved_conflict_files_from_body(pr_body: str) -> list[str]:
         raw_paths = re.findall(r"`([^`\r\n]+)`", m.group(1))
         return _normalize_repo_rel_paths(raw_paths, max_items=20)
     return []
+
+
+_CONFLICT_DELTA_SUMMARY_RE = re.compile(r"<summary>\s*Conflict Resolution Delta\b", re.IGNORECASE)
+_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _strip_auto_resolved_draft_banner(pr_body: str) -> str:
+    """Strip the leading auto-resolved Draft PR banner and Conflict Resolution Delta block.
+
+    Preserves the underlying `Upstream commit: ...` PR description verbatim. If the banner is
+    absent, malformed (e.g. unclosed `<details>`), or stripping would empty the body, returns
+    `pr_body` unchanged.
+    """
+    if not pr_body or _AUTO_RESOLVED_DRAFT_BANNER not in pr_body:
+        return pr_body
+
+    lines = pr_body.splitlines(keepends=True)
+    n = len(lines)
+    idx = 0
+    while idx < n and not lines[idx].strip():
+        idx += 1
+    if idx >= n:
+        return pr_body
+
+    first = lines[idx].lstrip()
+    if not (first.startswith(">") and _AUTO_RESOLVED_DRAFT_BANNER in first):
+        return pr_body
+
+    # Skip all consecutive blockquote lines of the draft banner.
+    while idx < n and lines[idx].lstrip().startswith(">"):
+        idx += 1
+    while idx < n and not lines[idx].strip():
+        idx += 1
+
+    # Optionally strip the immediately following `<details>` Conflict Resolution Delta block.
+    if idx < n and lines[idx].strip().lower() == "<details>":
+        lookahead = idx + 1
+        while lookahead < n and not lines[lookahead].strip() and lookahead <= idx + 2:
+            lookahead += 1
+        if lookahead < n and _CONFLICT_DELTA_SUMMARY_RE.search(lines[lookahead]):
+            depth = 0
+            in_fence = False
+            fence_char = ""
+            fence_len = 0
+            j = idx
+            closed_at = -1
+            while j < n:
+                raw_no_nl = lines[j].rstrip("\r\n")
+                m_fence = _FENCE_LINE_RE.match(raw_no_nl)
+                if in_fence:
+                    if (
+                        m_fence is not None
+                        and m_fence.group(1)[0] == fence_char
+                        and len(m_fence.group(1)) >= fence_len
+                        and not m_fence.group(2).strip()
+                    ):
+                        in_fence = False
+                        fence_char = ""
+                        fence_len = 0
+                    j += 1
+                    continue
+                if m_fence is not None:
+                    marker = m_fence.group(1)
+                    rest = m_fence.group(2)
+                    if not (marker[0] == "`" and "`" in rest):
+                        in_fence = True
+                        fence_char = marker[0]
+                        fence_len = len(marker)
+                        j += 1
+                        continue
+                low = raw_no_nl.strip().lower()
+                if low == "<details>" or low.startswith("<details "):
+                    depth += 1
+                elif low == "</details>":
+                    depth -= 1
+                    if depth <= 0:
+                        closed_at = j
+                        break
+                j += 1
+            if closed_at < 0:
+                return pr_body
+            idx = closed_at + 1
+            while idx < n and not lines[idx].strip():
+                idx += 1
+
+    remainder = "".join(lines[idx:])
+    return remainder if remainder.strip() else pr_body
+
+
+def _update_pr_body(
+    rest_client: GitHubClient,
+    app_token: str,
+    target_repo: str,
+    pr_num: int,
+    new_body: str,
+    *,
+    secrets: Sequence[str] = (),
+) -> bool:
+    """Best-effort update of a target PR's description body."""
+    try:
+        status, _ = rest_client._rest_request(
+            "PATCH",
+            f"/repos/{target_repo}/pulls/{pr_num}",
+            app_token,
+            payload={"body": new_body},
+            retry=False,
+        )
+        return 200 <= status < 300
+    except Exception as exc:
+        _log_err(
+            f"Auto-drop: failed to update PR #{pr_num} description: {_format_exc(exc)}",
+            secrets,
+        )
+        return False
 
 
 def _verify_auto_resolved_draft_pr_comments(
@@ -5352,6 +5480,8 @@ def _reconcile_auto_resolved_prs(
             mode=clean_mode,
             dry_run=dry_run,
         )
+        raw_pr_body = str(pr_obj.get("body") or "")
+        clean_pr_body = _strip_auto_resolved_draft_banner(raw_pr_body)
         synthetic_pr = PullRequestInfo(
             number=pr_num,
             title=pr_title_str,
@@ -5361,7 +5491,7 @@ def _reconcile_auto_resolved_prs(
             base_sha=target_base_sha,
             head_sha=clean_push_sha,
             is_cross_repository=False,
-            body=str(pr_obj.get("body") or ""),
+            body=clean_pr_body,
         )
         try:
             effective_worker = _resolve_worker_client(cfg, worker_client)
@@ -5565,6 +5695,7 @@ def _reconcile_auto_resolved_prs(
                     "is_draft": bool(pr_obj.get("draft") is True),
                     "node_id": str(pr_obj.get("node_id") or "").strip(),
                     "drop_banner": drop_banner_held,
+                    "clean_pr_body": clean_pr_body if clean_pr_body != raw_pr_body else "",
                 },
                 state=state,
                 state_path=state_path,
@@ -5612,6 +5743,16 @@ def _reconcile_auto_resolved_prs(
             secrets=secrets,
             state=state,
         )
+
+        if clean_pr_body != raw_pr_body:
+            _update_pr_body(
+                rest_client,
+                tok,
+                ds.target_repo,
+                pr_num,
+                clean_pr_body,
+                secrets=secrets,
+            )
 
         promoted = False
         if pr_obj.get("draft") is True:

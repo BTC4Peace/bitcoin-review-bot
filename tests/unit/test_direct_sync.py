@@ -7876,6 +7876,211 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(st_c3["pr_reviews"]["56"]["last_reviewed_base_sha"], c_prereq)
             self.assertEqual(st_c3["pr_reviews"]["56"]["last_comment_id"], 8800)
 
+    def test_auto_drop_strips_stale_draft_banner_for_audit_and_patches_pr_body(self) -> None:
+        from bitcoin_review_bot.direct_sync import _strip_auto_resolved_draft_banner
+
+        # 1. Legacy 1-line banner with 6-space indented ``` inside range-diff (PR #54 shape)
+        legacy_body = (
+            "> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto `org/repo:master` "
+            "(`ed7c821f93d5`) conflicted in `contrib/seeds/README.md`.\n"
+            "\n"
+            "<details>\n"
+            "<summary>Conflict Resolution Delta (git range-diff vs upstream)</summary>\n"
+            "\n"
+            "```diff\n"
+            "      ## contrib/seeds/README.md ##\n"
+            "      ```\n"
+            "    - old\n"
+            "    + new\n"
+            "```\n"
+            "</details>\n"
+            "\n"
+            "Upstream commit: https://github.com/bitcoin/bitcoin/commit/eae1f9b168cb67fbf7c023e42efa944813ece25a\n"
+            "\n"
+            "Pull request description:\n  Adds fish.foo.\n"
+        )
+        stripped_legacy = _strip_auto_resolved_draft_banner(legacy_body)
+        self.assertTrue(stripped_legacy.startswith("Upstream commit: https://github.com/bitcoin/bitcoin/commit/eae1f9b168cb"))
+        self.assertNotIn("Draft PR (auto-resolved merge conflict)", stripped_legacy)
+        self.assertNotIn("Conflict Resolution Delta", stripped_legacy)
+        self.assertIn("Adds fish.foo.", stripped_legacy)
+
+        # 2. Current 2-line banner shape (PR #117)
+        current_body = (
+            "> ⚠️ **Draft PR (auto-resolved merge conflict):** 1 commit auto-resolved in `a.cpp`.\n"
+            "> If prerequisite PRs merge into `master` first, this branch will automatically drop.\n"
+            "\n"
+            "<details>\n"
+            "<summary>Conflict Resolution Delta (git range-diff vs upstream)</summary>\n"
+            "\n"
+            "````diff\n"
+            "+</details>\n"
+            "````\n"
+            "</details>\n"
+            "\n"
+            "Upstream commit: https://github.com/bitcoin/bitcoin/commit/" + "a" * 40 + "\n"
+        )
+        stripped_current = _strip_auto_resolved_draft_banner(current_body)
+        self.assertEqual(
+            stripped_current,
+            "Upstream commit: https://github.com/bitcoin/bitcoin/commit/" + "a" * 40 + "\n",
+        )
+
+        # 3. Fail-safe on unclosed <details> or empty remainder or non-draft body
+        unclosed = (
+            "> ⚠️ **Draft PR (auto-resolved merge conflict):** conflicted in `a.cpp`.\n\n"
+            "<details>\n<summary>Conflict Resolution Delta (git range-diff vs upstream)</summary>\nno close\n"
+        )
+        self.assertEqual(_strip_auto_resolved_draft_banner(unclosed), unclosed)
+        banner_only = "> ⚠️ **Draft PR (auto-resolved merge conflict):** conflicted in `a.cpp`.\n"
+        self.assertEqual(_strip_auto_resolved_draft_banner(banner_only), banner_only)
+        normal_body = "Upstream commit: https://github.com/bitcoin/bitcoin/commit/" + "b" * 40 + "\n"
+        self.assertEqual(_strip_auto_resolved_draft_banner(normal_body), normal_body)
+
+        # 4. End-to-end auto-drop strips synthetic_pr.body passed to auditors AND PATCHes GitHub PR body
+        from dataclasses import replace as dc_replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            c_base = _init_repo(clone_dir, {"a.txt": "base\n"}, "base")
+            c_prereq = _commit(clone_dir, {"a.txt": "prereq\n"}, "prereq")
+            c_up = _commit(clone_dir, {"a.txt": "prereq\nfeature\n"}, "upstream feature")
+            run_git(["update-ref", "refs/remotes/upstream/master", c_up], cwd=clone_dir)
+
+            run_git(["checkout", "--detach", c_base], cwd=clone_dir)
+            (clone_dir / "a.txt").write_text("base\nfeature\n", encoding="utf-8")
+            run_git(["add", "a.txt"], cwd=clone_dir)
+            run_git(["commit", "-m", "auto-resolved draft"], cwd=clone_dir)
+            bot_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+
+            pem_path = root / "app.pem"
+            pem_path.write_text("fake", encoding="utf-8")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem_path,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                repository=dc_replace(base_cfg.repository, reviewed_label="", help_wanted_label=""),
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    auto_resolve_conflicts=True,
+                    review_target_prs=False,
+                    cleanup_fork_branches=False,
+                ),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+            save_direct_sync_state(
+                st_path,
+                {
+                    "last_seen_sha": c_up,
+                    "last_target_base_sha": c_prereq,
+                    "bot_user_id": 555,
+                    "bot_login": "review-bot[bot]",
+                    "auto_resolved_prs": {
+                        "56": {
+                            "upstream_base_sha": c_prereq,
+                            "upstream_head_sha": c_up,
+                            "mirror_branch": f"audit/pr-{c_up[:12]}",
+                            "bot_pushed_sha": bot_sha,
+                            "conflict_files": ["a.txt"],
+                            "pr_title": "[Review] Merge upstream feature",
+                            "needs_recheck": True,
+                        }
+                    },
+                    "auto_resolved_backfill_done": True,
+                },
+            )
+
+            stale_pr_body = (
+                "> ⚠️ **Draft PR (auto-resolved merge conflict):** Clean cherry-pick onto `org/repo:master` "
+                "(`000000000000`) conflicted in `a.txt`.\n\n"
+                "<details>\n"
+                "<summary>Conflict Resolution Delta (git range-diff vs upstream)</summary>\n\n"
+                "```diff\n1: abc ! 1: def stale range-diff\n```\n"
+                "</details>\n\n"
+                f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up}\n\n"
+                "Real upstream summary.\n"
+            )
+            pr56: dict[str, Any] = {
+                "number": 56,
+                "state": "open",
+                "draft": True,
+                "node_id": "PR_kwDO56",
+                "title": "[Review] Merge upstream feature",
+                "body": stale_pr_body,
+                "html_url": "https://github.com/example-org/example-repo/pull/56",
+                "base": {"ref": "master", "sha": c_base},
+                "head": {
+                    "ref": f"audit/pr-{c_up[:12]}",
+                    "sha": bot_sha,
+                    "repo": {"full_name": "fork-owner/example-fork"},
+                },
+                "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"},
+            }
+            audited_bodies: list[str] = []
+            patched_pr_bodies: list[str] = []
+
+            def _rest_patch(
+                self_client: Any,
+                method: str,
+                path: str,
+                token: str,
+                payload: Any = None,
+                *,
+                retry: bool = False,
+                accept_statuses: Any = (),
+            ) -> tuple[int, str]:
+                if method == "GET" and "/pulls?" in path:
+                    return 200, json.dumps([pr56])
+                if method == "GET" and path.endswith("/pulls/56"):
+                    return 200, json.dumps(pr56)
+                if method == "PATCH" and path.endswith("/pulls/56"):
+                    if isinstance(payload, dict) and isinstance(payload.get("body"), str):
+                        patched_pr_bodies.append(payload["body"])
+                        pr56["body"] = payload["body"]
+                    return 200, json.dumps(pr56)
+                if method == "POST" and "/issues/56/comments" in path:
+                    return 201, json.dumps({"id": 9101, "user": {"id": 555, "login": "review-bot[bot]", "type": "Bot"}})
+                if method == "POST" and path == "/graphql":
+                    pr56["draft"] = False
+                    return 200, json.dumps({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}})
+                return 200, "[]"
+
+            real_run_git = run_git
+
+            def _git_noop_push(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            def _capture_runner(c: Any, pr_info: Any, **kw: Any) -> PipelineResult:
+                audited_bodies.append(pr_info.body)
+                return PipelineResult(pr_number=pr_info.number, ok=True, final_markdown="Clean audit.\nTriage: routine")
+
+            env = {"GH_TOKEN": "ghp_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c_prereq)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _rest_patch),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_git_noop_push),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                run_direct_sync_cycle(cfg, max_prs=5, pipeline_runner=_capture_runner)
+
+            expected_clean = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up}\n\nReal upstream summary.\n"
+            self.assertEqual(audited_bodies, [expected_clean])
+            self.assertEqual(patched_pr_bodies, [expected_clean])
+            self.assertFalse(pr56["draft"])
+
 
 if __name__ == "__main__":
     unittest.main()

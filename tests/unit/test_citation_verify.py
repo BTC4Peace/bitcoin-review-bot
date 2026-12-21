@@ -379,6 +379,71 @@ class CitationVerifyTests(unittest.TestCase):
             self.assertEqual(len(oob_fix_issues), 1)
             self.assertEqual(oob_fix_issues[0].kind, "out_of_bounds")
 
+    def test_pr54_multi_citation_clause_isolation_and_lowercase_call_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            py_lines = ["# pad"] * 260
+            py_lines[21] = "NSEEDS=512"
+            py_lines[23] = "MAX_SEEDS_PER_ASN = {"
+            py_lines[26] = "}"
+            py_lines[31] = "PATTERN_IPV6 = re.compile(r'^\\[([\\da-f:]+)]:(\\d{1,5})$', re.IGNORECASE)"
+            py_lines[56] = "def parseline(line: str):"
+            py_lines[74] = "        m = PATTERN_IPV6.match(sline[0])"
+            py_lines[93] = "            ipstr = m.group(1)"
+            py_lines[96] = "            sortkey = ipstr"
+            py_lines[138] = "def dedup(ips: list[dict]) -> list[dict]:"
+            py_lines[145] = "    return list(d.values())"
+            py_lines[147] = "def filtermultiport(ips: list[dict]) -> list[dict]:"
+            py_lines[152] = "    return [v[0] for (_, v) in hist.items()]"
+            py_lines[160] = "def filterbyasn(asmap, ips, max_per_asn, max_per_net):"
+            py_lines[176] = "        asn = asmap.lookup(ip['ip'])"
+            py_lines[187] = "    result.extend(ips_onion[0:max_per_net])"
+            py_lines[189] = "    result.extend(ips_cjdns[0:max_per_net])"
+            py_lines[229] = "    ips = dedup(ips)"
+            py_lines[248] = "    ips = [ip for ip in ips if PATTERN_AGENT.match(ip['agent'])]"
+            py_lines[251] = "    ips.sort(key=lambda x: (x['uptime'], x['lastsuccess'], x['ip']), reverse=True)"
+            py_lines[256] = "    ips = filterbyasn(asmap, ips, MAX_SEEDS_PER_ASN, NSEEDS)"
+
+            head_sha = _init_repo(
+                repo,
+                {"contrib/seeds/makeseeds.py": "\n".join(py_lines) + "\n"},
+            )
+
+            # Exact PR #54 multi-citation paragraph must produce ZERO false positives
+            clean_pr54 = (
+                "**Operational note:** `dedup()` (`contrib/seeds/makeseeds.py:139-146`) collapses `(ip, port)` "
+                "by strictly larger `lastsuccess` *before* enforcing `minblocks`/`service`/`uptime`/`PATTERN_AGENT` "
+                "filters (`contrib/seeds/makeseeds.py:230-249`), does not canonicalize IPv6 text (`PATTERN_IPV6` "
+                "is case-insensitive at `contrib/seeds/makeseeds.py:32`, while `parseline` keeps raw `ipstr`/`sortkey` "
+                "in `contrib/seeds/makeseeds.py:94,97`, so differing IPv6 formatting across crawlers bypasses "
+                "`dedup()` and `filtermultiport()` in `contrib/seeds/makeseeds.py:139-146,148-153`), and global "
+                "ranking by `(uptime, lastsuccess, ip)` descending (`contrib/seeds/makeseeds.py:252`) feeds "
+                "`filterbyasn()` where Onion/I2P/CJDNS slices have no ASN cap up to `NSEEDS = 512` "
+                "(`contrib/seeds/makeseeds.py:188-190`, unlike clearnet `MAX_SEEDS_PER_ASN` at "
+                "`contrib/seeds/makeseeds.py:24-27,177`). Maintainers should confirm against `parseline()` "
+                "(`contrib/seeds/makeseeds.py:57-137`).\n"
+            )
+            self.assertEqual(
+                verify_review_citations(clean_pr54, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # Genuine drift on explicit lowercase function call `dedup()` MUST still be caught
+            drifted_call = "- `dedup()` (`contrib/seeds/makeseeds.py:130-135`) collapses duplicates.\n"
+            call_issues = verify_review_citations(drifted_call, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in call_issues], ["contrib/seeds/makeseeds.py:130-135"])
+            self.assertEqual(call_issues[0].kind, "symbol_mismatch")
+            self.assertIn(139, call_issues[0].suggested_lines)
+
+            # Genuine drift on `MAX_SEEDS_PER_ASN` after `, unlike` MUST still be caught
+            drifted_right = (
+                "- Slices have no cap (`contrib/seeds/makeseeds.py:188-190`, "
+                "unlike `MAX_SEEDS_PER_ASN` at `contrib/seeds/makeseeds.py:10`).\n"
+            )
+            right_issues = verify_review_citations(drifted_right, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in right_issues], ["contrib/seeds/makeseeds.py:10"])
+            self.assertIn(24, right_issues[0].suggested_lines)
+
 
 if __name__ == "__main__":
     unittest.main()

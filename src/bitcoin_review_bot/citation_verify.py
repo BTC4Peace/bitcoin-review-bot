@@ -30,6 +30,14 @@ _INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
 _QUOTED_LITERAL_RE = re.compile(r'(["\'])([^"\'\r\n]{4,80})\1')
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:\.[ \t]+|;[ \t]+|[ \t]+—[ \t]+|[ \t]+\|[ \t]+)")
+_SUBCLAUSE_SPLIT_RE = re.compile(
+    r",\s+(?:while|whereas|where|unlike|although|though|but|so|since|because|when|which)\b",
+    re.IGNORECASE,
+)
+_PAREN_OPEN_BEFORE_RE = re.compile(
+    r"\(\s*(?:(?:see|at|in|from|e\.g\.?,?)\s+)*$",
+    re.IGNORECASE,
+)
 _CONJUNCTION_ONLY_RE = re.compile(r"^[ \t`()'\".,/]*(?:and|or|,|/|&|–|-)?[ \t`()'\".,/]*$", re.IGNORECASE)
 _REFUTATION_BEFORE_RE = re.compile(
     r"\b(?:mis-?cited|wrong\s+line|incorrect(?:ly)?\s+cited|stale\s+(?:line|citation)|"
@@ -426,6 +434,9 @@ def _extract_anchors_from_code_spans(
     *,
     exclude_start: int = -1,
     exclude_end: int = -1,
+    prev_grp_end: int = -1,
+    next_grp_start: int = -1,
+    line: str = "",
 ) -> tuple[_Anchor, ...]:
     """Extract verifiable code symbol and quoted string anchors from pre-parsed full-line code spans."""
     anchors: list[_Anchor] = []
@@ -436,6 +447,31 @@ def _extract_anchors_from_code_spans(
             continue
         if exclude_start >= 0 and sp_start < exclude_end and sp_end > exclude_start:
             continue
+        # Between two adjacent citation groups, avoid stealing anchors that belong to the neighbor.
+        if (
+            exclude_end >= 0
+            and next_grp_start >= 0
+            and sp_start >= exclude_end
+            and sp_end <= next_grp_start
+        ):
+            dist_to_cur = sp_start - exclude_end
+            dist_to_next = next_grp_start - sp_end
+            if dist_to_next < dist_to_cur:
+                continue
+        if (
+            exclude_start >= 0
+            and prev_grp_end >= 0
+            and sp_start >= prev_grp_end
+            and sp_end <= exclude_start
+        ):
+            dist_to_prev = sp_start - prev_grp_end
+            dist_to_cur = exclude_start - sp_end
+            if (
+                dist_to_prev <= 6
+                and dist_to_prev < dist_to_cur
+                and (not line or not _SUBCLAUSE_SPLIT_RE.search(line[prev_grp_end:sp_start]))
+            ):
+                continue
         code = raw_code.strip()
         if not code or len(code) > 120:
             continue
@@ -457,12 +493,17 @@ def _extract_anchors_from_code_spans(
                 seen.add((lit_full, True))
                 anchors.append(_Anchor(text=lit_full, is_literal=True))
 
-        # 2. Distinctive identifiers (skip pure file names like util.py)
+        # 2. Distinctive identifiers and explicit function calls `foo()` (skip pure file names like util.py)
         if _FILE_LIKE_CODE_RE.fullmatch(code):
             continue
         for m_id in _IDENTIFIER_RE.finditer(code):
             ident = m_id.group(0)
-            if _is_distinctive_identifier(ident) and (ident, False) not in seen:
+            is_explicit_call = (
+                len(ident) >= 4
+                and ident.lower() not in _STOPWORD_IDENTIFIERS
+                and code[m_id.end() :].lstrip().startswith("(")
+            )
+            if (_is_distinctive_identifier(ident) or is_explicit_call) and (ident, False) not in seen:
                 seen.add((ident, False))
                 anchors.append(_Anchor(text=ident, is_literal=False))
 
@@ -615,27 +656,67 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                 last_sep = m_sep
             clause_start = left_limit + (last_sep.end() if last_sep is not None else 0)
             clause_start = max(clause_start, grp_start - 140)
+            # Also honor sub-clause transitions (", while", ", unlike", etc.) when a previous citation precedes us.
+            if g_idx > 0:
+                left_sub = None
+                for m_sub in _SUBCLAUSE_SPLIT_RE.finditer(line[clause_start:grp_start]):
+                    left_sub = m_sub
+                if left_sub is not None:
+                    clause_start = clause_start + left_sub.end()
 
             right_text = line[grp_end:right_limit]
             first_sep = _CLAUSE_SPLIT_RE.search(right_text)
             clause_end = grp_end + (first_sep.start() if first_sep is not None else len(right_text))
             clause_end = min(clause_end, grp_end + 140)
+            right_sub = _SUBCLAUSE_SPLIT_RE.search(line[grp_end:clause_end])
+            if right_sub is not None:
+                clause_end = grp_end + right_sub.start()
+            # When the citation is inside parentheses `(... `path:line`)`, stop right-hand anchor lookup
+            # at the closing `)` unless this is a bold heading (`**Title (`path:line`):** ...`) with no
+            # competing citation on the same line.
+            if _PAREN_OPEN_BEFORE_RE.search(line[clause_start:grp_start]):
+                close_paren_rel = line[grp_end:clause_end].find(")")
+                if close_paren_rel != -1:
+                    after_close = line[grp_end + close_paren_rel + 1 :].lstrip("*_` \t")
+                    is_solo_heading_cit = (g_idx + 1 >= len(groups)) and after_close.startswith(":")
+                    if not is_solo_heading_cit:
+                        clause_end = grp_end + close_paren_rel
 
             clause = line[clause_start:clause_end]
+            prev_competitor_end = (
+                grp_bounds[g_idx - 1][1]
+                if g_idx > 0 and clause_start <= grp_bounds[g_idx - 1][1]
+                else -1
+            )
+            next_competitor_start = (
+                grp_bounds[g_idx + 1][0]
+                if g_idx + 1 < len(groups) and clause_end >= grp_bounds[g_idx + 1][0]
+                else -1
+            )
             anchors = _extract_anchors_from_code_spans(
                 line_code_spans,
                 clause_start,
                 clause_end,
                 exclude_start=grp_start,
                 exclude_end=grp_end,
+                prev_grp_end=prev_competitor_end,
+                next_grp_start=next_competitor_start,
+                line=line,
             )
 
             rel_path_grp = grp[0].group("path")
+            has_intervening_code_span = any(
+                sp_start >= left_limit and sp_end <= grp_start
+                for sp_start, sp_end, _ in line_code_spans
+            )
             if (
                 not anchors
                 and prev_group_rel_path == rel_path_grp
                 and prev_group_anchors
                 and last_sep is None
+                and not has_intervening_code_span
+                and len(left_text.strip()) <= 40
+                and not _SUBCLAUSE_SPLIT_RE.search(left_text)
             ):
                 anchors = prev_group_anchors
             same_file_other = any(

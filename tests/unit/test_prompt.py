@@ -769,6 +769,30 @@ class PromptTests(unittest.TestCase):
         self.assertIn("<citation_mismatches>", CITATION_REPAIR_SYSTEM_PROMPT)
         self.assertIn("Triage:", CITATION_REPAIR_SYSTEM_PROMPT)
 
+    def test_sanitize_markdown_unescapes_echoed_prompt_tags_only_in_inline_code(self) -> None:
+        raw = (
+            "Confirmed by `&lt;audit_b>` and `&lt;audit_a>` against `&lt;diff>` and `&lt;overlapping_open_prs>`.\n"
+            "Outside code: &lt;audit_b> stays escaped, and `&lt;img src=x>` / `&lt;details>` stay escaped.\n"
+            "```md\n"
+            "`&lt;audit_b>` inside a code fence stays untouched\n"
+            "```\n"
+        )
+        cleaned = sanitize_markdown(raw)
+        self.assertIn("Confirmed by `<audit_b>` and `<audit_a>` against `<diff>` and `<overlapping_open_prs>`.", cleaned)
+        self.assertIn("Outside code: &lt;audit_b> stays escaped", cleaned)
+        self.assertIn("`&lt;img src=x>` / `&lt;details>` stay escaped.", cleaned)
+        self.assertIn("`&lt;audit_b>` inside a code fence stays untouched", cleaned)
+        # Strictly idempotent
+        self.assertEqual(sanitize_markdown(cleaned), cleaned)
+
+        # Judge prompts also instruct models to avoid echoing raw XML wrapper tags in public prose
+        for judge_prompt in (
+            SYNTHESIZER_PROMPT,
+            PRE_MERGE_SYNTHESIZER_PROMPT,
+            JUDGE_RECONCILE_SYSTEM_PROMPT,
+        ):
+            self.assertIn("never echo raw internal XML wrapper tags", judge_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
