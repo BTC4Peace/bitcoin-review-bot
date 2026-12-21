@@ -1,4 +1,4 @@
-name: Deep QA (Weekly & Manual)
+name: Weekly Mutation & Fuzzing
 
 on:
   schedule:
@@ -97,7 +97,7 @@ jobs:
         run: |
           pip install hypothesis==6.177.1
 
-      - name: Run extended nightly property fuzzing
+      - name: Run extended property fuzzing
         shell: bash
         run: |
           HYPOTHESIS_PROFILE=ci_nightly PYTHONPATH=src:companion:fuzzer BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER=1 python -m unittest discover -s tests/property -p "test_property_*.py" -v
