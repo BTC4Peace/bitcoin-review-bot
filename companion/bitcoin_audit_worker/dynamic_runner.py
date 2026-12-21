@@ -635,12 +635,25 @@ def _is_contrib_code_or_build(path: str) -> bool:
     return name == "cmakelists.txt" or lowered.endswith(_CONTRIB_CODE_OR_BUILD_SUFFIXES)
 
 
+_CPP_SOURCE_SUFFIXES: tuple[str, ...] = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".mm",
+    ".m",
+)
 _BLOCK_COMMENT_NONGREEDY = r"/\*(?:(?!\*/).)*\*/"
 _TRAIL_COMMENT = rf"(?://.*|{_BLOCK_COMMENT_NONGREEDY})?"
 _IWYU_INCLUDE_RE = re.compile(rf'^#\s*include\s*(?:<[^>\n]+>|"[^"\n]+")\s*{_TRAIL_COMMENT}$')
 _IWYU_FWD_DECL_RE = re.compile(
     r"^(?:namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{\s*)?"
-    rf"(?:class|struct|enum\s+class)\s+[A-Za-z_][A-Za-z0-9_]*\s*;\s*\}}?\s*{_TRAIL_COMMENT}$"
+    r"(?:class|struct|enum\s+class)\s+[A-Za-z_][A-Za-z0-9_]*"
+    rf"(?:\s*:\s*[A-Za-z_][A-Za-z0-9_:]*)?\s*;\s*\}}?\s*{_TRAIL_COMMENT}$"
 )
 _IWYU_NS_OPEN_RE = re.compile(rf"^namespace\s+[A-Za-z_][A-Za-z0-9_:]*\s*\{{\s*{_TRAIL_COMMENT}$")
 _IWYU_NS_CLOSE_RE = re.compile(rf"^\}}\s*{_TRAIL_COMMENT}$")
@@ -718,6 +731,38 @@ def _is_iwyu_or_comment_only_diff(
     if open_ns["+"] != 0 or open_ns["-"] != 0:
         return False
     return saw_change
+
+
+def _is_pure_iwyu_cpp_pr(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    changed_files: Sequence[str],
+) -> bool:
+    """Return True iff every C++ change is pure IWYU/forward-decl/comment and no build/asm/supp files changed.
+
+    Fails safe (returns False) if no C++ files changed, any build/CMake/asm/sanitizer-suppression
+    or unrecognized non-doc file changed, or any C++ file touches executable/macro/type-body lines.
+    """
+    cpp_files: list[str] = []
+    for raw in changed_files:
+        rel = _normalize_rel_path(raw)
+        if not rel:
+            continue
+        low = rel.lower()
+        if rel.startswith("test/sanitizer_suppressions/") or low.endswith(".supp"):
+            return False
+        if low.endswith(_CPP_SOURCE_SUFFIXES):
+            cpp_files.append(rel)
+            continue
+        if _is_doc_or_non_code_path(rel):
+            continue
+        if rel.startswith("test/functional/") and low.endswith(".py"):
+            continue
+        return False
+    if not cpp_files:
+        return False
+    return _is_iwyu_or_comment_only_diff(worktree_dir, base_sha, head_sha, cpp_files)
 
 
 def _is_doc_or_non_code_path(path: str) -> bool:
@@ -3115,6 +3160,7 @@ class DynamicRunner:
         }
         suite_results = _default_suites_payload(self.config)
         patch_applied = False
+        is_pure_iwyu_pr = False
         job_warnings: list[str] = []
 
         def _finalize(status: str, error: str = "") -> dict[str, Any]:
@@ -3183,6 +3229,7 @@ class DynamicRunner:
                 "head_sha": head_sha,
                 "suites_requested": suites_requested,
                 "patch_applied": patch_applied,
+                "iwyu_fast_path": is_pure_iwyu_pr,
                 "elapsed_s": elapsed_total,
                 "error": error,
                 "warnings": list(job_warnings),
@@ -3316,12 +3363,22 @@ class DynamicRunner:
             draft_compile_check=False,
             has_patch=False,
         )
-        high_risk_files = [p for p in norm_changed if mutation_runner.is_high_risk_cpp_path(p)]
-        is_high_risk_pr = bool(high_risk_files) and not _is_iwyu_or_comment_only_diff(
+        is_pure_iwyu_pr = change_class in ("full", "fuzz_only") and _is_pure_iwyu_cpp_pr(
             wt,
             base_sha,
             effective_head,
-            high_risk_files,
+            norm_changed,
+        )
+        high_risk_files = [p for p in norm_changed if mutation_runner.is_high_risk_cpp_path(p)]
+        is_high_risk_pr = (
+            bool(high_risk_files)
+            and not is_pure_iwyu_pr
+            and not _is_iwyu_or_comment_only_diff(
+                wt,
+                base_sha,
+                effective_head,
+                high_risk_files,
+            )
         )
         fuzz_secs = (
             self.config.fuzz_deep_seconds
@@ -3380,6 +3437,17 @@ class DynamicRunner:
             self.config.max_worker_ram_gb,
             self.config.min_host_free_ram_gb,
         )
+        if is_pure_iwyu_pr:
+            has_edited_func_py = any(
+                p.startswith("test/functional/") and p.lower().endswith(".py")
+                for p in norm_changed
+            )
+            logger.info(
+                "[job %s] pure IWYU/comment-only C++ diff detected; keeping primary build (all targets incl. fuzz), "
+                "clang_tidy, ctest_all, unit_stress, functional_all; skipping fuzz/valgrind/mutation/tsan%s.",
+                job_tag,
+                "" if has_edited_func_py else " and unedited flake_stress",
+            )
 
         # 1. Primary Build / Fast-path Symlink Guard (requires matching C++ tree stamp)
         warm_ready = self._has_warm_binaries_for_worktree(wt)
@@ -3526,10 +3594,16 @@ class DynamicRunner:
         want_bench = "bench_sanity" in requested_set and change_class == "full"
         want_unit = "unit_stress" in requested_set and change_class in ("unit_only", "full")
         want_func = "functional_all" in requested_set and change_class in ("framework_or_util", "full")
-        want_flake = "flake_stress" in requested_set and change_class in (
-            "functional_only",
-            "framework_or_util",
-            "full",
+        want_flake = (
+            "flake_stress" in requested_set
+            and change_class in ("functional_only", "framework_or_util", "full")
+            and (
+                not is_pure_iwyu_pr
+                or any(
+                    p.startswith("test/functional/") and p.lower().endswith(".py")
+                    for p in norm_changed
+                )
+            )
         )
 
         if want_ctest and self._remaining_s(deadline) > 0:
@@ -3745,6 +3819,7 @@ class DynamicRunner:
             "tsan_verify" in requested_set
             and self.config.tsan_enabled
             and change_class in ("unit_only", "full")
+            and not is_pure_iwyu_pr
         )
         if want_tsan and self._remaining_s(deadline) > 0:
             mem_ok, mem_reason = wait_for_host_memory(
@@ -3821,20 +3896,26 @@ class DynamicRunner:
         # 6. Coverage-guided fuzz pre-filter -> fuzz_smoke -> valgrind_fuzz -> optional post-merge cov refresh
         fuzz_targets = (
             self._collect_fuzz_targets(wt, norm_changed, effective_candidates)
-            if change_class in ("fuzz_only", "full")
+            if (change_class in ("fuzz_only", "full") and not is_pure_iwyu_pr)
             else []
         )
-        want_fuzz = "fuzz_smoke" in requested_set and change_class in ("fuzz_only", "full")
+        want_fuzz = (
+            "fuzz_smoke" in requested_set
+            and change_class in ("fuzz_only", "full")
+            and not is_pure_iwyu_pr
+        )
         want_fuzz_cov_req = (
             "fuzz_coverage" in requested_set
             and self.config.fuzz_coverage_enabled
             and bool(fuzz_targets)
             and change_class in ("fuzz_only", "full")
+            and not is_pure_iwyu_pr
         )
         want_mutation = (
             "mutation_test" in requested_set
             and self.config.mutation_enabled
             and change_class == "full"
+            and not is_pure_iwyu_pr
         )
         cov_covered_lines: dict[str, set[int]] = {}
         changed_lines_by_file: dict[str, set[int]] = {}
@@ -4077,6 +4158,7 @@ class DynamicRunner:
             and self.config.valgrind_fuzz_enabled
             and bool(valid_fuzz_targets)
             and change_class in ("fuzz_only", "full")
+            and not is_pure_iwyu_pr
         )
         if want_valgrind and self._remaining_s(deadline) > 0:
             new_seeds_by_target: dict[str, list[str]] | None = None

@@ -3488,6 +3488,313 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             )
             self.assertEqual(details_incomplete, ["0/2 reachable, diff=6/10 (60.0%)"])
 
+    def test_pure_iwyu_cpp_fast_path_skips_heavy_suites_and_preserves_rigor(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _is_pure_iwyu_cpp_pr
+        from bitcoin_audit_worker.git_sync import run_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            upstream.mkdir()
+            run_git(["init", "-b", "main"], cwd=upstream)
+            run_git(["config", "user.name", "Test"], cwd=upstream)
+            run_git(["config", "user.email", "test@example.com"], cwd=upstream)
+
+            (upstream / "src" / "policy").mkdir(parents=True)
+            (upstream / "ci" / "test").mkdir(parents=True)
+            (upstream / "test" / "functional").mkdir(parents=True)
+            (upstream / "test" / "sanitizer_suppressions").mkdir(parents=True)
+            (upstream / "src" / "policy" / "policy.h").write_text(
+                "#include <vector>\n#include <unused.h>\nint CheckPolicy(int x);\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "bitcoin-tx.cpp").write_text(
+                "#include <policy/policy.h>\nint main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (upstream / "ci" / "test" / "03_test_script.sh").write_text("echo ok\n", encoding="utf-8")
+            (upstream / "test" / "functional" / "feature_policy.py").write_text("def run(): pass\n", encoding="utf-8")
+            (upstream / "CMakeLists.txt").write_text("project(bitcoin)\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "base"], cwd=upstream)
+            base_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            # 1. Pure IWYU + scoped enum forward-decl + comment + ci/ script -> True
+            (upstream / "src" / "policy" / "policy.h").write_text(
+                "#include <vector>\n#include <cstdint>\nenum class TxoutType : uint8_t;\n// clean include\nint CheckPolicy(int x);\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "bitcoin-tx.cpp").write_text(
+                "#include <policy/policy.h>\n#include <string>\nint main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (upstream / "ci" / "test" / "03_test_script.sh").write_text("echo iwyu\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "pure iwyu"], cwd=upstream)
+            iwyu_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            self.assertTrue(
+                _is_pure_iwyu_cpp_pr(
+                    upstream,
+                    base_sha,
+                    iwyu_sha,
+                    ["src/policy/policy.h", "src/bitcoin-tx.cpp", "ci/test/03_test_script.sh"],
+                )
+            )
+            # Docs-only (0 C++ files) -> False
+            self.assertFalse(
+                _is_pure_iwyu_cpp_pr(upstream, base_sha, iwyu_sha, ["ci/test/03_test_script.sh"])
+            )
+
+            # 2. Pure IWYU C++ + edited functional test -> True (helper allows test/functional/*.py)
+            (upstream / "test" / "functional" / "feature_policy.py").write_text("def run(): return 1\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "iwyu plus func py"], cwd=upstream)
+            iwyu_plus_func_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            self.assertTrue(
+                _is_pure_iwyu_cpp_pr(
+                    upstream,
+                    base_sha,
+                    iwyu_plus_func_sha,
+                    [
+                        "src/policy/policy.h",
+                        "src/bitcoin-tx.cpp",
+                        "test/functional/feature_policy.py",
+                    ],
+                )
+            )
+
+            # 3. CMakeLists.txt or sanitizer suppression edit fails safe -> False
+            self.assertFalse(
+                _is_pure_iwyu_cpp_pr(
+                    upstream,
+                    base_sha,
+                    iwyu_sha,
+                    ["src/policy/policy.h", "CMakeLists.txt"],
+                )
+            )
+            self.assertFalse(
+                _is_pure_iwyu_cpp_pr(
+                    upstream,
+                    base_sha,
+                    iwyu_sha,
+                    ["src/policy/policy.h", "test/sanitizer_suppressions/tsan"],
+                )
+            )
+
+            # 4. Single executable C++ line change fails safe -> False
+            (upstream / "src" / "bitcoin-tx.cpp").write_text(
+                "#include <policy/policy.h>\n#include <string>\nint main() { return 1; }\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "real logic change"], cwd=upstream)
+            logic_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            run_git(["update-ref", "refs/pull/42/head", logic_sha], cwd=upstream)
+            self.assertFalse(
+                _is_pure_iwyu_cpp_pr(
+                    upstream,
+                    base_sha,
+                    logic_sha,
+                    ["src/policy/policy.h", "src/bitcoin-tx.cpp"],
+                )
+            )
+
+            # 5. DynamicRunner.run_job integration: pure IWYU skips fuzz/valgrind/mutation/tsan/unedited-flake
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_enabled=True,
+                fuzz_coverage_enabled=True,
+                valgrind_fuzz_enabled=True,
+                tsan_enabled=True,
+                compile_matrix_enabled=False,
+                clang_tidy_enabled=True,
+                mutation_enabled=True,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            all_suites = [
+                "ctest_all",
+                "unit_stress",
+                "functional_all",
+                "flake_stress",
+                "fuzz_smoke",
+                "fuzz_coverage",
+                "valgrind_fuzz",
+                "mutation_test",
+                "tsan_verify",
+                "clang_tidy",
+                "lint_check",
+            ]
+
+            def _run_case(case_id: str, head: str, changed: list[str]) -> tuple[dict, dict[str, int]]:
+                calls = {
+                    "build": 0,
+                    "tidy": 0,
+                    "ctest": 0,
+                    "unit": 0,
+                    "func": 0,
+                    "flake": 0,
+                    "tsan": 0,
+                    "fuzz_cov": 0,
+                    "fuzz_smoke": 0,
+                    "valgrind": 0,
+                    "mutation": 0,
+                }
+
+                def _b(*a, **kw):
+                    calls["build"] += 1
+                    return {"ran": True, "ok": True, "targets": list(kw.get("targets") or ["all"]), "elapsed_s": 0.1, "error_tail": ""}, False
+
+                def _tidy(*a, **kw):
+                    calls["tidy"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "warning_count": 0, "warnings": []}, False
+
+                def _ctest(*a, **kw):
+                    calls["ctest"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "total": 10, "passed": 10, "failed": 0, "failed_tests": []}, False
+
+                def _unit(*a, **kw):
+                    calls["unit"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "runs_per_suite": 5, "results": [{"suite": "policy_tests", "ok": True}]}, False
+
+                def _func(*a, **kw):
+                    calls["func"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "total": 1, "passed": 1, "skipped": 0, "failed": 0, "failed_tests": []}, False
+
+                def _flake(*a, **kw):
+                    calls["flake"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "runs_per_file": 5, "results": [{"test": "feature_policy.py", "ok": True}]}, False
+
+                def _tsan(*a, **kw):
+                    calls["tsan"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1}, False
+
+                def _fc(*a, **kw):
+                    calls["fuzz_cov"] += 1
+                    return (
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "timed_out": False,
+                            "elapsed_s": 0.1,
+                            "changed_lines_total": 1,
+                            "changed_lines_covered": 1,
+                            "coverage_pct": 100.0,
+                            "targets_checked": ["tx_pool"],
+                            "targets_reaching_changed_files": ["tx_pool"],
+                            "targets_filtered_out": [],
+                            "prefilter_complete": True,
+                            "error": "",
+                        },
+                        {"src/bitcoin-tx.cpp": {3}},
+                        False,
+                    )
+
+                def _fs(*a, **kw):
+                    calls["fuzz_smoke"] += 1
+                    return (
+                        {"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""},
+                        {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "seconds_per_target": 180, "results": [{"target": "tx_pool", "ok": True, "new_seeds_merged": 0, "new_seed_files": []}]},
+                        False,
+                        ["tx_pool"],
+                    )
+
+                def _vg(*a, **kw):
+                    calls["valgrind"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "results": [{"target": "tx_pool", "ok": True}]}, False
+
+                def _mut(*a, **kw):
+                    calls["mutation"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "total_mutants": 1, "killed": 1, "survived": 0, "timeout": 0, "unviable": 0}, False
+
+                with (
+                    _sandbox_safe_file_transport(upstream, head),
+                    mock.patch.object(runner, "_run_primary_build", side_effect=_b),
+                    mock.patch.object(runner, "_run_ctest_all", side_effect=_ctest),
+                    mock.patch.object(runner, "_run_unit_stress", side_effect=_unit),
+                    mock.patch.object(runner, "_run_functional_all", side_effect=_func),
+                    mock.patch.object(runner, "_run_flake_stress", side_effect=_flake),
+                    mock.patch.object(runner, "_run_fuzz_smoke", side_effect=_fs),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy", side_effect=_tidy),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_tsan_verify", side_effect=_tsan),
+                    mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=_fc),
+                    mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_valgrind_fuzz", side_effect=_vg),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test", side_effect=_mut),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.extract_diff_changed_lines", return_value={"src/bitcoin-tx.cpp": {3}}),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                ):
+                    res = runner.run_job(
+                        job_id=case_id,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head,
+                        has_prod_cpp_changes=True,
+                        suites=all_suites,
+                        changed_files=changed,
+                        candidate_tests={
+                            "unit": ["policy_tests"],
+                            "functional": ["feature_policy.py"],
+                            "fuzz": ["tx_pool"],
+                        },
+                    )
+                return res, calls
+
+            # Case A: pure IWYU PR -> keeps build/tidy/ctest/unit/func, skips flake/tsan/fuzz/valgrind/mutation
+            res_iwyu, calls_iwyu = _run_case(
+                "iwyu_only",
+                iwyu_sha,
+                ["src/policy/policy.h", "src/bitcoin-tx.cpp", "ci/test/03_test_script.sh"],
+            )
+            self.assertTrue(res_iwyu["all_passed"])
+            self.assertTrue(res_iwyu["iwyu_fast_path"])
+            self.assertEqual(calls_iwyu["build"], 1)
+            self.assertEqual(calls_iwyu["tidy"], 1)
+            self.assertEqual(calls_iwyu["ctest"], 1)
+            self.assertEqual(calls_iwyu["unit"], 1)
+            self.assertEqual(calls_iwyu["func"], 1)
+            self.assertEqual(calls_iwyu["flake"], 0)
+            self.assertEqual(calls_iwyu["tsan"], 0)
+            self.assertEqual(calls_iwyu["fuzz_cov"], 0)
+            self.assertEqual(calls_iwyu["fuzz_smoke"], 0)
+            self.assertEqual(calls_iwyu["valgrind"], 0)
+            self.assertEqual(calls_iwyu["mutation"], 0)
+
+            # Case B: pure IWYU C++ + edited test/functional/*.py -> still runs flake_stress
+            res_iwyu_func, calls_iwyu_func = _run_case(
+                "iwyu_plus_func",
+                iwyu_plus_func_sha,
+                ["src/policy/policy.h", "src/bitcoin-tx.cpp", "test/functional/feature_policy.py"],
+            )
+            self.assertTrue(res_iwyu_func["all_passed"])
+            self.assertTrue(res_iwyu_func["iwyu_fast_path"])
+            self.assertEqual(calls_iwyu_func["flake"], 1)
+            self.assertEqual(calls_iwyu_func["fuzz_smoke"], 0)
+            self.assertEqual(calls_iwyu_func["mutation"], 0)
+
+            # Case C: real logic edit -> full suite runs normally
+            res_logic, calls_logic = _run_case(
+                "real_logic",
+                logic_sha,
+                ["src/policy/policy.h", "src/bitcoin-tx.cpp"],
+            )
+            self.assertTrue(res_logic["all_passed"])
+            self.assertFalse(res_logic["iwyu_fast_path"])
+            self.assertEqual(calls_logic["flake"], 1)
+            self.assertEqual(calls_logic["tsan"], 1)
+            self.assertEqual(calls_logic["fuzz_cov"], 1)
+            self.assertEqual(calls_logic["fuzz_smoke"], 1)
+            self.assertEqual(calls_logic["valgrind"], 1)
+            self.assertEqual(calls_logic["mutation"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

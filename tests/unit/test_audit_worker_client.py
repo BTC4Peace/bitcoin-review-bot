@@ -1954,6 +1954,23 @@ class AuditWorkerClientTests(unittest.TestCase):
         ):
             self.assertFalse(_is_transient_poll_error(permanent), msg=permanent)
 
+    def test_format_dynamic_verification_renders_iwyu_fast_path_cleanly(self) -> None:
+        job = {
+            "status": "completed",
+            "all_passed": True,
+            "iwyu_fast_path": True,
+            "elapsed_s": 120.5,
+            "build": {"ran": True, "ok": True, "targets": ["all"], "elapsed_s": 40.0},
+            "suites": {
+                "ctest_all": {"ran": True, "ok": True, "timed_out": False, "total": 163, "passed": 163, "failed": 0, "elapsed_s": 60.0},
+                "fuzz_smoke": {"ran": False, "ok": True, "elapsed_s": 0.0, "results": []},
+            },
+        }
+        md, one_line = format_dynamic_verification(job)
+        self.assertIn("pure IWYU/comment-only C++ diff", md)
+        self.assertIn("ctest 163/163", one_line)
+        self.assertNotIn("0 reachable", one_line)
+
 
 if __name__ == "__main__":
     unittest.main()

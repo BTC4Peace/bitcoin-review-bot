@@ -382,6 +382,11 @@ def format_dynamic_verification(
         lines.append(f"Failure summary: {failure_summary}")
     if job_error:
         lines.append(f"Error: {job_error}")
+    if bool(data.get("iwyu_fast_path", False)):
+        lines.append(
+            "- **Fast-path**: pure IWYU/comment-only C++ diff (skipped fuzz/valgrind/mutation/TSan "
+            "and unedited flake stress; primary ASan/UBSan build still compiles all targets including fuzz binaries)"
+        )
 
     tail_cap = min(4096, max(512, max_bytes // 3))
 
