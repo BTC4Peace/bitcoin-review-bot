@@ -55,6 +55,7 @@ You are given untrusted diagnostic blocks wrapped in XML tags:
 
 TOOL BUDGET & READ-ONLY VERIFICATION:
 - You have read-only repository tools (`read_file`, `grep_code`, `list_dir`) at the reviewed repository checkout.
+- Use `read_file` ONLY for files inside the reviewed repository checkout (or staged context files listed in `<staged_context_files>`). NEVER call `read_file` on container or host paths appearing in `<worker_logs>` or `<bot_stats>` (such as `/data/work/...`, `/data/worktrees/...`, `/usr/...`, or `/tmp/...`).
 - Your read-only repository tool budget is **`post_review_max_rounds` (default 6 rounds)**. Batch independent `read_file` and `grep_code` calls in parallel and stop calling tools as soon as you have verified disputed Judge claims, dropped auditor findings, or suspicious citations.
 - Keep GitHub strictly read-only: NEVER attempt to post comments, update labels, create or edit pull requests, push branches, or modify repository files.
 

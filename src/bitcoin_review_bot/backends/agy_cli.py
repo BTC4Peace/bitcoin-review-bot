@@ -410,10 +410,20 @@ def _format_empty_agy_diagnostic(
         for item in denied[:3]:
             if isinstance(item, dict):
                 tname = item.get("tool") or item.get("name") or item.get("action")
+                raw_target = (
+                    item.get("target")
+                    or item.get("path")
+                    or item.get("file")
+                    or item.get("command")
+                )
                 if isinstance(tname, str) and tname.strip():
-                    tool_names.append(tname.strip()[:40])
+                    label = tname.strip()[:40]
+                    if isinstance(raw_target, str) and raw_target.strip():
+                        clean_target = " ".join(redact_secrets(raw_target).split())[:80]
+                        label = f"{label}({clean_target})"
+                    tool_names.append(label)
             elif isinstance(item, str) and item.strip():
-                tool_names.append(item.strip()[:40])
+                tool_names.append(redact_secrets(item).strip()[:80])
         if tool_names:
             parts.append(f"denied_actions={len(denied)}({','.join(tool_names)})")
         else:
@@ -424,7 +434,12 @@ def _format_empty_agy_diagnostic(
         parts.append(f"keys={keys_preview}")
     stderr_clean = " ".join(redact_secrets(stderr_text).split())
     if stderr_clean:
-        parts.append(f"stderr={stderr_clean[-200:]}")
+        stderr_preview = (
+            stderr_clean
+            if len(stderr_clean) <= 240
+            else f"{stderr_clean[:140]} ... {stderr_clean[-90:]}"
+        )
+        parts.append(f"stderr={stderr_preview}")
     if not parts:
         return "agy CLI returned an empty response."
     return f"agy CLI returned an empty response ({', '.join(parts)})."

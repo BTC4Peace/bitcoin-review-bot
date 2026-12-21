@@ -1139,6 +1139,30 @@ child.wait()
             self.assertNotIn("--resume", bad_cmd)
             self.assertNotIn("--yolo", bad_cmd)
 
+            # Denied-action diagnostic includes redacted target path and preserves both stderr head and tail
+            from bitcoin_review_bot.backends.agy_cli import _format_empty_agy_diagnostic
+            from bitcoin_review_bot.models import TokenUsage
+
+            long_stderr = (
+                "Permission required for read_file(/data/worktrees/dynamic/src/foo.cpp) "
+                + ("x" * 260)
+                + " Add an allow-rule under permissions.allow."
+            )
+            diag = _format_empty_agy_diagnostic(
+                {
+                    "status": "SUCCESS",
+                    "denied_actions": [
+                        {"tool": "read_file", "target": "/data/worktrees/dynamic/src/foo.cpp"}
+                    ],
+                },
+                usage=TokenUsage(completion=10, reasoning=5, total=15),
+                rounds_used=5,
+                stderr_text=long_stderr,
+            )
+            self.assertIn("read_file(/data/worktrees/dynamic/src/foo.cpp)", diag)
+            self.assertIn("Permission required for read_file(/data/worktrees/dynamic/src/foo.cpp)", diag)
+            self.assertIn("permissions.allow.", diag)
+
 
 if __name__ == "__main__":
     unittest.main()
