@@ -212,8 +212,8 @@ def build_fuzz_nosan_cmake_configure_cmd(
         "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
         "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
         "-DBUILD_FOR_FUZZING=ON",
         "-DSANITIZERS=fuzzer",
         f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
@@ -277,8 +277,8 @@ def build_cov_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-fprofile-instr-generate -fcoverage-mapping",
         "-DCMAKE_CXX_FLAGS=-fprofile-instr-generate -fcoverage-mapping",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
         "-DBUILD_FOR_FUZZING=ON",
         f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
         "-DCMAKE_JOB_POOL_COMPILE=compile",
@@ -1373,7 +1373,13 @@ def run_valgrind_fuzz(
         )
 
     rc, build_out, timed_out, _ = _exec_subproc(
-        ["cmake", "--build", str(vg_build_dir)],
+        [
+            "cmake",
+            "--build",
+            str(vg_build_dir),
+            "-j",
+            str(max(1, int(config.build_jobs))),
+        ],
         cwd=worktree_dir,
         env=env,
         timeout_s=min(build_cap_s, max(1.0, rem)),
@@ -1927,7 +1933,13 @@ def run_fuzz_coverage(
 
         try:
             rc, _out, timed_out, _ = _exec_subproc(
-                ["cmake", "--build", str(cov_build_dir)],
+                [
+                    "cmake",
+                    "--build",
+                    str(cov_build_dir),
+                    "-j",
+                    str(max(1, int(config.build_jobs))),
+                ],
                 cwd=worktree_dir,
                 env=env,
                 timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem)),

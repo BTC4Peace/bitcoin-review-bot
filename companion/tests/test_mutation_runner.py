@@ -443,6 +443,10 @@ class TestMutationRunner(unittest.TestCase):
                 _mutation_env(cfg),
             ):
                 self.assertEqual(env.get("CCACHE_COMPILERCHECK"), "content")
+                self.assertEqual(
+                    env.get("CCACHE_SLOPPINESS"),
+                    "include_file_mtime,include_file_ctime,time_macros",
+                )
                 self.assertEqual(env.get("CCACHE_DIR"), str(cfg.ccache_dir))
 
     def test_boost_run_test_list_content_filtering_and_colon_separator(self) -> None:

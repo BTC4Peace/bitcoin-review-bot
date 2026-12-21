@@ -19,7 +19,7 @@ from bitcoin_audit_worker.git_sync import (
     apply_patch_index,
     run_git,
 )
-from bitcoin_audit_worker.proc_utils import scrub_subprocess_env
+from bitcoin_audit_worker.proc_utils import DEFAULT_CCACHE_SLOPPINESS, scrub_subprocess_env
 
 logger = logging.getLogger("bitcoin_audit_worker.mutation")
 
@@ -368,6 +368,7 @@ def _mutation_env(config: Any) -> dict[str, str]:
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
     env["CCACHE_COMPILERCHECK"] = "content"
+    env["CCACHE_SLOPPINESS"] = DEFAULT_CCACHE_SLOPPINESS
     return env
 
 
@@ -669,7 +670,15 @@ def run_mutation_test(
         build_targets = ["bitcoind", "bitcoin-cli"] if use_functional_kill else ["test_bitcoin"]
         try:
             rc, build_out, timed_out, _ = _exec_subproc(
-                ["cmake", "--build", str(mutation_build_dir), "--target", *build_targets],
+                [
+                    "cmake",
+                    "--build",
+                    str(mutation_build_dir),
+                    "--target",
+                    *build_targets,
+                    "-j",
+                    str(max(1, int(config.build_jobs))),
+                ],
                 cwd=mutation_wt,
                 env=env,
                 timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),

@@ -75,6 +75,8 @@ class DeployAndConfigTests(unittest.TestCase):
         docker_compose_txt = (_PROJECT_ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
         docker_env_example_txt = (_PROJECT_ROOT / "deploy" / "docker" / ".env.example").read_text(encoding="utf-8")
         for compose_needle in (
+            'WORKER_BUILD_JOBS: "${WORKER_BUILD_JOBS:-6}"',
+            'WORKER_CCACHE_MAX_GB: "${WORKER_CCACHE_MAX_GB:-50}"',
             'WORKER_FUZZ_SECONDS: "${WORKER_FUZZ_SECONDS:-180}"',
             'WORKER_FUZZ_DEEP_SECONDS: "${WORKER_FUZZ_DEEP_SECONDS:-300}"',
             'WORKER_FUNCTIONAL_SCOPE: "${WORKER_FUNCTIONAL_SCOPE:-candidate}"',
@@ -85,6 +87,8 @@ class DeployAndConfigTests(unittest.TestCase):
         ):
             self.assertIn(compose_needle, docker_compose_txt)
         for env_needle in (
+            "WORKER_BUILD_JOBS=6",
+            "WORKER_CCACHE_MAX_GB=50",
             "WORKER_FUZZ_SECONDS=180",
             "WORKER_FUZZ_DEEP_SECONDS=300",
             "WORKER_FUNCTIONAL_SCOPE=candidate",

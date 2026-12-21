@@ -18,6 +18,7 @@ from typing import Any
 
 from bitcoin_audit_worker.git_sync import _remove_tree, run_git
 from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_CCACHE_SLOPPINESS,
     _effective_ram_limits_mb,
     read_host_memory_mb,
     scrub_subprocess_env,
@@ -130,6 +131,7 @@ def _base_ccache_env(config: Any) -> dict[str, str]:
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
     env["CCACHE_COMPILERCHECK"] = "content"
+    env["CCACHE_SLOPPINESS"] = DEFAULT_CCACHE_SLOPPINESS
     return env
 
 
@@ -160,8 +162,8 @@ def build_tsan_cmake_configure_cmd(
         "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
         "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
         "-DSANITIZERS=thread",
         "-DBUILD_GUI=OFF",
         "-DENABLE_WALLET=ON",
@@ -342,7 +344,13 @@ def run_tsan_verify(
         )
 
     rc, build_out, timed_out, _ = _exec_subproc(
-        ["cmake", "--build", str(tsan_build_dir)],
+        [
+            "cmake",
+            "--build",
+            str(tsan_build_dir),
+            "-j",
+            str(max(1, int(config.build_jobs))),
+        ],
         cwd=worktree_dir,
         env=env,
         timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
@@ -1067,7 +1075,13 @@ def _run_compile_matrix_tree(
         )
 
     rc, build_out, timed_out, _ = _exec_subproc(
-        ["cmake", "--build", str(build_dir)],
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "-j",
+            str(max(1, int(config.build_jobs))),
+        ],
         cwd=worktree_dir,
         env=env,
         timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem)),

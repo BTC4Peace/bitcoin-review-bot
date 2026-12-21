@@ -20,6 +20,7 @@ logger = logging.getLogger("bitcoin_audit_worker.proc_utils")
 MAX_TAIL_BYTES = 8_192
 DEFAULT_MAX_CAPTURE_BYTES = 512 * 1024
 DEFAULT_CHILD_OOM_SCORE_ADJ = 900
+DEFAULT_CCACHE_SLOPPINESS = "include_file_mtime,include_file_ctime,time_macros"
 OOM_GUARD_RETURN_CODE = -9
 RAM_WATCHDOG_POLL_S = 0.5
 

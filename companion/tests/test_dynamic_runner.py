@@ -383,6 +383,10 @@ class TestParsersAndHelpers(unittest.TestCase):
             self.assertEqual(env["QT_QPA_PLATFORM"], "minimal")
             self.assertEqual(env["CCACHE_DIR"], str(cfg.ccache_dir))
             self.assertEqual(env["CCACHE_MAXSIZE"], "80G")
+            self.assertEqual(
+                env["CCACHE_SLOPPINESS"],
+                "include_file_mtime,include_file_ctime,time_macros",
+            )
 
             primary_cmd = build_primary_cmake_configure_cmd(cfg.worktree_dir, cfg.build_dir, cfg)
             self.assertIn("-DBUILD_GUI=ON", primary_cmd)
@@ -391,16 +395,45 @@ class TestParsersAndHelpers(unittest.TestCase):
             self.assertIn("-DWITH_ZMQ=ON", primary_cmd)
             self.assertIn(f"-DSANITIZERS={cfg.sanitizers}", primary_cmd)
             self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", primary_cmd)
-            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
-            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
-            self.assertFalse(any("-g1" in arg for arg in primary_cmd))
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", primary_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", primary_cmd)
 
             fuzz_cmd = build_fuzz_cmake_configure_cmd(cfg.worktree_dir, cfg.fuzz_build_dir, cfg)
             self.assertIn("-DBUILD_FOR_FUZZING=ON", fuzz_cmd)
             self.assertIn("-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer", fuzz_cmd)
-            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", fuzz_cmd)
-            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", fuzz_cmd)
-            self.assertFalse(any("-g1" in arg for arg in fuzz_cmd))
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", fuzz_cmd)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", fuzz_cmd)
+
+    def test_cmake_build_commands_pass_explicit_jobs_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone", allow_local_repos=True))
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> tuple[int, str, bool, float]:
+                seen_cmds.append(list(cmd))
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_run):
+                runner._run_primary_build(wt, [], targets=["all"], deadline=time.monotonic() + 60.0)
+                runner._run_fuzz_build(wt, deadline=time.monotonic() + 60.0)
+                runner._build_optional_tree(root / "build-cov", ["cmake", "-S", str(wt)], label="cov", deadline=time.monotonic() + 60.0)
+
+            build_cmds = [c for c in seen_cmds if c[:2] == ["cmake", "--build"]]
+            self.assertEqual(len(build_cmds), 3)
+            for bcmd in build_cmds:
+                self.assertIn("-j", bcmd)
+                self.assertEqual(bcmd[bcmd.index("-j") + 1], "6")
 
     def test_run_subprocess_timeout_termination(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

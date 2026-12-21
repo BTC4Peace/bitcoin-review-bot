@@ -31,6 +31,7 @@ from bitcoin_audit_worker.git_sync import (
 )
 from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_CCACHE_SLOPPINESS,
     DEFAULT_CHILD_OOM_SCORE_ADJ,
     DEFAULT_MAX_CAPTURE_BYTES,
     OOM_GUARD_RETURN_CODE,  # noqa: F401
@@ -463,6 +464,7 @@ def build_sanitizer_env(
     env["CCACHE_DIR"] = str(config.ccache_dir)
     env["CCACHE_MAXSIZE"] = f"{config.ccache_max_gb}G"
     env["CCACHE_COMPILERCHECK"] = "content"
+    env["CCACHE_SLOPPINESS"] = DEFAULT_CCACHE_SLOPPINESS
     return env
 
 
@@ -986,8 +988,8 @@ def build_primary_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-ftrivial-auto-var-init=pattern",
         "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=pattern",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DSANITIZERS={config.sanitizers}",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DDEBUG_LOCKCONTENTION -DRPC_DOC_CHECK -DABORT_ON_FAILED_ASSUME",
@@ -1029,8 +1031,8 @@ def build_fuzz_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS=-ftrivial-auto-var-init=pattern",
         "-DCMAKE_CXX_FLAGS=-ftrivial-auto-var-init=pattern",
-        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
-        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
+        "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer",
         "-DBUILD_FOR_FUZZING=ON",
         "-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DABORT_ON_FAILED_ASSUME",
@@ -1627,7 +1629,13 @@ class DynamicRunner:
                 True,
             )
 
-        build_cmd = ["cmake", "--build", str(self.config.build_dir)]
+        build_cmd = [
+            "cmake",
+            "--build",
+            str(self.config.build_dir),
+            "-j",
+            str(max(1, int(self.config.build_jobs))),
+        ]
         if list(targets) == ["fuzz"]:
             build_cmd.extend(["--target", "fuzz"])
         rc, build_out, timed_out, _ = _run_subprocess(
@@ -1713,7 +1721,13 @@ class DynamicRunner:
             )
 
         rc, build_out, timed_out, _ = _run_subprocess(
-            ["cmake", "--build", str(self.config.fuzz_build_dir)],
+            [
+                "cmake",
+                "--build",
+                str(self.config.fuzz_build_dir),
+                "-j",
+                str(max(1, int(self.config.build_jobs))),
+            ],
             cwd=worktree_dir,
             env=env,
             timeout_s=max(1.0, rem),
@@ -1796,7 +1810,19 @@ class DynamicRunner:
         rem = self._remaining_s(deadline)
         if rem <= 0:
             raise RuntimeError(f"{label} warm-up timeout exceeded before build")
-        rc, b_out, to, _ = _run_subprocess(["cmake", "--build", str(build_dir)], cwd=wt, env=env, timeout_s=max(1.0, rem), low_priority=True)
+        rc, b_out, to, _ = _run_subprocess(
+            [
+                "cmake",
+                "--build",
+                str(build_dir),
+                "-j",
+                str(max(1, int(self.config.build_jobs))),
+            ],
+            cwd=wt,
+            env=env,
+            timeout_s=max(1.0, rem),
+            low_priority=True,
+        )
         if to or rc != 0:
             raise RuntimeError(b_out or f"{label} warm-up build failed")
 
