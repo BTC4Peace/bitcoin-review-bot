@@ -21,15 +21,18 @@ from bitcoin_audit_worker.proc_utils import (
     _effective_ram_limits_mb,
     read_host_memory_mb,
     scrub_subprocess_env,
+    wait_for_host_memory,
 )
 
 logger = logging.getLogger("bitcoin_audit_worker.tsan_matrix")
 
 MAX_TAIL_BYTES = 8_192
 MAX_TIDY_DIAGNOSTICS = 50
-_CLANG_TIDY_MEM_PER_WORKER_MB = 2560.0
+_CLANG_TIDY_MEM_PER_WORKER_MB = 3456.0
 _CLANG_TIDY_HOST_SAFETY_BUFFER_MB = 512.0
 _CLANG_TIDY_WORKER_OVERHEAD_MB = 1024.0
+_CLANG_TIDY_MIN_SECONDS_PER_TU = 15.0
+_CLANG_TIDY_MAX_SCALED_TIMEOUT_S = 360.0
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
 
 _CTEST_SUMMARY_RE = re.compile(
@@ -600,11 +603,19 @@ def _compute_clang_tidy_workers(config: Any, tu_count: int) -> int:
     return max(1, min(cpu_cap, ram_cap))
 
 
+def _is_clang_tidy_oom_killed(rc: int, output: str) -> bool:
+    """Return True if a clang-tidy subprocess was terminated by OOM-GUARD or an OS signal."""
+    if "[OOM-GUARD]" in output:
+        return True
+    return rc < 0 or rc == 137
+
+
 def _default_clang_tidy_result() -> dict[str, Any]:
     return {
         "ran": False,
         "ok": True,
         "timed_out": False,
+        "oom_guarded": False,
         "elapsed_s": 0.0,
         "files_checked": 0,
         "warning_count": 0,
@@ -796,21 +807,26 @@ def run_clang_tidy(
         base_cmd.append(f"--header-filter=({'|'.join(basenames)})$")
 
     tidy_started = time.monotonic()
-    tidy_deadline = min(deadline, tidy_started + float(config.clang_tidy_timeout_s))
+    base_tidy_timeout = max(1.0, float(config.clang_tidy_timeout_s))
+    scaled_tidy_timeout = max(
+        base_tidy_timeout,
+        min(_CLANG_TIDY_MAX_SCALED_TIMEOUT_S, _CLANG_TIDY_MIN_SECONDS_PER_TU * len(tu_args)),
+    )
+    tidy_deadline = min(deadline, tidy_started + scaled_tidy_timeout)
     tidy_env = _base_ccache_env(config)
     tidy_workers = _compute_clang_tidy_workers(config, len(tu_args))
     stop_event = threading.Event()
     os_err_holder: list[OSError] = []
 
-    def _run_single_tu(tu_path: str) -> tuple[str, bool, bool]:
+    def _run_single_tu(tu_path: str) -> tuple[str, str, bool, bool, bool]:
         if stop_event.is_set():
-            return "", True, False
+            return tu_path, "", True, False, False
         tu_rem = tidy_deadline - time.monotonic()
         if tu_rem <= 0:
             stop_event.set()
-            return "", True, False
+            return tu_path, "", True, False, False
         try:
-            _rc, tu_out, tu_to, _tu_el = _exec_subproc(
+            rc, tu_out, tu_to, _tu_el = _exec_subproc(
                 [*base_cmd, tu_path],
                 cwd=worktree_dir,
                 env=tidy_env,
@@ -820,11 +836,13 @@ def run_clang_tidy(
         except OSError as exc:
             stop_event.set()
             os_err_holder.append(exc)
-            return "", False, False
+            return tu_path, "", False, False, False
         if tu_to:
             stop_event.set()
-            return tu_out, True, False
-        return tu_out, False, True
+            return tu_path, tu_out, True, False, False
+        if _is_clang_tidy_oom_killed(rc, tu_out):
+            return tu_path, tu_out, False, False, True
+        return tu_path, tu_out, False, True, False
 
     if len(tu_args) == 1 or tidy_workers <= 1:
         tu_outcomes = [_run_single_tu(tu) for tu in tu_args]
@@ -832,19 +850,40 @@ def run_clang_tidy(
         with ThreadPoolExecutor(max_workers=tidy_workers) as pool:
             tu_outcomes = list(pool.map(_run_single_tu, tu_args))
 
-    if os_err_holder and not any(done for _o, _t, done in tu_outcomes):
+        oom_indices = [idx for idx, item in enumerate(tu_outcomes) if item[4]]
+        if oom_indices and not stop_event.is_set() and (tidy_deadline - time.monotonic()) > 5.0:
+            logger.warning(
+                "clang_tidy: %d/%d TU(s) hit OOM-GUARD at workers=%d; retrying sequentially (workers=1)...",
+                len(oom_indices),
+                len(tu_args),
+                tidy_workers,
+            )
+            min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+            mem_ok, _mem_reason = wait_for_host_memory(
+                min_free_gb,
+                max_wait_s=min(30.0, max(1.0, tidy_deadline - time.monotonic() - 5.0)),
+                suite_name="clang_tidy (workers=1 retry)",
+            )
+            if mem_ok:
+                for idx in oom_indices:
+                    if stop_event.is_set() or (tidy_deadline - time.monotonic()) <= 1.0:
+                        break
+                    tu_outcomes[idx] = _run_single_tu(tu_outcomes[idx][0])
+
+    if os_err_holder and not any(done for _p, _o, _t, done, _oom in tu_outcomes):
         res = _default_clang_tidy_result()
         res["error"] = f"clang-tidy unavailable: {os_err_holder[0]}"
         return res, False
 
-    timed_out = any(to for _o, to, _done in tu_outcomes)
-    files_checked = sum(1 for _o, _to, done in tu_outcomes if done)
+    timed_out = any(to for _p, _o, to, _done, _oom in tu_outcomes)
+    oom_guarded = any(oom for _p, _o, _to, _done, oom in tu_outcomes)
+    files_checked = sum(1 for _p, _o, _to, done, _oom in tu_outcomes if done)
     elapsed = round(time.monotonic() - tidy_started, 3)
 
     diagnostics: list[dict[str, Any]] = []
     seen_diags: set[tuple[str, int, int, str]] = set()
     wt_prefix = str(worktree_dir).replace("\\", "/").rstrip("/") + "/"
-    for tu_out, _tu_to, _tu_done in tu_outcomes:
+    for _tu_path, tu_out, _tu_to, _tu_done, _tu_oom in tu_outcomes:
         if not tu_out:
             continue
         for line in tu_out.splitlines():
@@ -879,20 +918,23 @@ def run_clang_tidy(
         if len(diagnostics) >= MAX_TIDY_DIAGNOSTICS:
             break
 
+    err_msg = ""
+    if timed_out:
+        err_msg = f"clang-tidy timed out ({files_checked}/{len(selected_tus)} files checked)"
+    elif oom_guarded:
+        err_msg = f"clang-tidy OOM-guarded ({files_checked}/{len(selected_tus)} files checked)"
+
     return (
         {
             "ran": True,
             "ok": True,  # Advisory suite: tidy diagnostics never fail all_passed
             "timed_out": timed_out,
+            "oom_guarded": oom_guarded,
             "elapsed_s": elapsed,
-            "files_checked": files_checked if timed_out else len(selected_tus),
+            "files_checked": files_checked,
             "warning_count": len(diagnostics),
             "diagnostics": diagnostics,
-            "error": (
-                f"clang-tidy timed out ({files_checked}/{len(selected_tus)} files checked)"
-                if timed_out
-                else ""
-            ),
+            "error": err_msg,
         },
         timed_out,
     )

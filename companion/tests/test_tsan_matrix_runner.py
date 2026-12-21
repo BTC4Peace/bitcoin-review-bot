@@ -434,6 +434,13 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
         ):
             self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 67), 2)
 
+        # Even with 10.2GB free on a 12GB/9GB-cap host, never launch 3 parallel clang-tidy workers
+        with mock.patch(
+            "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
+            return_value=(11964.0, 10444.0),
+        ):
+            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 22), 2)
+
         with mock.patch(
             "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
             return_value=(8192.0, 4000.0),
@@ -447,6 +454,99 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
         ):
             self.assertEqual(_compute_clang_tidy_workers(cfg_32g, 67), 4)
             self.assertEqual(_compute_clang_tidy_workers(cfg_32g, 2), 2)
+
+    def test_clang_tidy_oom_guard_retries_sequentially_and_reports_persistent_oom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "src" / "a.cpp").write_text("int fa() { return 1; }\n", encoding="utf-8")
+            (upstream / "src" / "b.cpp").write_text("int fb() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add a and b"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+                max_worker_ram_gb=9,
+                min_host_free_ram_gb=2,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                cfg.build_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.build_dir / "compile_commands.json").write_text(
+                    json.dumps(
+                        [
+                            {"directory": str(cfg.build_dir), "command": "clang++ -c src/a.cpp", "file": str(wt / "src" / "a.cpp")},
+                            {"directory": str(cfg.build_dir), "command": "clang++ -c src/b.cpp", "file": str(wt / "src" / "b.cpp")},
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+
+                # Case 1: b.cpp hits OOM-GUARD during parallel run -> retried sequentially and succeeds
+                attempts: dict[str, int] = {"a.cpp": 0, "b.cpp": 0}
+
+                def fake_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    name = Path(cmd[-1]).name
+                    attempts[name] += 1
+                    if name == "b.cpp" and attempts[name] == 1:
+                        return -9, "[OOM-GUARD] Terminated subprocess group: child_rss=9228MB\n", False, 1.0
+                    if name == "b.cpp":
+                        return 0, f"{wt}/src/b.cpp:1:10: warning: recovered warning [bugprone-test]\n", False, 0.2
+                    return 0, "", False, 0.1
+
+                with (
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(11964.0, 10444.0)),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as wait_mock,
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
+                ):
+                    res_ok, to_ok = run_clang_tidy(
+                        wt,
+                        ["src/a.cpp", "src/b.cpp"],
+                        head_sha,
+                        new_head,
+                        cfg,
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertFalse(to_ok)
+                self.assertEqual(attempts, {"a.cpp": 1, "b.cpp": 2})
+                wait_mock.assert_called_once()
+                self.assertFalse(res_ok["oom_guarded"])
+                self.assertEqual(res_ok["files_checked"], 2)
+                self.assertEqual(res_ok["warning_count"], 1)
+                self.assertEqual(res_ok["diagnostics"][0]["file"], "src/b.cpp")
+                self.assertEqual(res_ok["error"], "")
+
+                # Case 2: persistent OOM-GUARD even on sequential retry reports honest files_checked and oom_guarded
+                def fake_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    name = Path(cmd[-1]).name
+                    if name == "b.cpp":
+                        return -9, "[OOM-GUARD] Terminated subprocess group\n", False, 1.0
+                    return 0, "", False, 0.1
+
+                with (
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(11964.0, 10444.0)),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_always_oom),
+                ):
+                    res_oom, to_oom = run_clang_tidy(
+                        wt,
+                        ["src/a.cpp", "src/b.cpp"],
+                        head_sha,
+                        new_head,
+                        cfg,
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertFalse(to_oom)
+                self.assertTrue(res_oom["oom_guarded"])
+                self.assertEqual(res_oom["files_checked"], 1)
+                self.assertIn("clang-tidy OOM-guarded (1/2 files checked)", res_oom["error"])
 
 
 if __name__ == "__main__":
