@@ -44,8 +44,9 @@ class TestFuzzDeepRunner(unittest.TestCase):
             nosan = build_fuzz_nosan_cmake_configure_cmd(cfg.worktree_dir, cfg.fuzz_nosan_build_dir, cfg)
             self.assertIn("-DBUILD_FOR_FUZZING=ON", nosan)
             self.assertIn("-DSANITIZERS=fuzzer", nosan)
-            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", nosan)
-            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", nosan)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", nosan)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", nosan)
+            self.assertFalse(any("-g1" in a or "-gline-tables-only" in a for a in nosan))
 
             vg = build_valgrind_cmake_configure_cmd(cfg.worktree_dir, cfg.valgrind_build_dir, cfg)
             self.assertIn("-DBUILD_FOR_FUZZING=ON", vg)
@@ -59,8 +60,9 @@ class TestFuzzDeepRunner(unittest.TestCase):
             cov = build_cov_cmake_configure_cmd(cfg.worktree_dir, cfg.cov_build_dir, cfg)
             self.assertIn("-DCMAKE_C_FLAGS=-fprofile-instr-generate -fcoverage-mapping", cov)
             self.assertIn("-DCMAKE_CXX_FLAGS=-fprofile-instr-generate -fcoverage-mapping", cov)
-            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", cov)
-            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -gline-tables-only -fno-omit-frame-pointer", cov)
+            self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", cov)
+            self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", cov)
+            self.assertFalse(any("-g1" in a or "-gline-tables-only" in a for a in cov))
 
             self.assertEqual(
                 normalize_cov_path("/data/worktrees/dynamic/src/txmempool.cpp", Path("/data/worktrees/dynamic")),
