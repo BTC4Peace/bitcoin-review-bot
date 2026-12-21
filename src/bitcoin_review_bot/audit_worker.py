@@ -30,7 +30,16 @@ _WAITING_JOB_STATUSES: frozenset[str] = frozenset({"queued", "warming"})
 _ACTIVE_JOB_STATUSES: frozenset[str] = frozenset({"queued", "warming", "running", "pending"})
 _TERMINAL_JOB_STATUSES: frozenset[str] = frozenset({"completed", "failed", "timed_out"})
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS = 3
+_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS = 12
+_MAX_TRANSIENT_POLL_BACKOFF_S = 30.0
+_POLL_ERROR_LOG_INTERVAL_S = 60.0
+
+
+def _transient_poll_backoff_s(consecutive_errors: int, poll_interval: float) -> float:
+    """Compute bounded exponential backoff for transient worker poll failures."""
+    base = max(0.01, float(poll_interval))
+    exp = min(max(0, int(consecutive_errors) - 1), 10)
+    return min(_MAX_TRANSIENT_POLL_BACKOFF_S, base * (2**exp))
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -1709,6 +1718,8 @@ class AuditWorkerClient:
         waited_in_queue = False
         last_wait_log_at = submitted_at
         consecutive_poll_errors = 0
+        first_poll_err_at = 0.0
+        last_poll_err_log_at = 0.0
 
         while True:
             now = time.monotonic()
@@ -1726,18 +1737,52 @@ class AuditWorkerClient:
                     deadline_monotonic=active_deadline,
                     allow_local_http=True,
                 )
-                consecutive_poll_errors = 0
+                if consecutive_poll_errors > 0:
+                    _log_worker(
+                        f"job {job_id[:8]} polling recovered after "
+                        f"{consecutive_poll_errors} transient error(s)"
+                    )
+                    consecutive_poll_errors = 0
+                    first_poll_err_at = 0.0
+                    last_poll_err_log_at = 0.0
             except TimeoutError as exc:
                 now_err = time.monotonic()
-                if now_err >= active_deadline or "exceeded deadline" in str(exc).lower():
+                err_text = redact_secrets(str(exc) or "request timed out", [token])
+                if now_err >= active_deadline or "exceeded deadline" in err_text.lower():
                     return _timeout_result(queued_only=(run_deadline is None))
                 consecutive_poll_errors += 1
+                if first_poll_err_at == 0.0:
+                    first_poll_err_at = now_err
                 if consecutive_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                    backoff_s = _transient_poll_backoff_s(consecutive_poll_errors, poll_interval)
+                    if (
+                        consecutive_poll_errors == 1
+                        or (now_err - last_poll_err_log_at) >= _POLL_ERROR_LOG_INTERVAL_S
+                    ):
+                        _log_worker(
+                            f"job {job_id[:8]} poll request timeout "
+                            f"({consecutive_poll_errors}/{_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS}, "
+                            f"backoff={backoff_s:.0f}s): {err_text}"
+                        )
+                        last_poll_err_log_at = now_err
                     sleep_rem = active_deadline - now_err
                     if sleep_rem > 0:
-                        time.sleep(min(poll_interval, sleep_rem))
+                        time.sleep(min(backoff_s, sleep_rem))
                     continue
-                return _timeout_result(queued_only=(run_deadline is None))
+                waited_err_s = max(0.0, now_err - first_poll_err_at)
+                poll_err_msg = (
+                    f"Dynamic job {job_id[:8]} polling failed after "
+                    f"{consecutive_poll_errors} consecutive request timeout(s) "
+                    f"over {waited_err_s:.0f}s: {err_text}"
+                )
+                _log_worker(poll_err_msg)
+                return DynamicVerificationResult(
+                    ok=False,
+                    ran=False,
+                    all_passed=False,
+                    build_ok=True,
+                    error=poll_err_msg,
+                )
             except Exception as exc:
                 err_text = redact_secrets(str(exc), [token])
                 now_err = time.monotonic()
@@ -1745,11 +1790,32 @@ class AuditWorkerClient:
                     return _timeout_result(queued_only=(run_deadline is None))
                 if _is_transient_poll_error(err_text):
                     consecutive_poll_errors += 1
+                    if first_poll_err_at == 0.0:
+                        first_poll_err_at = now_err
                     if consecutive_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                        backoff_s = _transient_poll_backoff_s(consecutive_poll_errors, poll_interval)
+                        if (
+                            consecutive_poll_errors == 1
+                            or (now_err - last_poll_err_log_at) >= _POLL_ERROR_LOG_INTERVAL_S
+                        ):
+                            _log_worker(
+                                f"job {job_id[:8]} transient poll error "
+                                f"({consecutive_poll_errors}/{_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS}, "
+                                f"backoff={backoff_s:.0f}s): {err_text}"
+                            )
+                            last_poll_err_log_at = now_err
                         sleep_rem = active_deadline - now_err
                         if sleep_rem > 0:
-                            time.sleep(min(poll_interval, sleep_rem))
+                            time.sleep(min(backoff_s, sleep_rem))
                         continue
+                    waited_err_s = max(0.0, now_err - first_poll_err_at)
+                    _log_worker(
+                        f"job {job_id[:8]} abandoning poll after "
+                        f"{consecutive_poll_errors} consecutive transient error(s) "
+                        f"over {waited_err_s:.0f}s: {err_text}"
+                    )
+                else:
+                    _log_worker(f"job {job_id[:8]} poll failed (non-transient): {err_text}")
                 return DynamicVerificationResult(
                     ok=False,
                     ran=False,
@@ -2140,6 +2206,7 @@ class AuditWorkerClient:
             )
 
         consecutive_repro_poll_errors = 0
+        last_repro_poll_err_log_at = 0.0
         while True:
             now = time.monotonic()
             active_deadline = run_deadline if run_deadline is not None else queue_deadline
@@ -2157,10 +2224,17 @@ class AuditWorkerClient:
                     deadline_monotonic=active_deadline,
                     allow_local_http=True,
                 )
-                consecutive_repro_poll_errors = 0
+                if consecutive_repro_poll_errors > 0:
+                    _log_worker(
+                        f"repro job {job_id[:8]} polling recovered after "
+                        f"{consecutive_repro_poll_errors} transient error(s)"
+                    )
+                    consecutive_repro_poll_errors = 0
+                    last_repro_poll_err_log_at = 0.0
             except TimeoutError as exc:
                 now_err = time.monotonic()
-                if now_err >= active_deadline or "exceeded deadline" in str(exc).lower():
+                err_text = redact_secrets(str(exc) or "request timed out", secrets)
+                if now_err >= active_deadline or "exceeded deadline" in err_text.lower():
                     if run_deadline is not None:
                         return _deadline_result(now_err, running=True)
                     return WorkerReproResult(
@@ -2179,10 +2253,25 @@ class AuditWorkerClient:
                     )
                 consecutive_repro_poll_errors += 1
                 if consecutive_repro_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                    backoff_s = _transient_poll_backoff_s(consecutive_repro_poll_errors, poll_interval)
+                    if (
+                        consecutive_repro_poll_errors == 1
+                        or (now_err - last_repro_poll_err_log_at) >= _POLL_ERROR_LOG_INTERVAL_S
+                    ):
+                        _log_worker(
+                            f"repro job {job_id[:8]} poll request timeout "
+                            f"({consecutive_repro_poll_errors}/{_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS}, "
+                            f"backoff={backoff_s:.0f}s): {err_text}"
+                        )
+                        last_repro_poll_err_log_at = now_err
                     sleep_rem = active_deadline - now_err
                     if sleep_rem > 0:
-                        time.sleep(min(poll_interval, sleep_rem))
+                        time.sleep(min(backoff_s, sleep_rem))
                     continue
+                _log_worker(
+                    f"repro job {job_id[:8]} abandoning poll after "
+                    f"{consecutive_repro_poll_errors} consecutive request timeout(s): {err_text}"
+                )
                 return WorkerReproResult(
                     ok=False,
                     ran=False,
@@ -2216,10 +2305,27 @@ class AuditWorkerClient:
                 if _is_transient_poll_error(err_text) and now_err < active_deadline:
                     consecutive_repro_poll_errors += 1
                     if consecutive_repro_poll_errors < _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS:
+                        backoff_s = _transient_poll_backoff_s(consecutive_repro_poll_errors, poll_interval)
+                        if (
+                            consecutive_repro_poll_errors == 1
+                            or (now_err - last_repro_poll_err_log_at) >= _POLL_ERROR_LOG_INTERVAL_S
+                        ):
+                            _log_worker(
+                                f"repro job {job_id[:8]} transient poll error "
+                                f"({consecutive_repro_poll_errors}/{_MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS}, "
+                                f"backoff={backoff_s:.0f}s): {err_text}"
+                            )
+                            last_repro_poll_err_log_at = now_err
                         sleep_rem = active_deadline - now_err
                         if sleep_rem > 0:
-                            time.sleep(min(poll_interval, sleep_rem))
+                            time.sleep(min(backoff_s, sleep_rem))
                         continue
+                    _log_worker(
+                        f"repro job {job_id[:8]} abandoning poll after "
+                        f"{consecutive_repro_poll_errors} consecutive transient error(s): {err_text}"
+                    )
+                else:
+                    _log_worker(f"repro job {job_id[:8]} poll failed (non-transient): {err_text}")
                 return WorkerReproResult(
                     ok=False,
                     ran=False,

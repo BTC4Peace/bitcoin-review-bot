@@ -223,6 +223,20 @@ class TestWorkerServer(unittest.TestCase):
                     self.assertTrue(body["ready"])
                     self.assertTrue(body["clone"]["present"])
 
+                    # 5b. Authenticated GET /v1/health?minimal=1 skips dynamic_manager.status()
+                    with unittest.mock.patch.object(
+                        server.dynamic_manager,
+                        "status",
+                        side_effect=AssertionError("dynamic_manager.status must not be called for ?minimal=1"),
+                    ):
+                        code_min, body_min = _http_call(port, "GET", "/v1/health?minimal=1", headers=auth_hdr)
+                    self.assertEqual(code_min, 200)
+                    self.assertEqual(
+                        body_min,
+                        {"status": "ok", "ready": True, "rag": {"state": "ready", "error": ""}},
+                    )
+                    self.assertNotIn("dynamic", body_min)
+
                     # 6. Full static + rag analyze
                     code, body = _http_call(
                         port,

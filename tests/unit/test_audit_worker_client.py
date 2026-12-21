@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -1970,6 +1971,100 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("pure IWYU/comment-only C++ diff", md)
         self.assertIn("ctest 163/163", one_line)
         self.assertNotIn("0 reachable", one_line)
+
+    def test_dynamic_poll_exponential_backoff_recovers_after_many_503s_and_fails_fast_on_404(self) -> None:
+        from bitcoin_review_bot.audit_worker import _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS
+
+        cfg = AuditWorkerConfig(
+            url="http://127.0.0.1:8787",
+            token_env="AUDIT_WORKER_TOKEN",
+            dynamic_enabled=True,
+            dynamic_poll_interval_s=5.0,
+            dynamic_timeout_s=600.0,
+        )
+        client = AuditWorkerClient(cfg)
+
+        # 1. Recovers after 6 consecutive HTTP 503 overload responses with exponential backoff (5, 10, 20, 30, 30, 30)
+        sleeps: list[float] = []
+        poll_seq: list[Any] = [
+            *[RuntimeError('HTTP 503: {"error": "Worker overloaded; retry shortly."}') for _ in range(6)],
+            {"job_id": "job_503_ok", "status": "completed", "all_passed": True, "build": {"ok": True}},
+        ]
+        with (
+            mock.patch.dict(os.environ, {"AUDIT_WORKER_TOKEN": "tok_503_test"}, clear=False),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "job_503_ok", "status": "running"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=poll_seq),
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep", side_effect=sleeps.append),
+        ):
+            res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+        self.assertTrue(res.ok)
+        self.assertTrue(res.ran)
+        self.assertTrue(res.all_passed)
+        self.assertEqual(sleeps, [5.0, 10.0, 20.0, 30.0, 30.0, 30.0])
+
+        # 2. Non-transient HTTP 404 (e.g. worker restarted) fails immediately on attempt 1
+        with (
+            mock.patch.dict(os.environ, {"AUDIT_WORKER_TOKEN": "tok_503_test"}, clear=False),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "job_404", "status": "running"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=RuntimeError("HTTP 404: Dynamic job not found")) as m_get,
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep") as m_sleep,
+        ):
+            res_404 = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+        self.assertFalse(res_404.ok)
+        self.assertFalse(res_404.ran)
+        self.assertEqual(m_get.call_count, 1)
+        self.assertEqual(m_sleep.call_count, 0)
+
+        # 3. Repeated per-request TimeoutError before active_deadline returns unavailable (ok=False, ran=False), not fake job timeout
+        with (
+            mock.patch.dict(os.environ, {"AUDIT_WORKER_TOKEN": "tok_503_test"}, clear=False),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "job_to", "status": "running"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=TimeoutError("read timed out")) as m_get_to,
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep"),
+        ):
+            res_to = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+        self.assertFalse(res_to.ok)
+        self.assertFalse(res_to.ran)
+        self.assertFalse(res_to.timed_out)
+        self.assertEqual(m_get_to.call_count, _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS)
+        self.assertIn("consecutive request timeout", res_to.error)
+
+        # 4. run_repro_verification also backs off and recovers after >3 transient 503 poll errors
+        repro_sleeps: list[float] = []
+        repro_seq: list[Any] = [
+            *[RuntimeError('HTTP 503: {"error": "Worker overloaded; retry shortly."}') for _ in range(5)],
+            {
+                "job_id": "repro_503_ok",
+                "status": "completed",
+                "repro_result": {
+                    "ok": True,
+                    "ran": True,
+                    "outcome": "REPRODUCED_REGRESSION",
+                    "mode": "unit_cpp",
+                    "target_file": "src/test/foo_tests.cpp",
+                    "test_case_name": "foo_repro",
+                },
+            },
+        ]
+        with (
+            mock.patch.dict(os.environ, {"AUDIT_WORKER_TOKEN": "tok_503_test"}, clear=False),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "repro_503_ok", "status": "running"}),
+            mock.patch("bitcoin_review_bot.audit_worker.get_json", side_effect=repro_seq),
+            mock.patch("bitcoin_review_bot.audit_worker.time.sleep", side_effect=repro_sleeps.append),
+        ):
+            rres = client.run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="unit_cpp",
+                target_file="src/test/foo_tests.cpp",
+                test_case_name="foo_repro",
+                test_code="BOOST_AUTO_TEST_CASE(foo_repro) {}",
+                timeout_s=180.0,
+            )
+        self.assertTrue(rres.ok)
+        self.assertEqual(rres.outcome, "REPRODUCED_REGRESSION")
+        self.assertEqual(repro_sleeps, [5.0, 10.0, 20.0, 30.0, 30.0])
 
 
 if __name__ == "__main__":

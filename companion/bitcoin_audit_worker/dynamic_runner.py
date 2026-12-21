@@ -5036,6 +5036,8 @@ class DynamicJobManager:
                 )
                 self._cond.notify_all()
 
+        if "fuzz_discovered" in cleared_targets:
+            self.idle_fuzzer.invalidate_discovered_cache()
         if can_resume_idle:
             self.idle_fuzzer.resume()
 

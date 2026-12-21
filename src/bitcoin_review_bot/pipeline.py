@@ -902,16 +902,46 @@ def run_review_pipeline(
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
-            cycle_events.append(f"dynamic: unavailable ({redact_secrets(dyn_res.error or 'error', extra_secrets)})")
+            dyn_err = redact_secrets(dyn_res.error or "error", extra_secrets)
+            cycle_events.append(f"dynamic: unavailable ({dyn_err})")
+            worker_fail_open = bool(cfg.audit_worker and cfg.audit_worker.fail_open)
+            if not worker_fail_open:
+                msg = f"Audit worker dynamic verification unavailable: {dyn_err}"
+                _log_pipeline(
+                    f"PR #{pr.number}: {msg} (fail_open=false; aborting before LLM audit).",
+                    extra_secrets,
+                )
+                return PipelineResult(
+                    pr_number=pr.number,
+                    degraded=True,
+                    ok=False,
+                    error=msg,
+                    preflight_failed=True,
+                    payload=payload,
+                    worker_result=worker_res,
+                    dynamic_result=dyn_res,
+                    bot_cycle_events=tuple(cycle_events),
+                )
+            _log_pipeline(
+                f"PR #{pr.number}: warning: dynamic verification unavailable (fail_open=true): {dyn_err}",
+                extra_secrets,
+            )
         elif dyn_res.ran and not dyn_res.all_passed:
             dyn_state = "timed_out" if dyn_res.timed_out else "failed"
-            cycle_events.append(
-                f"dynamic: {dyn_state} ({redact_secrets(dyn_res.summary_line or dyn_res.failure_summary or '', extra_secrets)})"
-            )
+            dyn_detail = redact_secrets(dyn_res.summary_line or dyn_res.failure_summary or "", extra_secrets)
+            cycle_events.append(f"dynamic: {dyn_state} ({dyn_detail})")
+            detail_suffix = f" ({dyn_detail})" if dyn_detail else ""
+            _log_pipeline(f"PR #{pr.number}: dynamic {dyn_state.upper()}{detail_suffix}.", extra_secrets)
         elif dyn_res.ran:
-            cycle_events.append(f"dynamic: ok ({redact_secrets(dyn_res.summary_line or '', extra_secrets)})")
+            dyn_detail = redact_secrets(dyn_res.summary_line or "", extra_secrets)
+            cycle_events.append(f"dynamic: ok ({dyn_detail})")
+            detail_suffix = f" ({dyn_detail})" if dyn_detail else ""
+            _log_pipeline(f"PR #{pr.number}: dynamic OK{detail_suffix}.", extra_secrets)
         else:
-            cycle_events.append(f"dynamic: skipped ({redact_secrets(dyn_res.summary_line or '', extra_secrets)})")
+            dyn_detail = redact_secrets(dyn_res.summary_line or "", extra_secrets)
+            cycle_events.append(f"dynamic: skipped ({dyn_detail})")
+            detail_suffix = f" ({dyn_detail})" if dyn_detail else ""
+            _log_pipeline(f"PR #{pr.number}: dynamic skipped{detail_suffix}.", extra_secrets)
 
     if (
         abort_on_target_compile_fail

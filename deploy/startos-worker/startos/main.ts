@@ -167,7 +167,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
             '        headers["Authorization"] = f"Bearer {tok}"',
             'except Exception:',
             '    pass',
-            'req = urllib.request.Request("http://127.0.0.1:8787/v1/health", headers=headers)',
+            'req = urllib.request.Request("http://127.0.0.1:8787/v1/health?minimal=1", headers=headers)',
             'try:',
             '    with urllib.request.urlopen(req, timeout=5) as resp:',
             '        body = resp.read().decode("utf-8", "replace")',

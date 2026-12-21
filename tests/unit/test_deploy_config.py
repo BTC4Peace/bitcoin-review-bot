@@ -77,6 +77,7 @@ class DeployAndConfigTests(unittest.TestCase):
         for compose_needle in (
             'WORKER_BUILD_JOBS: "${WORKER_BUILD_JOBS:-6}"',
             'WORKER_CCACHE_MAX_GB: "${WORKER_CCACHE_MAX_GB:-50}"',
+            '/v1/health?minimal=1',
             'WORKER_FUZZ_SECONDS: "${WORKER_FUZZ_SECONDS:-180}"',
             'WORKER_FUZZ_DEEP_SECONDS: "${WORKER_FUZZ_DEEP_SECONDS:-300}"',
             'WORKER_FUNCTIONAL_SCOPE: "${WORKER_FUNCTIONAL_SCOPE:-candidate}"',
@@ -242,6 +243,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIsNotNone(re.search(r"compileMatrixEnabled:\s*Value\.toggle\(\{[^}]*default:\s*false", cfg_worker_ts, re.DOTALL))
         self.assertIsNotNone(re.search(r"valgrindNewSeedsOnly:\s*Value\.toggle\(\{[^}]*default:\s*true", cfg_worker_ts, re.DOTALL))
 
+        self.assertIn("/v1/health?minimal=1", main_ts)
         for env_var in (
             "WORKER_DYNAMIC_ENABLED",
             "WORKER_BUILD_JOBS",

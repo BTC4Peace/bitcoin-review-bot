@@ -1649,6 +1649,95 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertFalse(any(seen_crash_in_replay))
             self.assertTrue((tx_disc / "crash_saved").is_file())
 
+    def test_idle_fuzzer_status_caches_discovered_seeds_async_and_crashes_by_mtime(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            IdleFuzzerController,
+            _count_discovered_seeds,
+            _save_private_crash,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            disc_dir = root / "fuzz_discovered"
+            (disc_dir / "tx_pool").mkdir(parents=True)
+            (disc_dir / "process_message").mkdir(parents=True)
+            for i in range(3):
+                (disc_dir / "tx_pool" / f"s{i}").write_bytes(b"a")
+            for i in range(2):
+                (disc_dir / "process_message" / f"p{i}").write_bytes(b"b")
+            self.assertEqual(_count_discovered_seeds(disc_dir), 5)
+            self.assertEqual(_count_discovered_seeds(root / "missing_dir"), 0)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                fuzz_discovered_dir=disc_dir,
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                idle_fuzz_enabled=False,
+            )
+            ctrl = IdleFuzzerController(cfg)
+
+            gate = threading.Event()
+            started = threading.Event()
+            seed_calls = 0
+
+            def slow_count(path: Path) -> int:
+                nonlocal seed_calls
+                seed_calls += 1
+                started.set()
+                gate.wait(timeout=3.0)
+                return _count_discovered_seeds(path)
+
+            with mock.patch("bitcoin_audit_worker.fuzz_deep_runner._count_discovered_seeds", side_effect=slow_count):
+                t0 = time.monotonic()
+                st1 = ctrl.status()
+                elapsed = time.monotonic() - t0
+                # First call returns immediately without blocking on slow disk walk
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(st1["discovered_seeds_total"], 0)
+                self.assertTrue(started.wait(timeout=2.0))
+                # Concurrent status call while refresh is in-flight does not spawn a second walk
+                _ = ctrl.status()
+                gate.set()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and ctrl.status()["discovered_seeds_total"] != 5:
+                    time.sleep(0.02)
+                self.assertEqual(ctrl.status()["discovered_seeds_total"], 5)
+                self.assertEqual(seed_calls, 1)
+
+            # Invalidation resets cached seed count
+            ctrl.invalidate_discovered_cache()
+            self.assertEqual(ctrl._discovered_seeds_cached, 0)
+            self.assertEqual(ctrl._discovered_seeds_cached_at, 0.0)
+
+            # Crash summary uses metadata signature: avoids re-parsing when unchanged, updates immediately on new crash
+            with mock.patch(
+                "bitcoin_audit_worker.fuzz_deep_runner.list_private_crashes",
+                wraps=list_private_crashes,
+            ) as spy_crashes:
+                self.assertEqual(ctrl.status()["crashes_found"], 0)
+                self.assertEqual(spy_crashes.call_count, 0)
+
+                art = root / "crash_art.bin"
+                art.write_bytes(b"\x01\x02")
+                _save_private_crash(
+                    fuzz_crashes_dir=cfg.fuzz_crashes_dir,
+                    target="tx_pool",
+                    commit_sha="a" * 40,
+                    reproduced=True,
+                    artifact_path=art,
+                    repro_command="FUZZ=tx_pool ./fuzz crash_art.bin",
+                    stack_tail="ERROR",
+                )
+                st_after = ctrl.status()
+                self.assertEqual(st_after["crashes_found"], 1)
+                self.assertEqual(spy_crashes.call_count, 1)
+                # Second call with unchanged crash dir skips list_private_crashes
+                st_again = ctrl.status()
+                self.assertEqual(st_again["crashes_found"], 1)
+                self.assertEqual(spy_crashes.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

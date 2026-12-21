@@ -461,13 +461,45 @@ def _count_discovered_seeds(fuzz_discovered_dir: Path) -> int:
     if not fuzz_discovered_dir.is_dir():
         return 0
     total = 0
-    try:
-        for entry in fuzz_discovered_dir.rglob("*"):
-            if entry.is_file():
-                total += 1
-    except OSError:
-        return total
+    stack: list[str] = [str(fuzz_discovered_dir)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return total
+
+
+def _crashes_dir_signature(fuzz_crashes_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """Return a cheap metadata signature of *.json files in fuzz_crashes_dir."""
+    if not fuzz_crashes_dir.is_dir():
+        return ()
+    entries: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(fuzz_crashes_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append((entry.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return ()
+    entries.sort()
+    return tuple(entries)
 
 
 def _default_minimized_reproducer() -> dict[str, Any]:
@@ -2399,6 +2431,13 @@ class IdleFuzzerController:
         self._crashes_found = 0
         self._last_crash_at = ""
         self._last_error = ""
+        self._discovered_seeds_cached = 0
+        self._discovered_seeds_cached_at = 0.0
+        self._discovered_refresh_in_flight = False
+        self._discovered_cache_gen = 0
+        self._crashes_sig_cached: tuple[tuple[str, int, int], ...] | None = None
+        self._crashes_count_cached = 0
+        self._crashes_last_at_cached = ""
         self._thread: threading.Thread | None = None
         if enabled:
             self._thread = threading.Thread(
@@ -2408,16 +2447,75 @@ class IdleFuzzerController:
             )
             self._thread.start()
 
-    def status(self) -> dict[str, Any]:
+    def invalidate_discovered_cache(self) -> None:
+        with self._lock:
+            self._discovered_cache_gen += 1
+            self._discovered_seeds_cached = 0
+            self._discovered_seeds_cached_at = 0.0
+
+    def _refresh_discovered_seeds_async(self) -> None:
+        with self._lock:
+            if self._stop_event.is_set() or self._discovered_refresh_in_flight:
+                return
+            self._discovered_refresh_in_flight = True
+            gen = self._discovered_cache_gen
+        discovered_dir = Path(self.config.fuzz_discovered_dir)
+
+        def _worker() -> None:
+            try:
+                count = _count_discovered_seeds(discovered_dir)
+                with self._lock:
+                    if self._discovered_cache_gen == gen:
+                        self._discovered_seeds_cached = count
+                        self._discovered_seeds_cached_at = time.monotonic()
+            finally:
+                with self._lock:
+                    self._discovered_refresh_in_flight = False
+
+        threading.Thread(
+            target=_worker,
+            name="discovered-seeds-refresh",
+            daemon=True,
+        ).start()
+
+    def _get_discovered_seeds_cached(self, *, ttl_s: float = 60.0) -> int:
+        now = time.monotonic()
+        with self._lock:
+            cached = self._discovered_seeds_cached
+            cached_at = self._discovered_seeds_cached_at
+        if cached_at > 0.0:
+            if (now - cached_at) >= ttl_s:
+                self._refresh_discovered_seeds_async()
+            return cached
+        # First call (or after clear_cache): trigger non-blocking refresh so /v1/health stays fast
+        self._refresh_discovered_seeds_async()
+        return cached
+
+    def _get_crashes_summary_cached(self) -> tuple[int, str]:
         crashes_dir = Path(self.config.fuzz_crashes_dir)
-        crash_info = list_private_crashes(crashes_dir)
-        crashes_count = crash_info["count"]
-        last_crash_at = (
-            str(crash_info["crashes"][0].get("found_at") or "")
-            if crash_info["crashes"]
-            else ""
-        )
-        discovered_total = _count_discovered_seeds(Path(self.config.fuzz_discovered_dir))
+        sig = _crashes_dir_signature(crashes_dir)
+        with self._lock:
+            if self._crashes_sig_cached == sig:
+                return self._crashes_count_cached, self._crashes_last_at_cached
+        if not sig:
+            count, last_at = 0, ""
+        else:
+            crash_info = list_private_crashes(crashes_dir)
+            count = int(crash_info["count"])
+            last_at = (
+                str(crash_info["crashes"][0].get("found_at") or "")
+                if crash_info["crashes"]
+                else ""
+            )
+        with self._lock:
+            self._crashes_sig_cached = sig
+            self._crashes_count_cached = count
+            self._crashes_last_at_cached = last_at
+        return count, last_at
+
+    def status(self) -> dict[str, Any]:
+        crashes_count, last_crash_at = self._get_crashes_summary_cached()
+        discovered_total = self._get_discovered_seeds_cached()
         with self._lock:
             return {
                 "enabled": bool(

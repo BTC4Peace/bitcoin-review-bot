@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 from bitcoin_audit_worker import __version__, fuzz_deep_runner, repro_runner
 from bitcoin_audit_worker.dynamic_runner import (
@@ -656,12 +657,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_origin():
             return
-        path = self.path.split("?", 1)[0]
-        authorized, minimal_health = self._check_auth(allow_proxy_health=(path == "/v1/health"))
+        path, _, query_str = self.path.partition("?")
+        authorized, minimal_proxy_health = self._check_auth(allow_proxy_health=(path == "/v1/health"))
         if not authorized:
             return
         if path == "/v1/health":
-            self._handle_health(minimal=minimal_health)
+            query_params = parse_qs(query_str, keep_blank_values=False) if query_str else {}
+            minimal_requested = any(
+                str(v).strip().lower() in ("1", "true", "yes")
+                for v in query_params.get("minimal", [])
+            )
+            self._handle_health(
+                minimal=minimal_proxy_health or minimal_requested,
+                authenticated=not minimal_proxy_health,
+            )
             return
         if path == "/v1/dynamic/fuzz/crashes":
             self._handle_get_fuzz_crashes()
@@ -680,7 +689,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         payload = fuzz_deep_runner.list_private_crashes(self.server.dynamic_manager.config.fuzz_crashes_dir)
         self._send_json(200, payload)
 
-    def _handle_health(self, *, minimal: bool = False) -> None:
+    def _handle_health(self, *, minimal: bool = False, authenticated: bool = True) -> None:
         rag_status = self.server.rag_engine.status()
         rag_state = rag_status.get("state", "idle")
         ready = rag_state == "ready"
@@ -695,7 +704,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             code = 503
 
         if minimal:
-            self._send_json(code, {"status": overall_status, "ready": ready})
+            if authenticated:
+                self._send_json(
+                    code,
+                    {
+                        "status": overall_status,
+                        "ready": ready,
+                        "rag": {
+                            "state": rag_state,
+                            "error": str(rag_status.get("error") or ""),
+                        },
+                    },
+                )
+            else:
+                self._send_json(code, {"status": overall_status, "ready": ready})
             return
 
         dyn_status = dict(self.server.dynamic_manager.status())

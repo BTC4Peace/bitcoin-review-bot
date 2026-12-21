@@ -1410,7 +1410,16 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(len(w_fail.dyn_calls), 1)
                     self.assertEqual(w_fail.dyn_calls[0]["candidate_fuzz_targets"], ("tx_pool",))
 
-            # 3. Worker outage -> fail-open warning banner
+            # 3. Worker outage with fail_open=True -> fail-open warning banner
+            cfg_dyn_open = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(
+                    url="http://127.0.0.1:8787",
+                    dynamic_enabled=True,
+                    fail_open=True,
+                ),
+            )
             w_out = _DynWorker(
                 DynamicVerificationResult(
                     ok=False,
@@ -1421,7 +1430,7 @@ class PipelineTests(unittest.TestCase):
                 )
             )
             res_out = run_review_pipeline(
-                cfg_dyn,
+                cfg_dyn_open,
                 pr,
                 backend_overrides={
                     "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
@@ -1438,6 +1447,54 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(res_out.help_wanted)
             self.assertIn("> ⚠️ **Dynamic Verification Unavailable:** connection refused", res_out.banner)
             self.assertIn("*Dynamic verification: unavailable (fail-open).*", res_out.final_markdown)
+
+            # 3b. When fail_open=False (default), dynamic unavailability (ok=False, ran=False) aborts before LLM calls
+            cfg_dyn_closed = cfg_dyn
+            stub_a_closed = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")])
+            stub_b_closed = _StubBackend("agy_cli", [_stage_ok("Audit B", "agy_cli", "B")])
+            res_closed = run_review_pipeline(
+                cfg_dyn_closed,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_closed, "agy_cli": stub_b_closed},
+                sync_clone=False,
+                worker_client=w_out,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertFalse(res_closed.ok)
+            self.assertTrue(res_closed.preflight_failed)
+            self.assertIn("connection refused", res_closed.error)
+            self.assertEqual(len(stub_a_closed.requests), 0)
+            self.assertEqual(len(stub_b_closed.requests), 0)
+
+            # 3c. Even with fail_open=False, a completed dynamic failure (ran=True, all_passed=False) still runs LLM audit
+            w_ran_fail = _DynWorker(
+                DynamicVerificationResult(
+                    ok=True,
+                    ran=True,
+                    all_passed=False,
+                    build_ok=True,
+                    failure_summary="ctest failure",
+                    markdown="ctest FAIL",
+                    summary_line="FAILED (ctest 162/163) in 30.0s",
+                )
+            )
+            res_closed_ran = run_review_pipeline(
+                cfg_dyn_closed,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [_stage_ok("Audit B", "agy_cli", "B"), _stage_ok("Judge", "agy_cli", "Clean\nTriage: routine")],
+                    ),
+                },
+                sync_clone=False,
+                worker_client=w_ran_fail,  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_closed_ran.ok)
+            self.assertFalse(res_closed_ran.preflight_failed)
+            self.assertTrue(res_closed_ran.help_wanted)
 
             # 4. dynamic_result_override works even when worker_client is None
             override_res = DynamicVerificationResult(
