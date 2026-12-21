@@ -667,6 +667,19 @@ def _run_subprocess(
         unregister_active_child_pid(proc.pid)
 
 
+def is_oom_guarded_result(rc: int, output: str, *, timed_out: bool = False) -> bool:
+    """Return True if a subprocess failed due to [OOM-GUARD] or SIGKILL (-9), not timeout."""
+    if timed_out or rc == 0:
+        return False
+    return rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (output or "")
+
+
+def step_down_build_jobs(build_jobs: int) -> int:
+    """Return stepped-down CMake -j concurrency for a single post-OOM-GUARD build retry."""
+    jobs = max(1, int(build_jobs))
+    return max(1, min(2, jobs - 1))
+
+
 __all__ = [
     "DEFAULT_CHILD_OOM_SCORE_ADJ",
     "DEFAULT_MAX_CAPTURE_BYTES",
@@ -686,11 +699,13 @@ __all__ = [
     "configure_ram_guard",
     "get_active_child_pids",
     "get_ram_guard_config",
+    "is_oom_guarded_result",
     "read_host_memory_mb",
     "read_process_group_rss_mb",
     "read_process_groups_rss_mb",
     "register_active_child_pid",
     "scrub_subprocess_env",
+    "step_down_build_jobs",
     "unregister_active_child_pid",
     "wait_for_host_memory",
 ]

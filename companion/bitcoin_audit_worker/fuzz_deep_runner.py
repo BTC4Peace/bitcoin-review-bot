@@ -26,8 +26,10 @@ from bitcoin_audit_worker.proc_utils import (
     OOM_GUARD_RETURN_CODE,
     _BoundedTailBuffer,
     _kill_process_group,
+    is_oom_guarded_result,
     register_active_child_pid,
     scrub_subprocess_env,
+    step_down_build_jobs,
     unregister_active_child_pid,
 )
 
@@ -76,11 +78,20 @@ def is_safe_fuzz_target(target: str) -> bool:
     return _SAFE_FUZZ_TARGET_RE.fullmatch(target) is not None
 
 
+def _strip_win_extended_prefix(path: Path) -> Path:
+    """Strip Windows extended-length \\\\?\\ prefix so resolve() comparisons stay consistent."""
+    if os.name == "nt":
+        raw = str(path)
+        if raw.startswith(("\\\\?\\", "//?/")):
+            return Path(raw[4:])
+    return path
+
+
 def _safe_child_path(base_dir: Path, *parts: str) -> Path:
     """Resolve base_dir / parts and verify the result stays strictly inside base_dir."""
-    base_resolved = base_dir.resolve()
+    base_resolved = _strip_win_extended_prefix(base_dir.resolve())
     child = base_dir.joinpath(*parts)
-    child_resolved = child.resolve()
+    child_resolved = _strip_win_extended_prefix(child.resolve())
     if child_resolved == base_resolved or not child_resolved.is_relative_to(base_resolved):
         raise ValueError(f"Path {child!r} escapes base directory {base_dir!r}")
     return child
@@ -138,6 +149,21 @@ def _probe_lsan_supported(probe_binary: Path, worktree_dir: Path, config: Any) -
     from bitcoin_audit_worker import dynamic_runner
 
     return dynamic_runner.probe_lsan_supported(probe_binary, worktree_dir, config)
+
+
+def wait_for_host_memory(
+    min_host_free_ram_gb: float,
+    *,
+    max_wait_s: float = 30.0,
+    suite_name: str = "",
+) -> tuple[bool, str]:
+    from bitcoin_audit_worker import dynamic_runner
+
+    return dynamic_runner.wait_for_host_memory(
+        min_host_free_ram_gb,
+        max_wait_s=max_wait_s,
+        suite_name=suite_name,
+    )
 
 
 _SEED_CORPUS_FILES_RE = re.compile(r"INFO:\s+seed corpus:\s+files:\s+(\d+)")
@@ -761,6 +787,7 @@ def _prepare_inline_seed_dir(
         return seed_dir
 
     sized.sort(key=lambda item: (item[0], item[1]))
+    _remove_tree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     kept_count = 0
     kept_bytes = 0
@@ -883,6 +910,8 @@ def run_deep_fuzz(
 
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_fuzz"
     tmp_job_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("work", "artifacts", "staged_corpus", "staged_discovered", "nondet_fallback"):
+        (tmp_job_dir / sub).mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     lsan_ok = _probe_lsan_supported(fuzz_bin, worktree_dir, config)
     env = _build_sanitizer_env(worktree_dir, config, detect_leaks=lsan_ok)
@@ -965,7 +994,7 @@ def run_deep_fuzz(
             chosen.append(seed0)
         return chosen
 
-    def _exec_target(target: str) -> tuple[dict[str, Any], bool]:
+    def _exec_target(target: str, *, retry_label: str = "") -> tuple[dict[str, Any], bool]:
         nonlocal nondeterminism_ok
         t_started = time.monotonic()
         t_rem = deadline - time.monotonic()
@@ -974,6 +1003,7 @@ def run_deep_fuzz(
                 {
                     "target": target,
                     "ok": False,
+                    "oom_guarded": False,
                     "seeded_corpus": False,
                     "used_dict": False,
                     "replay_runs": 0,
@@ -1015,9 +1045,13 @@ def run_deep_fuzz(
             max_seeds=eff_max_seeds,
         )
         work_corpus = _safe_child_path(tmp_job_dir, "work", target)
+        _remove_tree(work_corpus)
         work_corpus.mkdir(parents=True, exist_ok=True)
         art_dir = _safe_child_path(tmp_job_dir, "artifacts", target)
+        _remove_tree(art_dir)
         art_dir.mkdir(parents=True, exist_ok=True)
+        nondet_fallback_dir = _safe_child_path(tmp_job_dir, "nondet_fallback", target)
+        _remove_tree(nondet_fallback_dir)
 
         t_env = dict(env)
         t_env["FUZZ"] = target
@@ -1097,7 +1131,7 @@ def run_deep_fuzz(
                     for p in Path(d_str).iterdir()
                     if p.is_file()
                 )
-            b_oom = b_rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (b_out or "")
+            b_oom = is_oom_guarded_result(b_rc, b_out, timed_out=b_to)
             if b_oom:
                 fuzz_failed = True
                 fuzz_oom = True
@@ -1160,7 +1194,7 @@ def run_deep_fuzz(
                 nd_seeds = _collect_nondet_seeds(
                     work_corpus,
                     replay_dirs,
-                    tmp_job_dir / "nondet_fallback" / target,
+                    nondet_fallback_dir,
                 )
                 nd_cmd = [str(primary_fuzz_bin), *(str(p) for p in nd_seeds)]
                 nd_rc, nd_out, nd_to, _ = _exec_subproc(
@@ -1169,7 +1203,15 @@ def run_deep_fuzz(
                     env=nd_env,
                     timeout_s=min(60.0, n_rem),
                 )
-                if nd_to or nd_rc != 0:
+                nd_oom = is_oom_guarded_result(nd_rc, nd_out, timed_out=nd_to)
+                if nd_oom:
+                    fuzz_failed = True
+                    fuzz_oom = True
+                    failure_out = (
+                        nd_out
+                        or "[OOM-GUARD] Standalone primary fuzz replay terminated by RAM guard"
+                    )
+                elif nd_to or nd_rc != 0:
                     reason = "timed out" if nd_to else f"exited {nd_rc}"
                     snippet = _tail_utf8((nd_out or "").strip(), 1024)
                     msg = f"[{target}] standalone primary fuzz replay {reason}" + (f": {snippet}" if snippet else "")
@@ -1239,15 +1281,18 @@ def run_deep_fuzz(
         any_to = fuzz_timed_out
         t_ok = (not fuzz_failed) and (not any_to)
         t_elapsed = round(time.monotonic() - t_started, 3)
-        with progress_lock:
-            nonlocal completed_count
-            completed_count += 1
-            done_idx = completed_count
+        if retry_label:
+            progress_tag = retry_label
+        else:
+            with progress_lock:
+                nonlocal completed_count
+                completed_count += 1
+                done_idx = completed_count
+            progress_tag = f"{done_idx}/{total_targets}"
         logger.info(
-            "[job %s] fuzz_smoke: [%d/%d] %s -> %s (seeds=%d, runs=%d, merged=%d, %.1fs)",
+            "[job %s] fuzz_smoke: [%s] %s -> %s (seeds=%d, runs=%d, merged=%d, %.1fs)",
             job_tag,
-            done_idx,
-            total_targets,
+            progress_tag,
             target,
             "OOM-GUARD" if fuzz_oom else ("TIMEOUT" if any_to else ("OK" if t_ok else "FAIL")),
             replay_runs,
@@ -1274,8 +1319,60 @@ def run_deep_fuzz(
         )
 
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            outcomes = list(pool.map(_exec_target, targets))
+        if workers <= 1 or len(targets) <= 1:
+            outcomes = [_exec_target(t) for t in targets]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(_exec_target, targets))
+
+            oom_indices = [
+                idx
+                for idx, (res_item, to_item) in enumerate(outcomes)
+                if bool(res_item.get("oom_guarded")) and not to_item
+            ]
+            if oom_indices and (deadline - time.monotonic()) > 15.0:
+                logger.warning(
+                    "[job %s] fuzz_smoke: %d/%d target(s) hit OOM-GUARD at workers=%d; "
+                    "retrying sequentially (workers=1)...",
+                    job_tag,
+                    len(oom_indices),
+                    len(targets),
+                    workers,
+                )
+                min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+                mem_ok, _mem_reason = wait_for_host_memory(
+                    min_free_gb,
+                    max_wait_s=min(30.0, max(1.0, deadline - time.monotonic() - 10.0)),
+                    suite_name="fuzz_smoke (workers=1 retry)",
+                )
+                if mem_ok:
+                    retry_total = len(oom_indices)
+                    for retry_pos, idx in enumerate(oom_indices, start=1):
+                        if (deadline - time.monotonic()) <= 5.0:
+                            break
+                        retry_target = targets[idx]
+                        prev_res = outcomes[idx][0]
+                        prev_new_files = list(prev_res.get("new_seed_files") or ())
+                        retry_res, retry_to = _exec_target(
+                            retry_target,
+                            retry_label=f"retry {retry_pos}/{retry_total}",
+                        )
+                        if prev_new_files:
+                            disc_dir = _safe_child_path(Path(config.fuzz_discovered_dir), retry_target)
+                            merged_files = sorted(
+                                {
+                                    str(fname)
+                                    for fname in (
+                                        *prev_new_files,
+                                        *(retry_res.get("new_seed_files") or ()),
+                                    )
+                                    if (disc_dir / str(fname)).is_file()
+                                }
+                            )
+                            retry_res["new_seed_files"] = merged_files
+                            retry_res["new_seeds_merged"] = len(merged_files)
+                        outcomes[idx] = (retry_res, retry_to)
+
         results = [item[0] for item in outcomes]
         any_timeout = any(item[1] for item in outcomes)
         any_oom = any(bool(r.get("oom_guarded")) for r in results)
@@ -1314,6 +1411,7 @@ def run_valgrind_fuzz(
         "ran": False,
         "ok": True,
         "timed_out": False,
+        "oom_guarded": False,
         "elapsed_s": 0.0,
         "new_seeds_only": new_seeds_only,
         "results": [],
@@ -1370,17 +1468,20 @@ def run_valgrind_fuzz(
         low_priority=True,
     )
     if timed_out or rc != 0:
+        cfg_oom = is_oom_guarded_result(rc, cfg_out, timed_out=timed_out)
         return (
             {
                 "ran": True,
                 "ok": False,
                 "timed_out": timed_out,
+                "oom_guarded": bool(cfg_oom),
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "new_seeds_only": new_seeds_only,
                 "results": [
                     {
                         "target": effective_targets[0],
                         "ok": False,
+                        "oom_guarded": bool(cfg_oom),
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
                         "failure_tail": _tail_utf8(cfg_out or "valgrind cmake configure failed", MAX_TAIL_BYTES),
@@ -1404,25 +1505,57 @@ def run_valgrind_fuzz(
             True,
         )
 
+    build_jobs = max(1, int(config.build_jobs))
+    retry_jobs = step_down_build_jobs(build_jobs)
     rc, build_out, timed_out, _ = _exec_subproc(
         [
             "cmake",
             "--build",
             str(vg_build_dir),
             "-j",
-            str(max(1, int(config.build_jobs))),
+            str(build_jobs),
         ],
         cwd=worktree_dir,
         env=env,
         timeout_s=min(build_cap_s, max(1.0, rem)),
         low_priority=True,
     )
+    build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+    if build_oom and retry_jobs < build_jobs and (deadline - time.monotonic()) > 15.0:
+        logger.warning(
+            "valgrind build hit OOM-GUARD at -j %d; retrying once with -j %d...",
+            build_jobs,
+            retry_jobs,
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(30.0, max(1.0, deadline - time.monotonic() - 10.0)),
+            suite_name=f"valgrind build (-j {retry_jobs} retry)",
+        )
+        rem_retry = deadline - time.monotonic()
+        if mem_ok and rem_retry > 5.0:
+            rc, build_out, timed_out, _ = _exec_subproc(
+                [
+                    "cmake",
+                    "--build",
+                    str(vg_build_dir),
+                    "-j",
+                    str(retry_jobs),
+                ],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(build_cap_s, max(1.0, rem_retry)),
+                low_priority=True,
+            )
+            build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
     if timed_out or rc != 0:
         return (
             {
                 "ran": True,
                 "ok": False,
                 "timed_out": timed_out,
+                "oom_guarded": bool(build_oom),
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "new_seeds_only": new_seeds_only,
                 "results": [
@@ -1462,17 +1595,20 @@ def run_valgrind_fuzz(
         timeout_s=min(60.0, max(1.0, rem)),
     )
     if l_to or l_rc != 0:
+        list_oom = is_oom_guarded_result(l_rc, l_out, timed_out=l_to)
         return (
             {
                 "ran": True,
                 "ok": False,
                 "timed_out": l_to,
+                "oom_guarded": bool(list_oom),
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "new_seeds_only": new_seeds_only,
                 "results": [
                     {
                         "target": effective_targets[0],
                         "ok": False,
+                        "oom_guarded": bool(list_oom),
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
                         "failure_tail": _tail_utf8(l_out, MAX_TAIL_BYTES),
@@ -1560,6 +1696,7 @@ def run_valgrind_fuzz(
             )
 
         subset_dir = _safe_child_path(tmp_vg_dir, target)
+        _remove_tree(subset_dir)
         subset_dir.mkdir(parents=True, exist_ok=True)
         for idx, src_seed in enumerate(subset):
             shutil.copy2(src_seed, subset_dir / f"{idx:03d}_{src_seed.name}")
@@ -1586,6 +1723,7 @@ def run_valgrind_fuzz(
                 {
                     "target": target,
                     "ok": False,
+                    "oom_guarded": False,
                     "seeds_checked": 0,
                     "elapsed_s": 0.0,
                     "failure_tail": f"valgrind unavailable: {exc}",
@@ -1595,11 +1733,13 @@ def run_valgrind_fuzz(
 
         if v_to:
             stop_event.set()
-        v_ok = (not v_to) and (v_rc == 0)
+        v_oom = is_oom_guarded_result(v_rc, v_out, timed_out=v_to)
+        v_ok = (not v_to) and (not v_oom) and (v_rc == 0)
         return (
             {
                 "target": target,
                 "ok": v_ok,
+                "oom_guarded": bool(v_oom),
                 "seeds_checked": len(subset),
                 "elapsed_s": v_elapsed,
                 "failure_tail": "" if v_ok else _tail_utf8(v_out, MAX_TAIL_BYTES),
@@ -1613,15 +1753,47 @@ def run_valgrind_fuzz(
         else:
             with ThreadPoolExecutor(max_workers=vg_workers) as pool:
                 outcomes = list(pool.map(_run_vg_target, valid_targets))
+
+            vg_oom_indices = [
+                idx
+                for idx, (res_item, to_item) in enumerate(outcomes)
+                if res_item is not None and bool(res_item.get("oom_guarded")) and not to_item
+            ]
+            if (
+                vg_oom_indices
+                and not stop_event.is_set()
+                and (min(deadline, vg_deadline) - time.monotonic()) > 15.0
+            ):
+                logger.warning(
+                    "valgrind_fuzz: %d/%d target(s) hit OOM-GUARD at workers=%d; "
+                    "retrying sequentially (workers=1)...",
+                    len(vg_oom_indices),
+                    len(valid_targets),
+                    vg_workers,
+                )
+                min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+                mem_ok, _mem_reason = wait_for_host_memory(
+                    min_free_gb,
+                    max_wait_s=min(30.0, max(1.0, min(deadline, vg_deadline) - time.monotonic() - 10.0)),
+                    suite_name="valgrind_fuzz (workers=1 retry)",
+                )
+                if mem_ok:
+                    for idx in vg_oom_indices:
+                        if stop_event.is_set() or (min(deadline, vg_deadline) - time.monotonic()) <= 5.0:
+                            break
+                        outcomes[idx] = _run_vg_target(valid_targets[idx])
+
         results = [item[0] for item in outcomes if item[0] is not None]
         any_timeout = any(item[1] for item in outcomes)
+        any_oom = any(bool(r.get("oom_guarded")) for r in results)
 
-        ok = (not any_timeout) and bool(results) and all(r["ok"] for r in results)
+        ok = (not any_timeout) and (not any_oom) and bool(results) and all(r["ok"] for r in results)
         return (
             {
                 "ran": True,
                 "ok": ok,
                 "timed_out": any_timeout,
+                "oom_guarded": any_oom,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "new_seeds_only": new_seeds_only,
                 "results": results,
@@ -1963,6 +2135,8 @@ def run_fuzz_coverage(
             logger.warning("[job %s] fuzz_coverage aborted: overall deadline exceeded before coverage build", job_tag)
             return default_res, {}, True
 
+        cov_build_jobs = max(1, int(config.build_jobs))
+        cov_retry_jobs = step_down_build_jobs(cov_build_jobs)
         try:
             rc, _out, timed_out, _ = _exec_subproc(
                 [
@@ -1970,7 +2144,7 @@ def run_fuzz_coverage(
                     "--build",
                     str(cov_build_dir),
                     "-j",
-                    str(max(1, int(config.build_jobs))),
+                    str(cov_build_jobs),
                 ],
                 cwd=worktree_dir,
                 env=env,
@@ -1980,6 +2154,39 @@ def run_fuzz_coverage(
         except OSError as exc:
             logger.warning("[job %s] fuzz_coverage aborted: cmake build failed to launch: %s", job_tag, exc)
             return default_res, {}, False
+        cov_build_oom = is_oom_guarded_result(rc, _out, timed_out=timed_out)
+        if cov_build_oom and cov_retry_jobs < cov_build_jobs and (deadline - time.monotonic()) > 15.0:
+            logger.warning(
+                "[job %s] fuzz_coverage build hit OOM-GUARD at -j %d; retrying once with -j %d...",
+                job_tag,
+                cov_build_jobs,
+                cov_retry_jobs,
+            )
+            min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+            mem_ok, _mem_reason = wait_for_host_memory(
+                min_free_gb,
+                max_wait_s=min(30.0, max(1.0, deadline - time.monotonic() - 10.0)),
+                suite_name=f"fuzz_coverage build (-j {cov_retry_jobs} retry)",
+            )
+            rem_retry = deadline - time.monotonic()
+            if mem_ok and rem_retry > 5.0:
+                try:
+                    rc, _out, timed_out, _ = _exec_subproc(
+                        [
+                            "cmake",
+                            "--build",
+                            str(cov_build_dir),
+                            "-j",
+                            str(cov_retry_jobs),
+                        ],
+                        cwd=worktree_dir,
+                        env=env,
+                        timeout_s=min(float(config.fuzz_timeout_s), max(1.0, rem_retry)),
+                        low_priority=True,
+                    )
+                except OSError as exc:
+                    logger.warning("[job %s] fuzz_coverage aborted: cmake build retry failed to launch: %s", job_tag, exc)
+                    return default_res, {}, False
         if timed_out or rc != 0:
             logger.warning(
                 "[job %s] fuzz_coverage aborted: cmake build %s (rc=%d): %s",
@@ -2029,19 +2236,21 @@ def run_fuzz_coverage(
 
     tmp_cov_dir = Path(config.tmp_dir) / f"{job_id}_cov"
     tmp_cov_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("staged_corpus", "staged_discovered"):
+        (tmp_cov_dir / sub).mkdir(parents=True, exist_ok=True)
     profraw_files: list[Path] = []
     any_timeout = False
 
     cov_workers = min(max(1, int(getattr(config, "fuzz_jobs", 1))), len(valid_targets))
     cov_stop = threading.Event()
 
-    def _run_cov_target(target: str) -> tuple[str, list[Path], bool, bool, float]:
+    def _run_cov_target(target: str) -> tuple[str, list[Path], bool, bool, float, bool]:
         if cov_stop.is_set():
-            return target, [], False, False, 0.0
+            return target, [], False, False, 0.0, False
         rem = deadline - time.monotonic()
         if rem <= 0:
             cov_stop.set()
-            return target, [], True, False, 0.0
+            return target, [], True, False, 0.0, False
         seed_dir, _ = ensure_fuzz_corpus_and_dicts(target, config, lock)
         inline_seed_dir = _prepare_inline_seed_dir(
             seed_dir,
@@ -2070,6 +2279,10 @@ def run_fuzz_coverage(
             corpus_dirs.append(str(empty_c))
 
         profraw = _safe_child_path(tmp_cov_dir, f"{target}.profraw")
+        try:
+            profraw.unlink(missing_ok=True)
+        except OSError:
+            pass
         t_env = dict(env)
         t_env["FUZZ"] = target
         t_env["LLVM_PROFILE_FILE"] = str(profraw)
@@ -2082,12 +2295,13 @@ def run_fuzz_coverage(
             )
         except OSError:
             cov_stop.set()
-            return target, [], False, True, 0.0
+            return target, [], False, True, 0.0, False
         if t_to:
             logger.warning("[job %s] fuzz_coverage target %s timed out; continuing with remaining targets", job_tag, target)
             if deadline - time.monotonic() <= 5.0:
                 cov_stop.set()
-            return target, [], True, False, round(float(f_elapsed), 2)
+            return target, [], True, False, round(float(f_elapsed), 2), False
+        t_oom = is_oom_guarded_result(f_rc, f_out, timed_out=t_to)
         if f_rc != 0:
             logger.warning(
                 "[job %s] fuzz_coverage target %s exited %d: %s",
@@ -2097,11 +2311,12 @@ def run_fuzz_coverage(
                 _tail_utf8(f_out, 400).strip(),
             )
         found: list[Path] = []
-        if profraw.is_file():
-            found.append(profraw)
-        else:
-            found.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
-        return target, found, False, False, round(float(f_elapsed), 2)
+        if not t_oom:
+            if profraw.is_file():
+                found.append(profraw)
+            else:
+                found.extend(sorted(tmp_cov_dir.glob(f"{target}*.profraw")))
+        return target, found, False, False, round(float(f_elapsed), 2), t_oom
 
     def _measure_target_reachability(
         target: str,
@@ -2167,6 +2382,33 @@ def run_fuzz_coverage(
         else:
             with ThreadPoolExecutor(max_workers=cov_workers) as pool:
                 cov_outcomes = list(pool.map(_run_cov_target, valid_targets))
+
+            cov_oom_indices = [
+                idx
+                for idx, (_tgt, found_files, t_to, os_err, _el, t_oom) in enumerate(cov_outcomes)
+                if t_oom and not t_to and not os_err and not found_files
+            ]
+            if cov_oom_indices and not cov_stop.is_set() and (deadline - time.monotonic()) > 15.0:
+                logger.warning(
+                    "[job %s] fuzz_coverage: %d/%d target(s) hit OOM-GUARD at workers=%d; "
+                    "retrying sequentially (workers=1)...",
+                    job_tag,
+                    len(cov_oom_indices),
+                    len(valid_targets),
+                    cov_workers,
+                )
+                min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+                mem_ok, _mem_reason = wait_for_host_memory(
+                    min_free_gb,
+                    max_wait_s=min(30.0, max(1.0, deadline - time.monotonic() - 10.0)),
+                    suite_name="fuzz_coverage (workers=1 retry)",
+                )
+                if mem_ok:
+                    for idx in cov_oom_indices:
+                        if cov_stop.is_set() or (deadline - time.monotonic()) <= 5.0:
+                            break
+                        cov_outcomes[idx] = _run_cov_target(valid_targets[idx])
+
         if any(item[3] for item in cov_outcomes):
             logger.warning(
                 "[job %s] fuzz_coverage aborted: coverage fuzz binary failed to launch (OSError; cov_bin=%s)",
@@ -2175,7 +2417,7 @@ def run_fuzz_coverage(
             )
             return default_res, {}, False
         target_replay_s: dict[str, float] = {}
-        for _tgt, found_files, t_to, _, t_elapsed in cov_outcomes:
+        for _tgt, found_files, t_to, _, t_elapsed, _ in cov_outcomes:
             target_replay_s[_tgt] = t_elapsed
             profraw_files.extend(found_files)
             if t_to:
@@ -2199,7 +2441,7 @@ def run_fuzz_coverage(
             if cov_workers <= 1:
                 reach_outcomes = [
                     _measure_target_reachability(tgt, found_files, t_to)
-                    for tgt, found_files, t_to, _, _ in cov_outcomes
+                    for tgt, found_files, t_to, _, _, _ in cov_outcomes
                 ]
             else:
                 with ThreadPoolExecutor(max_workers=cov_workers) as pool:

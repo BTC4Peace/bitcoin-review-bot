@@ -1740,6 +1740,800 @@ class TestFuzzDeepRunner(unittest.TestCase):
                 self.assertEqual(st_again["crashes_found"], 1)
                 self.assertEqual(spy_crashes.call_count, 1)
 
+    def test_fuzz_smoke_oom_guard_sequential_retry_nondet_oom_and_crash_preservation(self) -> None:
+        import logging
+
+        from bitcoin_audit_worker.proc_utils import OOM_GUARD_RETURN_CODE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=2,
+                min_host_free_ram_gb=2,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin" / "fuzz").write_text("", encoding="utf-8")
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            for pre_tgt in ("t_ok", "t_oom", "t_nd_oom", "t_crash", "t_persist", "t_a", "t_b"):
+                sdir = cfg.fuzz_corpora_dir / "fuzz_corpora" / pre_tgt
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "seed0").write_bytes(b"seed")
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / "fuzz"
+
+            # 1. Parallel workers=2: t_oom hits OOM-GUARD after writing stale work/art files ->
+            #    only t_oom is retried sequentially with clean work_corpus & art_dir and [retry 1/1] log.
+            attempts: dict[str, int] = {"t_ok": 0, "t_oom": 0}
+            retry_dirs_were_clean: list[bool] = []
+
+            def fake_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    attempts[tgt] = attempts.get(tgt, 0) + 1
+                    art_arg = next(a for a in cmd_list if a.startswith("-artifact_prefix="))
+                    art_dir = Path(art_arg.split("=", 1)[1])
+                    work_dir = next(Path(a) for a in cmd_list if "work" in a and not a.startswith("-"))
+                    if tgt == "t_oom" and attempts[tgt] == 1:
+                        (work_dir / "stale_seed").write_bytes(b"stale")
+                        (art_dir / "crash-stale").write_bytes(b"stale_crash")
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            "[OOM-GUARD] Terminated subprocess group (pgid=201): child_rss=29000MB\n",
+                            False,
+                            1.0,
+                        )
+                    if tgt == "t_oom" and attempts[tgt] == 2:
+                        retry_dirs_were_clean.append(
+                            not any(work_dir.iterdir()) and not any(art_dir.iterdir())
+                        )
+                    return 0, "Done 1200 runs in 1 second(s)\n", False, 0.2
+                return 0, "", False, 0.05
+
+            fuzz_logger = logging.getLogger("bitcoin_audit_worker.fuzz_deep")
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+                self.assertLogs(fuzz_logger, level="INFO") as cm,
+            ):
+                res_ok, to_ok = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["t_ok", "t_oom"],
+                    seconds_per_target=30,
+                    head_sha="a" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fzoom1",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(to_ok)
+            self.assertTrue(res_ok["ok"])
+            self.assertFalse(res_ok["oom_guarded"])
+            self.assertTrue(res_ok["nondeterminism_ok"])
+            self.assertEqual(attempts, {"t_ok": 1, "t_oom": 2})
+            self.assertEqual(retry_dirs_were_clean, [True])
+            m_wait.assert_called_once()
+            self.assertTrue(any("[retry 1/1] t_oom -> OK" in line for line in cm.output))
+            self.assertEqual(list_private_crashes(cfg.fuzz_crashes_dir)["count"], 0)
+
+            # 2. Standalone primary-binary replay (nd_rc == -9) treated as fuzz_oom (NOT false nondeterminism),
+            #    retried sequentially, and preserves new_seed_files merged during attempt 1.
+            nd_attempts: dict[str, int] = {"t_ok": 0, "t_nd_oom": 0}
+            primary_fuzz = cfg.build_dir / "bin" / "fuzz"
+
+            def fake_nondet_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    nd_attempts[tgt] = nd_attempts.get(tgt, 0) + 1
+                    if tgt == "t_nd_oom" and nd_attempts[tgt] == 1:
+                        work_dir = next(Path(a) for a in cmd_list if "work" in a and not a.startswith("-"))
+                        (work_dir / "fresh_seed").write_bytes(b"seed1")
+                    return 0, "Done 800 runs in 1 second(s)\n", False, 0.2
+                if "-merge=1" in cmd_list:
+                    disc_dir = Path(cmd_list[cmd_list.index("-prefer_small=1") + 1])
+                    (disc_dir / "seed_from_attempt1").write_bytes(b"seed1")
+                    return 0, "", False, 0.05
+                if Path(cmd_list[0]) == primary_fuzz and tgt == "t_nd_oom" and nd_attempts[tgt] == 1:
+                    return (
+                        OOM_GUARD_RETURN_CODE,
+                        "[OOM-GUARD] Terminated subprocess group on standalone replay\n",
+                        False,
+                        0.3,
+                    )
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_nondet_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_nd_wait,
+            ):
+                res_nd, to_nd = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["t_ok", "t_nd_oom"],
+                    seconds_per_target=30,
+                    head_sha="b" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fzoom_nd",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(to_nd)
+            self.assertTrue(res_nd["ok"])
+            self.assertFalse(res_nd["oom_guarded"])
+            self.assertTrue(res_nd["nondeterminism_ok"])
+            self.assertEqual(res_nd["nondeterminism_tail"], "")
+            self.assertEqual(nd_attempts, {"t_ok": 1, "t_nd_oom": 2})
+            m_nd_wait.assert_called_once()
+            by_tgt_nd = {r["target"]: r for r in res_nd["results"]}
+            self.assertEqual(by_tgt_nd["t_nd_oom"]["new_seed_files"], ["seed_from_attempt1"])
+            self.assertEqual(by_tgt_nd["t_nd_oom"]["new_seeds_merged"], 1)
+
+            # 3. Real crash on t_crash + OOM on t_oom: t_crash is NOT retried and crash is preserved;
+            #    only t_oom is retried and succeeds.
+            mixed_attempts: dict[str, int] = {"t_crash": 0, "t_oom": 0}
+
+            def fake_crash_plus_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if "-minimize_crash=1" in cmd_list:
+                    exact_arg = next(a for a in cmd_list if a.startswith("-exact_artifact_path="))
+                    Path(exact_arg.split("=", 1)[1]).write_bytes(b"BM")
+                    return 0, "", False, 0.05
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    mixed_attempts[tgt] = mixed_attempts.get(tgt, 0) + 1
+                    if tgt == "t_crash":
+                        art_arg = next(a for a in cmd_list if a.startswith("-artifact_prefix="))
+                        (Path(art_arg.split("=", 1)[1]) / "crash-real").write_bytes(b"BOOM")
+                        return 77, "==1==ERROR: AddressSanitizer: heap-buffer-overflow\n", False, 0.2
+                    if tgt == "t_oom" and mixed_attempts[tgt] == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated subprocess group\n", False, 0.2
+                    return 0, "Done 500 runs in 1 second(s)\n", False, 0.2
+                if tgt == "t_crash":
+                    return 77, "reproduced", False, 0.05
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_crash_plus_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_mix, _ = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["t_crash", "t_oom"],
+                    seconds_per_target=30,
+                    head_sha="c" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fzoom_mix",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertEqual(mixed_attempts, {"t_crash": 1, "t_oom": 2})
+            self.assertFalse(res_mix["ok"])
+            self.assertFalse(res_mix["oom_guarded"])
+            by_mix = {r["target"]: r for r in res_mix["results"]}
+            self.assertFalse(by_mix["t_crash"]["ok"])
+            self.assertTrue(by_mix["t_crash"]["minimized_reproducer"]["reproduced"])
+            self.assertTrue(by_mix["t_oom"]["ok"])
+
+            # 4. Persistent OOM on sequential retry surfaces oom_guarded=True and never saves crash
+            crashes_before = list_private_crashes(cfg.fuzz_crashes_dir)["count"]
+            persist_attempts: dict[str, int] = {"t_ok": 0, "t_persist": 0}
+
+            def fake_persist_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    persist_attempts[tgt] = persist_attempts.get(tgt, 0) + 1
+                    if tgt == "t_persist":
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated subprocess group\n", False, 0.2
+                    return 0, "Done 500 runs in 1 second(s)\n", False, 0.2
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_persist_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_poom, _ = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["t_ok", "t_persist"],
+                    seconds_per_target=30,
+                    head_sha="d" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fzoom_persist",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertEqual(persist_attempts, {"t_ok": 1, "t_persist": 2})
+            self.assertFalse(res_poom["ok"])
+            self.assertTrue(res_poom["oom_guarded"])
+            self.assertEqual(list_private_crashes(cfg.fuzz_crashes_dir)["count"], crashes_before)
+
+            # 5. workers=1 must NOT retry on OOM-GUARD
+            cfg_w1 = DynamicConfig(
+                worktree_dir=cfg.worktree_dir,
+                build_dir=cfg.build_dir,
+                fuzz_build_dir=cfg.fuzz_build_dir,
+                ccache_dir=cfg.ccache_dir,
+                fuzz_corpora_dir=cfg.fuzz_corpora_dir,
+                fuzz_discovered_dir=cfg.fuzz_discovered_dir,
+                fuzz_crashes_dir=cfg.fuzz_crashes_dir,
+                tmp_dir=cfg.tmp_dir,
+                fuzz_jobs=1,
+            )
+            w1_calls = 0
+
+            def fake_w1_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal w1_calls
+                w1_calls += 1
+                return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated\n", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_w1_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory") as m_w1_wait,
+            ):
+                res_w1, _ = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["t_a", "t_b"],
+                    seconds_per_target=30,
+                    head_sha="e" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg_w1,
+                    job_id="fzoom_w1",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertEqual(w1_calls, 2)
+            m_w1_wait.assert_not_called()
+            self.assertFalse(res_w1["ok"])
+            self.assertTrue(res_w1["oom_guarded"])
+
+    def test_valgrind_and_cov_builds_oom_guard_step_down_retry(self) -> None:
+        from bitcoin_audit_worker.proc_utils import OOM_GUARD_RETURN_CODE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                valgrind_build_dir=root / "build-valgrind",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+                min_host_free_ram_gb=2,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "s0").write_bytes(b"abc")
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+
+            # 1. Valgrind build OOM at -j 6 -> steps down to -j 2 and succeeds
+            vg_build_cmds: list[list[str]] = []
+
+            def fake_vg_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    vg_build_cmds.append(cmd_list)
+                    if len(vg_build_cmds) == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated valgrind build\n", False, 1.0
+                    return 0, "", False, 1.0
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False, 0.05
+                if cmd_list[0] == "valgrind":
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_vg_wait,
+            ):
+                vg_res, vg_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_oom1",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vg_to)
+            self.assertTrue(vg_res["ok"])
+            self.assertEqual(len(vg_build_cmds), 2)
+            self.assertEqual(vg_build_cmds[0][-2:], ["-j", "6"])
+            self.assertEqual(vg_build_cmds[1][-2:], ["-j", "2"])
+            m_vg_wait.assert_called_once()
+
+            # 2. Valgrind persistent OOM surfaces oom_guarded=True; compile error (rc=1) does NOT retry
+            vg_build_cmds.clear()
+
+            def fake_vg_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    vg_build_cmds.append(cmd_list)
+                    return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated\n", False, 1.0
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_always_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                vg_poom, _ = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_oom2",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vg_poom["ok"])
+            self.assertTrue(vg_poom["oom_guarded"])
+            self.assertEqual(len(vg_build_cmds), 2)
+
+            vg_build_cmds.clear()
+
+            def fake_vg_compile_err(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    vg_build_cmds.append(cmd_list)
+                    return 1, "fatal error: syntax\n", False, 0.5
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_compile_err),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory") as m_vg_no,
+            ):
+                vg_err, _ = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_err",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vg_err["ok"])
+            self.assertFalse(vg_err["oom_guarded"])
+            self.assertEqual(len(vg_build_cmds), 1)
+            m_vg_no.assert_not_called()
+
+            # 3. Coverage build OOM at -j 6 -> steps down to -j 2 and succeeds
+            cov_build_cmds: list[list[str]] = []
+
+            def fake_cov_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    cov_build_cmds.append(cmd_list)
+                    if len(cov_build_cmds) == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated cov build\n", False, 1.0
+                    return 0, "", False, 1.0
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{cfg.worktree_dir}/src/txmempool.cpp",
+                                        "segments": [[10, 1, 3, True, True, False]],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(payload), False, 0.05
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_cov_wait,
+            ):
+                cov_res, cov_map, cov_to = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov_oom1",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(cov_to)
+            self.assertTrue(cov_res["ran"])
+            self.assertTrue(cov_res["ok"])
+            self.assertEqual(cov_map, {"src/txmempool.cpp": {10}})
+            self.assertEqual(len(cov_build_cmds), 2)
+            self.assertEqual(cov_build_cmds[0][-2:], ["-j", "6"])
+            self.assertEqual(cov_build_cmds[1][-2:], ["-j", "2"])
+            m_cov_wait.assert_called_once()
+
+            # 4. Coverage build compile error (rc=1) must NOT retry; persistent build OOM retries once
+            cov_build_cmds.clear()
+
+            def fake_cov_compile_err(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    cov_build_cmds.append(cmd_list)
+                    return 1, "fatal error: bad cov code\n", False, 0.5
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov_compile_err),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory") as m_cov_no,
+            ):
+                cov_err, _, _ = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov_err",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(cov_err["ran"])
+            self.assertEqual(len(cov_build_cmds), 1)
+            m_cov_no.assert_not_called()
+
+            cov_build_cmds.clear()
+
+            def fake_cov_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    cov_build_cmds.append(cmd_list)
+                    return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated cov build\n", False, 0.5
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov_always_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                cov_poom, _, _ = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov_poom",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(cov_poom["ran"])
+            self.assertEqual(len(cov_build_cmds), 2)
+
+            # 5. Parallel valgrind_fuzz replay (vg_workers=2): OOM-GUARD retries ONLY OOM target sequentially,
+            #    persistent replay OOM surfaces oom_guarded=True (for failure summary), and real error does NOT retry.
+            from bitcoin_audit_worker.dynamic_runner import _build_failure_summary
+
+            cfg_par = DynamicConfig(
+                worktree_dir=cfg.worktree_dir,
+                build_dir=cfg.build_dir,
+                fuzz_build_dir=cfg.fuzz_build_dir,
+                valgrind_build_dir=cfg.valgrind_build_dir,
+                cov_build_dir=cfg.cov_build_dir,
+                ccache_dir=cfg.ccache_dir,
+                fuzz_corpora_dir=cfg.fuzz_corpora_dir,
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                tmp_dir=cfg.tmp_dir,
+                build_jobs=6,
+                fuzz_jobs=2,
+                min_host_free_ram_gb=2,
+            )
+            for tgt in ("vg_a", "vg_b"):
+                sdir = cfg_par.fuzz_corpora_dir / "fuzz_corpora" / tgt
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "s0").write_bytes(b"seed")
+
+            vg_attempts: dict[str, int] = {"vg_a": 0, "vg_b": 0}
+            vg_lock = threading.Lock()
+
+            def fake_vg_replay_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "vg_a\nvg_b\n", False, 0.05
+                if cmd_list[0] == "valgrind":
+                    with vg_lock:
+                        vg_attempts[tgt] = vg_attempts.get(tgt, 0) + 1
+                        cnt = vg_attempts[tgt]
+                    if tgt == "vg_b" and cnt == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated valgrind target\n", False, 0.2
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_replay_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_vgr_wait,
+            ):
+                vgr_ok, vgr_to = run_valgrind_fuzz(
+                    cfg_par.worktree_dir,
+                    ["vg_a", "vg_b"],
+                    cfg_par,
+                    job_id="vg_rep_ok",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vgr_to)
+            self.assertTrue(vgr_ok["ok"])
+            self.assertFalse(vgr_ok["oom_guarded"])
+            self.assertEqual(vg_attempts, {"vg_a": 1, "vg_b": 2})
+            m_vgr_wait.assert_called_once()
+
+            # Persistent valgrind replay OOM surfaces oom_guarded=True and failure summary
+            def fake_vg_replay_persist_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "vg_a\nvg_b\n", False, 0.05
+                if cmd_list[0] == "valgrind" and tgt == "vg_b":
+                    return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated valgrind target\n", False, 0.2
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_replay_persist_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                vgr_poom, _ = run_valgrind_fuzz(
+                    cfg_par.worktree_dir,
+                    ["vg_a", "vg_b"],
+                    cfg_par,
+                    job_id="vg_rep_poom",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vgr_poom["ok"])
+            self.assertTrue(vgr_poom["oom_guarded"])
+            self.assertEqual(
+                _build_failure_summary(
+                    status="failed",
+                    error="",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={"valgrind_fuzz": vgr_poom},
+                ),
+                "valgrind_fuzz aborted by [OOM-GUARD]",
+            )
+
+            # 6. Parallel fuzz_coverage replay (cov_workers=2): OOM-GUARD retries ONLY OOM target sequentially
+            cov_attempts: dict[str, int] = {"vg_a": 0, "vg_b": 0}
+            cov_lock = threading.Lock()
+
+            def fake_cov_replay_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "vg_a\nvg_b\n", False, 0.05
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    with cov_lock:
+                        cov_attempts[tgt] = cov_attempts.get(tgt, 0) + 1
+                        cnt = cov_attempts[tgt]
+                    if tgt == "vg_b" and cnt == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated cov replay\n", False, 0.2
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{cfg_par.worktree_dir}/src/txmempool.cpp",
+                                        "segments": [[10, 1, 3, True, True, False]],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(payload), False, 0.05
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov_replay_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_covr_wait,
+            ):
+                covr_res, covr_map, covr_to = run_fuzz_coverage(
+                    cfg_par.worktree_dir,
+                    ["vg_a", "vg_b"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg_par,
+                    job_id="cov_rep_ok",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                    skip_build=True,
+                )
+            self.assertFalse(covr_to)
+            self.assertTrue(covr_res["ran"])
+            self.assertEqual(covr_map, {"src/txmempool.cpp": {10}})
+            self.assertEqual(cov_attempts, {"vg_a": 1, "vg_b": 2})
+            m_covr_wait.assert_called_once()
+
+            # 7. _prepare_inline_seed_dir retry safety: discovered_dir with crash_* keeps filtering on retry
+            disc_t = cfg_par.fuzz_discovered_dir / "t_stage_oom"
+            disc_t.mkdir(parents=True, exist_ok=True)
+            (disc_t / "good_seed").write_bytes(b"good")
+            (disc_t / "crash_old").write_bytes(b"boom")
+            for pre_t in ("t_stage_ok", "t_stage_oom"):
+                sd = cfg_par.fuzz_corpora_dir / "fuzz_corpora" / pre_t
+                sd.mkdir(parents=True, exist_ok=True)
+                (sd / "s0").write_bytes(b"seed")
+            (cfg_par.fuzz_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            fuzz_bin_st = cfg_par.fuzz_build_dir / "bin" / "fuzz"
+            stage_attempts: dict[str, int] = {"t_stage_ok": 0, "t_stage_oom": 0}
+            retry_used_staged_discovered: list[bool] = []
+            stage_lock = threading.Lock()
+
+            def fake_stage_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    with stage_lock:
+                        stage_attempts[tgt] = stage_attempts.get(tgt, 0) + 1
+                        cnt = stage_attempts[tgt]
+                    if tgt == "t_stage_oom" and cnt == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated\n", False, 0.2
+                    if tgt == "t_stage_oom" and cnt == 2:
+                        # Must still pass staged_discovered/t_stage_oom (excluding crash_old), NOT raw disc_t!
+                        used_staged = any("staged_discovered" in a for a in cmd_list) and str(disc_t) not in cmd_list
+                        staged_path = next((Path(a) for a in cmd_list if "staged_discovered" in a), None)
+                        no_crash_in_staged = (
+                            staged_path is not None
+                            and not (staged_path / "crash_old").exists()
+                            and (staged_path / "good_seed").exists()
+                        )
+                        retry_used_staged_discovered.append(used_staged and no_crash_in_staged)
+                    return 0, "Done 300 runs in 1 second(s)\n", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_stage_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                st_res, st_to = run_deep_fuzz(
+                    cfg_par.worktree_dir,
+                    ["t_stage_ok", "t_stage_oom"],
+                    seconds_per_target=30,
+                    head_sha="a" * 40,
+                    fuzz_bin=fuzz_bin_st,
+                    config=cfg_par,
+                    job_id="fz_stage_retry",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(st_to)
+            self.assertTrue(st_res["ok"])
+            self.assertEqual(retry_used_staged_discovered, [True])
+
+    def test_fuzz_smoke_real_watchdog_kill_and_sequential_retry(self) -> None:
+        """Real subprocesses + real RAM watchdog summing concurrent active PIDs -> kill + workers=1 retry."""
+        import sys
+
+        from bitcoin_audit_worker import dynamic_runner as dr
+        from bitcoin_audit_worker import proc_utils
+
+        prev_max_gb, prev_min_free_gb = proc_utils.get_ram_guard_config()
+        try:
+            proc_utils.configure_ram_guard(28.0, 2.0)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = DynamicConfig(
+                    worktree_dir=root / "wt",
+                    build_dir=root / "build",
+                    fuzz_build_dir=root / "build-fuzz",
+                    ccache_dir=root / "ccache",
+                    fuzz_corpora_dir=root / "fuzz_corpora",
+                    fuzz_discovered_dir=root / "fuzz_discovered",
+                    fuzz_crashes_dir=root / "fuzz_crashes",
+                    tmp_dir=root / "tmp",
+                    fuzz_jobs=2,
+                    max_worker_ram_gb=28,
+                    min_host_free_ram_gb=2,
+                )
+                cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+                for pre_tgt in ("target_a", "target_b"):
+                    sdir = cfg.fuzz_corpora_dir / "fuzz_corpora" / pre_tgt
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    (sdir / "seed0").write_bytes(b"seed")
+                (cfg.fuzz_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+                fuzz_bin = cfg.fuzz_build_dir / "bin" / "fuzz"
+                fuzz_bin.write_text("", encoding="utf-8")
+
+                barrier_dir = root / "barrier"
+                barrier_dir.mkdir(parents=True, exist_ok=True)
+                fuzz_shim = root / "fuzz_shim.py"
+                fuzz_shim.write_text(
+                    "import os, pathlib, sys, time\n"
+                    "if '--help' in sys.argv[1:]:\n"
+                    "    sys.exit(0)\n"
+                    f"bdir = pathlib.Path({str(barrier_dir)!r})\n"
+                    "tgt = os.environ.get('FUZZ', 'unknown')\n"
+                    "attempt = int(os.environ.get('TEST_FUZZ_ATTEMPT', '1'))\n"
+                    "if attempt == 1:\n"
+                    "    (bdir / f'ready_{tgt}').write_text('1', encoding='utf-8')\n"
+                    "    # Hold briefly while both parallel workers overlap so real RAM watchdog sums 2x16GB > 28GB\n"
+                    "    t0 = time.monotonic()\n"
+                    "    while time.monotonic() - t0 < 5.0:\n"
+                    "        if (bdir / 'ready_target_a').exists() and (bdir / 'ready_target_b').exists():\n"
+                    "            break\n"
+                    "        time.sleep(0.02)\n"
+                    "    time.sleep(1.0)\n"
+                    "print('Done 500 runs in 1 second(s)', flush=True)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+
+                real_subproc = dr._run_subprocess
+                shim_lock = threading.Lock()
+                shim_counts: dict[str, int] = {}
+
+                def _run_real_fuzz_shim(cmd, **kwargs):
+                    cmd_list = [sys.executable, str(fuzz_shim), *list(cmd)[1:]]
+                    env_in = dict(kwargs.get("env") or {})
+                    if "--help" not in cmd_list:
+                        tgt = env_in.get("FUZZ", "unknown")
+                        with shim_lock:
+                            shim_counts[tgt] = shim_counts.get(tgt, 0) + 1
+                            env_in["TEST_FUZZ_ATTEMPT"] = str(shim_counts[tgt])
+                    kwargs = dict(kwargs)
+                    kwargs["env"] = env_in
+                    return real_subproc(cmd_list, **kwargs)
+
+                with (
+                    mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05),
+                    mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 40000.0)),
+                    # Each active fuzz PID reports 16 GB: 2 concurrent = 32 GB (> 28 GB -> real watchdog kill),
+                    # 1 sequential retry = 16 GB (< 28 GB -> passes cleanly!).
+                    mock.patch.object(dr, "read_process_group_rss_mb", return_value=16_000.0),
+                    mock.patch.object(dr, "_run_subprocess", side_effect=_run_real_fuzz_shim),
+                    mock.patch(
+                        "bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory",
+                        wraps=dr.wait_for_host_memory,
+                    ) as spy_wait,
+                ):
+                    res, to = run_deep_fuzz(
+                        cfg.worktree_dir,
+                        ["target_a", "target_b"],
+                        seconds_per_target=30,
+                        head_sha="f" * 40,
+                        fuzz_bin=fuzz_bin,
+                        config=cfg,
+                        job_id="fz_real_oom",
+                        deadline=time.monotonic() + 60.0,
+                        corpora_lock=threading.Lock(),
+                    )
+
+                self.assertFalse(to)
+                self.assertTrue(res["ok"])
+                self.assertFalse(res["oom_guarded"])
+                self.assertEqual(len(res["results"]), 2)
+                for item in res["results"]:
+                    self.assertTrue(item["ok"])
+                    self.assertFalse(item["oom_guarded"])
+                    self.assertEqual(item["runs"], 500)
+                # Proves at least one parallel child was genuinely killed by real watchdog and retried sequentially
+                self.assertEqual(spy_wait.call_count, 1)
+                self.assertEqual(proc_utils.get_active_child_pids(), frozenset())
+        finally:
+            proc_utils.configure_ram_guard(prev_max_gb, prev_min_free_gb)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,9 +40,11 @@ from bitcoin_audit_worker.proc_utils import (
     _kill_process_group,
     _tail_utf8,
     configure_ram_guard,
+    is_oom_guarded_result,
     read_host_memory_mb,
     read_process_group_rss_mb,
     scrub_subprocess_env,
+    step_down_build_jobs,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 from bitcoin_audit_worker.telemetry import TelemetryRecorder, format_snapshot_inline
@@ -612,8 +614,8 @@ _FUNC_PROGRESS_RE = re.compile(
 )
 
 
-def parse_test_runner_scripts(test_runner_path: Path) -> tuple[list[str], list[str]]:
-    """Safely parse BASE_SCRIPTS and EXTENDED_SCRIPTS from test_runner.py using ast.parse."""
+def _parse_test_runner_raw_scripts(test_runner_path: Path) -> tuple[list[str], list[str]]:
+    """Safely parse raw script-name occurrences from BASE_SCRIPTS and EXTENDED_SCRIPTS via ast.parse."""
     source = test_runner_path.read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(source, filename=str(test_runner_path))
 
@@ -634,7 +636,7 @@ def parse_test_runner_scripts(test_runner_path: Path) -> tuple[list[str], list[s
             elif node.target.id in ("BASE_SCRIPTS", "EXTENDED_SCRIPTS"):
                 list_nodes[node.target.id] = node.value
 
-    def _resolve_scripts(node: ast.AST | None) -> list[str]:
+    def _resolve_raw(node: ast.AST | None) -> list[str]:
         if node is None:
             return []
         raw_items: list[str] = []
@@ -645,25 +647,44 @@ def parse_test_runner_scripts(test_runner_path: Path) -> tuple[list[str], list[s
                 elif isinstance(elt, ast.Name) and elt.id in str_constants:
                     raw_items.append(str_constants[elt.id])
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            raw_items.extend(_resolve_scripts(node.left))
-            raw_items.extend(_resolve_scripts(node.right))
+            raw_items.extend(_resolve_raw(node.left))
+            raw_items.extend(_resolve_raw(node.right))
 
         out: list[str] = []
-        seen: set[str] = set()
         for item in raw_items:
             parts = item.strip().split()
-            if not parts:
-                continue
-            script = parts[0]
-            if script not in seen:
-                seen.add(script)
-                out.append(script)
+            if parts:
+                out.append(parts[0])
         return out
 
     return (
-        _resolve_scripts(list_nodes.get("BASE_SCRIPTS")),
-        _resolve_scripts(list_nodes.get("EXTENDED_SCRIPTS")),
+        _resolve_raw(list_nodes.get("BASE_SCRIPTS")),
+        _resolve_raw(list_nodes.get("EXTENDED_SCRIPTS")),
     )
+
+
+def parse_test_runner_scripts(test_runner_path: Path) -> tuple[list[str], list[str]]:
+    """Safely parse BASE_SCRIPTS and EXTENDED_SCRIPTS from test_runner.py using ast.parse."""
+    raw_base, raw_ext = _parse_test_runner_raw_scripts(test_runner_path)
+    return list(dict.fromkeys(raw_base)), list(dict.fromkeys(raw_ext))
+
+
+def _parse_multi_variant_scripts(test_runner_path: Path) -> set[str] | None:
+    """Return script names appearing >1 time across BASE_SCRIPTS/EXTENDED_SCRIPTS.
+
+    Returns an empty set if test_runner_path does not exist or parses with no multi-variant
+    entries; returns None on read/parse error so callers fail safe and avoid pruning scripts.
+    """
+    if not test_runner_path.is_file():
+        return set()
+    try:
+        raw_base, raw_ext = _parse_test_runner_raw_scripts(test_runner_path)
+    except (OSError, SyntaxError, ValueError):
+        return None
+    counts: dict[str, int] = {}
+    for script in (*raw_base, *raw_ext):
+        counts[script] = counts.get(script, 0) + 1
+    return {script for script, cnt in counts.items() if cnt > 1}
 
 
 def extract_boost_test_suites(cpp_path: Path) -> list[str]:
@@ -1219,6 +1240,7 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
         "ctest_all": {
             "ran": False,
             "ok": True,
+            "oom_guarded": False,
             "total": 0,
             "passed": 0,
             "failed": 0,
@@ -1238,6 +1260,7 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
         "functional_all": {
             "ran": False,
             "ok": True,
+            "oom_guarded": False,
             "total": 0,
             "passed": 0,
             "skipped": 0,
@@ -1261,6 +1284,7 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
         "fuzz_smoke": {
             "ran": False,
             "ok": True,
+            "oom_guarded": False,
             "seconds_per_target": fuzz_secs,
             "elapsed_s": 0.0,
             "timed_out": False,
@@ -1416,12 +1440,12 @@ def _build_failure_summary(
 ) -> str:
     parts: list[str] = []
     if not build.get("ok", True):
-        if "[OOM-GUARD]" in str(build.get("error_tail") or ""):
+        if bool(build.get("oom_guarded")) or "[OOM-GUARD]" in str(build.get("error_tail") or ""):
             parts.append("primary build aborted by [OOM-GUARD]")
         else:
             parts.append("primary build failed")
     if fuzz_build.get("ran") and not fuzz_build.get("ok", True):
-        if "[OOM-GUARD]" in str(fuzz_build.get("error_tail") or ""):
+        if bool(fuzz_build.get("oom_guarded")) or "[OOM-GUARD]" in str(fuzz_build.get("error_tail") or ""):
             parts.append("fuzz build aborted by [OOM-GUARD]")
         else:
             parts.append("fuzz build failed")
@@ -1582,6 +1606,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": False,
                     "skipped_no_cpp_changes": False,
                     "sanitizers": self.config.sanitizers,
                     "targets": list(targets),
@@ -1606,6 +1631,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": is_oom_guarded_result(rc, cfg_out, timed_out=timed_out),
                     "skipped_no_cpp_changes": False,
                     "sanitizers": self.config.sanitizers,
                     "targets": list(targets),
@@ -1623,6 +1649,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": False,
                     "skipped_no_cpp_changes": False,
                     "sanitizers": self.config.sanitizers,
                     "targets": list(targets),
@@ -1634,12 +1661,14 @@ class DynamicRunner:
                 True,
             )
 
+        build_jobs = max(1, int(self.config.build_jobs))
+        retry_jobs = step_down_build_jobs(build_jobs)
         build_cmd = [
             "cmake",
             "--build",
             str(self.config.build_dir),
             "-j",
-            str(max(1, int(self.config.build_jobs))),
+            str(build_jobs),
         ]
         if list(targets) == ["fuzz"]:
             build_cmd.extend(["--target", "fuzz"])
@@ -1650,6 +1679,42 @@ class DynamicRunner:
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
+        diff_warnings = extract_diff_warnings(build_out, changed_files)
+        is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+        if is_oom and retry_jobs < build_jobs and self._remaining_s(deadline) > 15.0:
+            logger.warning(
+                "primary build hit OOM-GUARD at -j %d; retrying once with -j %d...",
+                build_jobs,
+                retry_jobs,
+            )
+            mem_ok, _mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                suite_name=f"primary build (-j {retry_jobs} retry)",
+            )
+            rem_retry = self._remaining_s(deadline)
+            if mem_ok and rem_retry > 5.0:
+                retry_cmd = [
+                    "cmake",
+                    "--build",
+                    str(self.config.build_dir),
+                    "-j",
+                    str(retry_jobs),
+                ]
+                if list(targets) == ["fuzz"]:
+                    retry_cmd.extend(["--target", "fuzz"])
+                rc, retry_out, timed_out, _ = _run_subprocess(
+                    retry_cmd,
+                    cwd=worktree_dir,
+                    env=env,
+                    timeout_s=max(1.0, rem_retry),
+                    low_priority=True,
+                )
+                retry_warnings = extract_diff_warnings(retry_out, changed_files)
+                diff_warnings = list(dict.fromkeys([*diff_warnings, *retry_warnings]))[:MAX_DIFF_WARNINGS]
+                build_out = retry_out
+                is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+
         ok = (not timed_out) and (rc == 0)
         if list(targets) == ["all"]:
             if ok:
@@ -1660,12 +1725,13 @@ class DynamicRunner:
             {
                 "ran": True,
                 "ok": ok,
+                "oom_guarded": bool(is_oom and not ok),
                 "skipped_no_cpp_changes": False,
                 "sanitizers": self.config.sanitizers,
                 "targets": list(targets),
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
-                "diff_warnings": extract_diff_warnings(build_out, changed_files),
+                "diff_warnings": diff_warnings,
                 "error_tail": "" if ok else _tail_utf8(build_out, MAX_TAIL_BYTES),
             },
             timed_out,
@@ -1688,6 +1754,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": False,
                     "elapsed_s": 0.0,
                     "error_tail": "overall timeout exceeded before fuzz configure",
                 },
@@ -1707,6 +1774,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": is_oom_guarded_result(rc, cfg_out, timed_out=timed_out),
                     "elapsed_s": round(time.monotonic() - started, 3),
                     "error_tail": _tail_utf8(cfg_out, MAX_TAIL_BYTES),
                 },
@@ -1719,25 +1787,57 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": False,
                     "elapsed_s": round(time.monotonic() - started, 3),
                     "error_tail": "overall timeout exceeded before fuzz build",
                 },
                 True,
             )
 
+        build_jobs = max(1, int(self.config.build_jobs))
+        retry_jobs = step_down_build_jobs(build_jobs)
         rc, build_out, timed_out, _ = _run_subprocess(
             [
                 "cmake",
                 "--build",
                 str(self.config.fuzz_build_dir),
                 "-j",
-                str(max(1, int(self.config.build_jobs))),
+                str(build_jobs),
             ],
             cwd=worktree_dir,
             env=env,
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
+        is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+        if is_oom and retry_jobs < build_jobs and self._remaining_s(deadline) > 15.0:
+            logger.warning(
+                "fuzz build hit OOM-GUARD at -j %d; retrying once with -j %d...",
+                build_jobs,
+                retry_jobs,
+            )
+            mem_ok, _mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                suite_name=f"fuzz build (-j {retry_jobs} retry)",
+            )
+            rem_retry = self._remaining_s(deadline)
+            if mem_ok and rem_retry > 5.0:
+                rc, build_out, timed_out, _ = _run_subprocess(
+                    [
+                        "cmake",
+                        "--build",
+                        str(self.config.fuzz_build_dir),
+                        "-j",
+                        str(retry_jobs),
+                    ],
+                    cwd=worktree_dir,
+                    env=env,
+                    timeout_s=max(1.0, rem_retry),
+                    low_priority=True,
+                )
+                is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+
         ok = (not timed_out) and (rc == 0)
         repro_stamp = self.config.fuzz_build_dir / ".repro_head_sha"
         if ok:
@@ -1756,6 +1856,7 @@ class DynamicRunner:
             {
                 "ran": True,
                 "ok": ok,
+                "oom_guarded": bool(is_oom and not ok),
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "error_tail": "" if ok else _tail_utf8(build_out, MAX_TAIL_BYTES),
             },
@@ -1815,19 +1916,48 @@ class DynamicRunner:
         rem = self._remaining_s(deadline)
         if rem <= 0:
             raise RuntimeError(f"{label} warm-up timeout exceeded before build")
+        build_jobs = max(1, int(self.config.build_jobs))
+        retry_jobs = step_down_build_jobs(build_jobs)
         rc, b_out, to, _ = _run_subprocess(
             [
                 "cmake",
                 "--build",
                 str(build_dir),
                 "-j",
-                str(max(1, int(self.config.build_jobs))),
+                str(build_jobs),
             ],
             cwd=wt,
             env=env,
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
+        if is_oom_guarded_result(rc, b_out, timed_out=to) and retry_jobs < build_jobs and self._remaining_s(deadline) > 15.0:
+            logger.warning(
+                "%s warm-up build hit OOM-GUARD at -j %d; retrying once with -j %d...",
+                label,
+                build_jobs,
+                retry_jobs,
+            )
+            mem_ok, _mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                suite_name=f"warmup:{label} (-j {retry_jobs} retry)",
+            )
+            rem_retry = self._remaining_s(deadline)
+            if mem_ok and rem_retry > 5.0:
+                rc, b_out, to, _ = _run_subprocess(
+                    [
+                        "cmake",
+                        "--build",
+                        str(build_dir),
+                        "-j",
+                        str(retry_jobs),
+                    ],
+                    cwd=wt,
+                    env=env,
+                    timeout_s=max(1.0, rem_retry),
+                    low_priority=True,
+                )
         if to or rc != 0:
             raise RuntimeError(b_out or f"{label} warm-up build failed")
 
@@ -1918,6 +2048,7 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": False,
                     "total": 0,
                     "passed": 0,
                     "failed": 0,
@@ -1929,22 +2060,39 @@ class DynamicRunner:
                 True,
             )
         env = build_sanitizer_env(worktree_dir, self.config)
-        cmd = [
-            "ctest",
-            "--test-dir",
-            str(self.config.build_dir),
-            "--output-on-failure",
-            "--no-tests=error",
-            f"-j{self.config.ctest_jobs}",
-        ]
-        if should_exclude_secp256k1_ctest(changed_files):
-            cmd.extend(["-E", r"^secp256k1\."])
-            prefix = f"[job {job_tag}] " if job_tag else ""
+        initial_jobs = max(1, int(self.config.ctest_jobs))
+        retry_jobs = min(2, max(1, initial_jobs // 2))
+        exclude_secp = should_exclude_secp256k1_ctest(changed_files)
+        prefix = f"[job {job_tag}] " if job_tag else ""
+        if exclude_secp:
             logger.info("%sctest_all: excluding ^secp256k1\\. (unchanged standalone crypto lib)", prefix)
+
+        def _build_ctest_cmd(jobs: int) -> list[str]:
+            ctest_cmd = [
+                "ctest",
+                "--test-dir",
+                str(self.config.build_dir),
+                "--output-on-failure",
+                "--no-tests=error",
+                f"-j{jobs}",
+            ]
+            if exclude_secp:
+                ctest_cmd.extend(["-E", r"^secp256k1\."])
+            return ctest_cmd
+
         started = time.monotonic()
         last_log_t = started
         last_log_idx = 0
         stream_stats = {"total": 0, "passed": 0, "failed": 0}
+        stream_failed_tests: list[str] = []
+
+        def _reset_stream() -> None:
+            nonlocal last_log_idx
+            last_log_idx = 0
+            stream_stats["total"] = 0
+            stream_stats["passed"] = 0
+            stream_stats["failed"] = 0
+            stream_failed_tests.clear()
 
         def _on_ctest_line(line: str) -> None:
             nonlocal last_log_t, last_log_idx
@@ -1953,11 +2101,19 @@ class DynamicRunner:
                 return
             idx = int(m_prog.group(1))
             tot = int(m_prog.group(2))
+            tname = m_prog.group(3)
             stream_stats["total"] = max(stream_stats["total"], tot)
             if " Passed " in line:
                 stream_stats["passed"] += 1
-            elif "***Failed" in line or "***Exception" in line or "***Timeout" in line:
+            elif (
+                "***Failed" in line
+                or "***Exception" in line
+                or "***Timeout" in line
+                or "***Not Run" in line
+            ):
                 stream_stats["failed"] += 1
+                if tname and tname not in stream_failed_tests:
+                    stream_failed_tests.append(tname)
             elapsed_now = int(time.monotonic() - started)
             detail = f"{idx}/{tot} ({elapsed_now}s)"
             if progress_cb is not None:
@@ -1966,47 +2122,123 @@ class DynamicRunner:
             if idx == 1 or (idx - last_log_idx) >= 50 or (now - last_log_t) >= 60.0 or idx == tot:
                 last_log_t = now
                 last_log_idx = idx
-                prefix = f"[job {job_tag}] " if job_tag else ""
                 logger.info("%sctest_all: %s", prefix, detail)
 
+        def _parse_ctest_attempt(
+            attempt_out: str,
+            *,
+            incomplete: bool,
+        ) -> tuple[int, int, int, list[str]]:
+            a_total = 0
+            a_passed = 0
+            a_failed = 0
+            a_failed_tests: list[str] = []
+            m = _CTEST_SUMMARY_RE.search(attempt_out)
+            if m:
+                a_failed = int(m.group(2))
+                a_total = int(m.group(3))
+                a_passed = max(0, a_total - a_failed)
+            elif incomplete:
+                parsed_total = 0
+                parsed_passed = 0
+                parsed_failed = 0
+                parsed_failed_names: list[str] = []
+                for raw_line in attempt_out.splitlines():
+                    m_prog = _CTEST_PROGRESS_RE.match(raw_line)
+                    if not m_prog:
+                        continue
+                    parsed_total = max(parsed_total, int(m_prog.group(2)))
+                    if " Passed " in raw_line:
+                        parsed_passed += 1
+                    elif (
+                        "***Failed" in raw_line
+                        or "***Exception" in raw_line
+                        or "***Timeout" in raw_line
+                        or "***Not Run" in raw_line
+                    ):
+                        parsed_failed += 1
+                        nm = m_prog.group(3)
+                        if nm and nm not in parsed_failed_names:
+                            parsed_failed_names.append(nm)
+                stream_done = stream_stats["passed"] + stream_stats["failed"]
+                parsed_done = parsed_passed + parsed_failed
+                if stream_stats["total"] > 0 and (stream_done >= parsed_done or stream_stats["failed"] > parsed_failed):
+                    a_total = stream_stats["total"]
+                    a_passed = stream_stats["passed"]
+                    a_failed = stream_stats["failed"]
+                    a_failed_tests.extend(stream_failed_tests)
+                elif parsed_total > 0:
+                    a_total = parsed_total
+                    a_passed = parsed_passed
+                    a_failed = parsed_failed
+                    a_failed_tests.extend(parsed_failed_names)
+
+            in_failed_section = False
+            for line in attempt_out.splitlines():
+                if "The following tests FAILED:" in line:
+                    in_failed_section = True
+                    continue
+                if in_failed_section:
+                    fm = _CTEST_FAILED_LINE_RE.match(line)
+                    if fm:
+                        nm = fm.group(1)
+                        if nm not in a_failed_tests:
+                            a_failed_tests.append(nm)
+                    elif not line.strip():
+                        in_failed_section = False
+            return a_total, a_passed, a_failed, a_failed_tests
+
         rc, out, timed_out, elapsed = _call_subprocess(
-            cmd,
+            _build_ctest_cmd(initial_jobs),
             cwd=worktree_dir,
             env=env,
             timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem)),
             on_line=_on_ctest_line,
         )
-        total = 0
-        passed = 0
-        failed = 0
-        m = _CTEST_SUMMARY_RE.search(out)
-        if m:
-            failed = int(m.group(2))
-            total = int(m.group(3))
-            passed = max(0, total - failed)
-        elif (timed_out or rc != 0) and stream_stats["total"] > 0:
-            total = stream_stats["total"]
-            passed = stream_stats["passed"]
-            failed = stream_stats["failed"]
-
-        failed_tests: list[str] = []
-        in_failed_section = False
-        for line in out.splitlines():
-            if "The following tests FAILED:" in line:
-                in_failed_section = True
-                continue
-            if in_failed_section:
-                fm = _CTEST_FAILED_LINE_RE.match(line)
-                if fm:
-                    failed_tests.append(fm.group(1))
-                elif not line.strip():
-                    in_failed_section = False
+        total, passed, failed, failed_tests = _parse_ctest_attempt(out, incomplete=(timed_out or rc != 0))
+        is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+        if (
+            is_oom
+            and retry_jobs < initial_jobs
+            and failed == 0
+            and stream_stats["failed"] == 0
+            and not failed_tests
+            and self._remaining_s(deadline) > 15.0
+        ):
+            logger.warning(
+                "%sctest_all hit OOM-GUARD at -j%d (0 test failures); retrying once with -j%d...",
+                prefix,
+                initial_jobs,
+                retry_jobs,
+            )
+            mem_ok, _mem_reason = wait_for_host_memory(
+                self.config.min_host_free_ram_gb,
+                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                suite_name=f"ctest_all (-j{retry_jobs} retry)",
+            )
+            rem_retry = self._remaining_s(deadline)
+            if mem_ok and rem_retry > 5.0:
+                _reset_stream()
+                rc, out, timed_out, retry_elapsed = _call_subprocess(
+                    _build_ctest_cmd(retry_jobs),
+                    cwd=worktree_dir,
+                    env=env,
+                    timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem_retry)),
+                    on_line=_on_ctest_line,
+                )
+                elapsed = round(elapsed + retry_elapsed, 3)
+                total, passed, failed, failed_tests = _parse_ctest_attempt(
+                    out,
+                    incomplete=(timed_out or rc != 0),
+                )
+                is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
 
         ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0)
         return (
             {
                 "ran": True,
                 "ok": ok,
+                "oom_guarded": bool(is_oom and not ok),
                 "total": total,
                 "passed": passed,
                 "failed": failed,
@@ -2411,6 +2643,7 @@ class DynamicRunner:
             to_res: dict[str, Any] = {
                 "ran": True,
                 "ok": False,
+                "oom_guarded": False,
                 "scope": eff_scope,
                 "total": 0,
                 "passed": 0,
@@ -2457,6 +2690,7 @@ class DynamicRunner:
                     {
                         "ran": False,
                         "ok": True,
+                        "oom_guarded": False,
                         "scope": "candidate",
                         "skip_reason": "0 candidate/changed functional scripts; full sweep delegated to CI",
                         "scripts_requested": [],
@@ -2483,7 +2717,7 @@ class DynamicRunner:
         asan_func_jobs = (
             max(1, int(self.config.functional_jobs) - 1)
             if launch_gcc_dbcrash
-            else int(self.config.functional_jobs)
+            else max(1, int(self.config.functional_jobs))
         )
         cmd = [
             sys.executable,
@@ -2535,7 +2769,21 @@ class DynamicRunner:
         last_log_t = started
         last_log_count = 0
         stream_stats = {"passed": 0, "skipped": 0, "failed": 0, "total": 0}
+        stream_completed: dict[str, str] = {}
+        stream_skipped_tests: list[str] = []
+        stream_failed_results: list[dict[str, str]] = []
         job_tag = job_id[:8]
+
+        def _reset_stream_stats() -> None:
+            nonlocal last_log_count
+            last_log_count = 0
+            stream_stats["passed"] = 0
+            stream_stats["skipped"] = 0
+            stream_stats["failed"] = 0
+            stream_stats["total"] = 0
+            stream_completed.clear()
+            stream_skipped_tests.clear()
+            stream_failed_results.clear()
 
         def _on_func_line(line: str) -> None:
             nonlocal last_log_t, last_log_count
@@ -2545,14 +2793,24 @@ class DynamicRunner:
             done_idx = int(m_prog.group(1))
             tot = int(m_prog.group(2))
             test_name = m_prog.group(3).strip()
-            status_low = m_prog.group(4).lower()
+            status_raw = m_prog.group(4)
+            status_low = status_raw.lower()
             stream_stats["total"] = max(stream_stats["total"], tot)
             if status_low == "passed":
                 stream_stats["passed"] += 1
+                if test_name and stream_completed.get(test_name) != "failed":
+                    stream_completed[test_name] = "passed"
             elif status_low == "skipped":
                 stream_stats["skipped"] += 1
+                if test_name:
+                    stream_skipped_tests.append(test_name)
+                    if stream_completed.get(test_name) != "failed":
+                        stream_completed[test_name] = "skipped"
             else:
                 stream_stats["failed"] += 1
+                if test_name:
+                    stream_failed_results.append({"test": test_name, "status": status_raw})
+                    stream_completed[test_name] = "failed"
             elapsed_now = int(time.monotonic() - started)
             detail = (
                 f"{done_idx}/{tot} "
@@ -2570,6 +2828,96 @@ class DynamicRunner:
                 last_log_t = now
                 last_log_count = done_idx
                 logger.info("[job %s] functional_all: %s", job_tag, detail)
+
+        def _parse_attempt_results(
+            attempt_csv: Path,
+            attempt_out: str,
+        ) -> tuple[int, int, int, int, list[str], list[dict[str, str]], dict[str, str]]:
+            a_passed = 0
+            a_skipped = 0
+            a_failed = 0
+            a_skipped_tests: list[str] = []
+            a_failed_results: list[dict[str, str]] = []
+            a_completed: dict[str, str] = {}
+
+            if attempt_csv.exists():
+                with attempt_csv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                    reader = csv.reader(fh)
+                    for row in reader:
+                        if not row:
+                            continue
+                        test_name = row[0].strip()
+                        if not test_name or test_name.lower() == "test" or test_name == "ALL":
+                            continue
+                        status_val = row[1].strip() if len(row) > 1 else ""
+                        low = status_val.lower()
+                        if low == "passed":
+                            a_passed += 1
+                            if a_completed.get(test_name) != "failed":
+                                a_completed[test_name] = "passed"
+                        elif low == "skipped":
+                            a_skipped += 1
+                            a_skipped_tests.append(test_name)
+                            if a_completed.get(test_name) != "failed":
+                                a_completed[test_name] = "skipped"
+                        else:
+                            a_failed += 1
+                            a_failed_results.append({"test": test_name, "status": status_val})
+                            a_completed[test_name] = "failed"
+
+            a_total = a_passed + a_skipped + a_failed
+            if a_total == 0:
+                # Fallback when test_runner.py timed out or was OOM-guarded before writing results.csv:
+                # parse progress lines like "445/507 - wallet_sendall.py passed, 12 s".
+                out_passed = 0
+                out_skipped = 0
+                out_failed = 0
+                out_skipped_tests: list[str] = []
+                out_failed_results: list[dict[str, str]] = []
+                out_completed: dict[str, str] = {}
+                reported_total = 0
+                if attempt_out:
+                    for m in re.finditer(
+                        r"(?m)^\s*(\d+)/(\d+)\s+-\s+(.+?)\s+(passed|skipped|failed)\b",
+                        attempt_out,
+                        re.IGNORECASE,
+                    ):
+                        reported_total = max(reported_total, int(m.group(2)))
+                        test_name = m.group(3).strip()
+                        status_low = m.group(4).lower()
+                        if status_low == "passed":
+                            out_passed += 1
+                            if test_name and out_completed.get(test_name) != "failed":
+                                out_completed[test_name] = "passed"
+                        elif status_low == "skipped":
+                            out_skipped += 1
+                            out_skipped_tests.append(test_name)
+                            if test_name and out_completed.get(test_name) != "failed":
+                                out_completed[test_name] = "skipped"
+                        else:
+                            out_failed += 1
+                            out_failed_results.append({"test": test_name, "status": m.group(4)})
+                            if test_name:
+                                out_completed[test_name] = "failed"
+                stream_done = stream_stats["passed"] + stream_stats["skipped"] + stream_stats["failed"]
+                out_done = out_passed + out_skipped + out_failed
+                if stream_done > out_done or stream_stats["failed"] > out_failed:
+                    a_passed = stream_stats["passed"]
+                    a_skipped = stream_stats["skipped"]
+                    a_failed = stream_stats["failed"]
+                    a_skipped_tests = list(stream_skipped_tests)
+                    a_failed_results = list(stream_failed_results)
+                    a_completed = dict(stream_completed)
+                    a_total = max(stream_stats["total"], stream_done)
+                else:
+                    a_passed = out_passed
+                    a_skipped = out_skipped
+                    a_failed = out_failed
+                    a_skipped_tests = out_skipped_tests
+                    a_failed_results = out_failed_results
+                    a_completed = out_completed
+                    a_total = max(reported_total, out_done)
+            return a_total, a_passed, a_skipped, a_failed, a_skipped_tests, a_failed_results, a_completed
 
         try:
             db_holder: dict[str, Any] = {}
@@ -2618,6 +2966,16 @@ class DynamicRunner:
                 db_thread = threading.Thread(target=_run_dbcrash_bg, name=f"dbcrash-gcc-{job_tag}", daemon=True)
                 db_thread.start()
 
+            passed = 0
+            skipped = 0
+            failed = 0
+            total = 0
+            skipped_tests: list[str] = []
+            failed_results: list[dict[str, str]] = []
+            asan_oom = False
+            db_oom = False
+            retry_ran_zero = False
+
             if run_asan_runner:
                 try:
                     rc, out, timed_out, elapsed = _call_subprocess(
@@ -2627,6 +2985,127 @@ class DynamicRunner:
                         timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
                         on_line=_on_func_line,
                     )
+                    (
+                        total,
+                        passed,
+                        skipped,
+                        failed,
+                        skipped_tests,
+                        failed_results,
+                        completed_map,
+                    ) = _parse_attempt_results(csv_path, out)
+                    asan_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+                    retry_jobs = max(1, asan_func_jobs // 2)
+                    if (
+                        asan_oom
+                        and retry_jobs < asan_func_jobs
+                        and failed == 0
+                        and stream_stats["failed"] == 0
+                        and self._remaining_s(deadline) > 15.0
+                    ):
+                        prev_total = total
+                        carry_passed = 0
+                        carry_skipped = 0
+                        carry_skipped_tests: list[str] = []
+                        retry_scripts = list(scripts)
+                        if eff_scope == "candidate" and scripts:
+                            wt_runner = worktree_dir / "test" / "functional" / "test_runner.py"
+                            runner_for_ast = runner_path if runner_path.exists() else wt_runner
+                            multi_variants = _parse_multi_variant_scripts(runner_for_ast)
+                            if multi_variants is not None:
+                                for s in scripts:
+                                    if any(k.startswith(f"{s} ") for k in completed_map):
+                                        multi_variants.add(s)
+                                already_done = {
+                                    s
+                                    for s in scripts
+                                    if s not in multi_variants
+                                    and completed_map.get(s) in ("passed", "skipped")
+                                }
+                                remaining_scripts = [s for s in scripts if s not in already_done]
+                                if remaining_scripts:
+                                    retry_scripts = remaining_scripts
+                                    carry_passed = sum(
+                                        1
+                                        for s in scripts
+                                        if s in already_done and completed_map.get(s) == "passed"
+                                    )
+                                    carry_skipped_tests = [
+                                        s
+                                        for s in scripts
+                                        if s in already_done and completed_map.get(s) == "skipped"
+                                    ]
+                                    carry_skipped = len(carry_skipped_tests)
+
+                        logger.warning(
+                            "[job %s] functional_all hit OOM-GUARD at jobs=%d (0 test failures); "
+                            "retrying once with jobs=%d%s...",
+                            job_tag,
+                            asan_func_jobs,
+                            retry_jobs,
+                            f" ({len(retry_scripts)}/{len(scripts)} remaining script(s))"
+                            if eff_scope == "candidate" and scripts
+                            else "",
+                        )
+                        mem_ok, _mem_reason = wait_for_host_memory(
+                            self.config.min_host_free_ram_gb,
+                            max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                            suite_name=f"functional_all (jobs={retry_jobs} retry)",
+                        )
+                        rem_retry = self._remaining_s(deadline)
+                        if mem_ok and rem_retry > 5.0:
+                            retry_tmp_dir = tmp_job_dir / "retry"
+                            retry_tmp_dir.mkdir(parents=True, exist_ok=True)
+                            retry_csv_path = retry_tmp_dir / "results.csv"
+                            retry_cmd = [
+                                sys.executable,
+                                str(runner_path),
+                            ]
+                            if eff_scope == "full":
+                                retry_cmd.append("--extended")
+                            retry_cmd.extend([
+                                f"--jobs={retry_jobs}",
+                                f"--timeout-factor={self.config.functional_timeout_factor}",
+                                f"--tmpdirprefix={retry_tmp_dir}",
+                                "--combinedlogslen=25",
+                                f"--resultsfile={retry_csv_path}",
+                            ])
+                            if eff_scope == "candidate" and retry_scripts:
+                                retry_cmd.extend(retry_scripts)
+                            if exclude_dbcrash and eff_scope == "full":
+                                retry_cmd.append("--exclude=feature_dbcrash.py")
+                            _reset_stream_stats()
+                            rc, out, timed_out, retry_elapsed = _call_subprocess(
+                                retry_cmd,
+                                cwd=worktree_dir,
+                                env=env,
+                                timeout_s=min(self.config.functional_timeout_s, max(1.0, rem_retry)),
+                                on_line=_on_func_line,
+                            )
+                            elapsed = round(elapsed + retry_elapsed, 3)
+                            (
+                                r_total,
+                                r_passed,
+                                r_skipped,
+                                r_failed,
+                                r_skipped_tests,
+                                r_failed_results,
+                                _r_completed,
+                            ) = _parse_attempt_results(retry_csv_path, out)
+                            retry_ran_zero = r_total == 0
+                            passed = carry_passed + r_passed
+                            skipped = carry_skipped + r_skipped
+                            failed = r_failed
+                            skipped_tests = [*carry_skipped_tests, *r_skipped_tests]
+                            failed_results = list(r_failed_results)
+                            carried_total = carry_passed + carry_skipped
+                            preserve_prev = (
+                                prev_total
+                                if (carried_total > 0 and (timed_out or rc != 0 or r_total == 0))
+                                else 0
+                            )
+                            total = max(carried_total + r_total, passed + skipped + failed, preserve_prev)
+                            asan_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
                 finally:
                     if db_thread is not None:
                         if db_thread.is_alive() and progress_cb is not None:
@@ -2639,59 +3118,20 @@ class DynamicRunner:
                         progress_cb("waiting on feature_dbcrash.py (non-ASan GCC)")
                     db_thread.join()
 
-            passed = 0
-            skipped = 0
-            failed = 0
-            skipped_tests: list[str] = []
-            failed_results: list[dict[str, str]] = []
-
-            if run_asan_runner and csv_path.exists():
-                with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                    reader = csv.reader(fh)
-                    for row in reader:
-                        if not row:
-                            continue
-                        test_name = row[0].strip()
-                        if not test_name or test_name.lower() == "test" or test_name == "ALL":
-                            continue
-                        status_val = row[1].strip() if len(row) > 1 else ""
-                        low = status_val.lower()
-                        if low == "passed":
-                            passed += 1
-                        elif low == "skipped":
-                            skipped += 1
-                            skipped_tests.append(test_name)
-                        else:
-                            failed += 1
-                            failed_results.append({"test": test_name, "status": status_val})
-
-            total = passed + skipped + failed
-            if run_asan_runner and total == 0 and out:
-                # Fallback when test_runner.py timed out before writing results.csv:
-                # parse progress lines like "445/507 - wallet_sendall.py passed, 12 s".
-                reported_total = 0
-                for m in re.finditer(
-                    r"(?m)^\s*(\d+)/(\d+)\s+-\s+(.+?)\s+(passed|skipped|failed)\b",
-                    out,
-                    re.IGNORECASE,
-                ):
-                    reported_total = max(reported_total, int(m.group(2)))
-                    test_name = m.group(3).strip()
-                    status_low = m.group(4).lower()
-                    if status_low == "passed":
-                        passed += 1
-                    elif status_low == "skipped":
-                        skipped += 1
-                        skipped_tests.append(test_name)
-                    else:
-                        failed += 1
-                        failed_results.append({"test": test_name, "status": m.group(4)})
-                total = max(reported_total, passed + skipped + failed)
-            ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0) if run_asan_runner else False
+            ok = (
+                (not timed_out)
+                and (not retry_ran_zero)
+                and (rc == 0)
+                and (total > 0)
+                and (failed == 0)
+                if run_asan_runner
+                else False
+            )
             combined_out = out
             dbcrash_gcc_info: dict[str, Any] | None = None
             if "result" in db_holder:
                 db_rc, db_out, db_to, db_elapsed = db_holder["result"]
+                db_oom = is_oom_guarded_result(db_rc, db_out, timed_out=db_to)
                 elapsed = round(max(elapsed, time.monotonic() - started), 3)
                 db_passed = 0
                 db_skipped = 0
@@ -2745,6 +3185,7 @@ class DynamicRunner:
             res_payload: dict[str, Any] = {
                 "ran": True,
                 "ok": ok,
+                "oom_guarded": bool((asan_oom or db_oom) and not ok),
                 "scope": eff_scope,
                 "total": total,
                 "passed": passed,
@@ -3207,11 +3648,13 @@ class DynamicRunner:
                 [],
             )
         if rc != 0:
+            list_oom = is_oom_guarded_result(rc, list_out)
             return (
                 fuzz_build,
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": list_oom,
                     "seconds_per_target": seconds_per_target,
                     "elapsed_s": 0.0,
                     "timed_out": False,
@@ -3220,6 +3663,7 @@ class DynamicRunner:
                         {
                             "target": targets[0],
                             "ok": False,
+                            "oom_guarded": list_oom,
                             "seeded_corpus": False,
                             "used_dict": False,
                             "replay_runs": 0,
@@ -3379,6 +3823,7 @@ class DynamicRunner:
         build: dict[str, Any] = {
             "ran": False,
             "ok": True,
+            "oom_guarded": False,
             "skipped_no_cpp_changes": False,
             "sanitizers": self.config.sanitizers,
             "targets": ["all"],
@@ -3390,6 +3835,7 @@ class DynamicRunner:
         fuzz_build: dict[str, Any] = {
             "ran": False,
             "ok": True,
+            "oom_guarded": False,
             "elapsed_s": 0.0,
             "error_tail": "",
         }
@@ -4448,15 +4894,44 @@ class DynamicRunner:
         # 7. fuzz_coverage:
         #    - For fuzz_only PRs (or if pre-filter did not run): run full fuzz_coverage now.
         #    - If pre-filter already ran AND fuzz_smoke merged new seeds into fuzz_discovered,
-        #      refresh coverage on surviving targets with skip_build=True (~10-20s).
+        #      refresh coverage ONLY on targets with new_seeds_merged > 0 (plus any target not
+        #      covered during pre-filter) with skip_build=True, then union with pre-filter lines.
+        targets_with_new_seeds = {
+            str(r.get("target") or "")
+            for r in (suite_results["fuzz_smoke"].get("results") or [])
+            if isinstance(r, Mapping)
+            and r.get("target")
+            and int(r.get("new_seeds_merged", 0) or 0) > 0
+        }
         merged_new_seeds = sum(
             int(r.get("new_seeds_merged", 0) or 0)
             for r in (suite_results["fuzz_smoke"].get("results") or [])
             if isinstance(r, Mapping)
         )
+        is_refresh = prefilter_ran_cov
+        if is_refresh:
+            prefilter_covered_targets: set[str] = set()
+            if prefilter_cov_lines or not prefilter_cov_res.get("error"):
+                raw_hits = prefilter_cov_res.get("target_hits")
+                if isinstance(raw_hits, Mapping) and (
+                    raw_hits or bool(prefilter_cov_res.get("prefilter_complete"))
+                ):
+                    prefilter_covered_targets = {str(k) for k in raw_hits}
+                else:
+                    prefilter_covered_targets = {
+                        str(t) for t in (prefilter_cov_res.get("targets_checked") or ())
+                    }
+            cov_targets = [
+                t
+                for t in valid_fuzz_targets
+                if t in targets_with_new_seeds or t not in prefilter_covered_targets
+            ]
+        else:
+            cov_targets = list(valid_fuzz_targets)
+
         want_post_fuzz_cov = (
             want_fuzz_cov_req
-            and bool(valid_fuzz_targets)
+            and bool(cov_targets)
             and bool(changed_lines_by_file)
             and (
                 not prefilter_ran_cov
@@ -4464,22 +4939,26 @@ class DynamicRunner:
             )
         )
         if want_post_fuzz_cov and self._remaining_s(deadline) > 0:
-            is_refresh = prefilter_ran_cov
+            target_count_label = (
+                f"{len(cov_targets)}/{len(valid_fuzz_targets)} target(s)"
+                if is_refresh
+                else f"{len(cov_targets)} target(s)"
+            )
             _notify(
                 "suite_start",
                 "fuzz_coverage",
-                f"{'refreshing' if is_refresh else 'measuring'} {len(valid_fuzz_targets)} target(s)",
+                f"{'refreshing' if is_refresh else 'measuring'} {target_count_label}",
             )
             logger.info(
-                "[job %s] fuzz_coverage -> %s (%d target(s)%s)...",
+                "[job %s] fuzz_coverage -> %s (%s%s)...",
                 job_tag,
                 "refreshing post-merge" if is_refresh else "starting",
-                len(valid_fuzz_targets),
+                target_count_label,
                 f", +{merged_new_seeds} new seed(s)" if is_refresh else "",
             )
             fc_res, post_cov_lines, _fc_to = fuzz_deep_runner.run_fuzz_coverage(
                 wt,
-                valid_fuzz_targets,
+                cov_targets,
                 changed_lines_by_file,
                 self.config,
                 job_id=f"{job_id}_post" if is_refresh else job_id,

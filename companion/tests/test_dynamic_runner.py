@@ -2774,11 +2774,12 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(m_smoke_b.call_args.args[1], ["coinselection", "sqlite_direct"])
             self.assertEqual(m_vg_b.call_args.args[1], ["coinselection", "sqlite_direct"])
             self.assertEqual(res_b["suites"]["fuzz_smoke"]["filtered_out_targets"], ["dbwrapper"])
-            # Post-merge coverage refresh ran with skip_build=True on surviving targets and preserved pre-filter metadata
+            # Post-merge coverage refresh ran with skip_build=True ONLY on targets with new_seeds_merged > 0
+            # (skipping unchanged already-covered sqlite_direct) and preserved pre-filter metadata
             self.assertEqual(len(cov_calls), 2)
             self.assertFalse(cov_calls[0]["skip_build"])
             self.assertTrue(cov_calls[1]["skip_build"])
-            self.assertEqual(cov_calls[1]["targets"], ["coinselection", "sqlite_direct"])
+            self.assertEqual(cov_calls[1]["targets"], ["coinselection"])
             self.assertEqual(res_b["suites"]["fuzz_coverage"]["changed_lines_covered"], 7)
             self.assertEqual(res_b["suites"]["fuzz_coverage"]["elapsed_s"], 7.5)
             self.assertEqual(res_b["suites"]["fuzz_coverage"]["targets_filtered_out"], ["dbwrapper"])
@@ -4102,6 +4103,1383 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         self.assertEqual(merged_no_pre["changed_lines_covered"], 2)
         self.assertEqual(merged_no_pre["targets_deferred_by_cap"], ["t2"])
         self.assertEqual(merged_no_pre_lines, {"src/bitcoind.cpp": {10, 30}})
+
+    def test_fuzz_coverage_refresh_includes_uncovered_prefilter_target_and_skips_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                idle_fuzz_enabled=False,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            # Case 1: coinselection (new seeds) + timed_out_t (not in target_hits -> uncovered in prefilter)
+            # are refreshed, while unchanged already-covered sqlite_direct is skipped.
+            pre_partial = {
+                "ran": True,
+                "ok": True,
+                "timed_out": True,
+                "elapsed_s": 5.0,
+                "changed_lines_total": 4,
+                "changed_lines_covered": 2,
+                "coverage_pct": 50.0,
+                "uncovered_hunks": [{"file": "src/validation.cpp", "lines": [3, 4]}],
+                "targets_checked": ["coinselection", "sqlite_direct", "timed_out_t"],
+                "targets_reaching_changed_files": ["coinselection", "sqlite_direct", "timed_out_t"],
+                "targets_filtered_out": [],
+                "target_hits": {"coinselection": 2, "sqlite_direct": 1},
+                "prefilter_complete": True,
+                "error": "",
+            }
+            post_subset = {
+                "ran": True,
+                "ok": True,
+                "timed_out": False,
+                "elapsed_s": 2.0,
+                "changed_lines_total": 4,
+                "changed_lines_covered": 2,
+                "coverage_pct": 50.0,
+                "uncovered_hunks": [{"file": "src/validation.cpp", "lines": [2, 4]}],
+                "error": "",
+            }
+            cov_calls: list[list[str]] = []
+
+            def fake_cov(wt, targets, changed_lines_by_file, config, **kwargs):
+                cov_calls.append(list(targets))
+                if len(cov_calls) == 1:
+                    # Pre-filter covered line 1 (coinselection) and line 2 (sqlite_direct).
+                    return dict(pre_partial), {"src/validation.cpp": {1, 2}}, True
+                # Refresh runs coinselection + timed_out_t, covering lines 1 and 3 (not line 2).
+                return dict(post_subset), {"src/validation.cpp": {1, 3}}, False
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch(
+                    "bitcoin_audit_worker.mutation_runner.extract_diff_changed_lines",
+                    return_value={"src/validation.cpp": {1, 2, 3, 4}},
+                ),
+                mock.patch.object(
+                    runner,
+                    "_run_fuzz_smoke",
+                    return_value=(
+                        {"ran": True, "ok": True, "elapsed_s": 1.0, "error_tail": ""},
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "seconds_per_target": 10,
+                            "elapsed_s": 2.0,
+                            "timed_out": False,
+                            "nondeterminism_ok": True,
+                            "results": [
+                                {"target": "coinselection", "ok": True, "new_seeds_merged": 2},
+                                {"target": "sqlite_direct", "ok": True, "new_seeds_merged": 0},
+                                {"target": "timed_out_t", "ok": True, "new_seeds_merged": 0},
+                            ],
+                        },
+                        False,
+                        ["coinselection", "sqlite_direct", "timed_out_t"],
+                    ),
+                ),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=fake_cov),
+            ):
+                res = runner.run_job(
+                    job_id="pf_subset",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "fuzz_coverage"],
+                    changed_files=["src/validation.cpp"],
+                    candidate_tests={"fuzz": ["coinselection", "sqlite_direct", "timed_out_t"]},
+                )
+
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(len(cov_calls), 2)
+            self.assertEqual(cov_calls[1], ["coinselection", "timed_out_t"])
+            # Union keeps sqlite_direct's pre-filter hit (line 2) AND adds post-merge hit (line 3) -> 3/4
+            self.assertEqual(res["suites"]["fuzz_coverage"]["changed_lines_covered"], 3)
+            self.assertEqual(res["suites"]["fuzz_coverage"]["coverage_pct"], 75.0)
+
+            # Case 2: if pre-filter merged export failed (empty prefilter_cov_lines + error),
+            # post-merge refresh re-runs ALL surviving targets so no coverage is lost.
+            cov_calls.clear()
+            pre_export_err = {
+                **pre_partial,
+                "changed_lines_total": 0,
+                "changed_lines_covered": 0,
+                "coverage_pct": 0.0,
+                "target_hits": {"coinselection": 2, "sqlite_direct": 1},
+                "error": "llvm-cov export failed (rc=1)",
+            }
+
+            def fake_cov_err(wt, targets, changed_lines_by_file, config, **kwargs):
+                cov_calls.append(list(targets))
+                if len(cov_calls) == 1:
+                    return dict(pre_export_err), {}, False
+                return dict(post_subset), {"src/validation.cpp": {1, 2, 3}}, False
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch(
+                    "bitcoin_audit_worker.mutation_runner.extract_diff_changed_lines",
+                    return_value={"src/validation.cpp": {1, 2, 3, 4}},
+                ),
+                mock.patch.object(
+                    runner,
+                    "_run_fuzz_smoke",
+                    return_value=(
+                        {"ran": True, "ok": True, "elapsed_s": 1.0, "error_tail": ""},
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "seconds_per_target": 10,
+                            "elapsed_s": 2.0,
+                            "timed_out": False,
+                            "nondeterminism_ok": True,
+                            "results": [
+                                {"target": "coinselection", "ok": True, "new_seeds_merged": 1},
+                                {"target": "sqlite_direct", "ok": True, "new_seeds_merged": 0},
+                            ],
+                        },
+                        False,
+                        ["coinselection", "sqlite_direct"],
+                    ),
+                ),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=fake_cov_err),
+            ):
+                runner.run_job(
+                    job_id="pf_err_refresh",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "fuzz_coverage"],
+                    changed_files=["src/validation.cpp"],
+                    candidate_tests={"fuzz": ["coinselection", "sqlite_direct"]},
+                )
+            self.assertEqual(len(cov_calls), 2)
+            self.assertEqual(cov_calls[1], ["coinselection", "sqlite_direct"])
+
+            # Case 3: prefilter_complete=True with empty target_hits={} (all per-target reachability
+            # checks timed out/uncertain while merged export produced lines) refreshes ALL surviving targets.
+            cov_calls.clear()
+            pre_empty_hits = {
+                **pre_partial,
+                "target_hits": {},
+                "prefilter_complete": True,
+                "error": "",
+            }
+
+            def fake_cov_empty_hits(wt, targets, changed_lines_by_file, config, **kwargs):
+                cov_calls.append(list(targets))
+                if len(cov_calls) == 1:
+                    return dict(pre_empty_hits), {"src/validation.cpp": {1}}, False
+                return dict(post_subset), {"src/validation.cpp": {1, 2}}, False
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch(
+                    "bitcoin_audit_worker.mutation_runner.extract_diff_changed_lines",
+                    return_value={"src/validation.cpp": {1, 2, 3, 4}},
+                ),
+                mock.patch.object(
+                    runner,
+                    "_run_fuzz_smoke",
+                    return_value=(
+                        {"ran": True, "ok": True, "elapsed_s": 1.0, "error_tail": ""},
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "seconds_per_target": 10,
+                            "elapsed_s": 2.0,
+                            "timed_out": False,
+                            "nondeterminism_ok": True,
+                            "results": [
+                                {"target": "coinselection", "ok": True, "new_seeds_merged": 1},
+                                {"target": "sqlite_direct", "ok": True, "new_seeds_merged": 0},
+                            ],
+                        },
+                        False,
+                        ["coinselection", "sqlite_direct"],
+                    ),
+                ),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=fake_cov_empty_hits),
+            ):
+                runner.run_job(
+                    job_id="pf_empty_hits_refresh",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "fuzz_coverage"],
+                    changed_files=["src/validation.cpp"],
+                    candidate_tests={"fuzz": ["coinselection", "sqlite_direct"]},
+                )
+            self.assertEqual(len(cov_calls), 2)
+            self.assertEqual(cov_calls[1], ["coinselection", "sqlite_direct"])
+
+    def test_cmake_primary_and_fuzz_builds_oom_guard_retry_and_warning_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir(parents=True)
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+                min_host_free_ram_gb=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            # 1. Primary build hits OOM-GUARD at -j 6 -> retries at -j 2 and merges diff_warnings
+            seen_build_cmds: list[list[str]] = []
+
+            def fake_primary_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    seen_build_cmds.append(cmd_list)
+                    if len(seen_build_cmds) == 1:
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            "src/validation.cpp:10:5: warning: unused local [-Wunused]\n"
+                            "[OOM-GUARD] Terminated subprocess group (pgid=111): child_rss=29000MB\n",
+                            False,
+                            3.0,
+                        )
+                    return (
+                        0,
+                        "src/validation.cpp:10:5: warning: unused local [-Wunused]\n"
+                        "src/validation.cpp:25:9: warning: sign compare [-Wsign-compare]\n",
+                        False,
+                        2.0,
+                    )
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_primary_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="80.0%"),
+            ):
+                b_res, b_to = runner._run_primary_build(
+                    wt,
+                    ["src/validation.cpp"],
+                    targets=["all"],
+                    deadline=time.monotonic() + 300.0,
+                )
+
+            self.assertFalse(b_to)
+            self.assertTrue(b_res["ok"])
+            self.assertFalse(b_res["oom_guarded"])
+            self.assertEqual(b_res["error_tail"], "")
+            self.assertEqual(len(seen_build_cmds), 2)
+            self.assertEqual(seen_build_cmds[0][-2:], ["-j", "6"])
+            self.assertEqual(seen_build_cmds[1][-2:], ["-j", "2"])
+            m_wait.assert_called_once()
+            self.assertEqual(
+                b_res["diff_warnings"],
+                [
+                    "src/validation.cpp:10:5: warning: unused local [-Wunused]",
+                    "src/validation.cpp:25:9: warning: sign compare [-Wsign-compare]",
+                ],
+            )
+
+            # 2. Primary build persistent OOM surfaces oom_guarded=True and failure summary
+            seen_build_cmds.clear()
+
+            def fake_primary_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    seen_build_cmds.append(cmd_list)
+                    return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated subprocess group\n", False, 1.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_primary_always_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+            ):
+                b_oom, _ = runner._run_primary_build(
+                    wt,
+                    ["src/validation.cpp"],
+                    targets=["all"],
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(b_oom["ok"])
+            self.assertTrue(b_oom["oom_guarded"])
+            self.assertEqual(len(seen_build_cmds), 2)
+            self.assertEqual(
+                _build_failure_summary(
+                    status="failed",
+                    error="",
+                    build=b_oom,
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={},
+                ),
+                "primary build aborted by [OOM-GUARD]",
+            )
+
+            # 3. Normal compile error (rc=1) or build_jobs=1 or wait_for_host_memory=False must NOT retry
+            seen_build_cmds.clear()
+
+            def fake_compile_err(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    seen_build_cmds.append(cmd_list)
+                    return 1, "src/validation.cpp:1:1: error: bad syntax\n", False, 0.5
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_compile_err),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_wait_no,
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+            ):
+                b_err, _ = runner._run_primary_build(wt, ["src/validation.cpp"], targets=["all"], deadline=time.monotonic() + 300.0)
+            self.assertFalse(b_err["ok"])
+            self.assertFalse(b_err["oom_guarded"])
+            self.assertEqual(len(seen_build_cmds), 1)
+            m_wait_no.assert_not_called()
+
+            seen_build_cmds.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_primary_always_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(False, "[OOM-GUARD] low")),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+            ):
+                b_nowait, _ = runner._run_primary_build(wt, [], targets=["all"], deadline=time.monotonic() + 300.0)
+            self.assertFalse(b_nowait["ok"])
+            self.assertTrue(b_nowait["oom_guarded"])
+            self.assertEqual(len(seen_build_cmds), 1)
+
+            cfg_j1 = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=1,
+            )
+            runner_j1 = DynamicRunner(cfg_j1, GitCloneManager(root / "clone"))
+            seen_build_cmds.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_primary_always_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_wait_j1,
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+            ):
+                b_j1, _ = runner_j1._run_primary_build(wt, [], targets=["all"], deadline=time.monotonic() + 300.0)
+            self.assertFalse(b_j1["ok"])
+            self.assertTrue(b_j1["oom_guarded"])
+            self.assertEqual(len(seen_build_cmds), 1)
+            m_wait_j1.assert_not_called()
+
+            # 4. Fuzz build steps down -j 2 -> -j 1 on OOM-GUARD and recovers
+            cfg_j2 = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=2,
+            )
+            runner_j2 = DynamicRunner(cfg_j2, GitCloneManager(root / "clone"))
+            fuzz_cmds: list[list[str]] = []
+
+            def fake_fuzz_build(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    fuzz_cmds.append(cmd_list)
+                    if len(fuzz_cmds) == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated subprocess group\n", False, 1.0
+                    return 0, "[100/100] Linking bin/fuzz\n", False, 1.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fuzz_build),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_fwait,
+            ):
+                fb_res, fb_to = runner_j2._run_fuzz_build(wt, deadline=time.monotonic() + 300.0)
+            self.assertFalse(fb_to)
+            self.assertTrue(fb_res["ok"])
+            self.assertFalse(fb_res["oom_guarded"])
+            self.assertEqual(len(fuzz_cmds), 2)
+            self.assertEqual(fuzz_cmds[0][-2:], ["-j", "2"])
+            self.assertEqual(fuzz_cmds[1][-2:], ["-j", "1"])
+            m_fwait.assert_called_once()
+
+            # 5. Optional warm-up tree build (_build_optional_tree) steps down -j 6 -> -j 2 on OOM-GUARD
+            opt_cmds: list[list[str]] = []
+
+            def fake_opt_build(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    opt_cmds.append(cmd_list)
+                    if len(opt_cmds) == 1:
+                        return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated warmup build\n", False, 1.0
+                    return 0, "", False, 1.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_opt_build),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_owait,
+            ):
+                runner._build_optional_tree(
+                    root / "build-cov",
+                    ["cmake", "-S", str(wt), "-B", str(root / "build-cov")],
+                    label="cov",
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertEqual(len(opt_cmds), 2)
+            self.assertEqual(opt_cmds[0][-2:], ["-j", "6"])
+            self.assertEqual(opt_cmds[1][-2:], ["-j", "2"])
+            m_owait.assert_called_once()
+
+    def test_ctest_all_oom_guard_retry_and_no_retry_on_real_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir(parents=True)
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                ctest_jobs=8,
+                min_host_free_ram_gb=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            # 1. OOM-GUARD at -j8 with 0 failures -> waits and retries at -j2 and passes
+            seen_cmds: list[list[str]] = []
+
+            def fake_ctest_oom_then_pass(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                seen_cmds.append(list(cmd))
+                if len(seen_cmds) == 1:
+                    lines = [
+                        "1/4 Test #1: a_tests ..........................   Passed    0.20 sec\n",
+                        "[OOM-GUARD] Terminated subprocess group (pgid=55): host_avail=1800MB\n",
+                    ]
+                    if on_line is not None:
+                        for ln in lines:
+                            on_line(ln)
+                    return OOM_GUARD_RETURN_CODE, "".join(lines), False, 2.0
+                out = "100% tests passed, 0 tests failed out of 4\n"
+                return 0, out, False, 1.5
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ctest_oom_then_pass),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+            ):
+                res_ok, to_ok = runner._run_ctest_all(wt, time.monotonic() + 300.0, job_tag="ct_ok")
+
+            self.assertFalse(to_ok)
+            self.assertTrue(res_ok["ok"])
+            self.assertFalse(res_ok["oom_guarded"])
+            self.assertEqual(res_ok["passed"], 4)
+            self.assertEqual(res_ok["total"], 4)
+            self.assertEqual(res_ok["elapsed_s"], 3.5)
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("-j8", seen_cmds[0])
+            self.assertIn("-j2", seen_cmds[1])
+            m_wait.assert_called_once()
+
+            # 2. Real test failure BEFORE OOM-GUARD must NOT retry (even when mock ignores on_line)
+            fail_calls = 0
+
+            def fake_ctest_fail_then_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal fail_calls
+                fail_calls += 1
+                out = (
+                    "1/4 Test #1: a_tests ..........................   Passed    0.20 sec\n"
+                    "2/4 Test #2: bad_tests ........................***Failed    0.30 sec\n"
+                    "[OOM-GUARD] Terminated subprocess group (pgid=56)\n"
+                )
+                return OOM_GUARD_RETURN_CODE, out, False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ctest_fail_then_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_wait_fail,
+            ):
+                res_fail, _ = runner._run_ctest_all(wt, time.monotonic() + 300.0, job_tag="ct_fail")
+
+            self.assertEqual(fail_calls, 1)
+            m_wait_fail.assert_not_called()
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(res_fail["oom_guarded"])
+            self.assertEqual(res_fail["failed"], 1)
+            self.assertIn("bad_tests", res_fail["failed_tests"])
+
+            # 2b. CTest ***Not Run failure before OOM-GUARD must also NOT retry
+            not_run_calls = 0
+
+            def fake_ctest_not_run_then_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                nonlocal not_run_calls
+                not_run_calls += 1
+                lines = [
+                    "1/4 Test #1: a_tests ..........................   Passed    0.20 sec\n",
+                    "2/4 Test #2: missing_bin ......................***Not Run    0.00 sec\n",
+                    "[OOM-GUARD] Terminated subprocess group (pgid=58)\n",
+                ]
+                if on_line is not None:
+                    for ln in lines:
+                        on_line(ln)
+                return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ctest_not_run_then_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_wait_nr,
+            ):
+                res_nr, _ = runner._run_ctest_all(wt, time.monotonic() + 300.0, job_tag="ct_nr")
+
+            self.assertEqual(not_run_calls, 1)
+            m_wait_nr.assert_not_called()
+            self.assertFalse(res_nr["ok"])
+            self.assertEqual(res_nr["failed"], 1)
+            self.assertIn("missing_bin", res_nr["failed_tests"])
+
+            # 3. Persistent OOM-GUARD surfaces oom_guarded=True and failure summary
+            persist_cmds: list[list[str]] = []
+
+            def fake_ctest_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                persist_cmds.append(list(cmd))
+                out = "[OOM-GUARD] Terminated subprocess group (pgid=57): child_rss=29500MB\n"
+                return OOM_GUARD_RETURN_CODE, out, False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ctest_always_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_oom, _ = runner._run_ctest_all(wt, time.monotonic() + 300.0, job_tag="ct_oom")
+
+            self.assertEqual(len(persist_cmds), 2)
+            self.assertFalse(res_oom["ok"])
+            self.assertTrue(res_oom["oom_guarded"])
+            self.assertEqual(
+                _build_failure_summary(
+                    status="failed",
+                    error="",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={"ctest_all": res_oom},
+                ),
+                "ctest_all aborted by [OOM-GUARD]",
+            )
+
+    def test_functional_all_oom_guard_retry_candidate_skip_multi_variant_and_single_dbcrash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            build = root / "build"
+            gcc_build = root / "build-gcc"
+            (build / "test" / "functional").mkdir(parents=True)
+            (gcc_build / "test" / "functional").mkdir(parents=True)
+            (gcc_build / "bin").mkdir(parents=True)
+            (gcc_build / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+            (gcc_build / "bin" / "bitcoind").write_text("", encoding="utf-8")
+            (build / "test" / "functional" / "test_runner.py").write_text(
+                "BASE_SCRIPTS = [\n"
+                "    'feature_a.py',\n"
+                "    'feature_skip.py',\n"
+                "    'feature_b.py',\n"
+                "    'feature_multi.py',\n"
+                "    'feature_multi.py --v2transport',\n"
+                "    'wallet_desc.py --descriptors',\n"
+                "]\n"
+                "EXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            wt.mkdir(parents=True)
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                gcc_build_dir=gcc_build,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                functional_jobs=5,
+                min_host_free_ram_gb=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            # 1. Candidate scope with GCC dbcrash offload:
+            #    asan_func_jobs = 5 - 1 = 4 -> retry_jobs = 2; skips exact single-variant feature_a & feature_skip,
+            #    re-runs multi-variant feature_multi, flag-variant wallet_desc, and unfinished feature_b,
+            #    uses fresh retry tmpdirprefix/resultsfile, and never re-launches GCC dbcrash thread.
+            asan_cmds: list[list[str]] = []
+            gcc_calls = 0
+
+            def fake_func_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                nonlocal gcc_calls
+                cmd_list = list(cmd)
+                if "build-gcc" in str(cmd_list[1]):
+                    gcc_calls += 1
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text(
+                        "TEST,STATUS,DURATION\nfeature_dbcrash.py,Passed,2.0\nALL,Passed,2.0\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 2.0
+
+                asan_cmds.append(cmd_list)
+                if len(asan_cmds) == 1:
+                    lines = [
+                        "1/6 - feature_a.py passed, 1 s\n",
+                        "2/6 - feature_skip.py skipped, 0 s\n",
+                        "3/6 - feature_multi.py passed, 1 s\n",
+                        "4/6 - wallet_desc.py --descriptors passed, 1 s\n",
+                        "[OOM-GUARD] Terminated subprocess group (pgid=81): host_avail=1900MB\n",
+                    ]
+                    if on_line is not None:
+                        for ln in lines:
+                            on_line(ln)
+                    return OOM_GUARD_RETURN_CODE, "".join(lines), False, 5.0
+
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                Path(res_arg.split("=", 1)[1]).write_text(
+                    "TEST,STATUS,DURATION\n"
+                    "feature_multi.py,Passed,1.0\n"
+                    "feature_multi.py --v2transport,Passed,1.0\n"
+                    "wallet_desc.py --descriptors,Passed,1.0\n"
+                    "feature_b.py,Passed,1.0\n"
+                    "ALL,Passed,4.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "ALL Passed\n", False, 4.0
+
+            cand_scripts = [
+                "feature_a.py",
+                "feature_skip.py",
+                "feature_multi.py",
+                "wallet_desc.py",
+                "feature_b.py",
+            ]
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_func_subproc),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+            ):
+                res_ok, to_ok = runner._run_functional_all(
+                    wt,
+                    "func_oom_1",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/txdb.cpp"],
+                    gcc_build_ready=True,
+                    candidate_scripts=cand_scripts,
+                    scope="candidate",
+                )
+
+            self.assertFalse(to_ok)
+            self.assertTrue(res_ok["ok"])
+            self.assertFalse(res_ok["oom_guarded"])
+            self.assertEqual(gcc_calls, 1)
+            m_wait.assert_called_once()
+            self.assertEqual(len(asan_cmds), 2)
+            self.assertIn("--jobs=4", asan_cmds[0])
+            self.assertIn("--jobs=2", asan_cmds[1])
+            tmp1 = next(a for a in asan_cmds[0] if a.startswith("--tmpdirprefix="))
+            tmp2 = next(a for a in asan_cmds[1] if a.startswith("--tmpdirprefix="))
+            csv1 = next(a for a in asan_cmds[0] if a.startswith("--resultsfile="))
+            csv2 = next(a for a in asan_cmds[1] if a.startswith("--resultsfile="))
+            self.assertNotEqual(tmp1, tmp2)
+            self.assertNotEqual(csv1, csv2)
+            # Only exact single-variant feature_a.py and feature_skip.py were skipped on retry
+            self.assertEqual(asan_cmds[1][-3:], ["feature_multi.py", "wallet_desc.py", "feature_b.py"])
+            self.assertNotIn("feature_a.py", asan_cmds[1])
+            self.assertNotIn("feature_skip.py", asan_cmds[1])
+            # Merged totals: 1 (feature_a) + 4 (attempt 2) + 1 (gcc dbcrash) = 6 passed, 1 skipped, 0 failed
+            self.assertEqual(res_ok["passed"], 6)
+            self.assertEqual(res_ok["skipped"], 1)
+            self.assertEqual(res_ok["skipped_tests"], ["feature_skip.py"])
+            self.assertEqual(res_ok["failed"], 0)
+            self.assertEqual(res_ok["total"], 7)
+
+            # 2. Teardown OOM after all candidate scripts already printed passed:
+            #    must NOT pass empty script list to test_runner.py (would trigger full suite!) and no double-count.
+            td_cmds: list[list[str]] = []
+
+            def fake_teardown_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                cmd_list = list(cmd)
+                td_cmds.append(cmd_list)
+                if len(td_cmds) == 1:
+                    out = (
+                        "1/2 - feature_a.py passed, 1 s\n"
+                        "2/2 - feature_b.py passed, 1 s\n"
+                        "[OOM-GUARD] Terminated subprocess group during teardown\n"
+                    )
+                    return OOM_GUARD_RETURN_CODE, out, False, 2.0
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                Path(res_arg.split("=", 1)[1]).write_text(
+                    "TEST,STATUS,DURATION\nfeature_a.py,Passed,1.0\nfeature_b.py,Passed,1.0\nALL,Passed,2.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "ALL Passed\n", False, 2.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_teardown_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_td, _ = runner._run_functional_all(
+                    wt,
+                    "func_oom_td",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    candidate_scripts=["feature_a.py", "feature_b.py"],
+                    scope="candidate",
+                )
+            self.assertTrue(res_td["ok"])
+            self.assertEqual(td_cmds[1][-2:], ["feature_a.py", "feature_b.py"])
+            self.assertEqual(res_td["passed"], 2)
+            self.assertEqual(res_td["total"], 2)
+
+            # 3. Real failure before OOM-GUARD must NOT retry
+            fail_calls = 0
+
+            def fake_func_fail_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                nonlocal fail_calls
+                fail_calls += 1
+                lines = [
+                    "1/2 - feature_a.py failed, 1 s\n",
+                    "[OOM-GUARD] Terminated subprocess group\n",
+                ]
+                if on_line is not None:
+                    for ln in lines:
+                        on_line(ln)
+                return OOM_GUARD_RETURN_CODE, "".join(lines), False, 2.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_func_fail_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_wait_no,
+            ):
+                res_fail, _ = runner._run_functional_all(
+                    wt,
+                    "func_oom_fail",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    candidate_scripts=["feature_a.py", "feature_b.py"],
+                    scope="candidate",
+                )
+            self.assertEqual(fail_calls, 1)
+            m_wait_no.assert_not_called()
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(res_fail["oom_guarded"])
+            self.assertEqual(res_fail["failed"], 1)
+
+            # 4. Persistent OOM-GUARD in full scope surfaces oom_guarded=True and failure summary
+            full_cmds: list[list[str]] = []
+
+            def fake_full_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                full_cmds.append(list(cmd))
+                return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated subprocess group (pgid=99)\n", False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_full_always_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_poom, _ = runner._run_functional_all(
+                    wt,
+                    "func_oom_full",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    scope="full",
+                )
+            self.assertEqual(len(full_cmds), 2)
+            self.assertIn("--extended", full_cmds[0])
+            self.assertIn("--extended", full_cmds[1])
+            self.assertIn("--jobs=5", full_cmds[0])
+            self.assertIn("--jobs=2", full_cmds[1])
+            self.assertFalse(res_poom["ok"])
+            self.assertTrue(res_poom["oom_guarded"])
+            self.assertEqual(
+                _build_failure_summary(
+                    status="failed",
+                    error="",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={"functional_all": res_poom},
+                ),
+                "functional_all aborted by [OOM-GUARD]",
+            )
+
+            # 5. Candidate-scope retry that hits OOM immediately before printing any progress preserves
+            #    attempt 1's total (does not shrink total from 2 to 1), and a pathological rc=0 / r_total=0
+            #    retry must NOT falsely report ok=True from carried attempt-1 passes.
+            shrink_calls = 0
+
+            def fake_cand_oom_then_immediate_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                nonlocal shrink_calls
+                shrink_calls += 1
+                if shrink_calls == 1:
+                    lines = [
+                        "1/2 - feature_a.py passed, 1 s\n",
+                        "[OOM-GUARD] Terminated subprocess group (pgid=101)\n",
+                    ]
+                    if on_line is not None:
+                        for ln in lines:
+                            on_line(ln)
+                    return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+                return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] Terminated subprocess group (pgid=102)\n", False, 0.5
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cand_oom_then_immediate_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_shrink, _ = runner._run_functional_all(
+                    wt,
+                    "func_oom_shrink",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    candidate_scripts=["feature_a.py", "feature_b.py"],
+                    scope="candidate",
+                )
+            self.assertFalse(res_shrink["ok"])
+            self.assertTrue(res_shrink["oom_guarded"])
+            self.assertEqual(res_shrink["passed"], 1)
+            self.assertEqual(res_shrink["total"], 2)
+
+            zero_retry_calls = 0
+
+            def fake_cand_oom_then_zero_tests_rc0(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                nonlocal zero_retry_calls
+                zero_retry_calls += 1
+                if zero_retry_calls == 1:
+                    lines = [
+                        "1/2 - feature_a.py passed, 1 s\n",
+                        "[OOM-GUARD] Terminated subprocess group (pgid=103)\n",
+                    ]
+                    if on_line is not None:
+                        for ln in lines:
+                            on_line(ln)
+                    return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cand_oom_then_zero_tests_rc0),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_zero_retry, _ = runner._run_functional_all(
+                    wt,
+                    "func_oom_zero_retry",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    candidate_scripts=["feature_a.py", "feature_b.py"],
+                    scope="candidate",
+                )
+            self.assertFalse(res_zero_retry["ok"])
+            self.assertEqual(res_zero_retry["total"], 2)
+
+            # 6. Unparseable test_runner.py (SyntaxError) fails SAFE: does not prune any candidate script
+            (build / "test" / "functional" / "test_runner.py").write_text("def broken(:\n", encoding="utf-8")
+            corrupt_cmds: list[list[str]] = []
+
+            def fake_corrupt_ast_retry(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                cmd_list = list(cmd)
+                corrupt_cmds.append(cmd_list)
+                if len(corrupt_cmds) == 1:
+                    return (
+                        OOM_GUARD_RETURN_CODE,
+                        "1/2 - feature_a.py passed, 1 s\n[OOM-GUARD] Terminated\n",
+                        False,
+                        1.0,
+                    )
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                Path(res_arg.split("=", 1)[1]).write_text(
+                    "TEST,STATUS,DURATION\nfeature_a.py,Passed,1.0\nfeature_b.py,Passed,1.0\nALL,Passed,2.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "ALL Passed\n", False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_corrupt_ast_retry),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                res_corrupt, _ = runner._run_functional_all(
+                    wt,
+                    "func_oom_corrupt_ast",
+                    time.monotonic() + 300.0,
+                    changed_files=["src/wallet/spend.cpp"],
+                    candidate_scripts=["feature_a.py", "feature_b.py"],
+                    scope="candidate",
+                )
+            self.assertTrue(res_corrupt["ok"])
+            self.assertEqual(corrupt_cmds[1][-2:], ["feature_a.py", "feature_b.py"])
+            self.assertEqual(res_corrupt["passed"], 2)
+            self.assertEqual(res_corrupt["total"], 2)
+
+    def test_real_oom_guard_watchdog_kill_and_suite_retries(self) -> None:
+        """End-to-end test exercising REAL subprocesses + REAL RAM watchdog force-kill + suite retries."""
+        from bitcoin_audit_worker import dynamic_runner as dr
+        from bitcoin_audit_worker import proc_utils
+
+        prev_max_gb, prev_min_free_gb = proc_utils.get_ram_guard_config()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                wt = root / "wt"
+                wt.mkdir(parents=True)
+                build = root / "build"
+                (build / "test" / "functional").mkdir(parents=True)
+
+                # 1. Real functional_all test_runner.py script killed by real _ram_watchdog, then retried
+                runner_log = root / "func_invocations.jsonl"
+                attempt1_survived = root / "attempt1_survived.flag"
+                real_test_runner = build / "test" / "functional" / "test_runner.py"
+                real_test_runner.write_text(
+                    "import json, pathlib, sys, time\n"
+                    f"log_p = pathlib.Path({str(runner_log)!r})\n"
+                    f"surv_p = pathlib.Path({str(attempt1_survived)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "with log_p.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(args) + '\\n')\n"
+                    "if '--jobs=4' in args:\n"
+                    "    print('1/2 - feature_a.py passed, 1 s', flush=True)\n"
+                    "    time.sleep(30)\n"
+                    "    surv_p.write_text('should_have_been_killed', encoding='utf-8')\n"
+                    "    sys.exit(0)\n"
+                    "res_arg = next(a for a in args if a.startswith('--resultsfile='))\n"
+                    "scripts = [a for a in args if a.endswith('.py')]\n"
+                    "rows = ['TEST,STATUS,DURATION\\n'] + [f'{s},Passed,0.1\\n' for s in scripts] + ['ALL,Passed,0.1\\n']\n"
+                    "pathlib.Path(res_arg.split('=', 1)[1]).write_text(''.join(rows), encoding='utf-8')\n"
+                    "print('ALL Passed', flush=True)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+
+                cfg = DynamicConfig(
+                    worktree_dir=wt,
+                    build_dir=build,
+                    ccache_dir=root / "ccache",
+                    tmp_dir=root / "tmp",
+                    build_jobs=4,
+                    ctest_jobs=4,
+                    functional_jobs=4,
+                    max_worker_ram_gb=28,
+                    min_host_free_ram_gb=2,
+                )
+                runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+                func_progress_seen = threading.Event()
+                func_killed_once = threading.Event()
+
+                def rss_for_func(pid: int) -> float:
+                    if func_progress_seen.is_set() and not func_killed_once.is_set():
+                        func_killed_once.set()
+                        return 32_000.0
+                    return 500.0
+
+                with (
+                    mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05),
+                    mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 40000.0)),
+                    mock.patch.object(dr, "read_process_group_rss_mb", side_effect=rss_for_func),
+                    mock.patch.object(dr, "wait_for_host_memory", wraps=dr.wait_for_host_memory) as spy_fwait,
+                ):
+                    func_res, func_to = runner._run_functional_all(
+                        wt,
+                        "real_oom_func",
+                        time.monotonic() + 60.0,
+                        changed_files=["src/wallet/spend.cpp"],
+                        candidate_scripts=["feature_a.py", "feature_b.py"],
+                        scope="candidate",
+                        progress_cb=lambda _d: func_progress_seen.set(),
+                    )
+
+                self.assertFalse(func_to)
+                self.assertTrue(func_res["ok"])
+                self.assertFalse(func_res["oom_guarded"])
+                self.assertEqual(func_res["passed"], 2)
+                self.assertEqual(func_res["total"], 2)
+                self.assertEqual(spy_fwait.call_count, 1)
+                self.assertFalse(attempt1_survived.exists(), "Attempt 1 child should have been force-killed by watchdog")
+                invocations = [
+                    json.loads(ln)
+                    for ln in runner_log.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                self.assertEqual(len(invocations), 2)
+                self.assertIn("--jobs=4", invocations[0])
+                self.assertIn("--jobs=2", invocations[1])
+                self.assertEqual([a for a in invocations[1] if a.endswith(".py")], ["feature_b.py"])
+                self.assertEqual(proc_utils.get_active_child_pids(), frozenset())
+
+                # 2. Real primary build & ctest_all shims killed by real proc_utils._run_subprocess watchdog
+                cmake_ready = root / "cmake_ready.flag"
+                cmake_shim = root / "cmake_shim.py"
+                cmake_shim.write_text(
+                    "import pathlib, sys, time\n"
+                    f"ready_p = pathlib.Path({str(cmake_ready)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if '--build' not in args:\n"
+                    "    sys.exit(0)\n"
+                    "if '-j' in args and args[args.index('-j') + 1] == '4':\n"
+                    "    print('src/validation.cpp:10:5: warning: real_attempt1_warn [-Wunused]', flush=True)\n"
+                    "    time.sleep(0.15)\n"
+                    "    ready_p.write_text('1', encoding='utf-8')\n"
+                    "    time.sleep(30)\n"
+                    "    sys.exit(0)\n"
+                    "print('src/validation.cpp:20:5: warning: real_attempt2_warn [-Wunused]', flush=True)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                ctest_shim = root / "ctest_shim.py"
+                ctest_shim.write_text(
+                    "import sys, time\n"
+                    "args = sys.argv[1:]\n"
+                    "if '-j4' in args:\n"
+                    "    print('1/2 Test #1: unit_a .........................   Passed    0.05 sec', flush=True)\n"
+                    "    time.sleep(30)\n"
+                    "    sys.exit(0)\n"
+                    "print('100% tests passed, 0 tests failed out of 2', flush=True)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+
+                real_subproc = dr._run_subprocess
+
+                def _dispatch_real_shim(cmd, **kwargs):
+                    cmd_list = list(cmd)
+                    if cmd_list and cmd_list[0] == "cmake":
+                        cmd_list = [sys.executable, str(cmake_shim), *cmd_list[1:]]
+                    elif cmd_list and cmd_list[0] == "ctest":
+                        cmd_list = [sys.executable, str(ctest_shim), *cmd_list[1:]]
+                    return real_subproc(cmd_list, **kwargs)
+
+                cmake_killed_once = threading.Event()
+
+                def rss_for_cmake(pid: int) -> float:
+                    if cmake_ready.exists() and not cmake_killed_once.is_set():
+                        cmake_killed_once.set()
+                        return 32_000.0
+                    return 500.0
+
+                with (
+                    mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05),
+                    mock.patch.object(dr, "read_host_memory_mb", return_value=(61440.0, 40000.0)),
+                    mock.patch.object(dr, "read_process_group_rss_mb", side_effect=rss_for_cmake),
+                    mock.patch.object(dr, "_run_subprocess", side_effect=_dispatch_real_shim),
+                    mock.patch.object(dr, "wait_for_host_memory", wraps=dr.wait_for_host_memory) as spy_bwait,
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+                ):
+                    pb_res, pb_to = runner._run_primary_build(
+                        wt,
+                        ["src/validation.cpp"],
+                        targets=["all"],
+                        deadline=time.monotonic() + 60.0,
+                    )
+
+                self.assertFalse(pb_to)
+                self.assertTrue(pb_res["ok"])
+                self.assertFalse(pb_res["oom_guarded"])
+                self.assertEqual(spy_bwait.call_count, 1)
+                self.assertEqual(
+                    pb_res["diff_warnings"],
+                    [
+                        "src/validation.cpp:10:5: warning: real_attempt1_warn [-Wunused]",
+                        "src/validation.cpp:20:5: warning: real_attempt2_warn [-Wunused]",
+                    ],
+                )
+                self.assertEqual(proc_utils.get_active_child_pids(), frozenset())
+
+                # 3. Real ctest_all killed by host_avail < reserve breach, followed by real wait_for_host_memory
+                #    waiting one settle step until host memory recovers, then succeeding at -j2!
+                ctest_progress_seen = threading.Event()
+                host_drop_calls = 0
+
+                def host_mem_for_ctest() -> tuple[float, float]:
+                    nonlocal host_drop_calls
+                    if ctest_progress_seen.is_set():
+                        host_drop_calls += 1
+                        if host_drop_calls <= 2:
+                            # Call 1 triggers watchdog breach (< 2048 MB); call 2 enters wait_for_host_memory loop
+                            return (61440.0, 1024.0)
+                    return (61440.0, 40000.0)
+
+                with (
+                    mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05),
+                    mock.patch.object(dr, "read_host_memory_mb", side_effect=host_mem_for_ctest),
+                    mock.patch.object(dr, "read_process_group_rss_mb", return_value=500.0),
+                    mock.patch.object(dr, "_run_subprocess", side_effect=_dispatch_real_shim),
+                    mock.patch.object(dr, "wait_for_host_memory", wraps=dr.wait_for_host_memory) as spy_cwait,
+                    mock.patch("bitcoin_audit_worker.proc_utils.time.sleep", return_value=None) as spy_sleep,
+                ):
+                    ct_res, ct_to = runner._run_ctest_all(
+                        wt,
+                        time.monotonic() + 60.0,
+                        job_tag="real_ct",
+                        progress_cb=lambda _d: ctest_progress_seen.set(),
+                    )
+
+                self.assertFalse(ct_to)
+                self.assertTrue(ct_res["ok"])
+                self.assertFalse(ct_res["oom_guarded"])
+                self.assertEqual(ct_res["passed"], 2)
+                self.assertEqual(ct_res["total"], 2)
+                self.assertEqual(spy_cwait.call_count, 1)
+                self.assertGreaterEqual(spy_sleep.call_count, 1)
+                self.assertEqual(proc_utils.get_active_child_pids(), frozenset())
+        finally:
+            proc_utils.configure_ram_guard(prev_max_gb, prev_min_free_gb)
+
+    @unittest.skipUnless(
+        os.name == "posix" and Path("/proc/meminfo").exists(),
+        "Requires Linux /proc VmRSS and POSIX SIGKILL",
+    )
+    def test_real_linux_proc_vmrss_sigkill_and_functional_retry(self) -> None:
+        """Zero-mock Linux test: real physical RAM allocation triggers real /proc VmRSS SIGKILL + retry."""
+        from bitcoin_audit_worker import dynamic_runner as dr
+        from bitcoin_audit_worker import fuzz_deep_runner as fdr
+        from bitcoin_audit_worker import proc_utils
+
+        prev_max_gb, prev_min_free_gb = proc_utils.get_ram_guard_config()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                gc_pid_file = root / "grandchild.pid"
+                child_script = root / "alloc_and_spawn.py"
+                child_script.write_text(
+                    "import pathlib, subprocess, sys, time\n"
+                    f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+                    f"pid_p = pathlib.Path({str(gc_pid_file)!r})\n"
+                    "tmp_p = pid_p.with_suffix('.tmp')\n"
+                    "tmp_p.write_text(str(gc.pid), encoding='utf-8')\n"
+                    "tmp_p.replace(pid_p)\n"
+                    "buf = bytearray(192 * 1024 * 1024)\n"
+                    "buf[::4096] = b'\\x01' * (len(buf) // 4096)\n"
+                    "print(f'allocated {len(buf)} bytes', flush=True)\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
+
+                # 1. Raw _run_subprocess with ZERO mocks of memory readers or killers:
+                #    ~92 MiB cap kills the 192 MiB child AND its separate-session grandchild via real SIGKILL.
+                rc, out, timed_out, _ = proc_utils._run_subprocess(
+                    [sys.executable, str(child_script)],
+                    cwd=root,
+                    timeout_s=20.0,
+                    low_priority=False,
+                    max_ram_gb=0.09,
+                    min_host_free_ram_gb=0.0,
+                    oom_score_adj=None,
+                    poll_interval_s=0.05,
+                )
+                self.assertEqual(rc, OOM_GUARD_RETURN_CODE)
+                self.assertFalse(timed_out)
+                self.assertIn("[OOM-GUARD]", out)
+                self.assertIn("child_rss=", out)
+                self.assertEqual(proc_utils.get_active_child_pids(), frozenset())
+
+                # Verify the separate-session grandchild was also SIGKILLed via /proc BFS descendant kill
+                self.assertTrue(gc_pid_file.is_file())
+                gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                gc_dead = False
+                deadline_gc = time.monotonic() + 3.0
+                while time.monotonic() < deadline_gc:
+                    try:
+                        os.kill(gc_pid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        gc_dead = True
+                        break
+                    stat_p = Path(f"/proc/{gc_pid}/stat")
+                    try:
+                        st_txt = stat_p.read_text(encoding="ascii", errors="replace")
+                        rp = st_txt.rfind(")")
+                        if rp != -1 and st_txt[rp + 2 : rp + 3] == "Z":
+                            gc_dead = True
+                            break
+                    except OSError:
+                        gc_dead = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(gc_dead, f"Grandchild PID {gc_pid} survived real SIGKILL")
+
+                # 2. Real _run_functional_all with ZERO memory-reader mocks:
+                #    --jobs=4 allocates 192 MiB -> killed by real /proc VmRSS SIGKILL (> 92 MiB cap);
+                #    --jobs=2 stays lean (~20 MiB < 92 MiB) -> passes and merges attempt 1 + attempt 2!
+                wt = root / "wt"
+                wt.mkdir()
+                build = root / "build"
+                (build / "test" / "functional").mkdir(parents=True)
+                inv_log = root / "linux_func_log.jsonl"
+                ack_file = root / "progress_ack.flag"
+                (build / "test" / "functional" / "test_runner.py").write_text(
+                    "import json, pathlib, sys, time\n"
+                    f"log_p = pathlib.Path({str(inv_log)!r})\n"
+                    f"ack_p = pathlib.Path({str(ack_file)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "with log_p.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(json.dumps(args) + '\\n')\n"
+                    "if '--jobs=4' in args:\n"
+                    "    print('1/2 - feature_a.py passed, 1 s', flush=True)\n"
+                    "    t0 = time.monotonic()\n"
+                    "    while not ack_p.exists() and time.monotonic() - t0 < 3.0:\n"
+                    "        time.sleep(0.02)\n"
+                    "    buf = bytearray(192 * 1024 * 1024)\n"
+                    "    buf[::4096] = b'\\x01' * (len(buf) // 4096)\n"
+                    "    time.sleep(30)\n"
+                    "    sys.exit(0)\n"
+                    "res_arg = next(a for a in args if a.startswith('--resultsfile='))\n"
+                    "scripts = [a for a in args if a.endswith('.py')]\n"
+                    "rows = ['TEST,STATUS,DURATION\\n'] + [f'{s},Passed,0.1\\n' for s in scripts] + ['ALL,Passed,0.1\\n']\n"
+                    "pathlib.Path(res_arg.split('=', 1)[1]).write_text(''.join(rows), encoding='utf-8')\n"
+                    "print('ALL Passed', flush=True)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                cfg = DynamicConfig(
+                    worktree_dir=wt,
+                    build_dir=build,
+                    ccache_dir=root / "ccache",
+                    tmp_dir=root / "tmp",
+                    functional_jobs=4,
+                    max_worker_ram_gb=28,
+                    min_host_free_ram_gb=0,
+                )
+                runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+                proc_utils.configure_ram_guard(0.09, 0.0)
+                with mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05):
+                    res_linux, to_linux = runner._run_functional_all(
+                        wt,
+                        "real_linux_oom",
+                        time.monotonic() + 60.0,
+                        changed_files=["src/wallet/spend.cpp"],
+                        candidate_scripts=["feature_a.py", "feature_b.py"],
+                        scope="candidate",
+                        progress_cb=lambda _d: ack_file.write_text("1", encoding="utf-8"),
+                    )
+
+                self.assertFalse(to_linux)
+                self.assertTrue(res_linux["ok"])
+                self.assertFalse(res_linux["oom_guarded"])
+                self.assertEqual(res_linux["passed"], 2)
+                self.assertEqual(res_linux["total"], 2)
+                invs = [
+                    json.loads(ln)
+                    for ln in inv_log.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                self.assertEqual(len(invs), 2)
+                self.assertIn("--jobs=4", invs[0])
+                self.assertIn("--jobs=2", invs[1])
+                self.assertEqual([a for a in invs[1] if a.endswith(".py")], ["feature_b.py"])
+
+                # 3. Zero-mock Linux multi-PID /proc aggregation on fuzz_smoke (workers=2 -> workers=1):
+                #    Each worker allocates 96 MiB (~116 MiB VmRSS): 2 concurrent = ~232 MiB > 164 MiB cap
+                #    (real read_process_groups_rss_mb triggers real SIGKILL); sequential retry = ~116 MiB < 164 MiB!
+                fz_cfg = DynamicConfig(
+                    worktree_dir=wt,
+                    build_dir=build,
+                    fuzz_build_dir=root / "build-fuzz",
+                    ccache_dir=root / "ccache",
+                    fuzz_corpora_dir=root / "fuzz_corpora",
+                    fuzz_discovered_dir=root / "fuzz_discovered",
+                    fuzz_crashes_dir=root / "fuzz_crashes",
+                    tmp_dir=root / "tmp",
+                    fuzz_jobs=2,
+                    max_worker_ram_gb=28,
+                    min_host_free_ram_gb=0,
+                )
+                (fz_cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+                for pre_tgt in ("linux_a", "linux_b"):
+                    sdir = fz_cfg.fuzz_corpora_dir / "fuzz_corpora" / pre_tgt
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    (sdir / "seed0").write_bytes(b"seed")
+                (fz_cfg.fuzz_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+                fz_bin = fz_cfg.fuzz_build_dir / "bin" / "fuzz"
+                fz_bin.write_text("", encoding="utf-8")
+
+                fz_barrier = root / "linux_fz_barrier"
+                fz_barrier.mkdir()
+                fz_shim = root / "linux_fuzz_shim.py"
+                fz_shim.write_text(
+                    "import os, pathlib, sys, time\n"
+                    "if '--help' in sys.argv[1:]:\n"
+                    "    sys.exit(0)\n"
+                    f"bdir = pathlib.Path({str(fz_barrier)!r})\n"
+                    "tgt = os.environ.get('FUZZ', 'unknown')\n"
+                    "attempt = int(os.environ.get('TEST_FUZZ_ATTEMPT', '1'))\n"
+                    "buf = bytearray(96 * 1024 * 1024)\n"
+                    "buf[::4096] = b'\\x01' * (len(buf) // 4096)\n"
+                    "if attempt == 1:\n"
+                    "    (bdir / f'ready_{tgt}').write_text('1', encoding='utf-8')\n"
+                    "    t0 = time.monotonic()\n"
+                    "    while time.monotonic() - t0 < 5.0:\n"
+                    "        if (bdir / 'ready_linux_a').exists() and (bdir / 'ready_linux_b').exists():\n"
+                    "            break\n"
+                    "        time.sleep(0.02)\n"
+                    "    time.sleep(1.5)\n"
+                    "else:\n"
+                    "    # Hold briefly on sequential retry so real /proc watchdog polls & confirms < 164 MiB\n"
+                    "    time.sleep(0.2)\n"
+                    "print('Done 400 runs in 1 second(s)', flush=True)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                real_subproc = dr._run_subprocess
+                fz_lock = threading.Lock()
+                fz_counts: dict[str, int] = {}
+
+                def _run_linux_fz_shim(cmd, **kwargs):
+                    cmd_list = [sys.executable, str(fz_shim), *list(cmd)[1:]]
+                    env_in = dict(kwargs.get("env") or {})
+                    if "--help" not in cmd_list:
+                        tgt = env_in.get("FUZZ", "unknown")
+                        with fz_lock:
+                            fz_counts[tgt] = fz_counts.get(tgt, 0) + 1
+                            env_in["TEST_FUZZ_ATTEMPT"] = str(fz_counts[tgt])
+                    kwargs = dict(kwargs)
+                    kwargs["env"] = env_in
+                    return real_subproc(cmd_list, **kwargs)
+
+                proc_utils.configure_ram_guard(0.16, 0.0)
+                with (
+                    mock.patch.object(dr, "RAM_WATCHDOG_POLL_S", 0.05),
+                    mock.patch.object(dr, "_run_subprocess", side_effect=_run_linux_fz_shim),
+                    mock.patch.object(fdr, "wait_for_host_memory", wraps=dr.wait_for_host_memory) as spy_fz_wait,
+                ):
+                    fz_res, fz_to = fdr.run_deep_fuzz(
+                        wt,
+                        ["linux_a", "linux_b"],
+                        seconds_per_target=30,
+                        head_sha="a" * 40,
+                        fuzz_bin=fz_bin,
+                        config=fz_cfg,
+                        job_id="linux_fz_oom",
+                        deadline=time.monotonic() + 60.0,
+                        corpora_lock=threading.Lock(),
+                    )
+                self.assertFalse(fz_to)
+                self.assertTrue(fz_res["ok"])
+                self.assertFalse(fz_res["oom_guarded"])
+                self.assertEqual(spy_fz_wait.call_count, 1)
+                self.assertEqual(len(fz_res["results"]), 2)
+                for item in fz_res["results"]:
+                    self.assertTrue(item["ok"])
+                    self.assertEqual(item["runs"], 400)
+                self.assertEqual(proc_utils.get_active_child_pids(), frozenset())
+        finally:
+            proc_utils.configure_ram_guard(prev_max_gb, prev_min_free_gb)
 
 
 if __name__ == "__main__":
