@@ -835,6 +835,31 @@ class TestWorkerServer(unittest.TestCase):
         self.assertFalse(parsed_cli.tsan_enabled)
         self.assertFalse(parsed_cli.compile_matrix_enabled)
 
+        # 5. WORKER_FLAKE_JOBS / --flake-jobs optional override & min(2, functional_jobs) default
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("WORKER_FLAKE_JOBS", None)
+            cfg_def = parse_args(["--functional-jobs", "6"])
+            self.assertIsNone(cfg_def.flake_jobs)
+            self.assertEqual(cfg_def.to_dynamic_config().flake_jobs, 2)
+
+            cfg_one = parse_args(["--functional-jobs", "1"])
+            self.assertIsNone(cfg_one.flake_jobs)
+            self.assertEqual(cfg_one.to_dynamic_config().flake_jobs, 1)
+
+        with mock.patch.dict("os.environ", {"WORKER_FLAKE_JOBS": "3"}, clear=False):
+            cfg_env_fj = parse_args(["--functional-jobs", "6"])
+            self.assertEqual(cfg_env_fj.flake_jobs, 3)
+            self.assertEqual(cfg_env_fj.to_dynamic_config().flake_jobs, 3)
+
+            cfg_cli_fj = parse_args(["--functional-jobs", "6", "--flake-jobs", "0"])
+            self.assertEqual(cfg_cli_fj.flake_jobs, 1)
+            self.assertEqual(cfg_cli_fj.to_dynamic_config().flake_jobs, 1)
+
+        with mock.patch.dict("os.environ", {"WORKER_FLAKE_JOBS": "not-an-int"}, clear=False):
+            cfg_bad_fj = parse_args(["--functional-jobs", "6"])
+            self.assertIsNone(cfg_bad_fj.flake_jobs)
+            self.assertEqual(cfg_bad_fj.to_dynamic_config().flake_jobs, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

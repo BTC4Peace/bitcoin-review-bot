@@ -232,6 +232,7 @@ class WorkerConfig:
     unit_runs: int = 5
     functional_jobs: int = 6
     flake_runs: int = 10
+    flake_jobs: int | None = None
     fuzz_enabled: bool = True
     fuzz_jobs: int = 2
     fuzz_rss_limit_mb: int = 4096
@@ -284,6 +285,11 @@ class WorkerConfig:
             functional_jobs=self.functional_jobs,
             functional_timeout_s=max(2700.0, float(self.dynamic_timeout_s) * 0.6),
             flake_runs=self.flake_runs,
+            flake_jobs=(
+                max(1, self.flake_jobs)
+                if self.flake_jobs is not None
+                else max(1, min(2, self.functional_jobs))
+            ),
             fuzz_enabled=self.fuzz_enabled,
             fuzz_jobs=self.fuzz_jobs,
             fuzz_rss_limit_mb=self.fuzz_rss_limit_mb,
@@ -1823,6 +1829,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_opt_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid integer env %s=%r; ignoring override", name, raw)
+        return None
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -2015,6 +2032,11 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         default=_env_int("WORKER_FLAKE_RUNS", 10),
     )
     parser.add_argument(
+        "--flake-jobs",
+        type=int,
+        default=_env_opt_int("WORKER_FLAKE_JOBS"),
+    )
+    parser.add_argument(
         "--fuzz-enabled",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("WORKER_FUZZ_ENABLED", True),
@@ -2168,6 +2190,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         unit_runs=max(1, ns.unit_runs),
         functional_jobs=max(1, ns.functional_jobs),
         flake_runs=max(1, ns.flake_runs),
+        flake_jobs=max(1, ns.flake_jobs) if ns.flake_jobs is not None else None,
         fuzz_enabled=bool(ns.fuzz_enabled),
         fuzz_jobs=max(1, ns.fuzz_jobs),
         fuzz_rss_limit_mb=max(512, ns.fuzz_rss_limit_mb),

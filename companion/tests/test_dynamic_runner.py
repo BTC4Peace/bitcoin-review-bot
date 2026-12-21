@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -23,10 +24,12 @@ from bitcoin_audit_worker.dynamic_runner import (
     MAX_DIFF_WARNINGS,
     MAX_PATCH_BYTES,
     MAX_TAIL_BYTES,
+    OOM_GUARD_RETURN_CODE,
     DynamicConfig,
     DynamicConflictError,
     DynamicJobManager,
     DynamicRunner,
+    _build_failure_summary,
     _compute_all_passed,
     _format_fuzz_cov_detail,
     _run_subprocess,
@@ -3794,6 +3797,179 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(calls_logic["fuzz_smoke"], 1)
             self.assertEqual(calls_logic["valgrind"], 1)
             self.assertEqual(calls_logic["mutation"], 1)
+
+    def test_flake_jobs_config_defaults_and_override(self) -> None:
+        # Unset WORKER_FLAKE_JOBS -> defaults to min(2, functional_jobs)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WORKER_FLAKE_JOBS", None)
+            cfg_normal = parse_args(["--functional-jobs", "6"])
+            self.assertIsNone(cfg_normal.flake_jobs)
+            self.assertEqual(cfg_normal.to_dynamic_config().flake_jobs, 2)
+
+            cfg_low = parse_args(["--functional-jobs", "1"])
+            self.assertIsNone(cfg_low.flake_jobs)
+            self.assertEqual(cfg_low.to_dynamic_config().flake_jobs, 1)
+
+            cfg_explicit = parse_args(["--functional-jobs", "3", "--flake-jobs", "4"])
+            self.assertEqual(cfg_explicit.flake_jobs, 4)
+            self.assertEqual(cfg_explicit.to_dynamic_config().flake_jobs, 4)
+
+        with mock.patch.dict(os.environ, {"WORKER_FLAKE_JOBS": "3"}, clear=False):
+            cfg_env = parse_args(["--functional-jobs", "6"])
+            self.assertEqual(cfg_env.flake_jobs, 3)
+            self.assertEqual(cfg_env.to_dynamic_config().flake_jobs, 3)
+
+        with mock.patch.dict(os.environ, {"WORKER_FLAKE_JOBS": ""}, clear=False):
+            cfg_blank = parse_args(["--functional-jobs", "3"])
+            self.assertIsNone(cfg_blank.flake_jobs)
+            self.assertEqual(cfg_blank.to_dynamic_config().flake_jobs, 2)
+
+    def test_flake_stress_round_robin_timeout_scaling_and_oom_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            func_dir = wt / "test" / "functional"
+            func_dir.mkdir(parents=True)
+            script_names = [f"feature_s{i}.py" for i in range(6)]
+            for s in script_names:
+                (func_dir / s).write_text("print('ok')\n", encoding="utf-8")
+            build = root / "build"
+            (build / "test" / "functional").mkdir(parents=True)
+            (build / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                flake_runs=2,
+                flake_jobs=2,
+                flake_timeout_s=600.0,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+            changed = [f"test/functional/{s}" for s in script_names]
+
+            # 1. Round-robin ordering + proportional timeout scaling (6 scripts -> 1080s) + OOM retry at jobs=1
+            seen_cmds: list[list[str]] = []
+            seen_timeouts: list[float] = []
+
+            def _oom_then_pass(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                seen_timeouts.append(float(kwargs["timeout_s"]))
+                if len(seen_cmds) == 1:
+                    out = (
+                        "1/12 - feature_s0.py passed, Duration: 2 s\n"
+                        "[OOM-GUARD] Terminated subprocess group (pgid=42): host_avail=1900MB\n"
+                    )
+                    return OOM_GUARD_RETURN_CODE, out, False, 12.0
+                for arg in cmd:
+                    if isinstance(arg, str) and arg.startswith("--resultsfile="):
+                        csv_p = Path(arg.split("=", 1)[1])
+                        rows = ["TEST,STATUS,DURATION\n"]
+                        for s in script_names:
+                            rows.append(f"{s},Passed,2\n")
+                            rows.append(f"{s},Passed,2\n")
+                        csv_p.write_text("".join(rows), encoding="utf-8")
+                return 0, "ALL PASSED", False, 20.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=_oom_then_pass),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.wait_for_host_memory",
+                    return_value=(True, ""),
+                ) as mock_wait,
+            ):
+                res, timed_out = runner._run_flake_stress(wt, changed, "joboom1", time.monotonic() + 3000.0)
+
+            self.assertFalse(timed_out)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["oom_guarded"])
+            self.assertEqual(res["failure_tail"], "")
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("--jobs=2", seen_cmds[0])
+            self.assertIn("--jobs=1", seen_cmds[1])
+            self.assertEqual(mock_wait.call_count, 1)
+            # Round-robin order: [s0, s1, ..., s5, s0, s1, ..., s5]
+            self.assertEqual(seen_cmds[0][-12:], script_names + script_names)
+            # 6 scripts * 180s = 1080s (> flat 600s)
+            self.assertGreaterEqual(seen_timeouts[0], 1080.0)
+            self.assertEqual(res["elapsed_s"], 32.0)
+
+            # 2. If a real test failure occurred before OOM-GUARD, do NOT retry (never swallow a flake)
+            calls_with_fail = 0
+
+            def _fail_before_oom(cmd, **kwargs):
+                nonlocal calls_with_fail
+                calls_with_fail += 1
+                out = (
+                    "1/12 - feature_s0.py passed, Duration: 2 s\n"
+                    "2/12 - feature_s1.py failed, Duration: 5 s\n"
+                    "[OOM-GUARD] Terminated subprocess group (pgid=99): host_avail=1900MB\n"
+                )
+                return OOM_GUARD_RETURN_CODE, out, False, 10.0
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=_fail_before_oom):
+                res_fail, _ = runner._run_flake_stress(wt, changed, "joboom2", time.monotonic() + 3000.0)
+
+            self.assertEqual(calls_with_fail, 1)
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(res_fail["oom_guarded"])
+            self.assertIn("[OOM-GUARD]", res_fail["failure_tail"])
+            by_test = {r["test"]: r for r in res_fail["results"]}
+            self.assertEqual(by_test["feature_s0.py"]["passed"], 1)
+            self.assertEqual(by_test["feature_s1.py"]["failed"], 1)
+
+            # 3. Persistent OOM-GUARD preserves passed-script innocence & concise Discord detail
+            def _persistent_oom(cmd, **kwargs):
+                lines = [
+                    "1/12 - feature_s0.py passed, Duration: 2 s",
+                    "2/12 - feature_s0.py passed, Duration: 2 s",
+                    *(f"filler line {i} " + ("x" * 60) for i in range(25)),
+                    "3/12 - feature_s1.py passed, Duration: 15 s",
+                    "[OOM-GUARD] Terminated subprocess group (pgid=777): host_avail=1952MB < reserve=2048MB",
+                ]
+                return OOM_GUARD_RETURN_CODE, "\n".join(lines) + "\n", False, 15.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=_persistent_oom),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.wait_for_host_memory",
+                    return_value=(True, ""),
+                ),
+            ):
+                res_oom, _ = runner._run_flake_stress(wt, changed, "joboom3", time.monotonic() + 3000.0)
+
+            self.assertFalse(res_oom["ok"])
+            self.assertTrue(res_oom["oom_guarded"])
+            by_test_oom = {r["test"]: r for r in res_oom["results"]}
+            # feature_s0.py completed 2/2 passes -> must NOT carry failure_tail
+            self.assertEqual(by_test_oom["feature_s0.py"]["passed"], 2)
+            self.assertEqual(by_test_oom["feature_s0.py"]["failure_tail"], "")
+            # feature_s1.py only completed 1/2 -> marked incomplete with tail
+            self.assertEqual(by_test_oom["feature_s1.py"]["passed"], 1)
+            self.assertIn("[OOM-GUARD]", by_test_oom["feature_s1.py"]["failure_tail"])
+
+            # _build_failure_summary tags [OOM-GUARD] and _extract_oom_guard_detail keeps [OOM-GUARD] up front
+            summary = _build_failure_summary(
+                status="failed",
+                error="",
+                build={"ok": True},
+                fuzz_build={"ran": False, "ok": True},
+                suites={"flake_stress": res_oom},
+            )
+            self.assertEqual(summary, "flake_stress aborted by [OOM-GUARD]")
+
+            detail = DynamicJobManager._extract_oom_guard_detail(
+                {
+                    "failure_summary": summary,
+                    "suites": {"flake_stress": res_oom},
+                }
+            )
+            self.assertLessEqual(len(detail), 850)
+            self.assertTrue(detail.startswith("flake_stress: [OOM-GUARD] Terminated subprocess group (pgid=777)"))
+            self.assertIn("feature_s1.py passed", detail)
 
 
 if __name__ == "__main__":

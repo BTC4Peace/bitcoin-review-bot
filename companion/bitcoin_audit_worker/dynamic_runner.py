@@ -203,7 +203,7 @@ class DynamicConfig:
     functional_timeout_factor: int = 2
     functional_timeout_s: float = 2700.0
     flake_runs: int = 10
-    flake_jobs: int = 4
+    flake_jobs: int = 2
     flake_timeout_s: float = 600.0
     fuzz_enabled: bool = True
     fuzz_jobs: int = 2
@@ -1160,9 +1160,11 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
         "flake_stress": {
             "ran": False,
             "ok": True,
+            "oom_guarded": False,
             "runs_per_file": config.flake_runs,
             "elapsed_s": 0.0,
             "timed_out": False,
+            "failure_tail": "",
             "results": [],
         },
         "fuzz_smoke": {
@@ -1323,15 +1325,26 @@ def _build_failure_summary(
 ) -> str:
     parts: list[str] = []
     if not build.get("ok", True):
-        parts.append("primary build failed")
+        if "[OOM-GUARD]" in str(build.get("error_tail") or ""):
+            parts.append("primary build aborted by [OOM-GUARD]")
+        else:
+            parts.append("primary build failed")
     if fuzz_build.get("ran") and not fuzz_build.get("ok", True):
-        parts.append("fuzz build failed")
+        if "[OOM-GUARD]" in str(fuzz_build.get("error_tail") or ""):
+            parts.append("fuzz build aborted by [OOM-GUARD]")
+        else:
+            parts.append("fuzz build failed")
     for name, res in suites.items():
         if name in ADVISORY_DYNAMIC_SUITES:
             continue
         if not res.get("ran"):
             continue
-        if res.get("timed_out"):
+        suite_oom = bool(res.get("oom_guarded")) or (
+            "[OOM-GUARD]" in str(res.get("failure_tail") or res.get("error_tail") or "")
+        )
+        if suite_oom:
+            parts.append(f"{name} aborted by [OOM-GUARD]")
+        elif res.get("timed_out"):
             parts.append(f"{name} timed out")
         elif not res.get("ok", True):
             parts.append(f"{name} failed")
@@ -2707,9 +2720,11 @@ class DynamicRunner:
                 {
                     "ran": False,
                     "ok": True,
+                    "oom_guarded": False,
                     "runs_per_file": self.config.flake_runs,
                     "elapsed_s": 0.0,
                     "timed_out": False,
+                    "failure_tail": "",
                     "results": [],
                 },
                 False,
@@ -2721,9 +2736,11 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": False,
+                    "oom_guarded": False,
                     "runs_per_file": runs_per_file,
                     "elapsed_s": 0.0,
                     "timed_out": True,
+                    "failure_tail": "overall timeout exceeded before flake_stress",
                     "results": [
                         {
                             "test": s,
@@ -2742,28 +2759,22 @@ class DynamicRunner:
             )
 
         tmp_job_dir = self.config.tmp_dir / f"{job_id}_flake"
-        tmp_job_dir.mkdir(parents=True, exist_ok=True)
         csv_path = tmp_job_dir / "flake_results.csv"
         env = build_sanitizer_env(worktree_dir, self.config)
-        repeated_scripts = [s for s in scripts for _ in range(runs_per_file)]
-        cmd = [
-            sys.executable,
-            str(build_runner),
-            f"--jobs={self.config.flake_jobs}",
-            "--timeout-factor=2",
-            f"--tmpdirprefix={tmp_job_dir}",
-            "--combinedlogslen=25",
-            f"--resultsfile={csv_path}",
-            *repeated_scripts,
-        ]
-        try:
-            rc, out, timed_out, elapsed = _run_subprocess(
-                cmd,
-                cwd=worktree_dir,
-                env=env,
-                timeout_s=min(self.config.flake_timeout_s, max(1.0, rem)),
-            )
-            agg: dict[str, dict[str, Any]] = {
+        # Round-robin across scripts so multi-script PRs don't stack identical copies
+        # of the heaviest multi-node ASan test onto every worker slot simultaneously.
+        repeated_scripts = [s for _ in range(runs_per_file) for s in scripts]
+        # Scale timeout proportionally when a PR modifies >3 scripts so full runs_per_file
+        # stress at conservative concurrency does not artificially hit the flat 600s cap.
+        per_script_budget_s = min(180.0, float(self.config.flake_timeout_s) / 3.0)
+        scaled_flake_timeout_s = (
+            min(1800.0, max(float(self.config.flake_timeout_s), float(len(scripts)) * per_script_budget_s))
+            if len(scripts) > 3
+            else float(self.config.flake_timeout_s)
+        )
+
+        def _parse_attempt_results(raw_out: str) -> dict[str, dict[str, Any]]:
+            parsed: dict[str, dict[str, Any]] = {
                 s: {
                     "test": s,
                     "runs": 0,
@@ -2776,6 +2787,7 @@ class DynamicRunner:
                 }
                 for s in scripts
             }
+            csv_runs = 0
             if csv_path.exists():
                 with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
                     reader = csv.reader(fh)
@@ -2786,7 +2798,7 @@ class DynamicRunner:
                         if not raw_test or raw_test.lower() == "test" or raw_test == "ALL":
                             continue
                         base_name = raw_test.split()[0]
-                        entry = agg.setdefault(
+                        entry = parsed.setdefault(
                             base_name,
                             {
                                 "test": base_name,
@@ -2805,6 +2817,7 @@ class DynamicRunner:
                         except ValueError:
                             dur = 0.0
                         entry["runs"] += 1
+                        csv_runs += 1
                         entry["elapsed_s"] = round(entry["elapsed_s"] + dur, 3)
                         if status_val == "passed":
                             entry["passed"] += 1
@@ -2812,13 +2825,109 @@ class DynamicRunner:
                             entry["skipped"] += 1
                         else:
                             entry["failed"] += 1
+            if csv_runs == 0 and raw_out:
+                # Fallback when test_runner.py was killed (OOM-GUARD/timeout) before writing CSV:
+                # parse progress lines like "11/90 - rpc_psbt.py passed, Duration: 15 s".
+                for raw_line in raw_out.splitlines():
+                    m = _FUNC_PROGRESS_RE.match(raw_line)
+                    if not m:
+                        continue
+                    base_name = m.group(3).strip().split()[0]
+                    if not base_name:
+                        continue
+                    entry = parsed.setdefault(
+                        base_name,
+                        {
+                            "test": base_name,
+                            "runs": 0,
+                            "passed": 0,
+                            "failed": 0,
+                            "skipped": 0,
+                            "skipped_all": False,
+                            "elapsed_s": 0.0,
+                            "failure_tail": "",
+                        },
+                    )
+                    status_low = m.group(4).lower()
+                    dur_m = re.search(r"(?:Duration:\s*|,\s*)([0-9]+(?:\.[0-9]+)?)\s*s\b", raw_line, re.IGNORECASE)
+                    dur_val = float(dur_m.group(1)) if dur_m else 0.0
+                    entry["runs"] += 1
+                    entry["elapsed_s"] = round(entry["elapsed_s"] + dur_val, 3)
+                    if status_low == "passed":
+                        entry["passed"] += 1
+                    elif status_low == "skipped":
+                        entry["skipped"] += 1
+                    else:
+                        entry["failed"] += 1
+            return parsed
+
+        try:
+            attempt_jobs = max(1, int(self.config.flake_jobs))
+            total_elapsed = 0.0
+            retried_single_job = False
+            rc = 0
+            out = ""
+            timed_out = False
+            is_oom = False
+            agg: dict[str, dict[str, Any]] = {}
+            while True:
+                _remove_tree(tmp_job_dir)
+                tmp_job_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    sys.executable,
+                    str(build_runner),
+                    f"--jobs={attempt_jobs}",
+                    "--timeout-factor=2",
+                    f"--tmpdirprefix={tmp_job_dir}",
+                    "--combinedlogslen=25",
+                    f"--resultsfile={csv_path}",
+                    *repeated_scripts,
+                ]
+                rem_now = self._remaining_s(deadline)
+                rc, out, timed_out, elapsed = _run_subprocess(
+                    cmd,
+                    cwd=worktree_dir,
+                    env=env,
+                    timeout_s=min(scaled_flake_timeout_s, max(1.0, rem_now)),
+                )
+                total_elapsed = round(total_elapsed + elapsed, 3)
+                agg = _parse_attempt_results(out)
+                is_oom = (rc == OOM_GUARD_RETURN_CODE) or ("[OOM-GUARD]" in out)
+                any_failed = any(entry["failed"] > 0 for entry in agg.values())
+
+                # Safe OOM fallback: if OOM-GUARD killed a parallel run before any test failed,
+                # wait briefly for host RAM recovery and retry once serialized (--jobs=1).
+                if (
+                    is_oom
+                    and attempt_jobs > 1
+                    and not retried_single_job
+                    and not any_failed
+                    and self._remaining_s(deadline) > 15.0
+                ):
+                    logger.warning(
+                        "[job %s] flake_stress hit OOM-GUARD at jobs=%d (0 test failures); retrying once with jobs=1...",
+                        job_id[:8],
+                        attempt_jobs,
+                    )
+                    retried_single_job = True
+                    attempt_jobs = 1
+                    _remove_tree(tmp_job_dir)
+                    mem_ok, _mem_reason = wait_for_host_memory(
+                        self.config.min_host_free_ram_gb,
+                        max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                        suite_name="flake_stress (jobs=1 retry)",
+                    )
+                    if mem_ok and self._remaining_s(deadline) > 5.0:
+                        continue
+                break
 
             tail = _tail_utf8(out, MAX_TAIL_BYTES)
             results: list[dict[str, Any]] = []
             total_runs = 0
             for entry in agg.values():
                 entry["skipped_all"] = entry["passed"] == 0 and entry["skipped"] > 0
-                if entry["failed"] > 0 or ((timed_out or rc != 0) and entry["runs"] == 0):
+                incomplete = (timed_out or rc != 0) and entry["runs"] < runs_per_file
+                if entry["failed"] > 0 or incomplete:
                     entry["failure_tail"] = tail
                 total_runs += entry["runs"]
                 results.append(entry)
@@ -2835,9 +2944,11 @@ class DynamicRunner:
                 {
                     "ran": True,
                     "ok": ok,
+                    "oom_guarded": bool(is_oom and not ok),
                     "runs_per_file": runs_per_file,
-                    "elapsed_s": elapsed,
+                    "elapsed_s": total_elapsed,
                     "timed_out": timed_out,
+                    "failure_tail": "" if ok else tail,
                     "results": results,
                 },
                 timed_out,
@@ -3117,9 +3228,18 @@ class DynamicRunner:
                     sub_results = res.get("results")
                     if isinstance(sub_results, Sequence) and not isinstance(sub_results, (str, bytes)):
                         for item in sub_results:
-                            if not isinstance(item, Mapping) or item.get("ok", True):
+                            if not isinstance(item, Mapping):
                                 continue
-                            label = str(item.get("target") or item.get("suite") or item.get("script") or "item")
+                            item_failed = (not item.get("ok", True)) or int(item.get("failed", 0) or 0) > 0
+                            if not item_failed:
+                                continue
+                            label = str(
+                                item.get("target")
+                                or item.get("suite")
+                                or item.get("script")
+                                or item.get("test")
+                                or "item"
+                            )
                             sub_tail = str(item.get("failure_tail") or item.get("error_tail") or "").strip()
                             parts.append(f"[{label}] {sub_tail}" if sub_tail else f"[{label}] failed")
                     raw_tail = "\n".join(parts).strip()
@@ -5273,18 +5393,49 @@ class DynamicJobManager:
             pass
 
     @staticmethod
-    def _extract_oom_guard_detail(result: Mapping[str, Any]) -> str:
-        """Return first [OOM-GUARD] diagnostic found in job result, or '' if none."""
-        for key in ("error", "failure_summary"):
-            val = str(result.get(key) or "")
-            if "[OOM-GUARD]" in val:
-                return val
+    def _condense_oom_guard_text(text: str, max_chars: int = 800) -> str:
+        """Keep [OOM-GUARD] diagnostic line(s) first plus final context lines so alerts never clip it."""
+        lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+        oom_lines = [ln for ln in lines if "[OOM-GUARD]" in ln]
+        if not oom_lines:
+            return str(text or "")[:max_chars]
+        context_lines = [ln for ln in lines if "[OOM-GUARD]" not in ln][-6:]
+        head = "\n".join(oom_lines)
+        if not context_lines:
+            return head[:max_chars]
+        tail_block = "Last output:\n" + "\n".join(context_lines)
+        combined = f"{head}\n{tail_block}"
+        if len(combined) <= max_chars:
+            return combined
+        # Keep the full [OOM-GUARD] reason up front and fit as many trailing context lines as possible.
+        rem_budget = max_chars - len(head) - len("\nLast output:\n")
+        if rem_budget <= 20:
+            return head[:max_chars]
+        kept: list[str] = []
+        used = 0
+        for ln in reversed(context_lines):
+            need = len(ln) + (1 if kept else 0)
+            if used + need > rem_budget:
+                break
+            kept.append(ln)
+            used += need
+        if not kept:
+            return head[:max_chars]
+        kept.reverse()
+        return f"{head}\nLast output:\n" + "\n".join(kept)
+
+    @classmethod
+    def _extract_oom_guard_detail(cls, result: Mapping[str, Any]) -> str:
+        """Return first detailed [OOM-GUARD] diagnostic found in job result, or '' if none."""
+        err_val = str(result.get("error") or "")
+        if "[OOM-GUARD]" in err_val:
+            return cls._condense_oom_guard_text(err_val)
         for section_key in ("build", "fuzz_build"):
             sec = result.get(section_key)
             if isinstance(sec, Mapping):
                 tail = str(sec.get("error_tail") or "")
                 if "[OOM-GUARD]" in tail:
-                    return f"{section_key}: {tail}"
+                    return f"{section_key}: {cls._condense_oom_guard_text(tail)}"
         suites = result.get("suites")
         if isinstance(suites, Mapping):
             for sname, sres in suites.items():
@@ -5293,7 +5444,7 @@ class DynamicJobManager:
                 for fld in ("failure_tail", "error_tail", "error", "details"):
                     txt = str(sres.get(fld) or "")
                     if "[OOM-GUARD]" in txt:
-                        return f"{sname}: {txt}"
+                        return f"{sname}: {cls._condense_oom_guard_text(txt)}"
                 sub_results = sres.get("results")
                 if isinstance(sub_results, Sequence) and not isinstance(sub_results, (str, bytes)):
                     for item in sub_results:
@@ -5303,7 +5454,7 @@ class DynamicJobManager:
                             txt = str(item.get(fld) or "")
                             if "[OOM-GUARD]" in txt:
                                 label = str(item.get("target") or item.get("suite") or item.get("test") or "item")
-                                return f"{sname}[{label}]: {txt}"
+                                return f"{sname}[{label}]: {cls._condense_oom_guard_text(txt)}"
         repro = result.get("repro_result")
         if isinstance(repro, Mapping):
             for phase_key in ("head_result", "base_result"):
@@ -5313,7 +5464,10 @@ class DynamicJobManager:
                 for fld in ("error_tail", "output_tail"):
                     txt = str(phase.get(fld) or "")
                     if "[OOM-GUARD]" in txt:
-                        return f"verify_repro.{phase_key}: {txt}"
+                        return f"verify_repro.{phase_key}: {cls._condense_oom_guard_text(txt)}"
+        summary_val = str(result.get("failure_summary") or "")
+        if "[OOM-GUARD]" in summary_val:
+            return cls._condense_oom_guard_text(summary_val)
         return ""
 
     def _notify_job_infra_outcome(
