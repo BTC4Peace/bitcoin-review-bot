@@ -262,6 +262,29 @@ class CitationVerifyTests(unittest.TestCase):
             bad_issues = verify_review_citations(bad_correction, repo_root=repo, head_sha=head_sha)
             self.assertEqual([i.raw_citation for i in bad_issues], ["src/app.cpp:4"])
 
+            # PR #116 pattern: "corrected `Symbol` from `file:A` to `file:B`" or "`file:A` -> `file:B`"
+            # must NOT let the refutation cue bleed into `file:B`, and must inherit `Symbol` for `file:B`.
+            key_lines = ["// header\n"] * 234 + ["\n", "void GenerateRandomKey();\n"]
+            key_sha = _commit_files(repo, {"src/key.h": "".join(key_lines)}, "Add key.h")
+            bad_adjust_from_to = (
+                "- Corrected `GenerateRandomKey` from `src/key.h:236` to `src/key.h:235`.\n"
+            )
+            issues_from_to = verify_review_citations(bad_adjust_from_to, repo_root=repo, head_sha=key_sha)
+            self.assertEqual([i.raw_citation for i in issues_from_to], ["src/key.h:235"])
+            self.assertEqual(issues_from_to[0].suggested_lines, (236,))
+
+            bad_adjust_arrow = (
+                "- Adjusted `GenerateRandomKey` (`src/key.h:236` -> `src/key.h:235`).\n"
+            )
+            issues_arrow = verify_review_citations(bad_adjust_arrow, repo_root=repo, head_sha=key_sha)
+            self.assertEqual([i.raw_citation for i in issues_arrow], ["src/key.h:235"])
+            self.assertEqual(issues_arrow[0].suggested_lines, (236,))
+
+            good_adjust = (
+                "- Corrected `GenerateRandomKey` from `src/key.h:235` to `src/key.h:236`.\n"
+            )
+            self.assertEqual(verify_review_citations(good_adjust, repo_root=repo, head_sha=key_sha), [])
+
     def test_git_show_mode_reads_target_commit_when_head_differs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

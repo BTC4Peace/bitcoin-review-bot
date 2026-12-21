@@ -33,12 +33,13 @@ _CLAUSE_SPLIT_RE = re.compile(r"(?:\.[ \t]+|;[ \t]+|[ \t]+—[ \t]+|[ \t]+\|[ \t
 _CONJUNCTION_ONLY_RE = re.compile(r"^[ \t`()'\".,/]*(?:and|or|,|/|&|–|-)?[ \t`()'\".,/]*$", re.IGNORECASE)
 _REFUTATION_BEFORE_RE = re.compile(
     r"\b(?:mis-?cited|wrong\s+line|incorrect(?:ly)?\s+cited|stale\s+(?:line|citation)|"
-    r"shifted|drifted|instead\s+of|corrected\s+from|not\s+at)\b",
+    r"shifted|drifted|instead\s+of|not\s+at|"
+    r"(?:corrected|adjusted|updated|changed)\b[^.;]{0,40}\bfrom)\b",
     re.IGNORECASE,
 )
 _REFUTATION_AFTER_RE = re.compile(
-    r"\b(?:actually|should\s+be|is\s+(?:wrong|stale|shifted|drifted|incorrect)|"
-    r"not\s+at|corrected\s+to)\b",
+    r"(?:\b(?:actually|should\s+be|is\s+(?:wrong|stale|shifted|drifted|incorrect)|"
+    r"not\s+at|(?:corrected|adjusted|updated|changed)\s+to)\b|->|→)",
     re.IGNORECASE,
 )
 _REMOVAL_CUE_RE = re.compile(
@@ -534,6 +535,8 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                     continue
             groups.append([match])
 
+        prev_group_rel_path = ""
+        prev_group_anchors: tuple[_Anchor, ...] = ()
         for g_idx, grp in enumerate(groups):
             grp_start = grp[0].start()
             grp_end = grp[-1].end()
@@ -558,17 +561,26 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
             anchors = _extract_anchors_from_clause(clause)
 
             rel_path_grp = grp[0].group("path")
+            if (
+                not anchors
+                and prev_group_rel_path == rel_path_grp
+                and prev_group_anchors
+                and last_sep is None
+            ):
+                anchors = prev_group_anchors
             same_file_other = any(
                 other_g_idx != g_idx and other_grp[0].group("path") == rel_path_grp
                 for other_g_idx, other_grp in enumerate(groups)
             )
-            before_window = line[max(0, grp_start - 50) : grp_start]
-            after_window = line[grp_end : min(len(line), grp_end + 45)]
+            before_window = line[max(left_limit, grp_start - 50) : grp_start]
+            after_window = line[grp_end : min(right_limit, grp_end + 45)]
             is_refutation = same_file_other and bool(
                 _REFUTATION_BEFORE_RE.search(before_window)
                 or _REFUTATION_AFTER_RE.search(after_window)
             )
             is_removal = bool(_REMOVAL_CUE_RE.search(clause))
+            prev_group_rel_path = rel_path_grp
+            prev_group_anchors = anchors
 
             for m in grp:
                 rel_path = m.group("path")
