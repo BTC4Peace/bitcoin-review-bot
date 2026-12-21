@@ -44,8 +44,13 @@ FUZZ_DOWNSTREAM_RESERVE_MAX_S = 1800.0
 FUZZ_DOWNSTREAM_RESERVE_FRAC = 0.35
 FUZZ_PER_TARGET_OVERHEAD_S = 15.0
 MAX_INLINE_CORPUS_SEEDS = 1000
+MAX_INLINE_DISCOVERED_SEEDS = 1000
+DISCOVERED_COMPACT_MAX_FILES = 1000
+DISCOVERED_COMPACT_MAX_BYTES = 8 * 1024 * 1024
 SLOW_INLINE_CORPUS_SEEDS = 200
 SLOW_FUZZ_REPLAY_THRESHOLD_S = 30.0
+SLOW_FUZZ_REPLAY_MIN_S = 3.0
+SLOW_FUZZ_MS_PER_SEED_THRESHOLD = 2.5
 MAX_FUZZ_SMOKE_TARGETS = 12
 MAX_INLINE_CORPUS_BYTES = 4 * 1024 * 1024
 MAX_NONDET_SEEDS_PER_TARGET = 128
@@ -509,6 +514,182 @@ def compute_effective_fuzz_seconds(
     return max(min(req, floor_s), min(req, per_target_cap))
 
 
+def _count_corpus_files_and_bytes(
+    corpus_dir: Path | None,
+    *,
+    skip_crash_prefix: bool = False,
+) -> tuple[int, int]:
+    """Count regular non-symlink files and total bytes in a corpus directory."""
+    if corpus_dir is None or not corpus_dir.is_dir():
+        return 0, 0
+    count = 0
+    total_bytes = 0
+    try:
+        for entry in corpus_dir.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if skip_crash_prefix and entry.name.startswith("crash_"):
+                continue
+            try:
+                total_bytes += entry.stat().st_size
+            except OSError:
+                continue
+            count += 1
+    except OSError:
+        return count, total_bytes
+    return count, total_bytes
+
+
+def _estimate_cov_replayed_seeds(
+    seed_dir: Path | None,
+    discovered_dir: Path | None,
+) -> int:
+    """Estimate how many seeds fuzz_coverage replayed for this target."""
+    qa_count, _ = _count_corpus_files_and_bytes(seed_dir)
+    disc_count, _ = _count_corpus_files_and_bytes(discovered_dir, skip_crash_prefix=True)
+    return min(qa_count, MAX_INLINE_CORPUS_SEEDS) + min(disc_count, MAX_INLINE_DISCOVERED_SEEDS)
+
+
+def _compute_eff_inline_seed_cap(
+    cov_replay_s: float,
+    estimated_cov_seeds: int,
+) -> tuple[int, float]:
+    """Return (eff_max_seeds, cov_ms_per_seed) for adaptive inline seed capping."""
+    ms_per_seed = (
+        (cov_replay_s * 1000.0 / float(estimated_cov_seeds))
+        if (cov_replay_s > 0.0 and estimated_cov_seeds > 0)
+        else 0.0
+    )
+    is_slow = cov_replay_s >= SLOW_FUZZ_REPLAY_THRESHOLD_S or (
+        cov_replay_s >= SLOW_FUZZ_REPLAY_MIN_S
+        and ms_per_seed >= SLOW_FUZZ_MS_PER_SEED_THRESHOLD
+    )
+    return (SLOW_INLINE_CORPUS_SEEDS if is_slow else MAX_INLINE_CORPUS_SEEDS), ms_per_seed
+
+
+def _compact_discovered_corpus(
+    fuzz_bin: Path,
+    discovered_dir: Path,
+    worktree_dir: Path,
+    env: Mapping[str, str],
+    *,
+    target: str,
+    tmp_parent: Path,
+    timeout_s: float = 60.0,
+    max_files: int = DISCOVERED_COMPACT_MAX_FILES,
+    max_bytes: int = DISCOVERED_COMPACT_MAX_BYTES,
+    run_fn: Callable[[list[str], Path, Mapping[str, str], float], tuple[int, str, bool]] | None = None,
+) -> tuple[int, int]:
+    """Compact an overgrown discovered corpus with exact libFuzzer set-cover merge.
+
+    Preserves all crash_* artifacts untouched and only removes redundant non-crash seeds
+    when -merge=1 -set_cover_merge=1 exits 0 cleanly with a smaller non-empty covering set.
+    Returns (before_count, after_count) for non-crash files.
+    """
+    if not discovered_dir.is_dir():
+        return 0, 0
+    non_crash_files: list[Path] = []
+    before_bytes = 0
+    try:
+        for entry in discovered_dir.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if entry.name.startswith("crash_"):
+                continue
+            try:
+                before_bytes += entry.stat().st_size
+            except OSError:
+                continue
+            non_crash_files.append(entry)
+    except OSError:
+        return 0, 0
+
+    before_count = len(non_crash_files)
+    if before_count <= max_files and before_bytes <= max_bytes:
+        return before_count, before_count
+
+    compact_root = _safe_child_path(tmp_parent, f"compact_{target}_{uuid.uuid4().hex[:8]}")
+    compact_in = compact_root / "in"
+    compact_out = compact_root / "out"
+    compact_in.mkdir(parents=True, exist_ok=True)
+    compact_out.mkdir(parents=True, exist_ok=True)
+    try:
+        staged_in = 0
+        for src in non_crash_files:
+            dst = compact_in / src.name
+            try:
+                dst.symlink_to(src)
+            except OSError:
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    continue
+            staged_in += 1
+        if staged_in == 0:
+            return before_count, before_count
+
+        compact_cmd = [
+            str(fuzz_bin),
+            "-merge=1",
+            "-set_cover_merge=1",
+            "-prefer_small=1",
+            str(compact_out),
+            str(compact_in),
+        ]
+        if run_fn is not None:
+            rc, _out, aborted = run_fn(compact_cmd, worktree_dir, env, timeout_s)
+        else:
+            rc, _out, aborted, _elapsed = _exec_subproc(
+                compact_cmd,
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=timeout_s,
+            )
+        if aborted or rc != 0:
+            return before_count, before_count
+
+        kept_files = [
+            p for p in compact_out.iterdir() if p.is_file() and not p.is_symlink()
+        ]
+        if not kept_files or len(kept_files) >= before_count:
+            return before_count, before_count
+
+        kept_names: set[str] = set()
+        after_bytes = 0
+        for kept in kept_files:
+            dest = discovered_dir / kept.name
+            if not dest.is_file():
+                try:
+                    shutil.copy2(kept, dest)
+                except OSError:
+                    return before_count, before_count
+            kept_names.add(kept.name)
+            try:
+                after_bytes += dest.stat().st_size
+            except OSError:
+                pass
+
+        for old_path in non_crash_files:
+            if old_path.name not in kept_names:
+                try:
+                    old_path.unlink()
+                except OSError:
+                    pass
+
+        after_count = len(kept_names)
+        logger.info(
+            "fuzz_discovered: compacted [%s] via set-cover merge: %d -> %d files (%.1f MB -> %.1f MB)",
+            target,
+            before_count,
+            after_count,
+            before_bytes / (1024 * 1024),
+            after_bytes / (1024 * 1024),
+        )
+        return before_count, after_count
+    finally:
+        _remove_tree(compact_root)
+
+
 def _prepare_inline_seed_dir(
     seed_dir: Path | None,
     stage_dir: Path,
@@ -517,6 +698,7 @@ def _prepare_inline_seed_dir(
     suite_label: str = "fuzz_smoke",
     max_seeds: int = MAX_INLINE_CORPUS_SEEDS,
     max_bytes: int = MAX_INLINE_CORPUS_BYTES,
+    skip_crash_prefix: bool = False,
 ) -> Path | None:
     """Cap oversized qa-assets corpora (e.g. cmpctblock 3189 seeds / 20MB) for inline PR checks.
 
@@ -528,8 +710,12 @@ def _prepare_inline_seed_dir(
         return seed_dir
     sized: list[tuple[int, str, Path]] = []
     total_bytes = 0
+    has_skipped_crash = False
     for entry in seed_dir.iterdir():
         if not entry.is_file():
+            continue
+        if skip_crash_prefix and entry.name.startswith("crash_"):
+            has_skipped_crash = True
             continue
         try:
             st_size = entry.stat().st_size
@@ -537,7 +723,9 @@ def _prepare_inline_seed_dir(
             continue
         sized.append((st_size, entry.name, entry))
         total_bytes += st_size
-    if len(sized) <= max_seeds and total_bytes <= max_bytes:
+    if not sized:
+        return None if has_skipped_crash else seed_dir
+    if len(sized) <= max_seeds and total_bytes <= max_bytes and not has_skipped_crash:
         return seed_dir
 
     sized.sort(key=lambda item: (item[0], item[1]))
@@ -768,19 +956,22 @@ def run_deep_fuzz(
             )
 
         seed_dir, dict_file = ensure_fuzz_corpus_and_dicts(target, config, corpora_lock)
+        discovered_root = Path(config.fuzz_discovered_dir)
+        discovered_root.mkdir(parents=True, exist_ok=True)
+        discovered_dir = _safe_child_path(discovered_root, target)
+        discovered_dir.mkdir(parents=True, exist_ok=True)
         cov_replay_s = float((target_replay_s or {}).get(target, 0.0) or 0.0)
-        eff_max_seeds = (
-            SLOW_INLINE_CORPUS_SEEDS
-            if cov_replay_s >= SLOW_FUZZ_REPLAY_THRESHOLD_S
-            else MAX_INLINE_CORPUS_SEEDS
-        )
+        est_cov_seeds = _estimate_cov_replayed_seeds(seed_dir, discovered_dir)
+        eff_max_seeds, cov_ms_per_seed = _compute_eff_inline_seed_cap(cov_replay_s, est_cov_seeds)
         if eff_max_seeds < MAX_INLINE_CORPUS_SEEDS:
             logger.info(
-                "[job %s] fuzz_smoke: [%s] slow coverage replay (%.1fs >= %.0fs) -> adaptive seed cap %d -> %d",
+                "[job %s] fuzz_smoke: [%s] slow coverage replay (%.1fs, %.2f ms/seed across %d seed(s)) "
+                "-> adaptive seed cap %d -> %d",
                 job_tag,
                 target,
                 cov_replay_s,
-                SLOW_FUZZ_REPLAY_THRESHOLD_S,
+                cov_ms_per_seed,
+                est_cov_seeds,
                 MAX_INLINE_CORPUS_SEEDS,
                 eff_max_seeds,
             )
@@ -791,10 +982,6 @@ def run_deep_fuzz(
             suite_label="fuzz_smoke",
             max_seeds=eff_max_seeds,
         )
-        discovered_root = Path(config.fuzz_discovered_dir)
-        discovered_root.mkdir(parents=True, exist_ok=True)
-        discovered_dir = _safe_child_path(discovered_root, target)
-        discovered_dir.mkdir(parents=True, exist_ok=True)
         work_corpus = _safe_child_path(tmp_job_dir, "work", target)
         work_corpus.mkdir(parents=True, exist_ok=True)
         art_dir = _safe_child_path(tmp_job_dir, "artifacts", target)
@@ -812,7 +999,16 @@ def run_deep_fuzz(
         if inline_seed_dir is not None:
             replay_dirs.append(str(inline_seed_dir))
         if any(discovered_dir.iterdir()):
-            replay_dirs.append(str(discovered_dir))
+            staged_discovered_dir = _prepare_inline_seed_dir(
+                discovered_dir,
+                _safe_child_path(tmp_job_dir, "staged_discovered", target),
+                target=target,
+                suite_label="fuzz_smoke (discovered)",
+                max_seeds=MAX_INLINE_DISCOVERED_SEEDS,
+                skip_crash_prefix=True,
+            )
+            if staged_discovered_dir is not None:
+                replay_dirs.append(str(staged_discovered_dir))
 
         replay_runs = 0
         live_runs = 0
@@ -900,6 +1096,24 @@ def run_deep_fuzz(
                 after_names = {p.name for p in discovered_dir.iterdir() if p.is_file()}
                 new_seed_files = sorted(after_names - before_names)
                 new_seeds_merged = len(new_seed_files)
+
+            if not fuzz_failed:
+                c_rem = deadline - time.monotonic()
+                if c_rem >= 30.0:
+                    _compact_discovered_corpus(
+                        fuzz_bin,
+                        discovered_dir,
+                        worktree_dir,
+                        t_env,
+                        target=target,
+                        tmp_parent=tmp_job_dir,
+                        timeout_s=min(60.0, c_rem),
+                    )
+                    if new_seed_files:
+                        new_seed_files = [
+                            name for name in new_seed_files if (discovered_dir / name).is_file()
+                        ]
+                        new_seeds_merged = len(new_seed_files)
 
         # Standalone primary /data/build/bin/fuzz replay (non-BUILD_FOR_FUZZING binary with
         # Bitcoin Core's dynamic fuzz determinism + CheckGlobals active).
@@ -1796,7 +2010,16 @@ def run_fuzz_coverage(
         if inline_seed_dir is not None:
             corpus_dirs.append(str(inline_seed_dir))
         if discovered_dir.is_dir() and any(discovered_dir.iterdir()):
-            corpus_dirs.append(str(discovered_dir))
+            staged_discovered_dir = _prepare_inline_seed_dir(
+                discovered_dir,
+                _safe_child_path(tmp_cov_dir, "staged_discovered", target),
+                target=target,
+                suite_label="fuzz_coverage (discovered)",
+                max_seeds=MAX_INLINE_DISCOVERED_SEEDS,
+                skip_crash_prefix=True,
+            )
+            if staged_discovered_dir is not None:
+                corpus_dirs.append(str(staged_discovered_dir))
         if not corpus_dirs:
             empty_c = _safe_child_path(tmp_cov_dir, f"empty_{target}")
             empty_c.mkdir(parents=True, exist_ok=True)
@@ -2498,6 +2721,22 @@ class IdleFuzzerController:
                             env=t_env,
                             timeout_s=60.0,
                         )
+                        if not self._preempt_event.is_set() and not self._stop_event.is_set():
+                            _compact_discovered_corpus(
+                                asan_bin,
+                                discovered_dir,
+                                Path(self.config.worktree_dir),
+                                t_env,
+                                target=target,
+                                tmp_parent=tmp_idle_dir,
+                                timeout_s=60.0,
+                                run_fn=lambda cmd_arg, cwd_arg, env_arg, to_arg: self._run_preemptible(
+                                    cmd_arg,
+                                    cwd=cwd_arg,
+                                    env=env_arg,
+                                    timeout_s=to_arg,
+                                ),
+                            )
                     else:
                         f_rc = a_rc
                         f_out = a_out

@@ -444,6 +444,77 @@ class CitationVerifyTests(unittest.TestCase):
             self.assertEqual([i.raw_citation for i in right_issues], ["contrib/seeds/makeseeds.py:10"])
             self.assertIn(24, right_issues[0].suggested_lines)
 
+    def test_pr120_multi_file_compound_subject_plural_predicate_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            val_cpp = ["// pad"] * 1770
+            val_cpp[1740] = "MempoolAcceptResult ProcessTrim() {"
+            val_cpp[1764] = "}"
+
+            val_h = ["// pad"] * 175
+            val_h[163] = "/** Doc update for package trim */"
+            val_h[164] = "struct MempoolAcceptResult;"
+
+            txm_cpp = ["// pad"] * 130
+            txm_cpp[111] = "const bool valid_or_reconsiderable{atmp_result.m_result_type == MempoolAcceptResult::ResultType::VALID};"
+            txm_cpp[113] = "if (atmp_result.m_effective_feerate.has_value() != valid_or_reconsiderable) {"
+            txm_cpp[114] = '    return strprintf("tx %s result should %shave m_effective_feerate", wtxid);'
+            txm_cpp[120] = "}"
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/validation.cpp": "\n".join(val_cpp) + "\n",
+                    "src/validation.h": "\n".join(val_h) + "\n",
+                    "src/test/util/txmempool.cpp": "\n".join(txm_cpp) + "\n",
+                },
+            )
+
+            # Exact PR #120 compound-subject rollup sentence must NOT bind `MempoolAcceptResult` to txmempool.cpp:114-121
+            pr120_sentence = (
+                "  - Production logic in `src/validation.cpp:1741-1765` and doc/helper updates in "
+                "`src/validation.h:164-165` and `src/test/util/txmempool.cpp:114-121` are sound, "
+                "race-free, and preserve `MempoolAcceptResult` and RPC invariants.\n"
+            )
+            self.assertEqual(
+                verify_review_citations(pr120_sentence, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # Single-file citation with `are` MUST still be checked
+            single_file = "- Lines `src/test/util/txmempool.cpp:114-121` are `MempoolAcceptResult` checks.\n"
+            issues_single = verify_review_citations(single_file, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in issues_single], ["src/test/util/txmempool.cpp:114-121"])
+
+            # Distinct file in a PREVIOUS sentence MUST NOT suppress checking in the next sentence
+            separate_sent = (
+                "- See `src/validation.cpp:1741-1765`. "
+                "Lines `src/test/util/txmempool.cpp:114-121` are `MempoolAcceptResult` checks.\n"
+            )
+            issues_sep = verify_review_citations(separate_sent, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in issues_sep], ["src/test/util/txmempool.cpp:114-121"])
+
+            # Multi-file direct-action verb and progressive action MUST still be checked
+            for active_case in (
+                "- Both `src/validation.cpp:1741-1765` and `src/test/util/txmempool.cpp:114-121` check `MempoolAcceptResult`.\n",
+                "- Both `src/validation.cpp:1741-1765` and `src/test/util/txmempool.cpp:114-121` are checking `MempoolAcceptResult`.\n",
+            ):
+                issues_act = verify_review_citations(active_case, repo_root=repo, head_sha=head_sha)
+                self.assertEqual(
+                    [i.raw_citation for i in issues_act],
+                    ["src/test/util/txmempool.cpp:114-121"],
+                    msg=active_case,
+                )
+
+            # Out-of-bounds line on last item of compound subject MUST still be caught
+            oob_case = (
+                "- Updates in `src/validation.h:164-165` and `src/test/util/txmempool.cpp:999` "
+                "are sound and preserve `MempoolAcceptResult`.\n"
+            )
+            issues_oob = verify_review_citations(oob_case, repo_root=repo, head_sha=head_sha)
+            self.assertEqual(len(issues_oob), 1)
+            self.assertEqual(issues_oob[0].kind, "out_of_bounds")
+
 
 if __name__ == "__main__":
     unittest.main()

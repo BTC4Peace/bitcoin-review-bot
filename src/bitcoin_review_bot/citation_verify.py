@@ -34,6 +34,11 @@ _SUBCLAUSE_SPLIT_RE = re.compile(
     r",\s+(?:while|whereas|where|unlike|although|though|but|so|since|because|when|which)\b",
     re.IGNORECASE,
 )
+_COMPOUND_PLURAL_PREDICATE_RE = re.compile(
+    r"^[ \t`()'\".,]*(?:are|were|remain)\b"
+    r"(?![ \t]+(?:(?:both|all)[ \t]+)?(?:calling|invoking|defining|declaring|setting|returning|checking|using|referencing)\b)",
+    re.IGNORECASE,
+)
 _PAREN_OPEN_BEFORE_RE = re.compile(
     r"\(\s*(?:(?:see|at|in|from|e\.g\.?,?)\s+)*$",
     re.IGNORECASE,
@@ -671,6 +676,22 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
             right_sub = _SUBCLAUSE_SPLIT_RE.search(line[grp_end:clause_end])
             if right_sub is not None:
                 clause_end = grp_end + right_sub.start()
+            # In multi-file compound subjects ("A and B and C are sound and preserve `Sym`"),
+            # trailing symbols after a plural linking predicate belong to the whole sentence,
+            # not exclusively to the last cited file.
+            if g_idx > 0:
+                cur_path_grp = grp[0].group("path")
+                has_distinct_prior_in_sentence = False
+                for prev_i in range(g_idx - 1, -1, -1):
+                    if _CLAUSE_SPLIT_RE.search(line[grp_bounds[prev_i][1] : grp_start]):
+                        break
+                    if groups[prev_i][0].group("path") != cur_path_grp:
+                        has_distinct_prior_in_sentence = True
+                        break
+                if has_distinct_prior_in_sentence and _COMPOUND_PLURAL_PREDICATE_RE.match(
+                    line[grp_end:clause_end]
+                ):
+                    clause_end = grp_end
             # When the citation is inside parentheses `(... `path:line`)`, stop right-hand anchor lookup
             # at the closing `)` unless this is a bold heading (`**Title (`path:line`):** ...`) with no
             # competing citation on the same line.

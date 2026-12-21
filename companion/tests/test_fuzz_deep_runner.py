@@ -1454,6 +1454,197 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertIn("JSON parse error", res_pf["error"])
             self.assertTrue(any("[job 7b00a34f] fuzz_coverage aborted:" in m for m in cm_trunc.output))
 
+    def test_discovered_corpus_compaction_preserves_crashes_and_fails_safe(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import _compact_discovered_corpus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            disc = root / "discovered" / "rpc"
+            disc.mkdir(parents=True)
+            fuzz_bin = root / "build-fuzz" / "bin" / "fuzz"
+
+            for idx in range(5):
+                (disc / f"seed_{idx}").write_bytes(b"a" * (idx + 10))
+            crash_art = disc / "crash_deadbeef"
+            crash_art.write_bytes(b"CRASH_BYTES")
+
+            # 1. Below thresholds -> no-op, zero subprocess calls
+            seen: list[list[str]] = []
+
+            def _noop_run(cmd, cwd, env, timeout_s):
+                seen.append(cmd)
+                return 0, "", False
+
+            self.assertEqual(
+                _compact_discovered_corpus(
+                    fuzz_bin,
+                    disc,
+                    wt,
+                    {"FUZZ": "rpc"},
+                    target="rpc",
+                    tmp_parent=tmp_dir,
+                    max_files=5,
+                    max_bytes=1024,
+                    run_fn=_noop_run,
+                ),
+                (5, 5),
+            )
+            self.assertEqual(seen, [])
+
+            # 2. Timeout / failure / empty output -> 100% fail-safe (zero seeds removed)
+            for rc_val, aborted_val in ((0, True), (1, False), (0, False)):
+                res = _compact_discovered_corpus(
+                    fuzz_bin,
+                    disc,
+                    wt,
+                    {"FUZZ": "rpc"},
+                    target="rpc",
+                    tmp_parent=tmp_dir,
+                    max_files=3,
+                    max_bytes=1024,
+                    run_fn=lambda cmd, cwd, env, to, r=rc_val, a=aborted_val: (r, "", a),
+                )
+                self.assertEqual(res, (5, 5))
+                self.assertEqual(len(list(disc.iterdir())), 6)
+                self.assertTrue(crash_art.is_file())
+
+            # 3. Clean set-cover merge removes only redundant non-crash seeds & never passes crash_* into input
+            seen_in_names: list[str] = []
+
+            def _fake_compact(cmd, cwd, env, timeout_s):
+                self.assertIn("-merge=1", cmd)
+                self.assertIn("-set_cover_merge=1", cmd)
+                out_dir = Path(cmd[-2])
+                in_dir = Path(cmd[-1])
+                seen_in_names.extend(sorted(p.name for p in in_dir.iterdir()))
+                (out_dir / "seed_0").write_bytes(b"a" * 10)
+                (out_dir / "seed_2").write_bytes(b"a" * 12)
+                return 0, "", False
+
+            before_c, after_c = _compact_discovered_corpus(
+                fuzz_bin,
+                disc,
+                wt,
+                {"FUZZ": "rpc"},
+                target="rpc",
+                tmp_parent=tmp_dir,
+                max_files=3,
+                max_bytes=1024,
+                run_fn=_fake_compact,
+            )
+            self.assertEqual((before_c, after_c), (5, 2))
+            self.assertNotIn("crash_deadbeef", seen_in_names)
+            self.assertEqual(
+                sorted(p.name for p in disc.iterdir()),
+                ["crash_deadbeef", "seed_0", "seed_2"],
+            )
+
+    def test_per_seed_slow_target_cap_and_discovered_inline_staging(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            MAX_INLINE_CORPUS_SEEDS,
+            MAX_INLINE_DISCOVERED_SEEDS,
+            SLOW_INLINE_CORPUS_SEEDS,
+            _compute_eff_inline_seed_cap,
+        )
+
+        # Fast target with big corpus (tx_pool: 3.0s / 2000 seeds = 1.5 ms/seed) keeps full 1000 cap
+        cap_fast, ms_fast = _compute_eff_inline_seed_cap(3.0, 2000)
+        self.assertEqual(cap_fast, MAX_INLINE_CORPUS_SEEDS)
+        self.assertAlmostEqual(ms_fast, 1.5, places=2)
+
+        # Slow full-node target (process_message: 4.8s / 1338 seeds = 3.59 ms/seed) drops to 200
+        cap_slow, ms_slow = _compute_eff_inline_seed_cap(4.8, 1338)
+        self.assertEqual(cap_slow, SLOW_INLINE_CORPUS_SEEDS)
+        self.assertGreater(ms_slow, 3.5)
+
+        # Below min wall seconds (2.5s) stays uncapped even on tiny seed count
+        cap_tiny, _ = _compute_eff_inline_seed_cap(2.5, 300)
+        self.assertEqual(cap_tiny, MAX_INLINE_CORPUS_SEEDS)
+
+        # End-to-end: fast tx_pool keeps 1000 qa seeds & caps oversized discovered_dir to 1000 (skipping crash_*),
+        # while slow process_message (3.5s / 500 seeds = 7.0 ms/seed) caps qa seeds to 200.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+
+            pm_seed = cfg.fuzz_corpora_dir / "fuzz_corpora" / "process_message"
+            pm_seed.mkdir(parents=True, exist_ok=True)
+            for idx in range(500):
+                (pm_seed / f"pm_{idx:04d}").write_bytes(b"p")
+
+            tx_seed = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            tx_seed.mkdir(parents=True, exist_ok=True)
+            for idx in range(1050):
+                (tx_seed / f"tx_{idx:04d}").write_bytes(b"t")
+
+            tx_disc = cfg.fuzz_discovered_dir / "tx_pool"
+            tx_disc.mkdir(parents=True, exist_ok=True)
+            for idx in range(1050):
+                (tx_disc / f"disc_{idx:04d}").write_bytes(b"d")
+            (tx_disc / "crash_saved").write_bytes(b"c")
+
+            seen_replay_counts: dict[str, list[int]] = {}
+            seen_crash_in_replay: list[bool] = []
+
+            def fake_fuzz(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    # Positional dirs after flags: [work_corpus, staged_qa, (optional) staged_disc]
+                    pos_dirs = [Path(a) for a in cmd_list[1:] if not a.startswith("-")]
+                    replay_only = pos_dirs[1:]
+                    seen_replay_counts[tgt] = [
+                        sum(1 for p in d.iterdir() if p.is_file()) for d in replay_only
+                    ]
+                    seen_crash_in_replay.append(
+                        any(
+                            p.name.startswith("crash_")
+                            for d in replay_only
+                            for p in d.iterdir()
+                        )
+                    )
+                    return 0, "Done 100 runs in 1 second(s)\n", False, 1.0
+                # Compaction call returns non-zero here so on-disk files remain untouched
+                return 1, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fuzz):
+                res, to = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["process_message", "tx_pool"],
+                    seconds_per_target=60,
+                    head_sha="a" * 40,
+                    fuzz_bin=cfg.fuzz_build_dir / "bin" / "fuzz",
+                    config=cfg,
+                    job_id="adapt_ms",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                    target_replay_s={"process_message": 3.5, "tx_pool": 3.0},
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            self.assertEqual(seen_replay_counts["process_message"], [SLOW_INLINE_CORPUS_SEEDS])
+            self.assertEqual(
+                seen_replay_counts["tx_pool"],
+                [MAX_INLINE_CORPUS_SEEDS, MAX_INLINE_DISCOVERED_SEEDS],
+            )
+            self.assertFalse(any(seen_crash_in_replay))
+            self.assertTrue((tx_disc / "crash_saved").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
