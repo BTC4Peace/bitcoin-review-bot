@@ -650,6 +650,65 @@ class TestReproCalibrationMatrix(unittest.TestCase):
                 self.assertEqual(spy_prep.call_args.kwargs["pr_number"], 42)
                 self.assertEqual(mock_exec.call_count, 2)
 
+    def test_functional_py_nonexistent_tmpdir_and_setup_crash_guards(self) -> None:
+        # 1. functional_py must NOT pre-create --tmpdir (BitcoinTestFramework uses exist_ok=False)
+        tmpdir_exists_at_launch: list[bool] = []
+
+        def _capture_tmpdir_exec(cmd, **kwargs):
+            for arg in cmd:
+                if isinstance(arg, str) and arg.startswith("--tmpdir="):
+                    tmpdir_exists_at_launch.append(Path(arg.split("=", 1)[1]).exists())
+            if len(tmpdir_exists_at_launch) == 1:
+                return 1, "AssertionError: regression reproduced on head", False, 0.2
+            return 0, "ALL PASSED on base", False, 0.2
+
+        res_ok, _, mock_exec_ok, _ = self._run_matrix_case(
+            mode="functional_py",
+            target_file="",
+            test_case_name="",
+            test_code="print('run repro')\n",
+            changed_files=("src/rpc/misc.cpp",),
+            build_side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+            exec_side_effect=_capture_tmpdir_exec,
+        )
+        self.assertEqual(res_ok["repro_result"]["outcome"], "REPRODUCED_REGRESSION")
+        self.assertEqual(mock_exec_ok.call_count, 2)
+        self.assertEqual(tmpdir_exists_at_launch, [False, False])
+
+        # 2. BitcoinTestFramework setup() crash (FileExistsError / missing self.log) -> INCONCLUSIVE immediately
+        setup_crash_tb = (
+            'Traceback (most recent call last):\n'
+            '  File "/wt/test/functional/test_framework/test_framework.py", line 248, in setup\n'
+            '    os.makedirs(self.options.tmpdir, exist_ok=False)\n'
+            "FileExistsError: [Errno 17] File exists: '/tmp/head'\n"
+            "AttributeError: 'AuditReproTest' object has no attribute 'log'\n"
+        )
+        res_setup, mock_build_s, mock_exec_s, _ = self._run_matrix_case(
+            mode="functional_py",
+            target_file="",
+            test_case_name="",
+            test_code="print('run repro')\n",
+            changed_files=("src/rpc/misc.cpp",),
+            build_side_effect=[(True, False, False, "", 0.1)],
+            exec_side_effect=[(1, setup_crash_tb, False, 0.1)],
+        )
+        self.assertEqual(res_setup["repro_result"]["outcome"], "INCONCLUSIVE")
+        self.assertEqual(mock_exec_s.call_count, 1)
+        self.assertEqual(mock_build_s.call_count, 1)
+
+        # 3. Same AttributeError on BOTH head and base is NOT REPRODUCED_NEW_API
+        same_attr_err = "AttributeError: 'AuditReproTest' object has no attribute 'typo_helper'\n"
+        res_both, _, _, _ = self._run_matrix_case(
+            mode="functional_py",
+            target_file="",
+            test_case_name="",
+            test_code="print('run repro')\n",
+            changed_files=("src/rpc/misc.cpp",),
+            build_side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+            exec_side_effect=[(1, same_attr_err, False, 0.1), (1, same_attr_err, False, 0.1)],
+        )
+        self.assertEqual(res_both["repro_result"]["outcome"], "PRE_EXISTING")
+
     def test_functional_py_skips_base_rebuild_for_python_only_pr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

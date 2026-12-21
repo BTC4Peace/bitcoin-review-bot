@@ -1229,6 +1229,7 @@ def run_review_pipeline(
         if effective_worker is not None
         else False
     )
+    repro_confirmed_by_judge = True
     should_trigger_repro = detect_help_wanted(clean_body) or has_top_level_repro_candidate(clean_body)
     if (
         judge_res is not None
@@ -1293,6 +1294,7 @@ def run_review_pipeline(
                         repro_summary.writer_rounds,
                     )
                 )
+            reconcile_ran_ok = False
             if repro_summary.ran:
                 is_pre_merge = synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT
                 reconcile_prompt = format_judge_reconcile_prompt(pre_merge=is_pre_merge)
@@ -1342,6 +1344,7 @@ def run_review_pipeline(
                     ).strip()
                 if reconcile_res.ok and reconcile_clean:
                     clean_body = reconcile_clean
+                    reconcile_ran_ok = True
                     help_wanted = detect_help_wanted(clean_body)
                     cycle_events.append(_format_stage_summary("Judge (Reconcile)", reconcile_res))
                     _log_pipeline(
@@ -1362,7 +1365,17 @@ def run_review_pipeline(
                             "showing un-reconciled Pass 1 draft."
                         )
 
-            if repro_summary.verified_count > 0:
+            repro_confirmed_by_judge = (
+                not reconcile_ran_ok
+                or bool(
+                    re.search(
+                        r"\brepro-verified\b",
+                        strip_code_fences(strip_details_blocks(clean_body)),
+                        re.IGNORECASE,
+                    )
+                )
+            )
+            if repro_summary.verified_count > 0 and repro_confirmed_by_judge:
                 help_wanted = True
 
             if repro_summary.security_hold:
@@ -1399,7 +1412,11 @@ def run_review_pipeline(
     if security_hold:
         cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason, extra_secrets)})")
 
-    has_verified_repro = bool(repro_summary is not None and repro_summary.verified_count > 0)
+    has_verified_repro = bool(
+        repro_summary is not None
+        and repro_summary.verified_count > 0
+        and repro_confirmed_by_judge
+    )
     clean_body = strip_provenance_tags(
         clean_body,
         keep_repro_verified=has_verified_repro,
@@ -1419,6 +1436,10 @@ def run_review_pipeline(
                 f"<draft_review>\n{escape_tags(clean_body)}\n</draft_review>\n\n"
                 f"<citation_mismatches>\n{escape_tags(mismatch_block)}\n</citation_mismatches>\n"
             )
+            repair_backend = backend_test if backend_test is not None else backend_judge
+            repair_backend_name = (
+                cfg.pipeline.test_auditor if backend_test is not None else cfg.pipeline.judge
+            )
             req_repair = StageRequest(
                 stage_name="Judge (Citation Repair)",
                 mode="synthesize",
@@ -1427,19 +1448,19 @@ def run_review_pipeline(
                 repo_root=cfg.repository.clone_dir,
                 work_dir=cfg.repository.work_dir,
                 max_rounds=2,
-                soft_timeout_s=min(90.0, cfg.pipeline.judge_soft_timeout_s),
-                hard_timeout_s=min(120.0, cfg.pipeline.judge_hard_timeout_s),
+                soft_timeout_s=min(180.0, cfg.pipeline.judge_soft_timeout_s),
+                hard_timeout_s=min(240.0, cfg.pipeline.judge_hard_timeout_s),
             )
             _log_pipeline(
                 f"PR #{pr.number}: citation verifier detected {len(citation_issues)} mismatch(es); "
-                f"running Judge (Citation Repair) ({cfg.pipeline.judge})...",
+                f"running Judge (Citation Repair) ({repair_backend_name})...",
                 extra_secrets,
             )
-            repair_res = _run_stage_safe(backend_judge, req_repair, extra_secrets=extra_secrets)
+            repair_res = _run_stage_safe(repair_backend, req_repair, extra_secrets=extra_secrets)
             stages.append(
                 (
                     "Judge (Citation Repair)",
-                    repair_res.model or cfg.pipeline.judge,
+                    repair_res.model or repair_backend_name,
                     repair_res.usage,
                     repair_res.elapsed_s,
                     repair_res.rounds_used,
@@ -1521,7 +1542,7 @@ def run_review_pipeline(
         clean_body = ensure_overlap_callout(clean_body, overlap_summary)
     banner = "\n".join(banners)
 
-    if repro_summary is not None and not security_hold:
+    if repro_summary is not None and not security_hold and has_verified_repro:
         verified_repro_md = format_verified_repro_details_markdown(
             repro_summary,
             repo_root=cfg.repository.clone_dir,

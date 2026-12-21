@@ -245,6 +245,16 @@ _NEW_API_PY_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+def _is_functional_setup_crash(output: str) -> bool:
+    """Return True if functional_py crashed inside BitcoinTestFramework setup before run_test()."""
+    text = output or ""
+    if "test_framework.py" not in text:
+        return False
+    if re.search(r"AttributeError:\s*'[^']*'\s*object\s+has\s+no\s+attribute\s+'log'", text):
+        return True
+    return "FileExistsError" in text and "os.makedirs" in text
+
 _CPP_OR_CMAKE_SUFFIXES = (
     ".c",
     ".cc",
@@ -2114,8 +2124,11 @@ def run_repro_verification(
                 head_result["error_tail"] = _tail_utf8(str(exc))
                 head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
                 return _finish_normal("COMPILE_ERROR", effective_changed=effective_changed)
+            # BitcoinTestFramework.setup() calls os.makedirs(tmpdir, exist_ok=False),
+            # so pass a non-existent child path under job_tmp_dir instead of pre-creating it.
             head_tmp = job_tmp_dir / "head"
-            head_tmp.mkdir(parents=True, exist_ok=True)
+            if head_tmp.exists():
+                _remove_tree(head_tmp)
             head_cmd = [
                 sys.executable,
                 str(script_path),
@@ -2181,6 +2194,13 @@ def run_repro_verification(
                 "NOT_REPRODUCED",
                 head_out_full=head_out_scan,
                 effective_changed=effective_changed,
+            )
+        if validated["mode"] == "functional_py" and _is_functional_setup_crash(head_out_scan):
+            return _finish_normal(
+                "INCONCLUSIVE",
+                head_out_full=head_out_scan,
+                effective_changed=effective_changed,
+                top_error="functional_py harness aborted during BitcoinTestFramework setup before run_test()",
             )
 
         # ------------------------------------------------------------------
@@ -2474,7 +2494,8 @@ def run_repro_verification(
                     )
 
             base_tmp = job_tmp_dir / "base"
-            base_tmp.mkdir(parents=True, exist_ok=True)
+            if base_tmp.exists():
+                _remove_tree(base_tmp)
             base_cmd = [
                 sys.executable,
                 str(base_script_path),
@@ -2545,13 +2566,22 @@ def run_repro_verification(
                 base_out_full=base_out_scan,
                 effective_changed=effective_changed,
             )
-        if validated["mode"] == "functional_py" and _NEW_API_PY_RE.search(base_out_scan):
-            return _finish_normal(
-                "REPRODUCED_NEW_API",
-                head_out_full=head_out_scan,
-                base_out_full=base_out_scan,
-                effective_changed=effective_changed,
-            )
+        if validated["mode"] == "functional_py":
+            if _is_functional_setup_crash(base_out_scan):
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    base_out_full=base_out_scan,
+                    effective_changed=effective_changed,
+                    top_error="functional_py base calibration aborted during BitcoinTestFramework setup",
+                )
+            if _NEW_API_PY_RE.search(base_out_scan) and not _NEW_API_PY_RE.search(head_out_scan):
+                return _finish_normal(
+                    "REPRODUCED_NEW_API",
+                    head_out_full=head_out_scan,
+                    base_out_full=base_out_scan,
+                    effective_changed=effective_changed,
+                )
         return _finish_normal(
             "PRE_EXISTING",
             head_out_full=head_out_scan,

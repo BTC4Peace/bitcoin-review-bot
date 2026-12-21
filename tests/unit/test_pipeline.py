@@ -3064,6 +3064,180 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("src/init.cpp:25", res_err.final_markdown)
             self.assertIn("citation_repair: failed (fail-open to original)", res_err.bot_cycle_events)
 
+            # 5. Citation Repair prefers backend_test (faster high tier) with 180s/240s timeouts when configured
+            cfg_split = BotConfig(
+                repository=cfg.repository,
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli_xhigh",
+                    test_auditor="agy_cli",
+                ),
+                backends={
+                    **cfg.backends,
+                    "agy_cli_xhigh": BackendConfig(name="agy_cli_xhigh", kind="agy_cli", model="gemini-4-neon-xhigh"),
+                },
+            )
+            stub_a_sp = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_hi_sp = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge (Citation Repair)", "agy_cli", clean_review),
+                ],
+            )
+            stub_xhi_sp = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    _stage_ok("Judge", "agy_cli_xhigh", drifted_review),
+                ],
+            )
+            res_split = run_review_pipeline(
+                cfg_split,
+                pr,
+                backend_overrides={
+                    "deepseek_api": stub_a_sp,
+                    "agy_cli": stub_hi_sp,
+                    "agy_cli_xhigh": stub_xhi_sp,
+                },
+                sync_clone=False,
+            )
+            self.assertTrue(res_split.ok)
+            repair_reqs = [r for r in stub_hi_sp.requests if r.stage_name == "Judge (Citation Repair)"]
+            self.assertEqual(len(repair_reqs), 1)
+            self.assertEqual(repair_reqs[0].soft_timeout_s, 180.0)
+            self.assertEqual(repair_reqs[0].hard_timeout_s, 240.0)
+            self.assertEqual([r.stage_name for r in stub_xhi_sp.requests], ["Judge"])
+            self.assertIn("src/init.cpp:32", res_split.final_markdown)
+
+    def test_repro_verified_appendix_suppressed_when_judge_reconcile_rejects_broken_poc(self) -> None:
+        class _BrokenReproWorker:
+            def check_health(self) -> PreflightResult:
+                return PreflightResult("audit_worker", True, summary="ready")
+
+            def repro_verify_supported(self) -> bool:
+                return True
+
+            def analyze(self, repo_url: str, base_sha: str, head_sha: str, **_kw: object) -> WorkerAnalysisResult:
+                return WorkerAnalysisResult(
+                    ok=True,
+                    static_markdown="static ok",
+                    has_prod_cpp_changes=True,
+                    changed_prod_functions_count=1,
+                    analysis_complete=True,
+                )
+
+            def run_dynamic_job(
+                self, repo_url: str, base_sha: str, head_sha: str, **_kw: object
+            ) -> DynamicVerificationResult:
+                return DynamicVerificationResult(
+                    ok=True,
+                    ran=True,
+                    all_passed=True,
+                    build_ok=True,
+                    summary_line="ctest 10/10 in 2.0s",
+                )
+
+            def run_repro_verification(
+                self, repo_url: str, base_sha: str, head_sha: str, **_kw: object
+            ) -> WorkerReproResult:
+                return WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="REPRODUCED_NEW_API",
+                    mode="functional_py",
+                    repro_command="python3 test/functional/audit_repro_tmp.py",
+                    head_output_tail="FileExistsError",
+                    base_output_tail="AttributeError: no attribute 'log'",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/txgraph.cpp": "int f(int x) { return x + 1; }\n"}, "init")
+            head_sha = _commit_files(clone_dir, {"src/txgraph.cpp": "int f(int x) { return x + 2; }\n"}, "edit")
+            pr = PullRequestInfo(
+                number=516,
+                title="txgraph fix",
+                url="https://github.com/example/repo/pull/516",
+                base_ref="master",
+                head_ref="pr-516",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = BotConfig(
+                repository=RepositoryConfig(
+                    owner_repo="example/repo",
+                    clone_dir=clone_dir,
+                    work_dir=work_dir,
+                    clone_url="https://github.com/example/repo.git",
+                ),
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    repro_verifier="agy_cli",
+                    repro_max_findings=2,
+                    repro_max_retries=2,
+                ),
+                backends={
+                    "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
+                    "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gem"),
+                },
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+            pass1 = (
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+                "> **Findings:** 1 bug.\n\n"
+                "## Code Quality & Test Coverage\n"
+                "- **`[Bug]`** Broken return value in `src/txgraph.cpp:1`.\n\n"
+                "Triage: help-wanted"
+            )
+            # Judge Reconcile detects harness crash, omits *(repro-verified)*, and downgrades to routine
+            pass2_inconclusive = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No verified issues.\n\n"
+                "<details>\n"
+                "<summary>Cross-Review Reconciliation</summary>\n\n"
+                "- Treated mechanical REPRODUCED_NEW_API as inconclusive due to setup crash.\n"
+                "</details>\n\n"
+                "Triage: routine"
+            )
+            repro_spec_json = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "functional_py",
+                    "test_code": "print('repro')\n",
+                    "security_sensitive": False,
+                    "security_reason": "",
+                }
+            )
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: help-wanted"),
+                    _stage_ok("Judge", "agy_cli", pass1),
+                    _stage_ok("Repro Verifier", "agy_cli", repro_spec_json),
+                    _stage_ok("Judge (Reconcile)", "agy_cli", pass2_inconclusive),
+                ],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                worker_client=_BrokenReproWorker(),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+            )
+            self.assertTrue(res.ok)
+            self.assertTrue(any(r.stage_name == "Judge (Reconcile)" for r in stub_b.requests))
+            self.assertFalse(res.help_wanted)
+            self.assertNotIn("Verified Repro", res.final_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

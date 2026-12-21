@@ -242,17 +242,27 @@ def _is_mutation_survivor_finding(first_line_rest: str) -> bool:
     return bool(m and _MUTATION_SURVIVOR_TAG_RE.search(m.group(0)))
 
 
+def _balance_inline_backticks(text: str, *, suffix: str = "") -> str:
+    """Ensure truncated single-line heading/title text never leaves an unclosed backtick span."""
+    body = text[: -len(suffix)] if suffix and text.endswith(suffix) else text
+    if body.count("`") % 2 == 1:
+        last_bt = body.rfind("`")
+        trimmed = body[:last_bt].rstrip(" ,;:-(")
+        body = trimmed if trimmed else body.replace("`", "")
+    return f"{body}{suffix}" if suffix else body
+
+
 def _clean_finding_title(first_line_rest: str, severity: str) -> str:
     cleaned = _PROVENANCE_PREFIX_RE.sub("", first_line_rest or "").strip()
-    cleaned = re.sub(r"^[*_`:\-\u2014\s]+", "", cleaned)
+    cleaned = re.sub(r"^[*_:\-\u2014\s]+", "", cleaned)
     cleaned = re.sub(r"(?<!\*)\*\*(?!\*)", "", cleaned)
     cleaned = re.sub(r"[:\s]+$", "", cleaned)
     cleaned = " ".join(cleaned.split())
     if not cleaned:
         return f"{severity} finding"
     if len(cleaned) > 160:
-        return cleaned[:157].rstrip() + "..."
-    return cleaned
+        return _balance_inline_backticks(cleaned[:157].rstrip(), suffix="...")
+    return _balance_inline_backticks(cleaned)
 
 
 def extract_candidate_repro_findings(
@@ -1251,7 +1261,12 @@ def format_verified_repro_details_markdown(
             lang = "python" if res.mode == "functional_py" else "cpp"
             raw_code_src = res.test_code
         safe_sev = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.severity, extra_secrets)), 64, suffix="...")
-        safe_title = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.finding_title, extra_secrets)), 512, suffix="...")
+        raw_title = _neutralize_prose_html(redact_secrets(res.finding_title, extra_secrets))
+        safe_title = _truncate_utf8(raw_title, 512, suffix="...")
+        safe_title = _balance_inline_backticks(
+            safe_title,
+            suffix="..." if safe_title.endswith("...") and not raw_title.endswith("...") else "",
+        )
         safe_outcome = _wrap_inline_code_safe(_truncate_utf8(redact_secrets(res.outcome, extra_secrets), 128, suffix="..."))
         parts: list[str] = [
             f"### {idx}. [{safe_sev}] {safe_title}",

@@ -21,7 +21,7 @@ _CITATION_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])"
     rf"(?P<path>{_KNOWN_PATH_PREFIXES}/[A-Za-z0-9_./-]*[A-Za-z0-9_-]|CMakeLists\.txt)"
     r"(?:"
-    r":(?P<colon_start>\d+)(?:[-–](?P<colon_end>\d+))?"
+    r":(?P<colon_spec>\d+(?:[-–]\d+)?(?:,\d+(?:[-–]\d+)?)*)"
     r"|#L(?P<hash_start>\d+)(?:[-–]L?(?P<hash_end>\d+))?"
     r")(?![0-9A-Za-z_])"
 )
@@ -45,6 +45,14 @@ _REFUTATION_AFTER_RE = re.compile(
 _REMOVAL_CUE_RE = re.compile(
     r"\b(?:remov(?:e|ed|es|ing)|delet(?:e|ed|es|ing)|dropp(?:ed|ing)|"
     r"prun(?:e|ed|es|ing)|replac(?:e|ed|es|ing)|no\s+longer)\b",
+    re.IGNORECASE,
+)
+_PROPOSED_FIX_CUE_RE = re.compile(
+    r"(?:\*\*Fix:\*\*|\bFix:\s|"
+    r"\b(?:should|could|recommend(?:ed)?\s+to|instead)\s+(?:use|call|assert|check|pass|return|set)\s+`|"
+    r"\buse\s+`[^`\r\n]+`|"
+    r"\breplace\b[^.;]{0,50}\bwith\s+`|"
+    r"\bchange\b[^.;]{0,50}\bto\s+`)",
     re.IGNORECASE,
 )
 _CLI_COMMAND_PREFIX_RE = re.compile(
@@ -236,11 +244,13 @@ class _ParsedCitation:
     rel_path: str
     start_line: int
     end_line: int
+    spans: tuple[tuple[int, int], ...]
     raw_citation: str
     clause: str
     anchors: tuple[_Anchor, ...]
     is_refutation: bool
     is_removal: bool
+    is_proposed_fix: bool
 
 
 def _resolve_repo_read_mode(
@@ -409,13 +419,24 @@ def _is_distinctive_identifier(token: str) -> bool:
     return False
 
 
-def _extract_anchors_from_clause(clause: str) -> tuple[_Anchor, ...]:
-    """Extract verifiable code symbol and quoted string anchors from inline code spans."""
+def _extract_anchors_from_code_spans(
+    code_spans: list[tuple[int, int, str]],
+    clause_start: int,
+    clause_end: int,
+    *,
+    exclude_start: int = -1,
+    exclude_end: int = -1,
+) -> tuple[_Anchor, ...]:
+    """Extract verifiable code symbol and quoted string anchors from pre-parsed full-line code spans."""
     anchors: list[_Anchor] = []
     seen: set[tuple[str, bool]] = set()
 
-    for m_code in _INLINE_CODE_RE.finditer(clause):
-        code = m_code.group(1).strip()
+    for sp_start, sp_end, raw_code in code_spans:
+        if sp_start < clause_start or sp_end > clause_end:
+            continue
+        if exclude_start >= 0 and sp_start < exclude_end and sp_end > exclude_start:
+            continue
+        code = raw_code.strip()
         if not code or len(code) > 120:
             continue
         # Skip spans that are themselves citations, file paths, or shell commands
@@ -446,6 +467,34 @@ def _extract_anchors_from_clause(clause: str) -> tuple[_Anchor, ...]:
                 anchors.append(_Anchor(text=ident, is_literal=False))
 
     return tuple(anchors)
+
+
+def _extract_anchors_from_clause(clause: str) -> tuple[_Anchor, ...]:
+    """Extract verifiable code symbol and quoted string anchors from inline code spans."""
+    spans = [(m.start(), m.end(), m.group(1)) for m in _INLINE_CODE_RE.finditer(clause)]
+    return _extract_anchors_from_code_spans(spans, 0, len(clause))
+
+
+def _parse_citation_spans(match: re.Match[str]) -> tuple[tuple[int, int], ...]:
+    colon_spec = match.group("colon_spec")
+    if colon_spec:
+        out: list[tuple[int, int]] = []
+        for part in colon_spec.split(","):
+            seg = part.strip()
+            if not seg:
+                continue
+            pieces = re.split(r"[-–]", seg, maxsplit=1)
+            s_ln = int(pieces[0])
+            e_ln = int(pieces[1]) if len(pieces) == 2 else s_ln
+            out.append((s_ln, e_ln))
+        return tuple(out)
+    hash_start = match.group("hash_start")
+    hash_end = match.group("hash_end")
+    if hash_start is not None:
+        s_ln = int(hash_start)
+        e_ln = int(hash_end) if hash_end is not None else s_ln
+        return ((s_ln, e_ln),)
+    return ()
 
 
 def _is_inside_url(line: str, pos: int) -> bool:
@@ -523,6 +572,10 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
         if not matches:
             continue
 
+        # Parse inline code spans once on the full line so clause slicing can never
+        # split a backtick pair and invert subsequent inline code spans.
+        line_code_spans = [(m.start(), m.end(), m.group(1)) for m in _INLINE_CODE_RE.finditer(line)]
+
         # Group contiguous same-file citations separated only by conjunctions ("and", ",", "/")
         # so e.g. "`src/init.cpp:801-813` and `src/init.cpp:809` for `SoftSetBoolArg`" share anchors.
         groups: list[list[re.Match[str]]] = []
@@ -535,14 +588,23 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                     continue
             groups.append([match])
 
+        def _group_bounds(grp_matches: list[re.Match[str]]) -> tuple[int, int]:
+            g_s = grp_matches[0].start()
+            g_e = grp_matches[-1].end()
+            if g_s > 0 and line[g_s - 1] == "`":
+                g_s -= 1
+            if g_e < len(line) and line[g_e] == "`":
+                g_e += 1
+            return g_s, g_e
+
+        grp_bounds = [_group_bounds(g) for g in groups]
         prev_group_rel_path = ""
         prev_group_anchors: tuple[_Anchor, ...] = ()
         for g_idx, grp in enumerate(groups):
-            grp_start = grp[0].start()
-            grp_end = grp[-1].end()
+            grp_start, grp_end = grp_bounds[g_idx]
 
-            left_limit = groups[g_idx - 1][-1].end() if g_idx > 0 else 0
-            right_limit = groups[g_idx + 1][0].start() if g_idx + 1 < len(groups) else len(line)
+            left_limit = grp_bounds[g_idx - 1][1] if g_idx > 0 else 0
+            right_limit = grp_bounds[g_idx + 1][0] if g_idx + 1 < len(groups) else len(line)
 
             # Tighten clause to nearest sentence/table boundary within [left_limit, right_limit]
             left_text = line[left_limit:grp_start]
@@ -558,7 +620,13 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
             clause_end = min(clause_end, grp_end + 140)
 
             clause = line[clause_start:clause_end]
-            anchors = _extract_anchors_from_clause(clause)
+            anchors = _extract_anchors_from_code_spans(
+                line_code_spans,
+                clause_start,
+                clause_end,
+                exclude_start=grp_start,
+                exclude_end=grp_end,
+            )
 
             rel_path_grp = grp[0].group("path")
             if (
@@ -579,27 +647,29 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                 or _REFUTATION_AFTER_RE.search(after_window)
             )
             is_removal = bool(_REMOVAL_CUE_RE.search(clause))
+            is_proposed_fix = bool(_PROPOSED_FIX_CUE_RE.search(clause))
             prev_group_rel_path = rel_path_grp
             prev_group_anchors = anchors
 
             for m in grp:
                 rel_path = m.group("path")
-                raw_start = m.group("colon_start") or m.group("hash_start")
-                raw_end = m.group("colon_end") or m.group("hash_end")
-                if raw_start is None:
+                spans = _parse_citation_spans(m)
+                if not spans:
                     continue
-                start_line = int(raw_start)
-                end_line = int(raw_end) if raw_end is not None else start_line
+                start_line = spans[0][0]
+                end_line = spans[0][1]
                 parsed.append(
                     _ParsedCitation(
                         rel_path=rel_path,
                         start_line=start_line,
                         end_line=end_line,
+                        spans=spans,
                         raw_citation=m.group(0),
                         clause=clause,
                         anchors=anchors,
                         is_refutation=is_refutation,
                         is_removal=is_removal,
+                        is_proposed_fix=is_proposed_fix,
                     )
                 )
 
@@ -695,17 +765,19 @@ def verify_review_citations(
             )
             continue
 
-        if cit.start_line < 1 or cit.end_line < cit.start_line:
+        invalid_span = next(((s_ln, e_ln) for s_ln, e_ln in cit.spans if s_ln < 1 or e_ln < s_ln), None)
+        if invalid_span is not None:
+            bad_s, bad_e = invalid_span
             _add_issue(
                 CitationIssue(
                     kind="invalid_range",
                     rel_path=cit.rel_path,
-                    start_line=cit.start_line,
-                    end_line=cit.end_line,
+                    start_line=bad_s,
+                    end_line=bad_e,
                     raw_citation=cit.raw_citation,
                     detail=(
                         f"Citation `{cit.raw_citation}` has an invalid line range "
-                        f"({cit.start_line}..{cit.end_line})."
+                        f"({bad_s}..{bad_e})."
                     ),
                 )
             )
@@ -755,13 +827,15 @@ def verify_review_citations(
             continue
 
         total_lines = len(file_lines)
-        if cit.start_line > total_lines or cit.end_line > total_lines:
+        oob_span = next(((s_ln, e_ln) for s_ln, e_ln in cit.spans if s_ln > total_lines or e_ln > total_lines), None)
+        if oob_span is not None:
+            bad_s, bad_e = oob_span
             _add_issue(
                 CitationIssue(
                     kind="out_of_bounds",
                     rel_path=cit.rel_path,
-                    start_line=cit.start_line,
-                    end_line=cit.end_line,
+                    start_line=bad_s,
+                    end_line=bad_e,
                     raw_citation=cit.raw_citation,
                     detail=(
                         f"Citation `{cit.raw_citation}` is out of bounds "
@@ -771,10 +845,12 @@ def verify_review_citations(
             )
             continue
 
-        if not cit.anchors:
+        if not cit.anchors or cit.is_proposed_fix:
             continue
 
-        cited_slice = file_lines[cit.start_line - 1 : cit.end_line]
+        cited_slice: list[str] = []
+        for s_ln, e_ln in cit.spans:
+            cited_slice.extend(file_lines[s_ln - 1 : e_ln])
         if any(
             _anchor_matches_line(anchor, ln_text)
             for anchor in cit.anchors
@@ -783,22 +859,27 @@ def verify_review_citations(
             continue
 
         # Single-line declaration header citing a symbol used inside that block/test body
-        if cit.start_line == cit.end_line and _DECL_HEADER_RE.match(file_lines[cit.start_line - 1]):
-            body_end = min(total_lines, cit.start_line + 60)
-            body_slice = file_lines[cit.start_line:body_end]
-            if any(
-                _anchor_matches_line(anchor, ln_text)
-                for anchor in cit.anchors
-                for ln_text in body_slice
-            ):
-                continue
+        matched_decl_body = False
+        for s_ln, e_ln in cit.spans:
+            if s_ln == e_ln and _DECL_HEADER_RE.match(file_lines[s_ln - 1]):
+                body_end = min(total_lines, s_ln + 60)
+                body_slice = file_lines[s_ln:body_end]
+                if any(
+                    _anchor_matches_line(anchor, ln_text)
+                    for anchor in cit.anchors
+                    for ln_text in body_slice
+                ):
+                    matched_decl_body = True
+                    break
+        if matched_decl_body:
+            continue
 
         # Removed symbol in the diff hunk covering this citation
         if cit.is_removal and cit.rel_path in removed_by_file:
             nearby_removed = [
                 text
                 for approx_ln, text in removed_by_file[cit.rel_path]
-                if cit.start_line - 15 <= approx_ln <= cit.end_line + 15
+                if any(s_ln - 15 <= approx_ln <= e_ln + 15 for s_ln, e_ln in cit.spans)
             ]
             if any(
                 _anchor_matches_line(anchor, rem_text)
@@ -821,14 +902,15 @@ def verify_review_citations(
 
             dist, nearest = min(
                 (
-                    (
+                    min(
                         0
-                        if cit.start_line <= ln <= cit.end_line
-                        else min(abs(ln - cit.start_line), abs(ln - cit.end_line)),
-                        ln,
-                    )
-                    for ln in match_lines
+                        if s_ln <= ln <= e_ln
+                        else min(abs(ln - s_ln), abs(ln - e_ln))
+                        for s_ln, e_ln in cit.spans
+                    ),
+                    ln,
                 )
+                for ln in match_lines
             )
 
             # Exempt enclosing function/class/namespace declaration headers above the cited body line,

@@ -936,6 +936,47 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertNotIn("ab", ids)
         self.assertNotIn("xy", ids)
 
+    def test_clean_finding_title_preserves_and_balances_inline_backticks(self) -> None:
+        from bitcoin_review_bot.repro_verify import _clean_finding_title
+
+        # Leading backtick must NOT be stripped
+        t_lead = _clean_finding_title(
+            "**`send` and `walletcreatefundedpsbt` parse `options[\"replaceable\"]` early.**",
+            "Risk",
+        )
+        self.assertTrue(t_lead.startswith("`send` and `walletcreatefundedpsbt`"), msg=t_lead)
+        self.assertEqual(t_lead.count("`") % 2, 0)
+
+        # Truncation past 160 chars must not leave an unclosed trailing backtick
+        long_raw = (
+            "Explicit non-RBF `sequence` numbers (`0xfffffffe` / `0xffffffff`) on all pre-selected "
+            "inputs are now blocked in `send`, `sendall`, and `walletcreatefundedpsbt` without flags."
+        )
+        t_trunc = _clean_finding_title(long_raw, "Bug")
+        self.assertTrue(t_trunc.endswith("..."), msg=t_trunc)
+        self.assertEqual(t_trunc.count("`") % 2, 0, msg=t_trunc)
+        self.assertNotIn("walletcreatefundedpsb", t_trunc)
+
+        # format_verified_repro_details_markdown keeps headings backtick-balanced
+        summary = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            results=(
+                ReproFindingResult(
+                    finding_title=t_lead,
+                    severity="Risk",
+                    mode="functional_py",
+                    outcome="REPRODUCED_REGRESSION",
+                    repro_command="python3 test/functional/audit_repro_tmp.py",
+                    test_code="print('ok')\n",
+                ),
+            ),
+        )
+        md = format_verified_repro_details_markdown(summary)
+        heading = next(ln for ln in md.splitlines() if ln.startswith("### 1."))
+        self.assertIn("`send` and `walletcreatefundedpsbt`", heading)
+        self.assertEqual(heading.count("`") % 2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -323,6 +323,62 @@ class CitationVerifyTests(unittest.TestCase):
             self.assertIn("5. [missing_file]", exact_report)
             self.assertNotIn("omitted", exact_report)
 
+    def test_adjacent_backtick_citations_multirange_and_proposed_fix_no_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            rawtx_lines = ["// pad"] * 190
+            rawtx_lines[59] = "        if (rbf.value_or(true)) {"
+            rawtx_lines[60] = "            nSequence = MAX_BIP125_RBF_SEQUENCE;"
+            rawtx_lines[161] = "CMutableTransaction ConstructTransaction(const UniValue& inputs_in) {"
+            rawtx_lines[180] = "    if (rbf.has_value() && rbf.value() && !SignalsOptInRBF(tx)) {"
+            rawtx_lines[181] = '        throw JSONRPCError(RPC_INVALID_PARAMETER, "Sequence number(s) contradict replaceable option");'
+
+            spend_lines = ["// pad"] * 1600
+            spend_lines[1555] = "    CTxIn input(outpoint, rbf ? MAX_BIP125_RBF_SEQUENCE : MAX_SEQUENCE_NONFINAL);"
+
+            rbf_test_lines = ["# pad"] * 120
+            rbf_test_lines[74] = '        self.restart_node(0, extra_args=["-walletrbf=0"])'
+            rbf_test_lines[87] = '        wallet.fundrawtransaction(raw_tx_hex)["hex"]'
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/rpc/rawtransaction_util.cpp": "\n".join(rawtx_lines) + "\n",
+                    "src/wallet/rpc/spend.cpp": "\n".join(spend_lines) + "\n",
+                    "test/functional/wallet_deprecated_rbf.py": "\n".join(rbf_test_lines) + "\n",
+                },
+            )
+
+            # 1. Adjacent backticked citations on the same line must not invert inline code spans
+            # 2. Multi-range comma citations (:75,88-117 and :60,162,181-182) check symbol union
+            # 3. Proposed-fix prescription ("use `rbf.value_or(pwallet->m_signal_rbf)`") skips symbol_mismatch
+            clean_review = (
+                "- Inside `AddInputs` (`src/rpc/rawtransaction_util.cpp:60`), `rbf.value_or(true)` "
+                "defaults sequences to `MAX_BIP125_RBF_SEQUENCE`, while `ConstructTransaction` "
+                "(`src/rpc/rawtransaction_util.cpp:181-182`) skips the check because `rbf.has_value()` is `false`.\n"
+                "- **Unverified positive overrides (`test/functional/wallet_deprecated_rbf.py:75,88-117`):** "
+                "Line 88 calls `wallet.fundrawtransaction(raw_tx_hex)`.\n"
+                "- Verified against `ConstructTransaction` (`src/rpc/rawtransaction_util.cpp:60,162,181-182`) "
+                "and `SignalsOptInRBF`.\n"
+                "- **Fix:** In `sendall` (`src/wallet/rpc/spend.cpp:1556`), use `rbf.value_or(pwallet->m_signal_rbf)`.\n"
+            )
+            self.assertEqual(
+                verify_review_citations(clean_review, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # Multi-range citation MUST still flag an out-of-bounds secondary range
+            oob_multi = "- Checks `raw_tx_hex` at `test/functional/wallet_deprecated_rbf.py:75,88-999`.\n"
+            oob_issues = verify_review_citations(oob_multi, repo_root=repo, head_sha=head_sha)
+            self.assertEqual(len(oob_issues), 1)
+            self.assertEqual(oob_issues[0].kind, "out_of_bounds")
+
+            # Proposed-fix sentence MUST still flag out-of-bounds line numbers
+            oob_fix = "- **Fix:** In `sendall` (`src/wallet/rpc/spend.cpp:9999`), use `rbf.value_or(true)`.\n"
+            oob_fix_issues = verify_review_citations(oob_fix, repo_root=repo, head_sha=head_sha)
+            self.assertEqual(len(oob_fix_issues), 1)
+            self.assertEqual(oob_fix_issues[0].kind, "out_of_bounds")
+
 
 if __name__ == "__main__":
     unittest.main()

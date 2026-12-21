@@ -390,6 +390,7 @@ Update `<judge_pass1>` strictly according to the mechanical evidence in `<repro_
 1. `REPRODUCED_REGRESSION` / `REPRODUCED_NEW_API`:
    - Confirm or upgrade the finding to **`[Bug]`** `*(repro-verified)*` with a concise summary of the exact verified command and failure/crash output.
    - Ensure the final triage is `Triage: help-wanted`.
+   - If inspecting the raw `<repro_verification>` traceback shows the PoC aborted during test-framework setup/harness code rather than exercising the claimed trigger path, treat it as `INCONCLUSIVE` (omit `*(repro-verified)*` and explain why in `{reconcile_heading}`); the deterministic `Verified Repro` appendix is only attached when at least one finding carries `*(repro-verified)*`.
 2. `PRE_EXISTING`:
    - Downgrade or note the finding as pre-existing unless the {scope_noun} widens its exposure or reachability; reflect the base-vs-head calibration honestly inside `{reconcile_heading}`.
 3. `NOT_REPRODUCED`:
