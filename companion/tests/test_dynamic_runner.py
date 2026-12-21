@@ -5481,6 +5481,93 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
         finally:
             proc_utils.configure_ram_guard(prev_max_gb, prev_min_free_gb)
 
+    def test_build_failure_summary_mixed_crash_timeout_and_oom_guard(self) -> None:
+        # 1. Pure standalone replay timeout -> timed out only
+        self.assertEqual(
+            _build_failure_summary(
+                status="timed_out",
+                error="",
+                build={"ok": True},
+                fuzz_build={"ran": True, "ok": True},
+                suites={
+                    "fuzz_smoke": {
+                        "ran": True,
+                        "ok": False,
+                        "timed_out": True,
+                        "oom_guarded": False,
+                        "nondeterminism_ok": True,
+                        "nondeterminism_timed_out": True,
+                        "results": [{"target": "utxo_snapshot", "ok": True, "timed_out": False, "oom_guarded": False}],
+                    }
+                },
+            ),
+            "fuzz_smoke timed out",
+        )
+        # 2. Pure persistent OOM-GUARD -> aborted by [OOM-GUARD] only
+        self.assertEqual(
+            _build_failure_summary(
+                status="failed",
+                error="",
+                build={"ok": True},
+                fuzz_build={"ran": True, "ok": True},
+                suites={
+                    "fuzz_smoke": {
+                        "ran": True,
+                        "ok": False,
+                        "timed_out": False,
+                        "oom_guarded": True,
+                        "nondeterminism_ok": True,
+                        "results": [{"target": "tx_pool", "ok": False, "timed_out": False, "oom_guarded": True}],
+                    }
+                },
+            ),
+            "fuzz_smoke aborted by [OOM-GUARD]",
+        )
+        # 3. Mixed real crash + OOM-GUARD -> NEVER masks real crash behind OOM-GUARD
+        self.assertEqual(
+            _build_failure_summary(
+                status="failed",
+                error="",
+                build={"ok": True},
+                fuzz_build={"ran": True, "ok": True},
+                suites={
+                    "fuzz_smoke": {
+                        "ran": True,
+                        "ok": False,
+                        "timed_out": False,
+                        "oom_guarded": True,
+                        "nondeterminism_ok": True,
+                        "results": [
+                            {"target": "t_crash", "ok": False, "timed_out": False, "oom_guarded": False},
+                            {"target": "t_oom", "ok": False, "timed_out": False, "oom_guarded": True},
+                        ],
+                    }
+                },
+            ),
+            "fuzz_smoke failed; fuzz_smoke aborted by [OOM-GUARD]",
+        )
+        # 4. Mixed real standalone failure + standalone timeout -> emits both failed and timed out
+        self.assertEqual(
+            _build_failure_summary(
+                status="timed_out",
+                error="",
+                build={"ok": True},
+                fuzz_build={"ran": True, "ok": True},
+                suites={
+                    "fuzz_smoke": {
+                        "ran": True,
+                        "ok": False,
+                        "timed_out": True,
+                        "oom_guarded": False,
+                        "nondeterminism_ok": False,
+                        "nondeterminism_timed_out": True,
+                        "results": [{"target": "t1", "ok": True, "timed_out": False, "oom_guarded": False}],
+                    }
+                },
+            ),
+            "fuzz_smoke failed; fuzz_smoke timed out",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

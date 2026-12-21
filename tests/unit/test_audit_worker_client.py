@@ -2066,6 +2066,131 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertEqual(rres.outcome, "REPRODUCED_REGRESSION")
         self.assertEqual(repro_sleeps, [5.0, 10.0, 20.0, 30.0, 30.0])
 
+    def test_format_dynamic_verification_standalone_replay_tail_timeout_oom_and_mixed_crash(self) -> None:
+        # 1. Standalone replay timeout renders TIMED_OUT + nondeterminism_timed_out=true + tail (NOT FAIL)
+        job_nd_to = {
+            "job_id": "nd-to",
+            "status": "timed_out",
+            "all_passed": False,
+            "elapsed_s": 1200.0,
+            "failure_summary": "fuzz_smoke timed out",
+            "build": {"ran": True, "ok": True, "elapsed_s": 30.0},
+            "suites": {
+                "fuzz_smoke": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": True,
+                    "oom_guarded": False,
+                    "seconds_per_target": 180,
+                    "elapsed_s": 1170.0,
+                    "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": True,
+                    "nondeterminism_tail": "[utxo_snapshot] standalone primary fuzz replay timed out (23 seed(s))",
+                    "results": [
+                        {
+                            "target": "utxo_snapshot",
+                            "ok": True,
+                            "timed_out": False,
+                            "oom_guarded": False,
+                            "seeded_corpus": True,
+                            "runs": 1715,
+                            "elapsed_s": 420.0,
+                        }
+                    ],
+                }
+            },
+        }
+        md_to, sum_to = format_dynamic_verification(job_nd_to, max_bytes=20_000)
+        self.assertIn("- **fuzz_smoke**: `TIMED_OUT`", md_to)
+        self.assertIn("nondeterminism_ok=true, nondeterminism_timed_out=true", md_to)
+        self.assertIn("standalone primary fuzz replay tail", md_to)
+        self.assertIn("[utxo_snapshot] standalone primary fuzz replay timed out (23 seed(s))", md_to)
+        self.assertIn("fuzz 1 target (TIMEOUT)", sum_to)
+
+        # 2. Persistent OOM-GUARD on fuzz_smoke (including empty-results wait_for_host_memory abort) & valgrind_fuzz
+        job_oom = {
+            "job_id": "fz-oom",
+            "status": "failed",
+            "all_passed": False,
+            "elapsed_s": 300.0,
+            "failure_summary": "fuzz_smoke aborted by [OOM-GUARD]; valgrind_fuzz aborted by [OOM-GUARD]",
+            "build": {"ran": True, "ok": True, "elapsed_s": 30.0},
+            "suites": {
+                "fuzz_smoke": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "seconds_per_target": 180,
+                    "elapsed_s": 0.0,
+                    "failure_tail": "[OOM-GUARD] Host free RAM below reserve before fuzz_smoke",
+                    "results": [],
+                },
+                "valgrind_fuzz": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "elapsed_s": 25.0,
+                    "results": [
+                        {
+                            "target": "tx_pool",
+                            "ok": False,
+                            "timed_out": False,
+                            "oom_guarded": True,
+                            "seeds_checked": 0,
+                            "elapsed_s": 25.0,
+                            "failure_tail": "[OOM-GUARD] valgrind build killed",
+                        }
+                    ],
+                },
+            },
+        }
+        md_oom, sum_oom = format_dynamic_verification(job_oom, max_bytes=20_000)
+        self.assertIn("- **fuzz_smoke**: `OOM-GUARD`", md_oom)
+        self.assertIn("Host free RAM below reserve before fuzz_smoke", md_oom)
+        self.assertIn("- **valgrind_fuzz**: `OOM-GUARD`", md_oom)
+        self.assertIn("  - `tx_pool`: `OOM-GUARD`", md_oom)
+        self.assertIn("(OOM-GUARD)", sum_oom)
+
+        # 3. Real crash + standalone timeout/OOM MUST still render FAIL (never mask crash behind TIMED_OUT/OOM-GUARD)
+        job_mixed = {
+            "job_id": "fz-mixed",
+            "status": "timed_out",
+            "all_passed": False,
+            "elapsed_s": 400.0,
+            "failure_summary": "fuzz_smoke failed; fuzz_smoke timed out",
+            "build": {"ran": True, "ok": True, "elapsed_s": 30.0},
+            "suites": {
+                "fuzz_smoke": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": True,
+                    "oom_guarded": True,
+                    "seconds_per_target": 180,
+                    "elapsed_s": 360.0,
+                    "nondeterminism_ok": False,
+                    "nondeterminism_timed_out": True,
+                    "nondeterminism_tail": "[tx_pool] standalone primary fuzz replay exited -6: CheckGlobals",
+                    "results": [
+                        {
+                            "target": "tx_pool",
+                            "ok": True,
+                            "timed_out": False,
+                            "oom_guarded": False,
+                            "seeded_corpus": True,
+                            "runs": 500,
+                            "elapsed_s": 100.0,
+                        }
+                    ],
+                }
+            },
+        }
+        md_mix, _ = format_dynamic_verification(job_mixed, max_bytes=20_000)
+        self.assertIn("- **fuzz_smoke**: `FAIL`", md_mix)
+        self.assertIn("nondeterminism_ok=false, nondeterminism_timed_out=true", md_mix)
+        self.assertIn("standalone primary fuzz replay exited -6: CheckGlobals", md_mix)
+
 
 if __name__ == "__main__":
     unittest.main()

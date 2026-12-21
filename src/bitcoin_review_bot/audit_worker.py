@@ -33,6 +33,42 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS = 12
 _MAX_TRANSIENT_POLL_BACKOFF_S = 30.0
 _POLL_ERROR_LOG_INTERVAL_S = 60.0
+_LEGACY_CRASH_TAIL_RE = re.compile(
+    r"(?:AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer|MemorySanitizer|HWAddressSanitizer|"
+    r"ERROR:\s*libFuzzer:|SEGV on unknown address|DEADLYSIGNAL|runtime error:|"
+    r"Invalid (?:read|write) of size|Use of uninitialised value)",
+    re.IGNORECASE,
+)
+
+
+def _has_real_fuzz_or_valgrind_failure(
+    suite: Mapping[str, Any],
+    items: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True if fuzz_smoke/valgrind_fuzz has a genuine non-OOM, non-timeout failure."""
+    if "nondeterminism_ok" in suite and not bool(suite.get("nondeterminism_ok", True)):
+        return True
+    suite_to = bool(suite.get("timed_out", False))
+    suite_oom = bool(suite.get("oom_guarded", False)) or "[OOM-GUARD]" in str(
+        suite.get("failure_tail") or ""
+    )
+    for item in items:
+        min_rep = item.get("minimized_reproducer")
+        if isinstance(min_rep, Mapping) and bool(min_rep.get("reproduced", False)):
+            return True
+        if bool(item.get("ok", False)):
+            continue
+        tail_s = str(item.get("failure_tail") or "")
+        item_oom = bool(item.get("oom_guarded", False)) or "[OOM-GUARD]" in tail_s
+        item_to = bool(item.get("timed_out", False))
+        if item_oom or item_to:
+            continue
+        if (suite_to and "timed_out" not in item) or (suite_oom and "oom_guarded" not in item):
+            if _LEGACY_CRASH_TAIL_RE.search(tail_s):
+                return True
+            continue
+        return True
+    return False
 
 
 def _transient_poll_backoff_s(consecutive_errors: int, poll_interval: float) -> float:
@@ -575,15 +611,26 @@ def format_dynamic_verification(
     if fuzz and bool(fuzz.get("ran", False)):
         fz_ok = bool(fuzz.get("ok", False))
         fz_to = bool(fuzz.get("timed_out", False))
+        fz_oom = bool(fuzz.get("oom_guarded", False)) or "[OOM-GUARD]" in str(
+            fuzz.get("failure_tail") or ""
+        )
         fz_secs = _safe_int(fuzz.get("seconds_per_target", 0))
         fz_elapsed = _safe_float(fuzz.get("elapsed_s", 0.0))
         fz_results = fuzz.get("results")
         fz_list = [r for r in fz_results if isinstance(r, Mapping)] if isinstance(fz_results, Sequence) and not isinstance(fz_results, (str, bytes, bytearray)) else []
-        fz_tag = "TIMED_OUT" if fz_to else ("PASS" if fz_ok else "FAIL")
+        fz_real_fail = _has_real_fuzz_or_valgrind_failure(fuzz, fz_list)
+        fz_tag = (
+            "FAIL"
+            if fz_real_fail
+            else ("OOM-GUARD" if fz_oom else ("TIMED_OUT" if fz_to else ("PASS" if fz_ok else "FAIL")))
+        )
         nd_note = ""
+        nd_ok = bool(fuzz.get("nondeterminism_ok", True))
+        nd_to = bool(fuzz.get("nondeterminism_timed_out", False))
         if "nondeterminism_ok" in fuzz:
-            nd_ok = bool(fuzz.get("nondeterminism_ok", True))
             nd_note = f", nondeterminism_ok={str(nd_ok).lower()}"
+        if nd_to:
+            nd_note += ", nondeterminism_timed_out=true"
         raw_filtered = fuzz.get("filtered_out_targets")
         filtered_list = (
             [str(t).strip() for t in raw_filtered if str(t).strip()]
@@ -605,6 +652,10 @@ def format_dynamic_verification(
         for item in fz_list:
             tgt = str(item.get("target") or "unknown")
             tok = bool(item.get("ok", False))
+            item_tail = str(item.get("failure_tail") or "")
+            item_oom = bool(item.get("oom_guarded", False)) or "[OOM-GUARD]" in item_tail
+            item_to = bool(item.get("timed_out", False))
+            t_tag = "PASS" if tok else ("OOM-GUARD" if item_oom else ("TIMED_OUT" if item_to else "FAIL"))
             seeded = bool(item.get("seeded_corpus", False))
             runs = _safe_int(item.get("runs", 0))
             telapsed = _safe_float(item.get("elapsed_s", 0.0))
@@ -617,7 +668,7 @@ def format_dynamic_verification(
                 extras.append(f"new_seeds_merged={_safe_int(item.get('new_seeds_merged', 0))}")
             extras.append(f"{telapsed:.1f}s")
             lines.append(
-                f"  - `{tgt}`: `{'PASS' if tok else 'FAIL'}` ({', '.join(extras)})"
+                f"  - `{tgt}`: `{t_tag}` ({', '.join(extras)})"
             )
             min_rep = item.get("minimized_reproducer")
             if isinstance(min_rep, Mapping) and bool(min_rep.get("reproduced", False)):
@@ -635,8 +686,18 @@ def format_dynamic_verification(
                     lines.append(f"    - Base64 payload: `{rep_b64}`")
             if not tok:
                 _append_tail(f"`{tgt}` fuzz tail", item.get("failure_tail"))
+        if not fz_ok and fuzz.get("failure_tail"):
+            _append_tail("fuzz_smoke failure tail", fuzz.get("failure_tail"))
+        nd_tail = str(fuzz.get("nondeterminism_tail") or "").strip()
+        if nd_tail and ((not nd_ok) or nd_to):
+            _append_tail("standalone primary fuzz replay tail", nd_tail)
         fuzz_word = "target" if len(fz_list) == 1 else "targets"
-        summary_bits.append(f"fuzz {len(fz_list)} {fuzz_word}" + (" (TIMEOUT)" if fz_to else ""))
+        fz_sum_suffix = (
+            ""
+            if fz_real_fail
+            else (" (OOM-GUARD)" if fz_oom else (" (TIMEOUT)" if fz_to else ""))
+        )
+        summary_bits.append(f"fuzz {len(fz_list)} {fuzz_word}{fz_sum_suffix}")
     elif fuzz and str(fuzz.get("skip_reason") or "").strip():
         skip_reason = str(fuzz.get("skip_reason") or "").strip()
         raw_filtered = fuzz.get("filtered_out_targets")
@@ -719,10 +780,18 @@ def format_dynamic_verification(
     if vg and bool(vg.get("ran", False)):
         vg_ok = bool(vg.get("ok", False))
         vg_to = bool(vg.get("timed_out", False))
+        vg_oom = bool(vg.get("oom_guarded", False)) or "[OOM-GUARD]" in str(
+            vg.get("failure_tail") or ""
+        )
         vg_elapsed = _safe_float(vg.get("elapsed_s", 0.0))
         vg_results = vg.get("results")
         vg_list = [r for r in vg_results if isinstance(r, Mapping)] if isinstance(vg_results, Sequence) and not isinstance(vg_results, (str, bytes, bytearray)) else []
-        vg_tag = "TIMED_OUT" if vg_to else ("PASS" if vg_ok else "FAIL")
+        vg_real_fail = _has_real_fuzz_or_valgrind_failure(vg, vg_list)
+        vg_tag = (
+            "FAIL"
+            if vg_real_fail
+            else ("OOM-GUARD" if vg_oom else ("TIMED_OUT" if vg_to else ("PASS" if vg_ok else "FAIL")))
+        )
         vg_new_only = bool(vg.get("new_seeds_only", False))
         vg_seeds_total = sum(_safe_int(item.get("seeds_checked", 0)) for item in vg_list)
         if vg_new_only:
@@ -736,22 +805,32 @@ def format_dynamic_verification(
         for item in vg_list:
             tgt = str(item.get("target") or "unknown")
             tok = bool(item.get("ok", False))
+            item_tail = str(item.get("failure_tail") or "")
+            item_oom = bool(item.get("oom_guarded", False)) or "[OOM-GUARD]" in item_tail
+            item_to = bool(item.get("timed_out", False))
+            t_tag = "PASS" if tok else ("OOM-GUARD" if item_oom else ("TIMED_OUT" if item_to else "FAIL"))
             seeds = _safe_int(item.get("seeds_checked", 0))
             telapsed = _safe_float(item.get("elapsed_s", 0.0))
             lines.append(
-                f"  - `{tgt}`: `{'PASS' if tok else 'FAIL'}` (seeds_checked={seeds}, {telapsed:.1f}s)"
+                f"  - `{tgt}`: `{t_tag}` (seeds_checked={seeds}, {telapsed:.1f}s)"
             )
             if not tok:
                 _append_tail(f"`{tgt}` valgrind tail", item.get("failure_tail"))
+        if not vg_ok and vg.get("failure_tail"):
+            _append_tail("valgrind_fuzz failure tail", vg.get("failure_tail"))
         vg_target_word = "target" if len(vg_list) == 1 else "targets"
+        vg_sum_suffix = (
+            ""
+            if vg_real_fail
+            else (" (OOM-GUARD)" if vg_oom else (" (TIMEOUT)" if vg_to else ""))
+        )
         if vg_new_only:
             vg_seed_word = "seed" if vg_seeds_total == 1 else "seeds"
             summary_bits.append(
-                f"valgrind {len(vg_list)} {vg_target_word} ({vg_seeds_total} new {vg_seed_word})"
-                + (" (TIMEOUT)" if vg_to else "")
+                f"valgrind {len(vg_list)} {vg_target_word} ({vg_seeds_total} new {vg_seed_word}){vg_sum_suffix}"
             )
         else:
-            summary_bits.append(f"valgrind {len(vg_list)} {vg_target_word}" + (" (TIMEOUT)" if vg_to else ""))
+            summary_bits.append(f"valgrind {len(vg_list)} {vg_target_word}{vg_sum_suffix}")
     elif vg and str(vg.get("skip_reason") or "").strip():
         vg_skip_reason = str(vg.get("skip_reason") or "").strip()
         lines.append(f"- **valgrind_fuzz**: `SKIPPED` ({vg_skip_reason})")

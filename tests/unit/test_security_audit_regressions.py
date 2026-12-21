@@ -2043,6 +2043,93 @@ judge = "deepseek_api"
                 f"Fresh-interpreter import of {mod} failed:\n{proc.stderr}",
             )
 
+    def test_phase3a_security_hold_distinguishes_timeout_and_oom_from_real_crashes(self) -> None:
+        # 1. Pure standalone replay timeout (0 crashes, 0 sanitizer hits) -> NO false Security Hold
+        nd_timeout = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            timed_out=True,
+            markdown=(
+                "- **fuzz_smoke**: `TIMED_OUT` (180s/target across 12 target(s), "
+                "nondeterminism_ok=true, nondeterminism_timed_out=true, 1174.6s)\n"
+                "  - `utxo_snapshot`: `PASS` (runs=1,715, seeded_corpus=true, 427.1s)\n"
+                "  - standalone primary fuzz replay tail:\n"
+                "    ```text\n"
+                "    [utxo_snapshot] standalone primary fuzz replay timed out (23 seed(s))\n"
+                "    ```\n"
+            ),
+            failure_summary="fuzz_smoke timed out",
+        )
+        self.assertEqual(_detect_phase3a_security_hold(nd_timeout), (False, ""))
+
+        # 2. Pure persistent OOM-GUARD on fuzz_smoke / valgrind_fuzz -> NO false Security Hold
+        fuzz_oom = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            timed_out=False,
+            markdown=(
+                "- **fuzz_smoke**: `OOM-GUARD` (180s/target across 1 target(s), 20.0s)\n"
+                "  - `tx_pool`: `OOM-GUARD` (runs=0, seeded_corpus=true, 20.0s)\n"
+                "- **valgrind_fuzz**: `OOM-GUARD` (1 target(s), 15.0s)\n"
+            ),
+            failure_summary="fuzz_smoke aborted by [OOM-GUARD]; valgrind_fuzz aborted by [OOM-GUARD]",
+        )
+        self.assertEqual(_detect_phase3a_security_hold(fuzz_oom), (False, ""))
+
+        # 3. Real standalone determinism abort (nondeterminism_ok=false -> FAIL) -> MUST hold
+        real_nd_fail = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            timed_out=False,
+            markdown=(
+                "- **fuzz_smoke**: `FAIL` (180s/target across 1 target(s), nondeterminism_ok=false, 120.0s)\n"
+                "  - standalone primary fuzz replay tail:\n"
+                "    ```text\n"
+                "    [tx_pool] standalone primary fuzz replay exited -6: CheckGlobals\n"
+                "    ```\n"
+            ),
+            failure_summary="fuzz_smoke failed",
+        )
+        hold_nd, reason_nd = _detect_phase3a_security_hold(real_nd_fail)
+        self.assertTrue(hold_nd)
+        self.assertIn("fuzz_smoke", reason_nd)
+
+        # 4. Mixed failure_summary where ctest timed out AND fuzz_smoke failed (even with empty md) -> MUST hold
+        mixed_summary = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            timed_out=True,
+            markdown="",
+            failure_summary="ctest_all timed out; fuzz_smoke failed",
+        )
+        hold_mix, reason_mix = _detect_phase3a_security_hold(mixed_summary)
+        self.assertTrue(hold_mix)
+        self.assertIn("fuzz/valgrind", reason_mix)
+
+        # 5. Timeout whose surfaced standalone replay tail contains a sanitizer hit -> MUST hold
+        san_in_timeout = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            timed_out=True,
+            markdown=(
+                "- **fuzz_smoke**: `TIMED_OUT` (180s/target across 1 target(s), "
+                "nondeterminism_ok=true, nondeterminism_timed_out=true, 180.0s)\n"
+                "  - standalone primary fuzz replay tail:\n"
+                "    ```text\n"
+                "    src/validation.cpp:42: runtime error: signed integer overflow\n"
+                "    ```\n"
+            ),
+            failure_summary="fuzz_smoke timed out",
+        )
+        hold_san, reason_san = _detect_phase3a_security_hold(san_in_timeout)
+        self.assertTrue(hold_san)
+        self.assertIn("sanitizer/memory crash", reason_san)
+
 
 if __name__ == "__main__":
     unittest.main()

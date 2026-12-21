@@ -138,9 +138,23 @@ def _detect_phase3a_security_hold(
     fuzz_m = _PHASE3A_FUZZ_FAIL_RE.search(md)
     if fuzz_m:
         reasons.append(f"Phase 3a {fuzz_m.group(1)} detected a crash")
-    elif not dyn_res.timed_out and re.search(r"\b(?:fuzz_smoke|valgrind_fuzz)\b", fail_sum, re.IGNORECASE):
-        if "timeout" not in fail_sum.lower() and "timed out" not in fail_sum.lower():
+    else:
+        for clause in fail_sum.split(";"):
+            clause_s = clause.strip()
+            if not clause_s:
+                continue
+            if not re.search(r"\b(?:fuzz_smoke|valgrind_fuzz)\b", clause_s, re.IGNORECASE):
+                continue
+            clause_low = clause_s.lower()
+            if (
+                "timeout" in clause_low
+                or "timed out" in clause_low
+                or "oom-guard" in clause_low
+                or "oom_guard" in clause_low
+            ):
+                continue
             reasons.append("Phase 3a fuzz/valgrind suite reported a failure")
+            break
     san_m = _PHASE3A_SANITIZER_CRASH_RE.search(combined)
     if san_m:
         reasons.append(f"Phase 3a sanitizer/memory crash detected ({san_m.group(0)})")

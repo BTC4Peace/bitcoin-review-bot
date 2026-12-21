@@ -2534,6 +2534,202 @@ class TestFuzzDeepRunner(unittest.TestCase):
         finally:
             proc_utils.configure_ram_guard(prev_max_gb, prev_min_free_gb)
 
+    def test_adaptive_standalone_replay_cap_balanced_seed_mix_and_timeout_classification(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            MAX_NONDET_SEEDS_PER_TARGET,
+            MIN_NONDET_SEEDS_PER_TARGET,
+            NONDET_REPLAY_TIMEOUT_S,
+            _compute_eff_nondet_seed_cap,
+            run_valgrind_fuzz,
+        )
+
+        # 1. Pure speed-cap math across fast, slow, ultra-slow, coverage-only, and zero inputs
+        fast_cap, _ = _compute_eff_nondet_seed_cap(340.0, 320_930, cov_ms_per_seed=0.5)
+        self.assertEqual(fast_cap, MAX_NONDET_SEEDS_PER_TARGET)
+
+        pm_cap, pm_est = _compute_eff_nondet_seed_cap(383.0, 3993, cov_ms_per_seed=3.87)
+        self.assertEqual(pm_cap, 52)
+        self.assertGreater(pm_est, 500.0)
+
+        utxo_cap, utxo_est = _compute_eff_nondet_seed_cap(367.0, 1715, cov_ms_per_seed=11.93)
+        self.assertEqual(utxo_cap, 23)
+        self.assertGreater(utxo_est, 1200.0)
+
+        floor_cap, _ = _compute_eff_nondet_seed_cap(300.0, 50, cov_ms_per_seed=40.0)
+        self.assertEqual(floor_cap, MIN_NONDET_SEEDS_PER_TARGET)
+
+        cov_only_cap, _ = _compute_eff_nondet_seed_cap(0.0, 0, cov_ms_per_seed=20.0)
+        self.assertEqual(cov_only_cap, 100)
+
+        zero_cap, zero_est = _compute_eff_nondet_seed_cap(0.0, 0, cov_ms_per_seed=0.0)
+        self.assertEqual(zero_cap, MAX_NONDET_SEEDS_PER_TARGET)
+        self.assertEqual(zero_est, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                valgrind_build_dir=root / "build-valgrind",
+                fuzz_corpora_dir=root / "corpora",
+                fuzz_discovered_dir=root / "discovered",
+                fuzz_crashes_dir=root / "crashes",
+                tmp_dir=root / "tmp",
+                ccache_dir=root / "ccache",
+                fuzz_jobs=1,
+            )
+            cfg.worktree_dir.mkdir(parents=True)
+            (cfg.build_dir / "bin").mkdir(parents=True)
+            primary_fuzz = cfg.build_dir / "bin" / "fuzz"
+            primary_fuzz.write_text("#!/bin/sh\n", encoding="utf-8")
+            (cfg.fuzz_build_dir / "bin").mkdir(parents=True)
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / "fuzz"
+            fuzz_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "utxo_snapshot"
+            seed_dir.mkdir(parents=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True)
+            for i in range(210):
+                (seed_dir / f"qa_{i:03d}").write_bytes(b"q" * (i + 1))
+
+            # 2. Slow target gets adaptive seed cap (23 seeds), balanced work_corpus/qa split, and 120s timeout
+            seen_nd_calls: list[tuple[list[str], float]] = []
+
+            def fake_slow_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    work_dir = next(Path(a) for a in cmd_list if "work" in a and not a.startswith("-"))
+                    for i in range(60):
+                        (work_dir / f"fresh_{i:03d}").write_bytes(b"w" * (i + 1))
+                    return 0, "Done 1715 runs in 367 second(s)\n", False, 367.0
+                if "-merge=1" in cmd_list:
+                    return 0, "", False, 0.1
+                if Path(cmd_list[0]) == primary_fuzz:
+                    seen_nd_calls.append((cmd_list, float(timeout_s)))
+                    return 0, "", False, 1.0
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_slow_ok):
+                res_slow, to_slow = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["utxo_snapshot"],
+                    seconds_per_target=180,
+                    head_sha="a" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="nd_cap",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                    target_replay_s={"utxo_snapshot": 15.0},
+                )
+
+            self.assertFalse(to_slow)
+            self.assertTrue(res_slow["ok"])
+            self.assertTrue(res_slow["nondeterminism_ok"])
+            self.assertFalse(res_slow["nondeterminism_timed_out"])
+            self.assertEqual(len(seen_nd_calls), 1)
+            nd_cmd, nd_timeout = seen_nd_calls[0]
+            self.assertEqual(nd_timeout, NONDET_REPLAY_TIMEOUT_S)
+            seed_args = [Path(p).name for p in nd_cmd[1:]]
+            self.assertEqual(len(seed_args), 23)
+            # 23 // 2 == 11 fresh Stage B seeds + 12 baseline qa-assets seeds (balanced mix)
+            fresh_count = sum(1 for n in seed_args if n.startswith("fresh_"))
+            qa_count = sum(1 for n in seed_args if n.startswith("qa_"))
+            self.assertEqual(fresh_count, 11)
+            self.assertEqual(qa_count, 12)
+
+            # 3. Standalone primary replay timeout (Option 2A): sets timed_out=True & nondeterminism_timed_out=True,
+            #    while leaving nondeterminism_ok=True (never misclassified as a determinism crash).
+            def fake_nd_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    return 0, "Done 1715 runs in 367 second(s)\n", False, 367.0
+                if Path(cmd_list[0]) == primary_fuzz:
+                    return -1, "", True, 120.0
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_nd_timeout):
+                res_nd_to, to_nd = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["utxo_snapshot"],
+                    seconds_per_target=180,
+                    head_sha="b" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="nd_to",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertTrue(to_nd)
+            self.assertTrue(res_nd_to["timed_out"])
+            self.assertFalse(res_nd_to["ok"])
+            self.assertTrue(res_nd_to["nondeterminism_ok"])
+            self.assertTrue(res_nd_to["nondeterminism_timed_out"])
+            self.assertIn("standalone primary fuzz replay timed out (23 seed(s))", res_nd_to["nondeterminism_tail"])
+            self.assertTrue(res_nd_to["results"][0]["ok"])
+            self.assertFalse(res_nd_to["results"][0]["timed_out"])
+
+            # 4. Mixed: one target standalone timeout + second target real standalone exit -6
+            def fake_nd_mixed(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                tgt = (env or {}).get("FUZZ", "")
+                if any(a.startswith("-max_total_time=") for a in cmd_list):
+                    return 0, "Done 2000 runs in 10 second(s)\n", False, 10.0
+                if Path(cmd_list[0]) == primary_fuzz:
+                    if tgt == "utxo_snapshot":
+                        return -1, "", True, 120.0
+                    return -6, "CheckGlobals: global state mutated!", False, 0.4
+                return 0, "", False, 0.05
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_nd_mixed):
+                res_mix, to_mix = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["utxo_snapshot", "tx_pool"],
+                    seconds_per_target=180,
+                    head_sha="c" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="nd_mix",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertTrue(to_mix)
+            self.assertFalse(res_mix["ok"])
+            self.assertFalse(res_mix["nondeterminism_ok"])
+            self.assertTrue(res_mix["nondeterminism_timed_out"])
+            self.assertIn("exited -6", res_mix["nondeterminism_tail"])
+            self.assertIn("timed out", res_mix["nondeterminism_tail"])
+
+            # 5. run_valgrind_fuzz propagates per-target timed_out and oom_guarded on build OOM
+            from bitcoin_audit_worker.proc_utils import OOM_GUARD_RETURN_CODE
+
+            def fake_vg_build_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                if "--build" in cmd_list:
+                    return OOM_GUARD_RETURN_CODE, "[OOM-GUARD] build killed\n", False, 1.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_build_oom),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                vg_res, vg_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["utxo_snapshot"],
+                    cfg,
+                    job_id="vg_oom",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(vg_to)
+            self.assertFalse(vg_res["ok"])
+            self.assertTrue(vg_res["oom_guarded"])
+            self.assertTrue(vg_res["results"][0]["oom_guarded"])
+            self.assertFalse(vg_res["results"][0]["timed_out"])
+
 
 if __name__ == "__main__":
     unittest.main()

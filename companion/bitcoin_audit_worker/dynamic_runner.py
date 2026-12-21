@@ -1289,6 +1289,7 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "elapsed_s": 0.0,
             "timed_out": False,
             "nondeterminism_ok": True,
+            "nondeterminism_timed_out": False,
             "results": [],
         },
         "mutation_test": {
@@ -1430,6 +1431,36 @@ def _compute_all_passed(
     return True
 
 
+def _suite_has_real_non_infra_failure(res: Mapping[str, Any]) -> bool:
+    """Return True if a multi-target suite has a genuine non-OOM, non-timeout failure."""
+    if res.get("nondeterminism_ok") is False:
+        return True
+    suite_oom = bool(res.get("oom_guarded")) or (
+        "[OOM-GUARD]" in str(res.get("failure_tail") or res.get("error_tail") or "")
+    )
+    suite_to = bool(res.get("timed_out"))
+    sub_results = res.get("results")
+    if isinstance(sub_results, Sequence) and not isinstance(sub_results, (str, bytes)):
+        for item in sub_results:
+            if not isinstance(item, Mapping):
+                continue
+            min_rep = item.get("minimized_reproducer")
+            if isinstance(min_rep, Mapping) and bool(min_rep.get("reproduced", False)):
+                return True
+            if item.get("ok", True):
+                continue
+            item_oom = bool(item.get("oom_guarded")) or "[OOM-GUARD]" in str(
+                item.get("failure_tail") or item.get("error_tail") or ""
+            )
+            item_to = bool(item.get("timed_out"))
+            if item_oom or item_to:
+                continue
+            if (suite_to and "timed_out" not in item) or (suite_oom and "oom_guarded" not in item):
+                continue
+            return True
+    return False
+
+
 def _build_failure_summary(
     *,
     status: str,
@@ -1457,9 +1488,17 @@ def _build_failure_summary(
         suite_oom = bool(res.get("oom_guarded")) or (
             "[OOM-GUARD]" in str(res.get("failure_tail") or res.get("error_tail") or "")
         )
-        if suite_oom:
+        suite_to = bool(res.get("timed_out"))
+        has_real_fail = _suite_has_real_non_infra_failure(res)
+        if has_real_fail:
+            parts.append(f"{name} failed")
+            if suite_oom:
+                parts.append(f"{name} aborted by [OOM-GUARD]")
+            elif suite_to:
+                parts.append(f"{name} timed out")
+        elif suite_oom:
             parts.append(f"{name} aborted by [OOM-GUARD]")
-        elif res.get("timed_out"):
+        elif suite_to:
             parts.append(f"{name} timed out")
         elif not res.get("ok", True):
             parts.append(f"{name} failed")
@@ -3566,6 +3605,7 @@ class DynamicRunner:
                     "elapsed_s": 0.0,
                     "timed_out": False,
                     "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": False,
                     "results": [],
                 },
                 False,
@@ -3583,6 +3623,7 @@ class DynamicRunner:
                     "elapsed_s": 0.0,
                     "timed_out": False,
                     "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": False,
                     "results": [],
                 },
                 build_timed_out,
@@ -3605,6 +3646,7 @@ class DynamicRunner:
                     "elapsed_s": 0.0,
                     "timed_out": True,
                     "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": False,
                     "results": [],
                 },
                 True,
@@ -3627,10 +3669,13 @@ class DynamicRunner:
                     "elapsed_s": 0.0,
                     "timed_out": True,
                     "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": False,
                     "results": [
                         {
                             "target": t,
                             "ok": False,
+                            "timed_out": True,
+                            "oom_guarded": False,
                             "seeded_corpus": False,
                             "used_dict": False,
                             "replay_runs": 0,
@@ -3659,10 +3704,12 @@ class DynamicRunner:
                     "elapsed_s": 0.0,
                     "timed_out": False,
                     "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": False,
                     "results": [
                         {
                             "target": targets[0],
                             "ok": False,
+                            "timed_out": False,
                             "oom_guarded": list_oom,
                             "seeded_corpus": False,
                             "used_dict": False,
@@ -3692,6 +3739,7 @@ class DynamicRunner:
                     "elapsed_s": 0.0,
                     "timed_out": False,
                     "nondeterminism_ok": True,
+                    "nondeterminism_timed_out": False,
                     "results": [],
                 },
                 False,
@@ -3753,6 +3801,8 @@ class DynamicRunner:
                     pass
 
         def _suite_status_label(res: Mapping[str, Any]) -> str:
+            if _suite_has_real_non_infra_failure(res):
+                return "FAIL"
             if res.get("oom_guarded"):
                 return "OOM-GUARD"
             tail_txt = str(res.get("failure_tail") or res.get("error_tail") or "")
@@ -3783,7 +3833,9 @@ class DynamicRunner:
                     if nd_tail:
                         parts.append(nd_tail)
                     elif res.get("nondeterminism_ok") is False:
-                        parts.append("FUZZ_NONDETERMINISM=1 check failed")
+                        parts.append("standalone primary fuzz replay failed")
+                    elif res.get("nondeterminism_timed_out"):
+                        parts.append("standalone primary fuzz replay timed out")
                     sub_results = res.get("results")
                     if isinstance(sub_results, Sequence) and not isinstance(sub_results, (str, bytes)):
                         for item in sub_results:
@@ -4758,6 +4810,7 @@ class DynamicRunner:
                 "elapsed_s": 0.0,
                 "timed_out": False,
                 "nondeterminism_ok": True,
+                "nondeterminism_timed_out": False,
                 "filtered_out_targets": list(filtered_out_fuzz_targets),
                 "skip_reason": skip_msg,
                 "results": [],

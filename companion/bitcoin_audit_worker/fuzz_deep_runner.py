@@ -56,6 +56,11 @@ SLOW_FUZZ_MS_PER_SEED_THRESHOLD = 2.5
 MAX_FUZZ_SMOKE_TARGETS = 12
 MAX_INLINE_CORPUS_BYTES = 4 * 1024 * 1024
 MAX_NONDET_SEEDS_PER_TARGET = 128
+MIN_NONDET_SEEDS_PER_TARGET = 16
+NONDET_REPLAY_TARGET_S = 30.0
+NONDET_REPLAY_TIMEOUT_S = 120.0
+NONDET_STAGE_B_SPEED_FACTOR = 6.0
+NONDET_COV_SPEED_FACTOR = 15.0
 _LLVM_COV_EXPORT_MAX_BYTES = 32 * 1024 * 1024
 _SAFE_FUZZ_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _EVAL_TARGET_RE = _SAFE_FUZZ_TARGET_RE
@@ -625,6 +630,36 @@ def _compute_eff_inline_seed_cap(
     return (SLOW_INLINE_CORPUS_SEEDS if is_slow else MAX_INLINE_CORPUS_SEEDS), ms_per_seed
 
 
+def _compute_eff_nondet_seed_cap(
+    stage_b_elapsed_s: float,
+    live_runs: int,
+    cov_ms_per_seed: float = 0.0,
+) -> tuple[int, float]:
+    """Return (eff_max_nondet_seeds, est_standalone_ms_per_seed) for standalone primary replay.
+
+    Sizes the standalone ``/data/build/bin/fuzz`` (ASan + CheckGlobals + DEBUG_LOCKCONTENTION)
+    replay seed list to target ~30s based on observed Stage B ASan run rate (with a fallback
+    to pre-filter coverage ms/seed), clamped to [MIN_NONDET_SEEDS_PER_TARGET, MAX_NONDET_SEEDS_PER_TARGET].
+    Fast targets keep the full 128 seeds; heavy full-node harnesses scale down so they finish
+    CheckGlobals reliably inside the 120s ceiling instead of timing out.
+    """
+    stage_b_ms_per_run = (
+        (float(stage_b_elapsed_s) * 1000.0 / float(live_runs))
+        if (stage_b_elapsed_s > 0.0 and live_runs > 0)
+        else 0.0
+    )
+    cov_ms = max(0.0, float(cov_ms_per_seed))
+    est_standalone_ms = max(
+        stage_b_ms_per_run * NONDET_STAGE_B_SPEED_FACTOR,
+        cov_ms * NONDET_COV_SPEED_FACTOR,
+    )
+    if est_standalone_ms <= 0.0:
+        return MAX_NONDET_SEEDS_PER_TARGET, 0.0
+    computed = int((NONDET_REPLAY_TARGET_S * 1000.0) // est_standalone_ms)
+    clamped = max(MIN_NONDET_SEEDS_PER_TARGET, min(MAX_NONDET_SEEDS_PER_TARGET, computed))
+    return clamped, est_standalone_ms
+
+
 def _compact_discovered_corpus(
     fuzz_bin: Path,
     discovered_dir: Path,
@@ -770,7 +805,7 @@ def _prepare_inline_seed_dir(
     total_bytes = 0
     has_skipped_crash = False
     for entry in seed_dir.iterdir():
-        if not entry.is_file():
+        if not entry.is_file() or entry.is_symlink():
             continue
         if skip_crash_prefix and entry.name.startswith("crash_"):
             has_skipped_crash = True
@@ -901,6 +936,7 @@ def run_deep_fuzz(
                 "timed_out": False,
                 "oom_guarded": False,
                 "nondeterminism_ok": True,
+                "nondeterminism_timed_out": False,
                 "nondeterminism_tail": "",
                 "results": [],
             },
@@ -917,6 +953,7 @@ def run_deep_fuzz(
     env = _build_sanitizer_env(worktree_dir, config, detect_leaks=lsan_ok)
     primary_fuzz_bin = _resolve_binary(Path(config.build_dir) / "bin" / "fuzz")
     nondeterminism_ok = True
+    nondeterminism_timed_out = False
     nondeterminism_tails: list[str] = []
     nondet_lock = threading.Lock()
     progress_lock = threading.Lock()
@@ -956,36 +993,66 @@ def run_deep_fuzz(
         fallback_dir: Path,
         limit: int = MAX_NONDET_SEEDS_PER_TARGET,
     ) -> list[Path]:
+        eff_limit = max(1, int(limit))
         chosen: list[Path] = []
         seen_paths: set[Path] = set()
+        tmp_job_resolved = _strip_win_extended_prefix(tmp_job_dir.resolve())
+        trusted_roots = (
+            tmp_job_resolved,
+            _strip_win_extended_prefix(Path(config.fuzz_corpora_dir).resolve()),
+            _strip_win_extended_prefix(Path(config.fuzz_discovered_dir).resolve()),
+        )
 
-        def _add_from_dir(d: Path) -> None:
-            if len(chosen) >= limit or not d.is_dir():
+        def _add_from_dir(d: Path, cap: int, *, allow_trusted_symlinks: bool = False) -> None:
+            if len(chosen) >= cap or not d.is_dir():
                 return
             files: list[tuple[int, str, Path]] = []
             try:
                 for entry in d.iterdir():
-                    if not entry.is_file() or entry.is_symlink():
-                        continue
+                    if entry.is_symlink():
+                        if not allow_trusted_symlinks:
+                            continue
+                        try:
+                            resolved_target = _strip_win_extended_prefix(entry.resolve())
+                        except OSError:
+                            continue
+                        if not resolved_target.is_file() or not any(
+                            resolved_target.is_relative_to(root_p) for root_p in trusted_roots
+                        ):
+                            continue
+                        p_use = resolved_target
+                    else:
+                        if not entry.is_file():
+                            continue
+                        p_use = entry
                     try:
-                        sz = entry.stat().st_size
+                        sz = p_use.stat().st_size
                     except OSError:
                         continue
-                    files.append((sz, entry.name, entry))
+                    files.append((sz, entry.name, p_use))
             except OSError:
                 return
             files.sort(key=lambda item: (item[0], item[1]))
             for _sz, _nm, p in files:
-                if len(chosen) >= limit:
+                if len(chosen) >= cap:
                     break
                 if p not in seen_paths:
                     seen_paths.add(p)
                     chosen.append(p)
 
-        # Prioritize fresh Stage B seeds first, then fill with smallest corpus seeds
-        _add_from_dir(work_corpus)
+        # Mix fresh Stage B seeds (at most half initially) with smallest baseline corpus seeds,
+        # then top up from remaining work_corpus seeds if replay_dirs had fewer seeds.
+        work_cap = max(1, eff_limit // 2)
+        _add_from_dir(work_corpus, work_cap)
         for d_str in replay_dirs:
-            _add_from_dir(Path(d_str))
+            d_path = Path(d_str)
+            try:
+                is_staged = _strip_win_extended_prefix(d_path.resolve()).is_relative_to(tmp_job_resolved)
+            except OSError:
+                is_staged = False
+            _add_from_dir(d_path, eff_limit, allow_trusted_symlinks=is_staged)
+        if len(chosen) < eff_limit:
+            _add_from_dir(work_corpus, eff_limit)
 
         if not chosen:
             fallback_dir.mkdir(parents=True, exist_ok=True)
@@ -995,7 +1062,7 @@ def run_deep_fuzz(
         return chosen
 
     def _exec_target(target: str, *, retry_label: str = "") -> tuple[dict[str, Any], bool]:
-        nonlocal nondeterminism_ok
+        nonlocal nondeterminism_ok, nondeterminism_timed_out
         t_started = time.monotonic()
         t_rem = deadline - time.monotonic()
         if t_rem <= 0:
@@ -1003,6 +1070,7 @@ def run_deep_fuzz(
                 {
                     "target": target,
                     "ok": False,
+                    "timed_out": True,
                     "oom_guarded": False,
                     "seeded_corpus": False,
                     "used_dict": False,
@@ -1078,6 +1146,7 @@ def run_deep_fuzz(
 
         replay_runs = 0
         live_runs = 0
+        b_elapsed = 0.0
         fuzz_failed = False
         fuzz_timed_out = False
         fuzz_oom = False
@@ -1113,7 +1182,7 @@ def run_deep_fuzz(
             fuzz_cmd.extend(replay_dirs)
             fuzz_cmd.extend(extra_target_args)
 
-            b_rc, b_out, b_to, _ = _exec_subproc(
+            b_rc, b_out, b_to, b_elapsed = _exec_subproc(
                 fuzz_cmd,
                 cwd=worktree_dir,
                 env=t_env,
@@ -1189,19 +1258,35 @@ def run_deep_fuzz(
         if not fuzz_failed and primary_fuzz_bin.exists():
             n_rem = deadline - time.monotonic()
             if n_rem > 1.0:
+                nd_limit, est_nd_ms = _compute_eff_nondet_seed_cap(
+                    b_elapsed,
+                    live_runs,
+                    cov_ms_per_seed=cov_ms_per_seed,
+                )
+                if nd_limit < MAX_NONDET_SEEDS_PER_TARGET:
+                    logger.info(
+                        "[job %s] fuzz_smoke: [%s] slow target (est %.0f ms/seed standalone) "
+                        "-> adaptive standalone replay cap %d -> %d",
+                        job_tag,
+                        target,
+                        est_nd_ms,
+                        MAX_NONDET_SEEDS_PER_TARGET,
+                        nd_limit,
+                    )
                 nd_env = dict(t_env)
                 nd_env.pop("FUZZ_NONDETERMINISM", None)
                 nd_seeds = _collect_nondet_seeds(
                     work_corpus,
                     replay_dirs,
                     nondet_fallback_dir,
+                    limit=nd_limit,
                 )
                 nd_cmd = [str(primary_fuzz_bin), *(str(p) for p in nd_seeds)]
                 nd_rc, nd_out, nd_to, _ = _exec_subproc(
                     nd_cmd,
                     cwd=worktree_dir,
                     env=nd_env,
-                    timeout_s=min(60.0, n_rem),
+                    timeout_s=min(NONDET_REPLAY_TIMEOUT_S, n_rem),
                 )
                 nd_oom = is_oom_guarded_result(nd_rc, nd_out, timed_out=nd_to)
                 if nd_oom:
@@ -1211,10 +1296,20 @@ def run_deep_fuzz(
                         nd_out
                         or "[OOM-GUARD] Standalone primary fuzz replay terminated by RAM guard"
                     )
-                elif nd_to or nd_rc != 0:
-                    reason = "timed out" if nd_to else f"exited {nd_rc}"
+                elif nd_to:
                     snippet = _tail_utf8((nd_out or "").strip(), 1024)
-                    msg = f"[{target}] standalone primary fuzz replay {reason}" + (f": {snippet}" if snippet else "")
+                    msg = f"[{target}] standalone primary fuzz replay timed out ({len(nd_seeds)} seed(s))" + (
+                        f": {snippet}" if snippet else ""
+                    )
+                    logger.warning("[job %s] fuzz_smoke standalone replay timed out: %s", job_tag, msg)
+                    with nondet_lock:
+                        nondeterminism_timed_out = True
+                        nondeterminism_tails.append(msg)
+                elif nd_rc != 0:
+                    snippet = _tail_utf8((nd_out or "").strip(), 1024)
+                    msg = f"[{target}] standalone primary fuzz replay exited {nd_rc}" + (
+                        f": {snippet}" if snippet else ""
+                    )
                     logger.warning("[job %s] fuzz_smoke standalone replay failed: %s", job_tag, msg)
                     with nondet_lock:
                         nondeterminism_ok = False
@@ -1304,6 +1399,7 @@ def run_deep_fuzz(
             {
                 "target": target,
                 "ok": t_ok,
+                "timed_out": any_to,
                 "oom_guarded": fuzz_oom,
                 "seeded_corpus": seed_dir is not None,
                 "used_dict": dict_file is not None,
@@ -1374,7 +1470,7 @@ def run_deep_fuzz(
                         outcomes[idx] = (retry_res, retry_to)
 
         results = [item[0] for item in outcomes]
-        any_timeout = any(item[1] for item in outcomes)
+        any_timeout = any(item[1] for item in outcomes) or nondeterminism_timed_out
         any_oom = any(bool(r.get("oom_guarded")) for r in results)
         ok = (not any_timeout) and (not any_oom) and all(r["ok"] for r in results) and nondeterminism_ok
         return (
@@ -1386,6 +1482,7 @@ def run_deep_fuzz(
                 "timed_out": any_timeout,
                 "oom_guarded": any_oom,
                 "nondeterminism_ok": nondeterminism_ok,
+                "nondeterminism_timed_out": nondeterminism_timed_out,
                 "nondeterminism_tail": _tail_utf8("\n".join(nondeterminism_tails), MAX_TAIL_BYTES),
                 "results": results,
             },
@@ -1481,6 +1578,7 @@ def run_valgrind_fuzz(
                     {
                         "target": effective_targets[0],
                         "ok": False,
+                        "timed_out": timed_out,
                         "oom_guarded": bool(cfg_oom),
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
@@ -1562,6 +1660,8 @@ def run_valgrind_fuzz(
                     {
                         "target": effective_targets[0],
                         "ok": False,
+                        "timed_out": timed_out,
+                        "oom_guarded": bool(build_oom),
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
                         "failure_tail": _tail_utf8(build_out or "valgrind cmake build failed", MAX_TAIL_BYTES),
@@ -1608,6 +1708,7 @@ def run_valgrind_fuzz(
                     {
                         "target": effective_targets[0],
                         "ok": False,
+                        "timed_out": l_to,
                         "oom_guarded": bool(list_oom),
                         "seeds_checked": 0,
                         "elapsed_s": round(time.monotonic() - started, 3),
@@ -1650,6 +1751,8 @@ def run_valgrind_fuzz(
                 {
                     "target": target,
                     "ok": False,
+                    "timed_out": True,
+                    "oom_guarded": False,
                     "seeds_checked": 0,
                     "elapsed_s": 0.0,
                     "failure_tail": "valgrind_fuzz timeout exceeded",
@@ -1739,6 +1842,7 @@ def run_valgrind_fuzz(
             {
                 "target": target,
                 "ok": v_ok,
+                "timed_out": bool(v_to),
                 "oom_guarded": bool(v_oom),
                 "seeds_checked": len(subset),
                 "elapsed_s": v_elapsed,
