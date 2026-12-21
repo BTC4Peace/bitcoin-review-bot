@@ -275,6 +275,7 @@ class PipelineResult:
     security_hold: bool = False
     security_hold_reason: str = ""
     private_repro_path: Path | None = None
+    citation_repair: StageResult | None = None
 
 
 @dataclass(frozen=True, slots=True)

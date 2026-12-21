@@ -1027,6 +1027,59 @@ class TestMutationRunner(unittest.TestCase):
         self.assertFalse(is_production_cpp_path("src/test/validation_tests.cpp"))
         self.assertTrue(is_production_cpp_path("./src/validation.cpp"))
 
+    def test_write_diff_filtered_lcov_skips_standalone_process_exit_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            src_file = wt / "src" / "bitcoind.cpp"
+            src_file.parent.mkdir(parents=True, exist_ok=True)
+            src_file.write_text(
+                "\n".join(
+                    [
+                        "int AppInit(int argc, bool ok) {",                # 1
+                        "    if (argc < 1) {",                              # 2 (guard: keep)
+                        "        std::exit(1);",                            # 3 (standalone exit: skip)
+                        "    }",                                            # 4
+                        "    std::exit(EXIT_FAILURE); // fatal",            # 5 (standalone exit: skip)
+                        "    ::abort();",                                   # 6 (standalone abort: skip)
+                        "    std::_Exit(0);",                               # 7 (standalone _Exit: skip)
+                        "    std::quick_exit(1);",                          # 8 (standalone quick_exit: skip)
+                        "    if (!ok) std::exit(1);",                       # 9 (inline guard: keep)
+                        "    std::exit(ok ? EXIT_SUCCESS : EXIT_FAILURE);", # 10 (ternary expr: keep)
+                        "    return argc + 1;",                             # 11 (logic: keep)
+                        "}",                                                # 12
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            changed = {"src/bitcoind.cpp": {2, 3, 5, 6, 7, 8, 9, 10, 11}}
+
+            # With worktree_dir: bare standalone process-exit lines skipped; guards & logic kept
+            lcov_filtered = Path(tmp) / "filtered.info"
+            write_diff_filtered_lcov(lcov_filtered, changed, worktree_dir=wt)
+            filtered_text = lcov_filtered.read_text(encoding="utf-8")
+            self.assertEqual(
+                filtered_text,
+                "SF:src/bitcoind.cpp\n"
+                "DA:2,1\n"
+                "DA:9,1\n"
+                "DA:10,1\n"
+                "DA:11,1\n"
+                "end_of_record\n",
+            )
+
+            # Without worktree_dir: backward-compatible behavior keeps all lines
+            lcov_unfiltered = Path(tmp) / "unfiltered.info"
+            write_diff_filtered_lcov(lcov_unfiltered, changed)
+            unfiltered_text = lcov_unfiltered.read_text(encoding="utf-8")
+            self.assertIn("DA:3,1\n", unfiltered_text)
+            self.assertIn("DA:5,1\n", unfiltered_text)
+
+            # File where all changed lines are bare exits produces an empty LCOV (no empty SF block)
+            lcov_only_exits = Path(tmp) / "only_exits.info"
+            write_diff_filtered_lcov(lcov_only_exits, {"src/bitcoind.cpp": {3, 5, 6}}, worktree_dir=wt)
+            self.assertEqual(lcov_only_exits.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

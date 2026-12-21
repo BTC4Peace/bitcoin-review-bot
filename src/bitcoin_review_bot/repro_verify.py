@@ -59,6 +59,7 @@ _CANDIDATE_BULLET_RE = re.compile(
     r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?[*_`]{0,3}\[\s*(Bug|Risk)\s*\][*_`]{0,3}(.*)$",
     re.IGNORECASE,
 )
+_MD_HEADING_RE = re.compile(r"^[ \t]*(#{1,6})[ \t]+(.+?)[ \t#]*$")
 _ANY_LIST_START_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 _PROVENANCE_PREFIX_RE = re.compile(
     r"^[ \t]*(?:[*_`]{0,3}\(\s*(?:code-reading|dynamic-repro|mutation[- ]survivor|repro-verified)\s*\)[*_`]{0,3}[ \t]*)+",
@@ -66,9 +67,90 @@ _PROVENANCE_PREFIX_RE = re.compile(
 )
 _MUTATION_SURVIVOR_TAG_RE = re.compile(r"\(\s*mutation[- ]survivor\s*\)", re.IGNORECASE)
 _DYNAMIC_REPRO_TAG_RE = re.compile(r"\*\(\s*dynamic-repro\s*\)\*", re.IGNORECASE)
+_REPRO_VERIFIED_TAG_RE = re.compile(r"\*\(\s*repro-verified\s*\)\*", re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _BACKTICK_TOKEN_RE = re.compile(r"`([^`\n]{2,120})`")
 _REPO_PATH_RE = re.compile(r"\b(?:src|test)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+\b")
+_FILE_LINE_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"((?:src|test|depends|ci|cmake|contrib|doc)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)"
+    r":(\d+)(?:-(\d+))?"
+)
+_ANY_REPO_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"((?:src|test|depends|ci|cmake|contrib|doc)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)"
+    r"(?![A-Za-z0-9_./-])"
+)
+_CANDIDATE_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "when",
+        "does",
+        "not",
+        "can",
+        "are",
+        "has",
+        "have",
+        "was",
+        "were",
+        "will",
+        "would",
+        "may",
+        "could",
+        "should",
+        "still",
+        "open",
+        "bug",
+        "risk",
+        "finding",
+        "issue",
+        "line",
+        "lines",
+        "file",
+        "code",
+        "diff",
+        "via",
+        "per",
+        "non",
+        "all",
+        "any",
+        "only",
+        "also",
+        "without",
+        "instead",
+        "during",
+        "under",
+        "after",
+        "before",
+        "between",
+    }
+)
+_GENERIC_SYMBOLS = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "none",
+        "nullptr",
+        "void",
+        "bool",
+        "char",
+        "uint",
+        "int64",
+        "uint64",
+        "size_t",
+        "std::string",
+        "routine",
+        "help-wanted",
+    }
+)
 _FAIL_SUITE_HEAD_RE = re.compile(
     r"^\s*-\s*\*\*([A-Za-z0-9_]+)\*\*[^:\n]*:\s*`(?:FAIL|TIMED_OUT)`",
     re.IGNORECASE,
@@ -267,18 +349,107 @@ def _clean_finding_title(first_line_rest: str, severity: str) -> str:
     return balanced if balanced else f"{severity} finding"
 
 
-def extract_candidate_repro_findings(
-    judge_body: str,
-    dyn_res: DynamicVerificationResult | None,
-    *,
-    max_findings: int = 2,
-    require_help_wanted: bool = True,
-) -> list[dict[str, str]]:
-    """Extract up to `max_findings` executable [Bug]/[Risk] candidates from Judge Pass 1."""
-    if not judge_body or max_findings <= 0 or (require_help_wanted and not detect_help_wanted(judge_body)):
-        return []
+def _normalize_candidate_title(title: str) -> str:
+    cleaned = _FILE_LINE_RANGE_RE.sub(" ", title or "")
+    cleaned = _ANY_REPO_FILE_RE.sub(" ", cleaned)
+    tokens = re.findall(r"[a-z0-9_]+", cleaned.lower())
+    return " ".join(tokens)
 
-    outside = strip_code_fences(strip_details_blocks(judge_body))
+
+def _candidate_fingerprint(title: str, full_text: str) -> dict[str, Any]:
+    title_no_paths = _ANY_REPO_FILE_RE.sub(" ", _FILE_LINE_RANGE_RE.sub(" ", title or ""))
+    title_words = {
+        tok
+        for tok in re.findall(r"[a-z0-9_]{3,}", title_no_paths.lower())
+        if tok not in _CANDIDATE_STOPWORDS and not tok.isdigit()
+    }
+    line_ranges: list[tuple[str, int, int]] = []
+    for m in _FILE_LINE_RANGE_RE.finditer(full_text or ""):
+        path = m.group(1).lower()
+        start_ln = int(m.group(2))
+        end_ln = max(start_ln, int(m.group(3))) if m.group(3) else start_ln
+        line_ranges.append((path, start_ln, end_ln))
+
+    files = {m.group(1).lower() for m in _ANY_REPO_FILE_RE.finditer(full_text or "")}
+    symbols: set[str] = set()
+    for raw_tok in _BACKTICK_TOKEN_RE.findall(full_text or ""):
+        tok = raw_tok.strip()
+        if not tok or " " in tok or "/" in tok:
+            continue
+        tok = re.sub(r"\(\s*\)$", "", tok).strip()
+        low = tok.lower()
+        if len(low) < 4 or low.isdigit() or low in _GENERIC_SYMBOLS:
+            continue
+        symbols.add(low)
+        if "::" in low:
+            tail = low.rsplit("::", 1)[-1]
+            if len(tail) >= 4 and tail not in _GENERIC_SYMBOLS:
+                symbols.add(tail)
+
+    return {
+        "norm_title": _normalize_candidate_title(title),
+        "title_words": title_words,
+        "line_ranges": line_ranges,
+        "files": files,
+        "symbols": symbols,
+    }
+
+
+def _is_duplicate_candidate(fp_a: Mapping[str, Any], fp_b: Mapping[str, Any]) -> bool:
+    ranges_a: list[tuple[str, int, int]] = fp_a["line_ranges"]
+    ranges_b: list[tuple[str, int, int]] = fp_b["line_ranges"]
+    same_line_range = any(
+        p1 == p2 and s1 <= e2 and s2 <= e1
+        for p1, s1, e1 in ranges_a
+        for p2, s2, e2 in ranges_b
+    )
+    if ranges_a and ranges_b and not same_line_range:
+        return False
+
+    norm_a = str(fp_a.get("norm_title") or "")
+    norm_b = str(fp_b.get("norm_title") or "")
+    if norm_a and norm_a == norm_b:
+        return True
+
+    syms_a: set[str] = fp_a["symbols"]
+    syms_b: set[str] = fp_b["symbols"]
+    shared_syms = syms_a & syms_b
+    shared_sym_parts = set(shared_syms)
+    for sym in shared_syms:
+        shared_sym_parts.update(re.findall(r"[a-z0-9_]{3,}", sym))
+
+    wa_all: set[str] = fp_a["title_words"]
+    wb_all: set[str] = fp_b["title_words"]
+    wa_prose = {w for w in wa_all if w not in shared_sym_parts}
+    wb_prose = {w for w in wb_all if w not in shared_sym_parts}
+
+    prose_min = min(len(wa_prose), len(wb_prose))
+    prose_containment = (len(wa_prose & wb_prose) / prose_min) if prose_min > 0 else 0.0
+    all_min = min(len(wa_all), len(wb_all))
+    all_containment = (len(wa_all & wb_all) / all_min) if all_min > 0 else 0.0
+
+    if same_line_range and (
+        prose_containment >= 0.45 or (prose_min == 0 and all_containment >= 0.60)
+    ):
+        return True
+
+    same_file = bool(fp_a["files"] & fp_b["files"])
+    if same_file and prose_min >= 2 and prose_containment >= 0.65:
+        return True
+
+    if len(shared_syms) >= 2 and prose_min >= 2 and prose_containment >= 0.60:
+        return True
+
+    return False
+
+
+def _collect_top_level_candidate_bullets(
+    markdown_text: str,
+    *,
+    skip_since_previous_review: bool = True,
+) -> list[tuple[str, str, list[str]]]:
+    """Extract top-level [Bug]/[Risk] bullets outside <details>, code fences, and optional delta section."""
+    outside = strip_code_fences(strip_details_blocks(markdown_text))
     lines = outside.splitlines()
     raw_bullets: list[tuple[str, str, list[str]]] = []
 
@@ -287,12 +458,33 @@ def extract_candidate_repro_findings(
     current_lines: list[str] = []
     bullet_indent = 0
     in_bullet = False
+    in_since_prev_review = False
+    since_prev_level = 0
 
     def _flush() -> None:
         if in_bullet and current_lines:
             raw_bullets.append((current_sev, current_rest, list(current_lines)))
 
     for line in lines:
+        hm = _MD_HEADING_RE.match(line)
+        if hm:
+            _flush()
+            in_bullet = False
+            current_lines = []
+            if skip_since_previous_review:
+                level = len(hm.group(1))
+                heading_norm = re.sub(r"[*_`]+", "", hm.group(2)).strip().lower()
+                if "since previous review" in heading_norm:
+                    in_since_prev_review = True
+                    since_prev_level = level
+                elif in_since_prev_review and level <= since_prev_level:
+                    in_since_prev_review = False
+                    since_prev_level = 0
+            continue
+
+        if in_since_prev_review:
+            continue
+
         m = _CANDIDATE_BULLET_RE.match(line)
         if m:
             _flush()
@@ -321,10 +513,27 @@ def extract_candidate_repro_findings(
                 current_lines.append(line)
 
     _flush()
+    return raw_bullets
+
+
+def extract_candidate_repro_findings(
+    judge_body: str,
+    dyn_res: DynamicVerificationResult | None,
+    *,
+    max_findings: int = 2,
+    require_help_wanted: bool = True,
+) -> list[dict[str, str]]:
+    """Extract up to `max_findings` executable [Bug]/[Risk] candidates from Judge Pass 1."""
+    if not judge_body or max_findings <= 0 or (require_help_wanted and not detect_help_wanted(judge_body)):
+        return []
+
+    raw_bullets = _collect_top_level_candidate_bullets(
+        judge_body,
+        skip_since_previous_review=True,
+    )
 
     failed_suites, failed_ids, compile_files = _extract_phase3a_failure_markers(dyn_res)
-    bugs: list[dict[str, str]] = []
-    risks: list[dict[str, str]] = []
+    deduped: list[tuple[dict[str, str], dict[str, Any]]] = []
 
     for sev, rest, b_lines in raw_bullets:
         if _is_mutation_survivor_finding(rest):
@@ -337,11 +546,28 @@ def extract_candidate_repro_findings(
             "title": _clean_finding_title(rest, sev),
             "text": full_text,
         }
-        if sev == "Bug":
-            bugs.append(item)
+        fp = _candidate_fingerprint(item["title"], full_text)
+        matched_idx: int | None = None
+        for idx, (_existing_item, existing_fp) in enumerate(deduped):
+            if _is_duplicate_candidate(existing_fp, fp):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            existing_item, existing_fp = deduped[matched_idx]
+            merged_sev = (
+                "Bug"
+                if existing_item["severity"] == "Bug" or item["severity"] == "Bug"
+                else existing_item["severity"]
+            )
+            if len(item["text"]) > len(existing_item["text"]):
+                deduped[matched_idx] = ({**item, "severity": merged_sev}, fp)
+            elif merged_sev != existing_item["severity"]:
+                deduped[matched_idx] = ({**existing_item, "severity": merged_sev}, existing_fp)
         else:
-            risks.append(item)
+            deduped.append((item, fp))
 
+    bugs = [item for item, _fp in deduped if item["severity"] == "Bug"]
+    risks = [item for item, _fp in deduped if item["severity"] != "Bug"]
     ordered = bugs + risks
     return ordered[:max_findings]
 
@@ -1230,12 +1456,78 @@ def format_repro_xml_for_judge(summary: ReproVerificationSummary) -> str:
     return "\n".join(lines)
 
 
+def _resolve_appendix_severity(
+    res: ReproFindingResult,
+    reconciled_body: str,
+    *,
+    qualifying_count: int,
+) -> str:
+    """Sync appendix heading severity when Judge Pass 2 upgrades a verified [Risk] to [Bug]."""
+    raw_sev = res.severity
+    if (
+        not reconciled_body
+        or raw_sev.strip().lower() != "risk"
+        or res.outcome not in _VERIFIED_OUTCOMES
+    ):
+        return raw_sev
+
+    bullets = _collect_top_level_candidate_bullets(
+        reconciled_body,
+        skip_since_previous_review=True,
+    )
+    verified_bullets: list[tuple[str, dict[str, Any]]] = []
+    for sev, rest, b_lines in bullets:
+        full_text = "\n".join(b_lines)
+        if not _REPRO_VERIFIED_TAG_RE.search(full_text):
+            continue
+        title = _clean_finding_title(rest, sev)
+        verified_bullets.append((sev, _candidate_fingerprint(title, full_text)))
+
+    if not verified_bullets:
+        return raw_sev
+
+    res_context = " ".join(
+        part for part in (res.finding_title, res.target_file, res.fuzz_target, res.repro_command) if part
+    )
+    res_fp = _candidate_fingerprint(res.finding_title, res_context)
+
+    for sev, b_fp in verified_bullets:
+        if _is_duplicate_candidate(res_fp, b_fp):
+            return sev
+
+    best_sev = ""
+    best_score = 0.0
+    res_words: set[str] = res_fp["title_words"]
+    res_syms: set[str] = res_fp["symbols"]
+    for sev, b_fp in verified_bullets:
+        b_words: set[str] = b_fp["title_words"]
+        b_syms: set[str] = b_fp["symbols"]
+        word_score = (
+            len(res_words & b_words) / min(len(res_words), len(b_words))
+            if res_words and b_words
+            else 0.0
+        )
+        sym_bonus = 0.35 if (res_syms & b_syms) else 0.0
+        score = word_score + sym_bonus
+        if score > best_score:
+            best_score = score
+            best_sev = sev
+    if best_sev and best_score >= 0.45:
+        return best_sev
+
+    if qualifying_count == 1 and all(sev == "Bug" for sev, _ in verified_bullets):
+        return "Bug"
+
+    return raw_sev
+
+
 def format_verified_repro_details_markdown(
     summary: ReproVerificationSummary,
     *,
     repo_root: Path | str | None = None,
     include_security_sensitive: bool = False,
     extra_secrets: Sequence[str] = (),
+    reconciled_body: str = "",
 ) -> str:
     """Render collapsed <details> PoC snippets for verified non-security repros."""
     allowed_outcomes = _REPRODUCED_OUTCOMES if include_security_sensitive else _VERIFIED_OUTCOMES
@@ -1262,7 +1554,12 @@ def format_verified_repro_details_markdown(
         else:
             lang = "python" if res.mode == "functional_py" else "cpp"
             raw_code_src = res.test_code
-        safe_sev = _truncate_utf8(_neutralize_prose_html(redact_secrets(res.severity, extra_secrets)), 64, suffix="...")
+        effective_sev = _resolve_appendix_severity(
+            res,
+            reconciled_body,
+            qualifying_count=len(qualifying),
+        )
+        safe_sev = _truncate_utf8(_neutralize_prose_html(redact_secrets(effective_sev, extra_secrets)), 64, suffix="...")
         raw_title = _neutralize_prose_html(redact_secrets(res.finding_title, extra_secrets))
         safe_title = _truncate_utf8(raw_title, 512, suffix="...")
         safe_title = _balance_inline_backticks(
@@ -1429,6 +1726,7 @@ def persist_private_repro_bundle(
                 repo_root=repo_root,
                 include_security_sensitive=True,
                 extra_secrets=extra_secrets,
+                reconciled_body=audit_markdown,
             ),
             extra_secrets,
         )

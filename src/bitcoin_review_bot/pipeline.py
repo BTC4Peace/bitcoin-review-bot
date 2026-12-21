@@ -1423,6 +1423,7 @@ def run_review_pipeline(
         keep_dynamic_tags=True,
     )
 
+    repair_res: StageResult | None = None
     if judge_res is not None and judge_res.ok and cfg.repository.clone_dir.is_dir():
         citation_issues = verify_review_citations(
             clean_body,
@@ -1547,6 +1548,7 @@ def run_review_pipeline(
             repro_summary,
             repo_root=cfg.repository.clone_dir,
             extra_secrets=extra_secrets,
+            reconciled_body=clean_body,
         )
         if verified_repro_md:
             clean_body = f"{clean_body}\n\n{verified_repro_md}"
@@ -1642,4 +1644,5 @@ def run_review_pipeline(
         security_hold=security_hold,
         security_hold_reason=security_hold_reason,
         private_repro_path=private_repro_path,
+        citation_repair=repair_res,
     )

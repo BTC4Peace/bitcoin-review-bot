@@ -279,6 +279,90 @@ def _normalize_rel_path(path: str) -> str:
     return norm.lstrip("/")
 
 
+def _merge_fuzz_coverage_refresh(
+    prefilter_res: Mapping[str, Any],
+    prefilter_lines: Mapping[str, set[int]],
+    post_res: Mapping[str, Any],
+    post_lines: Mapping[str, set[int]],
+    changed_lines_by_file: Mapping[str, set[int]],
+) -> tuple[dict[str, Any], dict[str, set[int]]]:
+    """Union pre-filter and post-merge fuzz coverage so target capping never drops hits."""
+    merged_res: dict[str, Any] = dict(post_res)
+    merged_res["elapsed_s"] = round(
+        float(prefilter_res.get("elapsed_s", 0.0) or 0.0)
+        + float(post_res.get("elapsed_s", 0.0) or 0.0),
+        3,
+    )
+    for meta_key in (
+        "targets_checked",
+        "targets_reaching_changed_files",
+        "targets_filtered_out",
+        "targets_pinned",
+        "targets_deferred_by_cap",
+        "target_hits",
+        "prefilter_complete",
+    ):
+        if meta_key in prefilter_res:
+            merged_res[meta_key] = prefilter_res[meta_key]
+
+    pre_norm_lines: dict[str, set[int]] = {}
+    for raw_rel, lines_set in prefilter_lines.items():
+        norm_rel = _normalize_rel_path(raw_rel)
+        if norm_rel:
+            pre_norm_lines.setdefault(norm_rel, set()).update(
+                int(ln) for ln in lines_set if int(ln) > 0
+            )
+
+    post_norm_lines: dict[str, set[int]] = {}
+    for raw_rel, lines_set in post_lines.items():
+        norm_rel = _normalize_rel_path(raw_rel)
+        if norm_rel:
+            post_norm_lines.setdefault(norm_rel, set()).update(
+                int(ln) for ln in lines_set if int(ln) > 0
+            )
+
+    merged_lines: dict[str, set[int]] = {k: set(v) for k, v in pre_norm_lines.items()}
+    for norm_rel, lines_set in post_norm_lines.items():
+        merged_lines.setdefault(norm_rel, set()).update(lines_set)
+
+    has_prefilter_only_changed_hits = False
+    for raw_rel, raw_chg in changed_lines_by_file.items():
+        norm_rel = _normalize_rel_path(raw_rel)
+        if not norm_rel:
+            continue
+        chg_set = {int(ln) for ln in raw_chg if int(ln) > 0}
+        if not chg_set:
+            continue
+        if (pre_norm_lines.get(norm_rel, set()) & chg_set) - post_norm_lines.get(norm_rel, set()):
+            has_prefilter_only_changed_hits = True
+            break
+
+    if has_prefilter_only_changed_hits:
+        total_lines = 0
+        covered_lines = 0
+        uncovered_hunks: list[dict[str, Any]] = []
+        for raw_rel in sorted(changed_lines_by_file):
+            norm_rel = _normalize_rel_path(raw_rel)
+            chg_set = {int(ln) for ln in changed_lines_by_file[raw_rel] if int(ln) > 0}
+            if not chg_set:
+                continue
+            cov_set = merged_lines.get(norm_rel, set())
+            hit_set = chg_set & cov_set
+            miss_lines = sorted(chg_set - cov_set)
+            total_lines += len(chg_set)
+            covered_lines += len(hit_set)
+            if miss_lines:
+                uncovered_hunks.append({"file": norm_rel, "lines": miss_lines})
+        merged_res["changed_lines_total"] = total_lines
+        merged_res["changed_lines_covered"] = covered_lines
+        merged_res["coverage_pct"] = (
+            round(100.0 * covered_lines / total_lines, 1) if total_lines > 0 else 0.0
+        )
+        merged_res["uncovered_hunks"] = uncovered_hunks
+
+    return merged_res, merged_lines
+
+
 def reset_lsan_probe_cache() -> None:
     """Reset cached LSan ptrace probe result (used by unit tests)."""
     global _LSAN_PROBE_RESULT
@@ -4052,6 +4136,7 @@ class DynamicRunner:
         cov_target_replay_s: dict[str, float] = {}
         prefilter_ran_cov = False
         prefilter_cov_res: dict[str, Any] = {}
+        prefilter_cov_lines: dict[str, set[int]] = {}
         modified_fuzz_targets: set[str] = set()
         for rel in norm_changed:
             if _PURE_FUZZ_CPP_RE.fullmatch(rel):
@@ -4100,6 +4185,11 @@ class DynamicRunner:
             suite_results["fuzz_coverage"] = fc_res
             if fc_res.get("ran"):
                 prefilter_ran_cov = True
+                prefilter_cov_lines = {
+                    _normalize_rel_path(k): set(v)
+                    for k, v in cov_covered_lines.items()
+                    if _normalize_rel_path(k)
+                }
                 raw_replay = fc_res.get("target_replay_s")
                 if isinstance(raw_replay, Mapping):
                     cov_target_replay_s = {
@@ -4368,22 +4458,15 @@ class DynamicRunner:
             )
             if fc_res.get("ran"):
                 if is_refresh and prefilter_cov_res:
-                    fc_res["elapsed_s"] = round(
-                        float(prefilter_cov_res.get("elapsed_s", 0.0) or 0.0)
-                        + float(fc_res.get("elapsed_s", 0.0) or 0.0),
-                        3,
+                    fc_res, cov_covered_lines = _merge_fuzz_coverage_refresh(
+                        prefilter_cov_res,
+                        prefilter_cov_lines,
+                        fc_res,
+                        post_cov_lines,
+                        changed_lines_by_file,
                     )
-                    for meta_key in (
-                        "targets_checked",
-                        "targets_reaching_changed_files",
-                        "targets_filtered_out",
-                        "targets_pinned",
-                        "target_hits",
-                        "prefilter_complete",
-                    ):
-                        if meta_key in prefilter_cov_res:
-                            fc_res[meta_key] = prefilter_cov_res[meta_key]
-                cov_covered_lines = post_cov_lines
+                else:
+                    cov_covered_lines = post_cov_lines
                 suite_results["fuzz_coverage"] = fc_res
                 _log_suite_done(
                     "fuzz_coverage",

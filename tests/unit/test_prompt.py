@@ -793,6 +793,24 @@ class PromptTests(unittest.TestCase):
         ):
             self.assertIn("never echo raw internal XML wrapper tags", judge_prompt)
 
+    def test_scoped_prompt_nudges_preserve_rigor(self) -> None:
+        from bitcoin_review_bot.prompt import REPRO_WRITER_SYSTEM_PROMPT
+
+        # Repro writer fast-skips intractable manual hash-collision/cryptanalytic synthesis
+        self.assertIn("intractable offline cryptanalytic or hash-collision synthesis", REPRO_WRITER_SYSTEM_PROMPT)
+        self.assertIn('"action": "skip"', REPRO_WRITER_SYSTEM_PROMPT)
+
+        # Citation repair stays scoped to flagged mismatches without re-auditing unrelated citations
+        self.assertIn("Do NOT re-audit the PR or re-read unrelated files or unflagged citations", CITATION_REPAIR_SYSTEM_PROMPT)
+
+        # Judge Pass 2 reuses Pass 1 repo verification instead of re-auditing from scratch
+        for rec_prompt in (
+            JUDGE_RECONCILE_SYSTEM_PROMPT,
+            format_judge_reconcile_prompt(pre_merge=True),
+        ):
+            self.assertIn("TOOL EFFICIENCY:", rec_prompt)
+            self.assertIn("already verified the diff and surrounding invariants", rec_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

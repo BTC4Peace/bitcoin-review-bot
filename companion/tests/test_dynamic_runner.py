@@ -3971,6 +3971,103 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(detail.startswith("flake_stress: [OOM-GUARD] Terminated subprocess group (pgid=777)"))
             self.assertIn("feature_s1.py passed", detail)
 
+    def test_fuzz_coverage_post_merge_refresh_unions_prefilter_and_preserves_deferred_cap(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _merge_fuzz_coverage_refresh
+
+        changed_lines = {
+            "src/bitcoind.cpp": {10, 20, 30, 40},
+            "src/init.cpp": {5},
+        }
+        prefilter_res = {
+            "ran": True,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 12.5,
+            "changed_lines_total": 5,
+            "changed_lines_covered": 2,
+            "coverage_pct": 40.0,
+            "uncovered_hunks": [
+                {"file": "src/bitcoind.cpp", "lines": [30, 40]},
+                {"file": "src/init.cpp", "lines": [5]},
+            ],
+            "targets_checked": ["t1", "t2", "t3"],
+            "targets_reaching_changed_files": ["t1", "t2"],
+            "targets_filtered_out": ["t3"],
+            "targets_pinned": ["t1"],
+            "targets_deferred_by_cap": ["t2"],
+            "target_hits": {"t1": 1, "t2": 1, "t3": 0},
+            "prefilter_complete": True,
+            "error": "",
+        }
+        # Pre-filter covered line 10 (from t1) and line 20 (from deferred target t2).
+        prefilter_lines = {"src/bitcoind.cpp": {10, 20}}
+
+        # Post-merge refresh ran only capped target t1 (discovered new line 30, missed t2's line 20).
+        post_res = {
+            "ran": True,
+            "ok": True,
+            "timed_out": False,
+            "elapsed_s": 4.25,
+            "changed_lines_total": 5,
+            "changed_lines_covered": 2,
+            "coverage_pct": 40.0,
+            "uncovered_hunks": [
+                {"file": "src/bitcoind.cpp", "lines": [20, 40]},
+                {"file": "src/init.cpp", "lines": [5]},
+            ],
+            "error": "",
+        }
+        post_lines = {"src/bitcoind.cpp": {10, 30}}
+
+        merged_res, merged_lines = _merge_fuzz_coverage_refresh(
+            prefilter_res,
+            prefilter_lines,
+            post_res,
+            post_lines,
+            changed_lines,
+        )
+        # Union preserves deferred target t2's hit (20) AND adds post-merge hit (30) -> 3/5 (60.0%)
+        self.assertEqual(merged_lines, {"src/bitcoind.cpp": {10, 20, 30}})
+        self.assertEqual(merged_res["changed_lines_total"], 5)
+        self.assertEqual(merged_res["changed_lines_covered"], 3)
+        self.assertEqual(merged_res["coverage_pct"], 60.0)
+        self.assertEqual(
+            merged_res["uncovered_hunks"],
+            [
+                {"file": "src/bitcoind.cpp", "lines": [40]},
+                {"file": "src/init.cpp", "lines": [5]},
+            ],
+        )
+        self.assertEqual(merged_res["targets_deferred_by_cap"], ["t2"])
+        self.assertEqual(merged_res["targets_checked"], ["t1", "t2", "t3"])
+        self.assertEqual(merged_res["targets_filtered_out"], ["t3"])
+        self.assertAlmostEqual(merged_res["elapsed_s"], 16.75, places=3)
+
+        # Even if post-merge only hit 1 line (simulating PR #56 dip from 2 -> 1), union stays >= 2
+        post_dip_res = dict(post_res, changed_lines_covered=1, coverage_pct=20.0)
+        merged_dip, _ = _merge_fuzz_coverage_refresh(
+            prefilter_res,
+            prefilter_lines,
+            post_dip_res,
+            {"src/bitcoind.cpp": {10}},
+            changed_lines,
+        )
+        self.assertEqual(merged_dip["changed_lines_covered"], 2)
+        self.assertEqual(merged_dip["coverage_pct"], 40.0)
+        self.assertEqual(merged_dip["targets_deferred_by_cap"], ["t2"])
+
+        # Empty prefilter_lines (e.g. prefilter export aborted) preserves post_res metrics as-is
+        merged_no_pre, merged_no_pre_lines = _merge_fuzz_coverage_refresh(
+            prefilter_res,
+            {},
+            post_res,
+            post_lines,
+            changed_lines,
+        )
+        self.assertEqual(merged_no_pre["changed_lines_covered"], 2)
+        self.assertEqual(merged_no_pre["targets_deferred_by_cap"], ["t2"])
+        self.assertEqual(merged_no_pre_lines, {"src/bitcoind.cpp": {10, 30}})
+
 
 if __name__ == "__main__":
     unittest.main()

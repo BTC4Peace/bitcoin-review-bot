@@ -2461,6 +2461,9 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("*(repro-verified)*", res_hw.final_markdown)
             self.assertIn("> **Dynamic:** ✅ ctest 10/10 in 2.0s", res_hw.final_markdown)
             self.assertIn("<details>\n<summary>Verified Repro (1 finding)</summary>", res_hw.final_markdown)
+            # Pass 1 [Risk] promoted to [Bug] *(repro-verified)* in Pass 2 must also render as [Bug] in appendix
+            self.assertIn("### 1. [Bug] Off-by-one in `src/txgraph.cpp:1`.", res_hw.final_markdown)
+            self.assertNotIn("### 1. [Risk] Off-by-one in `src/txgraph.cpp:1`.", res_hw.final_markdown)
             self.assertIn("| Repro Verifier |", res_hw.stats_table)
             self.assertIn("| Judge Reconcile |", res_hw.stats_table)
             self.assertTrue(any(ev.startswith("repro:") for ev in res_hw.bot_cycle_events))
@@ -3109,6 +3112,10 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(repair_reqs[0].hard_timeout_s, 240.0)
             self.assertEqual([r.stage_name for r in stub_xhi_sp.requests], ["Judge"])
             self.assertIn("src/init.cpp:32", res_split.final_markdown)
+            self.assertIsNotNone(res_split.citation_repair)
+            assert res_split.citation_repair is not None
+            self.assertTrue(res_split.citation_repair.ok)
+            self.assertEqual(res_split.citation_repair.stage_name, "Judge (Citation Repair)")
 
     def test_repro_verified_appendix_suppressed_when_judge_reconcile_rejects_broken_poc(self) -> None:
         class _BrokenReproWorker:

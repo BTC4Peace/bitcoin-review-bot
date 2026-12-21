@@ -1182,6 +1182,111 @@ class PostReviewTests(unittest.TestCase):
             self.assertEqual(parsed["metadata"]["run_metrics"]["total_tokens"], 6350)
             self.assertEqual(parsed["metadata"]["run_metrics"]["dynamic"]["mutation_killed_func"], 2)
 
+    def test_citation_repair_telemetry_in_stats_bot_stats_and_spike_checks(self) -> None:
+        repair_stage = StageResult(
+            stage_name="Judge (Citation Repair)",
+            backend_name="agy_cli",
+            model="gemini-4-neon-high",
+            body="repaired review",
+            usage=TokenUsage(prompt=700_000, cache_hit=500_000, completion=10_000, reasoning=2_000, total=712_000),
+            elapsed_s=45.0,
+            rounds_used=20,
+            help_wanted=False,
+            ok=True,
+        )
+        pipe_with_repair = PipelineResult(
+            pr_number=56,
+            audit_a=StageResult(
+                stage_name="Audit A",
+                backend_name="ds",
+                model="deepseek",
+                body="draft A",
+                usage=TokenUsage(prompt=100, total=150),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            audit_b=StageResult(
+                stage_name="Audit B",
+                backend_name="agy",
+                model="gem",
+                body="draft B",
+                usage=TokenUsage(prompt=100, total=150),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            judge=StageResult(
+                stage_name="Judge",
+                backend_name="agy",
+                model="gem",
+                body="judge body",
+                usage=TokenUsage(prompt=200, total=250),
+                elapsed_s=2.0,
+                rounds_used=2,
+                help_wanted=False,
+                ok=True,
+            ),
+            citation_repair=repair_stage,
+            final_markdown="> **Risk:** Low | **Triage:** `routine`\n\n## Summary\nClean.\n\nTriage: routine\n",
+        )
+
+        # 1. Deterministic spike hygiene catches Judge (Citation Repair) round/token spikes
+        flags = run_deterministic_review_checks(
+            pipe_with_repair.final_markdown,
+            pipeline_result=pipe_with_repair,
+        )
+        self.assertTrue(
+            any("Token/round spike on Judge (Citation Repair)" in f for f in flags),
+            msg=flags,
+        )
+
+        # 2. _extract_run_metrics includes citation_repair stage and totals
+        metrics = _extract_run_metrics(pipe_with_repair)
+        self.assertIn("citation_repair", metrics["stages"])
+        self.assertEqual(metrics["stages"]["citation_repair"]["rounds"], 20)
+        self.assertEqual(metrics["stages"]["citation_repair"]["total"], 712_000)
+        self.assertEqual(metrics["total_tokens"], 150 + 150 + 250 + 712_000)
+        self.assertEqual(metrics["total_rounds"], 1 + 1 + 2 + 20)
+
+        # 3. <bot_stats> surfaces Judge (Citation Repair) when run, omits when None
+        payload = DiffPayload(
+            base_sha="a" * 40,
+            merge_sha="b" * 40,
+            title="Test",
+            body="Body",
+            diff_stat="1 file changed",
+            diff="diff --git a/src/a.cpp b/src/a.cpp\n+int x = 1;\n",
+            diff_mode="full",
+        )
+        content_with = build_post_review_user_content(
+            pipe_with_repair.final_markdown,
+            pr_number=56,
+            head_sha="b" * 40,
+            pipeline_result=pipe_with_repair,
+            payload=payload,
+        )
+        self.assertIn(
+            "- Judge (Citation Repair): OK | backend=agy_cli | model=gemini-4-neon-high | rounds=20 |",
+            content_with,
+        )
+
+        pipe_no_repair = PipelineResult(
+            pr_number=57,
+            judge=pipe_with_repair.judge,
+            final_markdown=pipe_with_repair.final_markdown,
+        )
+        content_without = build_post_review_user_content(
+            pipe_no_repair.final_markdown,
+            pr_number=57,
+            head_sha="b" * 40,
+            pipeline_result=pipe_no_repair,
+            payload=payload,
+        )
+        self.assertNotIn("Judge (Citation Repair):", content_without)
+
 
 if __name__ == "__main__":
     unittest.main()

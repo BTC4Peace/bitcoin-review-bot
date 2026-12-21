@@ -48,6 +48,10 @@ _BOOST_SUITE_RE = re.compile(
     r"\bBOOST_(?:FIXTURE_TEST_SUITE|AUTO_TEST_SUITE)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
 )
 _DIFF_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_STANDALONE_PROCESS_EXIT_RE = re.compile(
+    r"^\s*(?:(?:std)?::)?(?:exit|_Exit|_exit|abort|quick_exit|terminate)"
+    r"\s*\(\s*(?:[+-]?\d+|[A-Za-z_][A-Za-z0-9_:]*)?\s*\)\s*;\s*(?://.*|/\*.*\*/\s*)?$"
+)
 
 _CPP_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh")
 _HIGH_RISK_PREFIXES = (
@@ -165,10 +169,25 @@ def extract_diff_changed_lines(
     return {k: v for k, v in changed.items() if v}
 
 
+def _read_worktree_lines(worktree_dir: Path | None, rel: str) -> list[str] | None:
+    if worktree_dir is None:
+        return None
+    try:
+        wt_resolved = worktree_dir.resolve()
+        cand = (worktree_dir / rel).resolve()
+        if not cand.is_relative_to(wt_resolved) or not cand.is_file():
+            return None
+        return cand.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
 def write_diff_filtered_lcov(
     lcov_path: Path,
     changed_lines_by_file: Mapping[str, set[int] | Sequence[int]],
     cov_covered_lines: Mapping[str, set[int] | Sequence[int]] | None = None,
+    *,
+    worktree_dir: Path | None = None,
 ) -> Path:
     """Write a synthetic LCOV .info file restricted strictly to changed PR lines (and covered lines if known)."""
     lcov_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +204,17 @@ def write_diff_filtered_lcov(
             target_lines = sorted(changed_set & cov_set)
         else:
             target_lines = sorted(changed_set)
+        if worktree_dir is not None and target_lines:
+            src_lines = _read_worktree_lines(worktree_dir, rel)
+            if src_lines is not None:
+                target_lines = [
+                    ln
+                    for ln in target_lines
+                    if not (
+                        1 <= ln <= len(src_lines)
+                        and _STANDALONE_PROCESS_EXIT_RE.match(src_lines[ln - 1])
+                    )
+                ]
         if not target_lines:
             continue
         lines_out.append(f"SF:{rel}")
@@ -552,7 +582,12 @@ def run_mutation_test(
 
         effective_cov = _filter_cov_for_mutation(changed_lines_by_file, cov_covered_lines)
         coverage_guided = bool(effective_cov)
-        write_diff_filtered_lcov(lcov_path, changed_lines_by_file, effective_cov or None)
+        write_diff_filtered_lcov(
+            lcov_path,
+            changed_lines_by_file,
+            effective_cov or None,
+            worktree_dir=mutation_wt,
+        )
         if not lcov_path.read_text(encoding="utf-8").strip():
             # Zero covered changed lines (or empty LCOV) -> no mutants to generate.
             res = _default_mutation_result(coverage_guided=coverage_guided)

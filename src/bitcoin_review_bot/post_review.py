@@ -503,6 +503,7 @@ def run_deterministic_review_checks(
             ("Audit B", pipeline_result.audit_b),
             ("Test Auditor", pipeline_result.test_auditor),
             ("Judge", pipeline_result.judge),
+            ("Judge (Citation Repair)", pipeline_result.citation_repair),
         )
         for label, stage in stage_items:
             if stage is None:
@@ -676,6 +677,7 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
         ("audit_b", pipeline_result.audit_b),
         ("test_auditor", pipeline_result.test_auditor),
         ("judge", pipeline_result.judge),
+        ("citation_repair", pipeline_result.citation_repair),
     ):
         if stage is not None:
             stages[key] = _stage_metrics_dict(
@@ -1075,6 +1077,10 @@ def build_post_review_user_content(
         stats_lines.append(_format_stage_stats_line("Audit B", pipeline_result.audit_b))
         stats_lines.append(_format_stage_stats_line("Test Auditor", pipeline_result.test_auditor))
         stats_lines.append(_format_stage_stats_line("Judge", pipeline_result.judge))
+        if pipeline_result.citation_repair is not None:
+            stats_lines.append(
+                _format_stage_stats_line("Judge (Citation Repair)", pipeline_result.citation_repair)
+            )
         repro_res = pipeline_result.repro_result
         if repro_res is not None:
             stats_lines.append(

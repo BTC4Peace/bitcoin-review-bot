@@ -980,6 +980,152 @@ class ReproVerifyTests(unittest.TestCase):
         # Lone backtick must fall back cleanly to non-empty severity title
         self.assertEqual(_clean_finding_title("`", "Bug"), "Bug finding")
 
+    def test_extract_skips_since_previous_review_and_deduplicates_candidates(self) -> None:
+        # 1. Bullets inside ## Since Previous Review (including subheadings) are skipped,
+        #    so the same finding in a substantive section is only extracted once and
+        #    historical Addressed bullets never trigger repro verification.
+        delta_review = (
+            "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+            "> **Findings:** Uncaught filesystem exception in `src/bitcoind.cpp:250`.\n\n"
+            "## Since Previous Review\n"
+            "### Addressed\n"
+            "- **`[Bug]`** Fixed prior null dereference in `src/net.cpp:99`.\n"
+            "### Still Open\n"
+            "- **`[Bug]`** Uncaught `std::filesystem::path` exception in `AppInit` (`src/bitcoind.cpp:250`).\n\n"
+            "## Summary\n"
+            "- Refactors daemon startup path handling.\n\n"
+            "## Code Quality & Test Coverage\n"
+            "- **`[Bug]`** Uncaught `std::filesystem::path` exception in `AppInit` at `src/bitcoind.cpp:250`: "
+            "invalid UTF-8 datadir argument terminates `bitcoind` before error reporting.\n\n"
+            "Triage: help-wanted\n"
+        )
+        cands = extract_candidate_repro_findings(delta_review, None, max_findings=2)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["severity"], "Bug")
+        self.assertIn("invalid UTF-8 datadir argument", cands[0]["text"])
+        self.assertNotIn("src/net.cpp:99", cands[0]["text"])
+
+        # Only a bullet inside ## Since Previous Review -> has_top_level_repro_candidate is False
+        only_delta = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "## Since Previous Review\n"
+            "- **`[Bug]`** Addressed prior bug in `src/net.cpp:99`.\n\n"
+            "## Summary\n- Clean.\n\n"
+            "Triage: routine\n"
+        )
+        self.assertFalse(has_top_level_repro_candidate(only_delta))
+
+        # 2. Cross-section duplicate outside ## Since Previous Review collapses to the richer bullet
+        #    and promotes severity to Bug if either copy is [Bug].
+        cross_section_dup = (
+            "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+            "## Summary\n"
+            "- **`[Risk]`** Uncaught `fs::path` exception in `AppInit` (`src/bitcoind.cpp:250`).\n\n"
+            "## Security, P2P & DoS\n"
+            "- **`[Bug]`** `AppInit` leaves `fs::path` exception uncaught at `src/bitcoind.cpp:250` "
+            "when given malformed locale bytes on startup.\n"
+            "- **`[Risk]`** Silent truncation in `ParsePort` at `src/netbase.cpp:88`.\n\n"
+            "Triage: help-wanted\n"
+        )
+        deduped = extract_candidate_repro_findings(cross_section_dup, None, max_findings=3)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(deduped[0]["severity"], "Bug")
+        self.assertIn("malformed locale bytes", deduped[0]["text"])
+        self.assertEqual(deduped[1]["severity"], "Risk")
+        self.assertIn("ParsePort", deduped[1]["text"])
+
+        # 3. Two distinct bugs on the SAME file:line and function MUST NOT be merged
+        same_line_distinct = (
+            "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+            "## Security, P2P & DoS\n"
+            "- **`[Bug]`** Integer overflow in `ComputeFee` at `src/fee.cpp:42`.\n"
+            "- **`[Bug]`** Unchecked nullptr dereference in `ComputeFee` at `src/fee.cpp:42`.\n\n"
+            "Triage: help-wanted\n"
+        )
+        distinct = extract_candidate_repro_findings(same_line_distinct, None, max_findings=2)
+        self.assertEqual(len(distinct), 2)
+        self.assertIn("Integer overflow", distinct[0]["title"])
+        self.assertIn("Unchecked nullptr dereference", distinct[1]["title"])
+
+        # 4. Two findings in the same file at disjoint explicit line numbers MUST NOT be merged
+        disjoint_lines_same_file = (
+            "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+            "## Security, P2P & DoS\n"
+            "- **`[Bug]`** Fuzz crash 1 in `src/txgraph.cpp:10`.\n"
+            "- **`[Risk]`** Fuzz crash 2 in `src/txgraph.cpp:20`.\n\n"
+            "Triage: help-wanted\n"
+        )
+        disjoint = extract_candidate_repro_findings(disjoint_lines_same_file, None, max_findings=2)
+        self.assertEqual(len(disjoint), 2)
+
+    def test_verified_repro_appendix_syncs_severity_on_pass2_upgrade(self) -> None:
+        # 1. Single Risk promoted to [Bug] *(repro-verified)* in Judge Pass 2 -> appendix shows [Bug]
+        summary_one = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            results=(
+                ReproFindingResult(
+                    finding_title="Deprecation warning omitted in `walletcreatefundedpsbt`",
+                    severity="Risk",
+                    mode="functional_py",
+                    outcome="REPRODUCED_REGRESSION",
+                    repro_command="python3 test/functional/audit_repro_tmp.py",
+                    test_code="print('repro')\n",
+                ),
+            ),
+        )
+        pass2_upgraded = (
+            "> **Risk:** Medium | **Triage:** `help-wanted`\n\n"
+            "## Code Quality & Test Coverage\n"
+            "- **`[Bug]`** *(repro-verified)* `walletcreatefundedpsbt` omits deprecation warning.\n\n"
+            "Triage: help-wanted\n"
+        )
+        md_synced = format_verified_repro_details_markdown(
+            summary_one,
+            reconciled_body=pass2_upgraded,
+        )
+        self.assertIn("### 1. [Bug] Deprecation warning omitted in `walletcreatefundedpsbt`", md_synced)
+        self.assertNotIn("### 1. [Risk]", md_synced)
+
+        # Without reconciled_body, original severity is preserved
+        md_default = format_verified_repro_details_markdown(summary_one)
+        self.assertIn("### 1. [Risk] Deprecation warning omitted in `walletcreatefundedpsbt`", md_default)
+
+        # 2. Multi-finding mixed: finding 1 upgraded to Bug, finding 2 kept as Risk
+        summary_two = ReproVerificationSummary(
+            ran=True,
+            verified_count=2,
+            results=(
+                ReproFindingResult(
+                    finding_title="Signed integer overflow in `CalculateFee` (`src/policy/fees.cpp:90`)",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="REPRODUCED_REGRESSION",
+                    test_code="BOOST_CHECK(false);\n",
+                ),
+                ReproFindingResult(
+                    finding_title="Stale cache entry in `ClearMempool` (`src/txmempool.cpp:410`)",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="REPRODUCED_NEW_API",
+                    test_code="BOOST_CHECK(false);\n",
+                ),
+            ),
+        )
+        pass2_mixed = (
+            "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+            "## Security, P2P & DoS\n"
+            "- **`[Bug]`** *(repro-verified)* Signed integer overflow in `CalculateFee` at `src/policy/fees.cpp:90`.\n"
+            "- **`[Risk]`** *(repro-verified)* Stale cache entry in `ClearMempool` at `src/txmempool.cpp:410`.\n\n"
+            "Triage: help-wanted\n"
+        )
+        md_mixed = format_verified_repro_details_markdown(
+            summary_two,
+            reconciled_body=pass2_mixed,
+        )
+        self.assertIn("### 1. [Bug] Signed integer overflow in `CalculateFee`", md_mixed)
+        self.assertIn("### 2. [Risk] Stale cache entry in `ClearMempool`", md_mixed)
+
 
 if __name__ == "__main__":
     unittest.main()
