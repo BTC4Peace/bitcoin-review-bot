@@ -1118,7 +1118,7 @@ def format_citation_issues_compact(
     cap = max(1, int(max_items))
     parts: list[str] = []
     for issue in issues[:cap]:
-        tag = issue.kind
+        tag: str = issue.kind
         if issue.kind == "symbol_mismatch":
             sym_m = _MISMATCH_SYMBOL_RE.search(issue.detail)
             sym_part = f":{sym_m.group(1)}" if sym_m else ""
