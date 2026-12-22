@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -407,6 +408,72 @@ class CiDiffMutateTests(unittest.TestCase):
         self.assertEqual([m.line for m in dm.select_mutants_even(mutants, 1)], [1])
         self.assertEqual(len(dm.select_mutants_even(mutants, 500)), 200)
         self.assertEqual(dm.select_mutants_even(mutants, 0), [])
+
+    def test_negative_memory_limit_rejected_and_posix_oom_mutant_killed(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            dm.main(["--full", "src/bitcoin_review_bot/prompt.py", "--memory-limit-mb", "-1"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        if os.name != "posix":
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "src" / "bitcoin_review_bot").mkdir(parents=True)
+            (repo / "tests" / "unit").mkdir(parents=True)
+            (repo / "src" / "bitcoin_review_bot" / "__init__.py").write_text("", encoding="utf-8")
+            (repo / "src" / "bitcoin_review_bot" / "alloc_loop.py").write_text(
+                textwrap.dedent(
+                    """\
+                    def scan(n: int) -> int:
+                        out = []
+                        i = 0
+                        while i < n:
+                            out.append(i)
+                            i = i + 1
+                        return len(out)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (repo / "tests" / "unit" / "test_alloc_loop.py").write_text(
+                textwrap.dedent(
+                    """\
+                    import unittest
+                    from bitcoin_review_bot.alloc_loop import scan
+
+                    class AllocTests(unittest.TestCase):
+                        def test_scan(self) -> None:
+                            self.assertEqual(scan(5), 5)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            json_path = Path(tmp) / "out.json"
+            rc = dm.main(
+                [
+                    "--repo-root",
+                    str(repo),
+                    "--full",
+                    "src/bitcoin_review_bot/alloc_loop.py",
+                    "--max-mutants",
+                    "10",
+                    "--workers",
+                    "2",
+                    "--timeout",
+                    "15",
+                    "--memory-limit-mb",
+                    "256",
+                    "--json-out",
+                    str(json_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertTrue(data["baseline_ok"])
+            arith_res = [r for r in data["results"] if r["operator"] == "arith"]
+            self.assertEqual(len(arith_res), 1)
+            self.assertEqual(arith_res[0]["status"], "KILLED")
 
 
 if __name__ == "__main__":

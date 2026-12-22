@@ -18,10 +18,25 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+DEFAULT_MUTANT_MEMORY_LIMIT_MB = 1024
+_POSIX_RLIMIT_BOOTSTRAP = (
+    "import resource, runpy, sys\n"
+    "lim = int(sys.argv[1])\n"
+    "try:\n"
+    "    _cur_s, cur_h = resource.getrlimit(resource.RLIMIT_AS)\n"
+    "    eff = lim if cur_h < 0 else min(lim, cur_h)\n"
+    "    resource.setrlimit(resource.RLIMIT_AS, (eff, cur_h))\n"
+    "except (AttributeError, OSError, ValueError):\n"
+    "    pass\n"
+    "sys.argv = ['unittest', *sys.argv[2:]]\n"
+    "runpy.run_module('unittest', run_name='__main__')\n"
+)
 
 ELIGIBLE_ROOTS: tuple[str, ...] = (
     "src/bitcoin_review_bot/",
@@ -693,29 +708,62 @@ def _build_pythonpath_env(pkg_root: Path) -> dict[str, str]:
     return env
 
 
-def _run_unittest_file(repo_root: Path, test_rel: str, env: dict[str, str], timeout_s: float) -> int:
+def _run_unittest_file(
+    repo_root: Path,
+    test_rel: str,
+    env: dict[str, str],
+    timeout_s: float,
+    *,
+    memory_limit_mb: int = 0,
+) -> int:
     test_path = repo_root / test_rel
-    cmd = [
-        sys.executable,
-        "-m",
-        "unittest",
+    unittest_args = [
         "discover",
         "-s",
         str(test_path.parent),
         "-p",
         test_path.name,
     ]
-    proc = subprocess.run(
+    if os.name == "posix" and memory_limit_mb > 0:
+        cmd = [
+            sys.executable,
+            "-c",
+            _POSIX_RLIMIT_BOOTSTRAP,
+            str(int(memory_limit_mb) * 1024 * 1024),
+            *unittest_args,
+        ]
+    else:
+        cmd = [sys.executable, "-m", "unittest", *unittest_args]
+    proc = subprocess.Popen(
         cmd,
         cwd=str(repo_root),
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout_s,
-        check=False,
+        start_new_session=(os.name == "posix"),
     )
-    return proc.returncode
+    try:
+        proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            killpg = getattr(os, "killpg", None)
+            if killpg is not None:
+                try:
+                    killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5.0)
+        except Exception:
+            pass
+        raise
+    return int(proc.returncode if proc.returncode is not None else 1)
 
 
 def check_baselines(
@@ -747,6 +795,8 @@ def evaluate_mutant(
     spec: MutantSpec,
     target_tests: list[str],
     timeout_s: float,
+    *,
+    memory_limit_mb: int = DEFAULT_MUTANT_MEMORY_LIMIT_MB,
 ) -> MutantResult:
     started = time.monotonic()
     pkg_dir_name = get_package_dir_name(spec.rel_path)
@@ -768,7 +818,13 @@ def evaluate_mutant(
         env = _build_pythonpath_env(tmp_pkg_dir)
         for test_rel in target_tests:
             try:
-                rc = _run_unittest_file(repo_root, test_rel, env, timeout_s)
+                rc = _run_unittest_file(
+                    repo_root,
+                    test_rel,
+                    env,
+                    timeout_s,
+                    memory_limit_mb=memory_limit_mb,
+                )
             except subprocess.TimeoutExpired:
                 status = "TIMEOUT"
                 break
@@ -865,6 +921,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-mutants", type=int, default=30, help="Maximum mutants to execute (default: 30).")
     parser.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4).")
     parser.add_argument("--timeout", type=float, default=45.0, help="Per-mutant unittest timeout in seconds.")
+    parser.add_argument(
+        "--memory-limit-mb",
+        type=int,
+        default=DEFAULT_MUTANT_MEMORY_LIMIT_MB,
+        help=f"Per-mutant POSIX virtual memory limit in MiB (default: {DEFAULT_MUTANT_MEMORY_LIMIT_MB}; 0 disables).",
+    )
     parser.add_argument("--summary-file", default="", help="Optional Markdown summary output file.")
     parser.add_argument("--json-out", default="", help="Optional JSON diagnostics output file.")
     parser.add_argument("--repo-root", default="", help="Optional repository root override.")
@@ -881,6 +943,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--workers must be positive")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.memory_limit_mb < 0:
+        parser.error("--memory-limit-mb must be non-negative")
 
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parents[1]
     full_rel = normalize_rel_path(args.full) if args.full else ""
@@ -1023,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
                 spec,
                 file_tests[spec.rel_path],
                 args.timeout,
+                memory_limit_mb=args.memory_limit_mb,
             )
             for spec in selected
         ]
