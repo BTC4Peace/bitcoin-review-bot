@@ -14,8 +14,10 @@ from pathlib import Path
 from bitcoin_audit_worker.git_sync import GitCloneManager
 from bitcoin_audit_worker.rag_engine import RagEngine
 from bitcoin_audit_worker.server import (
+    MAX_CONCURRENT_CONNECTIONS,
     MAX_REQUEST_BYTES,
     WorkerConfig,
+    WorkerHTTPServer,
     build_server,
     normalize_ip,
     parse_args,
@@ -873,6 +875,10 @@ class TestWorkerServer(unittest.TestCase):
             cfg_bad_fj = parse_args(["--functional-jobs", "6"])
             self.assertIsNone(cfg_bad_fj.flake_jobs)
             self.assertEqual(cfg_bad_fj.to_dynamic_config().flake_jobs, 2)
+
+    def test_worker_http_server_listen_backlog_exceeds_default_and_concurrency_cap(self) -> None:
+        self.assertGreaterEqual(WorkerHTTPServer.request_queue_size, MAX_CONCURRENT_CONNECTIONS)
+        self.assertGreaterEqual(WorkerHTTPServer.request_queue_size, 64)
 
 
 if __name__ == "__main__":

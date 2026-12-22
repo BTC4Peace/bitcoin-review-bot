@@ -322,6 +322,9 @@ class WorkerHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    # Raise TCP listen backlog above stdlib's default of 5 so concurrent
+    # health/API bursts do not trigger kernel SYN drops and 1-3s retransmits.
+    request_queue_size = max(64, MAX_CONCURRENT_CONNECTIONS)
 
     def __init__(
         self,
