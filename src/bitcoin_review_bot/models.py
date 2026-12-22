@@ -274,6 +274,7 @@ class PipelineResult:
     repro_result: ReproVerificationSummary | None = None
     security_hold: bool = False
     security_hold_reason: str = ""
+    security_hold_reasons: tuple[str, ...] = ()
     private_repro_path: Path | None = None
     citation_repair: StageResult | None = None
 

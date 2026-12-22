@@ -592,10 +592,177 @@ class TestReproCalibrationMatrix(unittest.TestCase):
         self.assertIn("heap-buffer-overflow", rr["crash_signature"])
         self.assertEqual(
             rr["repro_command"],
-            "bin/test_bitcoin --run_test=validation_tests/audit_repro_matrix --log_level=test_suite",
+            "bin/test_bitcoin --run_test=validation_tests/audit_repro_matrix --log_level=message",
         )
         self.assertEqual(mock_build.call_count, 2)
         self.assertEqual(mock_exec.call_count, 2)
+
+    def test_boost_exit_201_normal_failure_strips_disabled_spam_and_uses_log_level_message(self) -> None:
+        disabled_spam = "".join(
+            f'test/streams_tests.cpp({20 + i}): Test suite "disabled_suite_{i}" is skipped because disabled\n'
+            f'wallet/test/db_tests.cpp({61 + i}): Test case "disabled_suite_{i}/case_{i}" is skipped because disabled\n'
+            f'unknown location(0): Test suite "unknown_disabled_{i}" is skipped because disabled\n'
+            f'Test suite "bare_disabled_{i}" is skipped because disabled\n'
+            for i in range(200)
+        )
+        head_out = (
+            "Running 1 test case...\n"
+            + disabled_spam
+            + 'src/test/validation_tests.cpp(99): error: in "validation_tests/audit_repro_matrix": '
+            "check expected == actual has failed [1 != 2]\n"
+            + disabled_spam
+            + '*** 1 failure is detected in the test module "Bitcoin Core Test Suite"\n'
+        )
+        base_out = disabled_spam + "*** No errors detected\n"
+        res, _mock_build, mock_exec, _ = self._run_matrix_case(
+            exec_side_effect=[
+                (201, head_out, False, 0.2),
+                (0, base_out, False, 0.2),
+            ],
+        )
+        self.assertEqual(res["status"], "completed")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "REPRODUCED_REGRESSION")
+        self.assertFalse(rr["deterministic_security_sensitive"])
+        self.assertEqual(rr["crash_signature"], "")
+        self.assertEqual(
+            rr["repro_command"],
+            "bin/test_bitcoin --run_test=validation_tests/audit_repro_matrix --log_level=message",
+        )
+        self.assertIn("--log_level=message", mock_exec.call_args_list[0].args[0])
+        self.assertIn("--log_level=message", mock_exec.call_args_list[1].args[0])
+        self.assertNotIn("is skipped because disabled", rr["head_result"]["output_tail"])
+        self.assertIn("check expected == actual has failed", rr["head_result"]["output_tail"])
+        self.assertNotIn("is skipped because disabled", rr["base_result"]["output_tail"])
+        self.assertIn("*** No errors detected", rr["base_result"]["output_tail"])
+
+    def test_boost_exit_201_memory_access_violation_remains_fail_closed(self) -> None:
+        segv_out = (
+            "Running 1 test case...\n"
+            'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+            "memory access violation at address: 0x00000000: no mapping at fault address\n"
+            '*** 1 failure is detected in the test module "Bitcoin Core Test Suite"\n'
+        )
+        res, _mock_build, _mock_exec, _ = self._run_matrix_case(
+            exec_side_effect=[
+                (201, segv_out, False, 0.2),
+                (0, "*** No errors detected\n", False, 0.2),
+            ],
+        )
+        self.assertEqual(res["status"], "completed")
+        rr = res["repro_result"]
+        self.assertEqual(rr["outcome"], "REPRODUCED_REGRESSION")
+        self.assertTrue(rr["deterministic_security_sensitive"])
+        self.assertIn("memory access violation", rr["crash_signature"].lower())
+
+    def test_boost_exit_201_hardware_signal_fatal_errors_remain_fail_closed(self) -> None:
+        hardware_fault_cases = (
+            (
+                "signal_intdiv",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "signal: integer divide by zero\n",
+                "integer divide by zero",
+            ),
+            (
+                "signal_illopc",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "signal: illegal opcode\n",
+                "illegal opcode",
+            ),
+            (
+                "signal_fltdiv",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "signal: floating point divide by zero\n",
+                "signal: floating point divide by zero",
+            ),
+            (
+                "seh_intdiv_without_signal_prefix",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "integer divide by zero\n",
+                "integer divide by zero",
+            ),
+            (
+                "seh_illopc_without_signal_prefix",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "illegal opcode\n",
+                "illegal opcode",
+            ),
+            (
+                "seh_illegal_instruction",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "illegal instruction\n",
+                "illegal instruction",
+            ),
+            (
+                "seh_stack_overflow",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "stack overflow\n",
+                "stack overflow",
+            ),
+        )
+        for label, fault_line, expected_substr in hardware_fault_cases:
+            with self.subTest(fault=label):
+                fault_out = (
+                    "Running 1 test case...\n"
+                    + fault_line
+                    + '*** 1 failure is detected in the test module "Bitcoin Core Test Suite"\n'
+                )
+                res, _mock_build, _mock_exec, _ = self._run_matrix_case(
+                    exec_side_effect=[
+                        (201, fault_out, False, 0.2),
+                        (0, "*** No errors detected\n", False, 0.2),
+                    ],
+                )
+                self.assertEqual(res["status"], "completed")
+                rr = res["repro_result"]
+                self.assertEqual(rr["outcome"], "REPRODUCED_REGRESSION")
+                self.assertTrue(rr["deterministic_security_sensitive"])
+                self.assertIn(expected_substr, rr["crash_signature"].lower())
+
+        # Normal BOOST_REQUIRE / BOOST_FAIL / BOOST_CHECK failures (even if their message mentions
+        # "signal:", "integer divide by zero", or "illegal opcode") must NOT trigger crash signatures,
+        # and a passing rc=0 base run mentioning those phrases in log output must remain passed.
+        non_crash_201_cases = (
+            (
+                "boost_require_critical_check",
+                'src/test/validation_tests.cpp(120): fatal error: in "validation_tests/audit_repro_matrix": '
+                "critical check actual == expected has failed [0 != 1]\n",
+            ),
+            (
+                "boost_require_message_with_signal_prefix",
+                'src/test/validation_tests.cpp(121): fatal error: in "validation_tests/audit_repro_matrix": '
+                "signal: expected validation notification was not emitted\n",
+            ),
+            (
+                "boost_check_mentions_intdiv_and_illegal_opcode",
+                'src/test/validation_tests.cpp(122): error: in "validation_tests/audit_repro_matrix": '
+                "check integer divide by zero and illegal opcode guard has failed\n",
+            ),
+            (
+                "boost_non_crash_sigxcpu",
+                'unknown location(0): fatal error: in "validation_tests/audit_repro_matrix": '
+                "signal: SIGXCPU (CPU time limit exceeded)\n",
+            ),
+        )
+        for label, fail_line in non_crash_201_cases:
+            with self.subTest(non_crash_201=label):
+                fail_out = (
+                    "Running 1 test case...\n"
+                    + fail_line
+                    + '*** 1 failure is detected in the test module "Bitcoin Core Test Suite"\n'
+                )
+                res_req, _mock_build, _mock_exec, _ = self._run_matrix_case(
+                    exec_side_effect=[
+                        (201, fail_out, False, 0.2),
+                        (0, "verified illegal opcode and integer divide by zero guards\n*** No errors detected\n", False, 0.2),
+                    ],
+                )
+                self.assertEqual(res_req["status"], "completed")
+                rr_req = res_req["repro_result"]
+                self.assertEqual(rr_req["outcome"], "REPRODUCED_REGRESSION")
+                self.assertTrue(rr_req["base_result"]["passed"])
+                self.assertFalse(rr_req["deterministic_security_sensitive"])
+                self.assertEqual(rr_req["crash_signature"], "")
 
     def test_reproduced_new_api_boost_base_compile_error(self) -> None:
         res, mock_build, mock_exec, _ = self._run_matrix_case(
@@ -930,6 +1097,207 @@ class TestSecurityFloorAndSanitizerEnv(unittest.TestCase):
             changed_files=["src/rpc/misc.cpp"],
         )
         self.assertFalse(sec_rpc_assert)
+
+        # 4. Boost-caught hardware-signal fatal errors on high-risk file -> fail-closed True
+        for boost_crash_line, expected_tok in (
+            (
+                'unknown location(0): fatal error: in "suite/case": Memory Access Violation at address: 0x0',
+                "memory access violation",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": signal: integer divide by zero',
+                "integer divide by zero",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": signal: illegal opcode',
+                "illegal opcode",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": signal: illegal operand',
+                "signal: illegal operand",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": integer divide by zero',
+                "integer divide by zero",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": illegal opcode',
+                "illegal opcode",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": illegal instruction',
+                "illegal instruction",
+            ),
+            (
+                'unknown location(0): fatal error: in "suite/case": stack overflow',
+                "stack overflow",
+            ),
+            (
+                'unknown location:0: fatal error: in "suite/case": signal: floating point divide by zero',
+                "floating point divide by zero",
+            ),
+            (
+                'fatal error: in "suite/case": signal: privileged opcode',
+                "privileged opcode",
+            ),
+        ):
+            with self.subTest(boost_crash=expected_tok):
+                sec_b, reason_b, sig_b = classify_repro_security_floor(
+                    "REPRODUCED_REGRESSION",
+                    head_output=boost_crash_line,
+                    changed_files=["src/validation.cpp"],
+                )
+                self.assertTrue(sec_b)
+                self.assertIn("src/validation.cpp", reason_b)
+                self.assertIn(expected_tok, sig_b.lower())
+
+        # 5. Normal BOOST_CHECK / BOOST_REQUIRE / BOOST_FAIL / C++ exceptions / non-crash Boost signals stay False
+        for non_crash_line in (
+            'src/test/validation_tests.cpp(42): error: in "validation_tests/case": check a == b has failed',
+            'src/test/validation_tests.cpp(43): fatal error: in "validation_tests/case": critical check a == b has failed',
+            'src/test/validation_tests.cpp(44): fatal error: in "validation_tests/case": critical check signal_ok has failed',
+            'src/test/validation_tests.cpp(45): fatal error: in "validation_tests/case": unexpected signal mismatch',
+            'src/test/validation_tests.cpp(46): fatal error: in "validation_tests/case": signal: expected block connected notification',
+            'src/test/validation_tests.cpp(47): error: in "validation_tests/case": check integer divide by zero guard failed',
+            'src/test/validation_tests.cpp(48): fatal error: in "validation_tests/case": critical check integer divide by zero guard has failed',
+            'src/test/script_tests.cpp(49): error: in "script_tests/case": expected illegal opcode error',
+            'src/test/script_tests.cpp(50): fatal error: in "script_tests/case": illegal opcode',
+            'unknown location(0): fatal error: in "validation_tests/case": std::runtime_error: invalid block',
+            'unknown location(0): fatal error: in "validation_tests/case": std::runtime_error: integer divide by zero',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGPIPE (broken pipe)',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGALRM (timeout while executing function)',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGXCPU (CPU time limit exceeded)',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGXFSZ (file size limit exceeded)',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGCLD, si_code: 1',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGUSR1',
+            'unknown location(0): fatal error: in "validation_tests/case": signal: SIGQUIT',
+        ):
+            with self.subTest(non_crash=non_crash_line):
+                sec_nc, reason_nc, sig_nc = classify_repro_security_floor(
+                    "REPRODUCED_REGRESSION",
+                    head_output=non_crash_line,
+                    changed_files=["src/validation.cpp"],
+                )
+                self.assertFalse(sec_nc)
+                self.assertEqual(reason_nc, "")
+                self.assertEqual(sig_nc, "")
+
+    def test_signal_crash_note_strict_fatal_signals_and_boost_disabled_strip(self) -> None:
+        from bitcoin_audit_worker.proc_utils import strip_boost_disabled_lines
+        from bitcoin_audit_worker.repro_runner import _POSIX_SIGNAL_NAMES, _signal_crash_note
+
+        # All 7 fatal POSIX crash signals (direct negative rc and shell-encoded 128 + sig)
+        for sig, name in _POSIX_SIGNAL_NAMES.items():
+            note_neg = _signal_crash_note(-sig)
+            self.assertEqual(note_neg, f"Process terminated by signal {name} ({sig}, exit {-sig})")
+            note_shell = _signal_crash_note(128 + sig)
+            self.assertEqual(
+                note_shell,
+                f"Process terminated by signal {name} ({sig}, exit {128 + sig})",
+            )
+
+        # Boost.Test exit codes (200/201), 255, boundary values, and non-crash signals must NOT classify as crash
+        for non_crash_rc in (
+            0,
+            1,
+            2,
+            128,
+            129,  # SIGHUP
+            130,  # SIGINT
+            137,  # SIGKILL
+            141,  # SIGPIPE
+            143,  # SIGTERM
+            192,  # upper boundary (signal 64)
+            193,
+            200,  # Boost.Test exit_exception_failure
+            201,  # Boost.Test exit_test_failure (was misclassified as signal 73)
+            255,
+            -1,
+            -2,   # SIGINT
+            -9,   # SIGKILL / OOM guard
+            -13,  # SIGPIPE
+            -15,  # SIGTERM
+            -73,
+        ):
+            with self.subTest(rc=non_crash_rc):
+                self.assertEqual(_signal_crash_note(non_crash_rc), "")
+
+        # strip_boost_disabled_lines removes bare & compiler-prefixed disabled spam while preserving real lines
+        self.assertEqual(strip_boost_disabled_lines(""), "")
+        clean_sample = "Running 1 test case...\nAssertion failed\n"
+        self.assertEqual(strip_boost_disabled_lines(clean_sample), clean_sample)
+
+        should_strip = (
+            'Test suite "addrman_tests" is skipped because disabled',
+            '  Test case "addrman_tests/simple" is skipped because disabled.  ',
+            'test/streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            'wallet/test/db_tests.cpp(61): Test suite "db_tests" is skipped because disabled',
+            '  src/test/net_tests.cpp(15): Test case "net_tests/c1" is skipped because disabled.  ',
+            './test/streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            '../src/test/streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            'streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            '/data/worktrees/dynamic/src/test/streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            '/Users/Jane Doe/bitcoin/src/test/streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            r'C:\work\bitcoin\src\test\streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            'C:/Program Files (x86)/bitcoin/src/test/db_tests.cpp(61): Test case "db_tests/c2" is skipped because disabled',
+            r'\\buildsrv\share\bitcoin\src\test\streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled',
+            'unknown location(0): Test suite "Master Test Suite" is skipped because disabled',
+            'unknown location(0): Test case "foo_tests/bar" is skipped because disabled.',
+        )
+        for line in should_strip:
+            with self.subTest(strip_line=line):
+                self.assertEqual(strip_boost_disabled_lines(line + "\n"), "")
+                self.assertEqual(strip_boost_disabled_lines(line + "\r\n"), "")
+                self.assertEqual(strip_boost_disabled_lines(line), "")
+
+        should_keep = (
+            "Running 1 test case...",
+            'Test case "other_tests/keep" is skipped because precondition failed',
+            'test/streams_tests.cpp(20): Test case "other_tests/keep" is skipped because precondition failed',
+            'src/test/foo_tests.cpp(12): error: in "foo_tests/c": check x == y failed',
+            'src/test/foo_tests.cpp(13): fatal error: in "foo_tests/c": critical check failed',
+            'test/streams_tests.cpp(20): error: in "s/c": Test suite "x" is skipped because disabled',
+            'unknown location(0): fatal error: in "s/c": Test suite "x" is skipped because disabled',
+            'error: test/streams_tests.cpp(20): Test suite "x" is skipped because disabled',
+            'error in test/streams_tests.cpp(20): Test suite "x" is skipped because disabled',
+            'fatal error in test/streams_tests.cpp(20): Test suite "x" is skipped because disabled',
+            '[ERROR] test/streams_tests.cpp(20): Test suite "x" is skipped because disabled',
+            'Assertion failed at test/streams_tests.cpp(20): Test suite "x" is skipped because disabled',
+            'error(20): Test suite "x" is skipped because disabled',
+            'fatal error: Test suite "x" is skipped because disabled',
+            '(20): Test suite "missing_path" is skipped because disabled',
+            r'C:\(20): Test suite "empty_drive_path" is skipped because disabled',
+            'C:foo.cpp(20): Test suite "missing_drive_slash" is skipped because disabled',
+            '/(20): Test suite "slash_only" is skipped because disabled',
+            'test/streams_tests.cpp/(20): Test suite "trailing_slash" is skipped because disabled',
+            'test/streams_tests.cpp (20): Test suite "space_before_paren" is skipped because disabled',
+            'test/streams_tests.cpp(abc): Test suite "non_numeric_line" is skipped because disabled',
+            'test/streams_tests.cpp(20): Test suite "extra" is skipped because disabled (note)',
+        )
+        for line in should_keep:
+            with self.subTest(keep_line=line):
+                self.assertEqual(strip_boost_disabled_lines(line + "\n"), line + "\n")
+
+        mixed = (
+            "Running 1 test case...\r\n"
+            'test/streams_tests.cpp(20): Test suite "streams_tests" is skipped because disabled\r\n'
+            'wallet/test/db_tests.cpp(61): Test suite "db_tests" is skipped because disabled\n'
+            'unknown location(0): Test suite "unknown_suite" is skipped because disabled\n'
+            'Test suite "addrman_tests" is skipped because disabled\r\n'
+            '  Test case "addrman_tests/simple" is skipped because disabled.  \n'
+            'Test case "other_tests/keep" is skipped because precondition failed\n'
+            'src/test/foo_tests.cpp(12): error: check x == y failed\n'
+            'unknown location(0): fatal error: in "foo_tests/bar": Test suite "x" is skipped because disabled\n'
+            'Test suite "wallet_tests" is skipped because disabled'
+        )
+        stripped = strip_boost_disabled_lines(mixed)
+        self.assertEqual(
+            stripped,
+            "Running 1 test case...\r\n"
+            'Test case "other_tests/keep" is skipped because precondition failed\n'
+            'src/test/foo_tests.cpp(12): error: check x == y failed\n'
+            'unknown location(0): fatal error: in "foo_tests/bar": Test suite "x" is skipped because disabled\n',
+        )
 
     def test_build_sanitizer_env_scrubs_secrets_and_preserves_sanitizer_and_ccache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

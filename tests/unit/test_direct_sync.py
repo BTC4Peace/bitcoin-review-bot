@@ -8081,6 +8081,72 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(patched_pr_bodies, [expected_clean])
             self.assertFalse(pr56["draft"])
 
+    def test_handle_security_hold_preserves_semicolon_reasons_without_shattering(self) -> None:
+        from bitcoin_review_bot.direct_sync import _handle_security_hold
+        from bitcoin_review_bot.models import ReproVerificationSummary
+        from bitcoin_review_bot.repro_verify import load_private_repro_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() { return 0; }\n"}, "Base")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            combined_reason = "Crash in src/net.cpp: SIGSEGV; Remote P2P DoS; affects mainnet"
+            held_res = PipelineResult(
+                pr_number=121,
+                final_markdown="## Summary\nHold body\nTriage: help-wanted\n",
+                help_wanted=True,
+                ok=True,
+                repro_result=ReproVerificationSummary(
+                    ran=True,
+                    verified_count=1,
+                    security_hold=True,
+                    security_hold_reasons=(combined_reason,),
+                ),
+                security_hold=True,
+                security_hold_reason=combined_reason,
+                security_hold_reasons=(combined_reason,),
+            )
+            state: dict[str, Any] = {"held_security_reviews": []}
+            state_path = root / "work" / "direct_sync_state.json"
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.DiscordWebhookNotifier.notify_security_hold", return_value=True),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                _daily, _proc, hold_id, md_path = _handle_security_hold(
+                    cfg,
+                    source_kind="p2_target_pr",
+                    pr_number=121,
+                    base_sha=c0,
+                    head_sha=c0,
+                    title="PR #121",
+                    url="https://github.com/example-org/example-repo/pull/121",
+                    ref_label="example-org/example-repo#121",
+                    result=held_res,
+                    publish_metadata={"pr_number": 121},
+                    state=state,
+                    state_path=state_path,
+                    daily_count=0,
+                    processed_new=0,
+                    notifier=None,
+                    secrets=(),
+                )
+            bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
+            self.assertEqual(bundle["security_hold_reasons"], [combined_reason])
+            md_text = md_path.read_text(encoding="utf-8")
+            sec_section = md_text.split("## Security Hold Reasons\n", 1)[1].split("\n\n## ", 1)[0]
+            self.assertEqual(sec_section.splitlines(), [f"- {combined_reason}"])
+
 
 if __name__ == "__main__":
     unittest.main()

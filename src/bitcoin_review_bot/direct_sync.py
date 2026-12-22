@@ -71,6 +71,7 @@ from bitcoin_review_bot.pipeline import run_preflight_checks, run_review_pipelin
 from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
 from bitcoin_review_bot.repro_verify import (
     HOLD_ID_RE,
+    collect_security_hold_reasons,
     generate_hold_id,
     load_private_repro_bundle,
     persist_private_repro_bundle,
@@ -3920,17 +3921,7 @@ def _handle_security_hold(
     hold_id = generate_hold_id(pr_number=pr_number, head_sha=head_sha)
     effective_secrets = _collect_post_review_secrets(cfg, secrets, notifier=notifier)
 
-    reasons: list[str] = []
-    if result.repro_result is not None:
-        for item in result.repro_result.security_hold_reasons:
-            cleaned = str(item or "").strip()
-            if cleaned and cleaned not in reasons:
-                reasons.append(cleaned)
-    if result.security_hold_reason and result.security_hold_reason.strip():
-        for part in result.security_hold_reason.split("; "):
-            cleaned = part.strip()
-            if cleaned and cleaned not in reasons:
-                reasons.append(cleaned)
+    reasons = collect_security_hold_reasons(result)
 
     eff_target_repo = target_repo or (
         cfg.direct_sync.target_repo if cfg.direct_sync is not None else cfg.repository.owner_repo

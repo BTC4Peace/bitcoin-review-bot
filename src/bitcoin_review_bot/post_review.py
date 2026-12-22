@@ -40,6 +40,7 @@ from bitcoin_review_bot.prompt import (
     _TRIAGE_RE,
     _VERDICT_RISK_LINE_RE,
 )
+from bitcoin_review_bot.repro_verify import collect_security_hold_reasons
 
 POST_REVIEW_AUDITOR_PROMPT = """You are an independent **Post-Review QA & Meta-Reviewer** auditing an already-published pull request review produced by `bitcoin-review-bot`.
 
@@ -1129,7 +1130,7 @@ def build_post_review_user_content(
             stats_lines.append("Security hold: True")
         hold_reason = (
             pipeline_result.security_hold_reason
-            or ("; ".join(repro_res.security_hold_reasons) if repro_res is not None else "")
+            or "; ".join(collect_security_hold_reasons(pipeline_result))
         )
         if hold_reason:
             stats_lines.append(f"Security hold reason: {hold_reason}")

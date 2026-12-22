@@ -31,6 +31,7 @@ from bitcoin_audit_worker.mutation_runner import (
     is_high_risk_cpp_path,
     is_production_cpp_path,
 )
+from bitcoin_audit_worker.proc_utils import strip_boost_disabled_lines
 
 logger = logging.getLogger("bitcoin_audit_worker.repro")
 
@@ -237,6 +238,22 @@ _CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"use-after-poison"),
     re.compile(r"use-after-return"),
     re.compile(r"stack-use-after-scope"),
+    re.compile(r"memory access violation", re.IGNORECASE),
+    re.compile(
+        r'^[ \t]*(?:unknown location(?:\(0\)|:0):[ \t]+)?'
+        r'fatal error:?[ \t]+in[ \t]+"[^"\r\n]+":[ \t]*signal:[ \t]*'
+        r'(?!(?-i:SIG(?!(?:ABRT|BUS|FPE|ILL|SEGV|SYS|TRAP)\b)[A-Z0-9_]+\b))'
+        r'(?!SIG(?:ALRM|CHLD|CLD|CONT|HUP|INT|IO|KILL|PIPE|POLL|PROF|PWR|QUIT|STOP|TERM|TSTP|TTIN|TTOU|URG|USR1|USR2|VTALRM|WINCH|XCPU|XFSZ)\b)\S',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'^[ \t]*(?:unknown location(?:\(0\)|:0):[ \t]+)?'
+        r'fatal error:?[ \t]+in[ \t]+"[^"\r\n]+":[ \t]*'
+        r'(?:integer divide by zero|integer overflow|floating point divide by zero|'
+        r'illegal opcode|illegal instruction|privileged instruction|'
+        r'stack overflow|data misalignment|array bounds exceeded)\b',
+        re.IGNORECASE,
+    ),
     re.compile(r"Process terminated by signal"),
 )
 
@@ -1353,20 +1370,20 @@ _POSIX_SIGNAL_NAMES: dict[int, str] = {
 
 
 def _signal_crash_note(rc: int) -> str:
-    """Return a crash signature line if returncode indicates termination by fatal signal."""
+    """Return a crash signature line if returncode indicates termination by a fatal crash signal."""
     if rc == _OOM_GUARD_RETURN_CODE:
         return ""
     sig: int | None = None
     if rc < 0:
         sig = -rc
-    elif rc > 128:
+    elif 128 < rc <= 192:
         sig = rc - 128
     if sig is None:
         return ""
     sig_name = _POSIX_SIGNAL_NAMES.get(sig)
-    if sig_name:
-        return f"Process terminated by signal {sig_name} ({sig}, exit {rc})"
-    return f"Process terminated by signal {sig} (exit {rc})"
+    if not sig_name:
+        return ""
+    return f"Process terminated by signal {sig_name} ({sig}, exit {rc})"
 
 
 def classify_repro_security_floor(
@@ -2027,7 +2044,7 @@ def run_repro_verification(
 
             repro_command = (
                 f"bin/test_bitcoin --run_test={suite_name}/{validated['test_case_name']} "
-                "--log_level=test_suite"
+                "--log_level=message"
             )
             b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
                 wt=wt,
@@ -2072,7 +2089,7 @@ def run_repro_verification(
             head_cmd = [
                 str(test_bin),
                 f"--run_test={suite_name}/{validated['test_case_name']}",
-                "--log_level=test_suite",
+                "--log_level=message",
             ]
             head_env = env
         else:
@@ -2158,7 +2175,11 @@ def run_repro_verification(
             timeout_s=min(single_timeout_s, max(1.0, rem)),
             low_priority=True,
         )
-        head_out_scan = head_out
+        head_out_scan = (
+            strip_boost_disabled_lines(head_out)
+            if validated["mode"] == "boost_unit"
+            else head_out
+        )
         if head_tmp is not None:
             node_stderr = _collect_node_stderrs(head_tmp)
             if node_stderr:
@@ -2181,7 +2202,7 @@ def run_repro_verification(
                 head_out_full=head_out_scan,
                 effective_changed=effective_changed,
                 top_status="failed",
-                top_error=_tail_utf8(head_out),
+                top_error=_tail_utf8(head_out_scan),
             )
         if timed_out:
             return _finish_normal(
@@ -2437,7 +2458,7 @@ def run_repro_verification(
             base_cmd = [
                 str(test_bin),
                 f"--run_test={base_suite}/{validated['test_case_name']}",
-                "--log_level=test_suite",
+                "--log_level=message",
             ]
             base_run_env = base_env
         else:
@@ -2526,7 +2547,11 @@ def run_repro_verification(
             timeout_s=min(single_timeout_s, max(1.0, rem)),
             low_priority=True,
         )
-        base_out_scan = base_out
+        base_out_scan = (
+            strip_boost_disabled_lines(base_out)
+            if validated["mode"] == "boost_unit"
+            else base_out
+        )
         if base_tmp is not None:
             base_node_stderr = _collect_node_stderrs(base_tmp)
             if base_node_stderr:
@@ -2550,7 +2575,7 @@ def run_repro_verification(
                 base_out_full=base_out_scan,
                 effective_changed=effective_changed,
                 top_status="failed",
-                top_error=_tail_utf8(base_out),
+                top_error=_tail_utf8(base_out_scan),
             )
         if b_timed_out:
             return _finish_normal(

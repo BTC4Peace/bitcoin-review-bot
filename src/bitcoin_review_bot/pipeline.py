@@ -1697,6 +1697,7 @@ def run_review_pipeline(
         repro_result=repro_summary,
         security_hold=security_hold,
         security_hold_reason=security_hold_reason,
+        security_hold_reasons=tuple(hold_reasons_acc),
         private_repro_path=private_repro_path,
         citation_repair=repair_res,
     )

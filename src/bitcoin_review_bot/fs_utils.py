@@ -119,6 +119,39 @@ def truncate_utf8(
     return head + suffix
 
 
+def truncate_utf8_tail(
+    text: str,
+    max_bytes: int,
+    prefix: str = "[truncated]...\n",
+) -> str:
+    """Keep the last <= `max_bytes` UTF-8 bytes of `text` without splitting multibyte codepoints."""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    prefix_bytes = len(prefix.encode("utf-8"))
+    if max_bytes <= prefix_bytes:
+        tail = encoded[-max_bytes:]
+        start = 0
+        while start < len(tail) and (tail[start] & 0xC0) == 0x80:
+            start += 1
+        return tail[start:].decode("utf-8", errors="replace")
+    budget = max_bytes - prefix_bytes
+    tail = encoded[-budget:]
+    start = 0
+    while start < len(tail) and (tail[start] & 0xC0) == 0x80:
+        start += 1
+    body = tail[start:].decode("utf-8", errors="replace").lstrip()
+    if not body:
+        tail_full = encoded[-max_bytes:]
+        start_full = 0
+        while start_full < len(tail_full) and (tail_full[start_full] & 0xC0) == 0x80:
+            start_full += 1
+        return tail_full[start_full:].decode("utf-8", errors="replace")
+    return prefix + body
+
+
 def _find_closing_backticks(line: str, start: int, tick_len: int) -> int:
     """Return index immediately after the next exact-length backtick run, or -1 if unclosed."""
     i = start
@@ -412,4 +445,5 @@ __all__ = [
     "strip_code_fences",
     "strip_details_blocks",
     "truncate_utf8",
+    "truncate_utf8_tail",
 ]

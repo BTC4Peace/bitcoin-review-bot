@@ -21,11 +21,13 @@ from bitcoin_review_bot.fs_utils import (
     strip_code_fences,
     strip_details_blocks,
     truncate_utf8,
+    truncate_utf8_tail,
 )
 from bitcoin_review_bot.git_ops import escape_tags, format_audit_user_content
 from bitcoin_review_bot.models import (
     DiffPayload,
     DynamicVerificationResult,
+    PipelineResult,
     PullRequestInfo,
     ReproFindingResult,
     ReproVerificationSummary,
@@ -173,6 +175,7 @@ _RAND_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 _strip_details_blocks = strip_details_blocks
 _truncate_utf8 = truncate_utf8
+_truncate_utf8_tail = truncate_utf8_tail
 
 
 def _fence_for_text(text: str) -> str:
@@ -904,36 +907,89 @@ def _build_repro_fix_user_content(
     )
 
 
+def _first_nonblank(*candidates: str) -> str:
+    """Return the first candidate containing non-whitespace text, or empty string."""
+    for candidate in candidates:
+        if candidate and candidate.strip():
+            return candidate
+    return ""
+
+
+def _format_runtime_summary(label: str, detail: str, max_bytes: int = 1000) -> str:
+    """Format '<label>: <detail>' keeping the tail of `detail` within `max_bytes` UTF-8 bytes."""
+    header = f"{label}: "
+    header_bytes = len(header.encode("utf-8"))
+    detail_budget = max(0, max_bytes - header_bytes)
+    if detail_budget <= 0:
+        return _truncate_utf8(header.rstrip(), max_bytes)
+    trimmed = detail.rstrip() if detail.strip() else detail
+    return header + _truncate_utf8_tail(trimmed, detail_budget)
+
+
 def _summarize_head_result(worker_res: WorkerReproResult, extra_secrets: Sequence[str]) -> str:
     if not worker_res.ok and not worker_res.ran:
-        return redact_secrets(worker_res.error or "Worker unavailable", extra_secrets)
+        return redact_secrets(_first_nonblank(worker_res.error, "Worker unavailable"), extra_secrets)
     if not worker_res.head_compile_ok:
-        detail = worker_res.head_error_tail or worker_res.error or "compile failed"
-        return redact_secrets(_truncate_utf8(f"compile error: {detail}", 1000), extra_secrets)
+        detail = redact_secrets(
+            _first_nonblank(worker_res.head_error_tail, worker_res.error, "compile failed"),
+            extra_secrets,
+        )
+        return _truncate_utf8(f"compile error: {detail}", 1000)
     if worker_res.head_timed_out or worker_res.outcome == "TIMEOUT":
-        detail = worker_res.head_output_tail or worker_res.head_error_tail or worker_res.error or "timed out"
-        return redact_secrets(_truncate_utf8(f"timed out: {detail}", 1000), extra_secrets)
+        detail = redact_secrets(
+            _first_nonblank(
+                worker_res.head_output_tail,
+                worker_res.head_error_tail,
+                worker_res.error,
+                "timed out",
+            ),
+            extra_secrets,
+        )
+        return _format_runtime_summary("timed out", detail, 1000)
     if worker_res.head_passed:
-        detail = worker_res.head_output_tail or "passed (rc=0)"
-        return redact_secrets(_truncate_utf8(f"passed: {detail}", 1000), extra_secrets)
-    detail = worker_res.head_output_tail or worker_res.head_error_tail or worker_res.error or "failed"
-    return redact_secrets(_truncate_utf8(f"failed: {detail}", 1000), extra_secrets)
+        detail = redact_secrets(
+            _first_nonblank(worker_res.head_output_tail, "passed (rc=0)"),
+            extra_secrets,
+        )
+        return _format_runtime_summary("passed", detail, 1000)
+    detail = redact_secrets(
+        _first_nonblank(
+            worker_res.head_output_tail,
+            worker_res.head_error_tail,
+            worker_res.error,
+            "failed",
+        ),
+        extra_secrets,
+    )
+    return _format_runtime_summary("failed", detail, 1000)
 
 
 def _summarize_base_result(worker_res: WorkerReproResult, extra_secrets: Sequence[str]) -> str:
     if not worker_res.base_ran:
         return ""
     if not worker_res.base_compile_ok:
-        detail = worker_res.base_error_tail or "compile failed (PR-added API)"
-        return redact_secrets(_truncate_utf8(f"compile error: {detail}", 1000), extra_secrets)
+        detail = redact_secrets(
+            _first_nonblank(worker_res.base_error_tail, "compile failed (PR-added API)"),
+            extra_secrets,
+        )
+        return _truncate_utf8(f"compile error: {detail}", 1000)
     if worker_res.base_timed_out:
-        detail = worker_res.base_output_tail or worker_res.base_error_tail or "timed out"
-        return redact_secrets(_truncate_utf8(f"timed out: {detail}", 1000), extra_secrets)
+        detail = redact_secrets(
+            _first_nonblank(worker_res.base_output_tail, worker_res.base_error_tail, "timed out"),
+            extra_secrets,
+        )
+        return _format_runtime_summary("timed out", detail, 1000)
     if worker_res.base_passed:
-        detail = worker_res.base_output_tail or "passed (rc=0)"
-        return redact_secrets(_truncate_utf8(f"passed: {detail}", 1000), extra_secrets)
-    detail = worker_res.base_output_tail or worker_res.base_error_tail or "failed"
-    return redact_secrets(_truncate_utf8(f"failed: {detail}", 1000), extra_secrets)
+        detail = redact_secrets(
+            _first_nonblank(worker_res.base_output_tail, "passed (rc=0)"),
+            extra_secrets,
+        )
+        return _format_runtime_summary("passed", detail, 1000)
+    detail = redact_secrets(
+        _first_nonblank(worker_res.base_output_tail, worker_res.base_error_tail, "failed"),
+        extra_secrets,
+    )
+    return _format_runtime_summary("failed", detail, 1000)
 
 
 def _combine_security_reason(
@@ -1094,9 +1150,10 @@ def run_repro_verification_loop(
         # Monotonic security flags across initial spec and all compile-fix retries.
         any_spec_sec = bool(cur_spec.get("security_sensitive", False))
         spec_sec_reasons: list[str] = []
-        init_spec_reason = str(cur_spec.get("security_reason") or "").strip()
-        if init_spec_reason:
-            spec_sec_reasons.append(init_spec_reason)
+        if any_spec_sec:
+            init_spec_reason = str(cur_spec.get("security_reason") or "").strip()
+            if init_spec_reason:
+                spec_sec_reasons.append(init_spec_reason)
         any_det_sec = False
         det_sec_reasons: list[str] = []
 
@@ -1240,10 +1297,12 @@ def run_repro_verification_loop(
                             f"Malformed compile-fix repro writer JSON: {exc}", extra_secrets
                         )
                         break
-                    any_spec_sec |= bool(fixed_spec.get("security_sensitive", False))
-                    fix_spec_reason = str(fixed_spec.get("security_reason") or "").strip()
-                    if fix_spec_reason and fix_spec_reason not in spec_sec_reasons:
-                        spec_sec_reasons.append(fix_spec_reason)
+                    fix_is_sec = bool(fixed_spec.get("security_sensitive", False))
+                    any_spec_sec |= fix_is_sec
+                    if fix_is_sec:
+                        fix_spec_reason = str(fixed_spec.get("security_reason") or "").strip()
+                        if fix_spec_reason and fix_spec_reason not in spec_sec_reasons:
+                            spec_sec_reasons.append(fix_spec_reason)
                     if fixed_spec["action"] == "skip":
                         final_outcome = "SKIPPED"
                         override_head_summary = redact_secrets(
@@ -1312,10 +1371,19 @@ def run_repro_verification_loop(
         security_sensitive = bool((reproduced or final_outcome == "TIMEOUT") and (any_det_sec or any_spec_sec))
         security_reason = ""
         if security_sensitive:
+            final_det_reason = (
+                final_worker_res.deterministic_security_reason
+                if (final_worker_res is not None and final_worker_res.deterministic_security_sensitive)
+                else ""
+            )
+            final_spec_reason = (
+                str(cur_spec.get("security_reason") or "").strip()
+                if bool(cur_spec.get("security_sensitive", False))
+                else ""
+            )
             security_reason = _combine_security_reason(
-                "; ".join(det_sec_reasons)
-                or (final_worker_res.deterministic_security_reason if final_worker_res is not None else ""),
-                "; ".join(spec_sec_reasons) or str(cur_spec.get("security_reason") or ""),
+                "; ".join(det_sec_reasons) or final_det_reason,
+                "; ".join(spec_sec_reasons) or final_spec_reason,
                 title,
                 final_outcome,
                 extra_secrets,
@@ -1402,7 +1470,7 @@ def run_repro_verification_loop(
         pre_existing_count=pre_existing_count,
         inconclusive_count=inconclusive_count,
         security_hold=bool(security_hold_reasons),
-        security_hold_reasons=tuple(security_hold_reasons),
+        security_hold_reasons=tuple(dict.fromkeys(security_hold_reasons)),
         writer_usage=writer_usage,
         writer_elapsed_s=writer_elapsed_s,
         writer_rounds=writer_rounds,
@@ -1637,6 +1705,28 @@ def format_verified_repro_details_markdown(
     )
 
 
+def collect_security_hold_reasons(result: PipelineResult) -> list[str]:
+    """Collect deduplicated security hold reasons without splitting on '; '."""
+    reasons: list[str] = []
+    for item in result.security_hold_reasons:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in reasons:
+            reasons.append(cleaned)
+    if reasons:
+        return reasons
+
+    if result.repro_result is not None:
+        for item in result.repro_result.security_hold_reasons:
+            cleaned = str(item or "").strip()
+            if cleaned and cleaned not in reasons:
+                reasons.append(cleaned)
+
+    raw_reason = str(result.security_hold_reason or "").strip()
+    if raw_reason and raw_reason not in reasons and raw_reason != "; ".join(reasons):
+        reasons.append(raw_reason)
+    return reasons
+
+
 def generate_hold_id(*, pr_number: int | None, head_sha: str) -> str:
     """Generate a validated HOLD_ID matching HOLD_ID_RE."""
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1712,11 +1802,14 @@ def persist_private_repro_bundle(
     md_path = out_dir / f"{hold_id}.md"
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    redacted_reasons = [
-        redact_secrets(str(r), extra_secrets)
-        for r in security_hold_reasons
-        if str(r).strip()
-    ]
+    redacted_reasons: list[str] = []
+    for r in security_hold_reasons:
+        cleaned = str(r or "").strip()
+        if not cleaned:
+            continue
+        redacted = redact_secrets(cleaned, extra_secrets).strip()
+        if redacted and redacted not in redacted_reasons:
+            redacted_reasons.append(redacted)
     verified_repro_md = ""
     serialized_results: list[dict[str, Any]] = []
     if repro_summary is not None:

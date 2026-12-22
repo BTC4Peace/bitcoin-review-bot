@@ -1126,6 +1126,547 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertIn("### 1. [Bug] Signed integer overflow in `CalculateFee`", md_mixed)
         self.assertIn("### 2. [Risk] Stale cache entry in `ClearMempool`", md_mixed)
 
+    def test_truncate_utf8_tail_and_runtime_vs_compile_result_summaries(self) -> None:
+        from bitcoin_review_bot.fs_utils import truncate_utf8_tail
+        from bitcoin_review_bot.repro_verify import _summarize_base_result, _summarize_head_result
+
+        # 1. truncate_utf8_tail boundary cases
+        self.assertEqual(truncate_utf8_tail("", 100), "")
+        self.assertEqual(truncate_utf8_tail("abc", 0), "")
+        self.assertEqual(truncate_utf8_tail("short text", 100), "short text")
+        tail_res = truncate_utf8_tail("HEAD_MARKER\n" + ("x" * 200) + "\nTAIL_ASSERTION", 60)
+        self.assertTrue(tail_res.startswith("[truncated]...\n"))
+        self.assertTrue(tail_res.endswith("TAIL_ASSERTION"))
+        self.assertLessEqual(len(tail_res.encode("utf-8")), 60)
+
+        # Multibyte UTF-8 cut safety
+        emoji_str = "prefix-" + ("€" * 100) + "-END"
+        emoji_tail = truncate_utf8_tail(emoji_str, 40)
+        self.assertLessEqual(len(emoji_tail.encode("utf-8")), 40)
+        self.assertTrue(emoji_tail.endswith("-END"))
+        self.assertNotIn("\ufffd", emoji_tail)
+
+        # max_bytes <= prefix length
+        tiny_tail = truncate_utf8_tail("abcdef" + "€" * 5, 5)
+        self.assertLessEqual(len(tiny_tail.encode("utf-8")), 5)
+        self.assertNotIn("\ufffd", tiny_tail)
+
+        # Whitespace-only tail falls back cleanly without returning empty
+        ws_tail = truncate_utf8_tail("HEADER" + (" " * 80), 30)
+        self.assertEqual(len(ws_tail.encode("utf-8")), 30)
+
+        # 2. _summarize_head_result & _summarize_base_result:
+        #    runtime states use tail truncation; compile error keeps head truncation
+        secret = "ghp_tail_summary_secret_98765"
+        long_runtime_out = (
+            "EARLY_LOG_NOISE\n"
+            + ("verbose line\n" * 200)
+            + f"token={secret}\n"
+            + "FINAL_ASSERTION: expected 42 got 0"
+        )
+        long_compile_err = (
+            "FIRST_COMPILER_ERROR: src/txgraph.cpp:12: error: undeclared 'foo'\n"
+            + ("note: candidate overload...\n" * 200)
+            + "LAST_CASCADE_NOTE"
+        )
+
+        # Head failed -> tail kept, secret redacted, <= 1000 bytes
+        head_fail = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="REPRODUCED_REGRESSION",
+                head_compile_ok=True,
+                head_passed=False,
+                head_output_tail=long_runtime_out,
+            ),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(head_fail.startswith("failed: [truncated]...\n"))
+        self.assertIn("FINAL_ASSERTION: expected 42 got 0", head_fail)
+        self.assertNotIn("EARLY_LOG_NOISE", head_fail)
+        self.assertNotIn(secret, head_fail)
+        self.assertIn("[REDACTED]", head_fail)
+        self.assertLessEqual(len(head_fail.encode("utf-8")), 1000)
+
+        # Head timed out -> tail kept
+        head_to = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="TIMEOUT",
+                head_compile_ok=True,
+                head_timed_out=True,
+                head_output_tail=long_runtime_out,
+            ),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(head_to.startswith("timed out: [truncated]...\n"))
+        self.assertIn("FINAL_ASSERTION: expected 42 got 0", head_to)
+        self.assertLessEqual(len(head_to.encode("utf-8")), 1000)
+
+        # Head passed -> tail kept
+        head_pass = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="NOT_REPRODUCED",
+                head_compile_ok=True,
+                head_passed=True,
+                head_output_tail=long_runtime_out,
+            ),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(head_pass.startswith("passed: [truncated]...\n"))
+        self.assertIn("FINAL_ASSERTION: expected 42 got 0", head_pass)
+        self.assertLessEqual(len(head_pass.encode("utf-8")), 1000)
+
+        # Head compile error -> head kept
+        head_ce = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="COMPILE_ERROR",
+                head_compile_ok=False,
+                head_error_tail=long_compile_err,
+            ),
+            extra_secrets=(),
+        )
+        self.assertTrue(head_ce.startswith("compile error: FIRST_COMPILER_ERROR:"))
+        self.assertNotIn("LAST_CASCADE_NOTE", head_ce)
+        self.assertLessEqual(len(head_ce.encode("utf-8")), 1000)
+
+        # Base failed / timed out / passed -> tail kept; base compile error -> head kept
+        base_fail = _summarize_base_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                base_ran=True,
+                base_compile_ok=True,
+                base_passed=False,
+                base_output_tail=long_runtime_out,
+            ),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(base_fail.startswith("failed: [truncated]...\n"))
+        self.assertIn("FINAL_ASSERTION: expected 42 got 0", base_fail)
+        self.assertNotIn(secret, base_fail)
+        self.assertLessEqual(len(base_fail.encode("utf-8")), 1000)
+
+        base_to = _summarize_base_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                base_ran=True,
+                base_compile_ok=True,
+                base_timed_out=True,
+                base_output_tail=long_runtime_out,
+            ),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(base_to.startswith("timed out: [truncated]...\n"))
+        self.assertIn("FINAL_ASSERTION: expected 42 got 0", base_to)
+
+        base_pass = _summarize_base_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                base_ran=True,
+                base_compile_ok=True,
+                base_passed=True,
+                base_output_tail=long_runtime_out,
+            ),
+            extra_secrets=(secret,),
+        )
+        self.assertTrue(base_pass.startswith("passed: [truncated]...\n"))
+        self.assertIn("FINAL_ASSERTION: expected 42 got 0", base_pass)
+
+        base_ce = _summarize_base_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                base_ran=True,
+                base_compile_ok=False,
+                base_error_tail=long_compile_err,
+            ),
+            extra_secrets=(),
+        )
+        self.assertTrue(base_ce.startswith("compile error: FIRST_COMPILER_ERROR:"))
+        self.assertNotIn("LAST_CASCADE_NOTE", base_ce)
+
+        # Whitespace-only output tail falls through to error tail / default label
+        head_ws_fallback = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="REPRODUCED_REGRESSION",
+                head_compile_ok=True,
+                head_passed=False,
+                head_output_tail="\n   \n",
+                head_error_tail="actual stderr failure detail",
+            ),
+            extra_secrets=(),
+        )
+        self.assertEqual(head_ws_fallback, "failed: actual stderr failure detail")
+
+        base_ws_fallback = _summarize_base_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                base_ran=True,
+                base_compile_ok=True,
+                base_passed=True,
+                base_output_tail="  \n\t\n",
+            ),
+            extra_secrets=(),
+        )
+        self.assertEqual(base_ws_fallback, "passed: passed (rc=0)")
+
+        # Trailing blank lines exceeding 1,000 bytes must not starve out the real assertion
+        trailing_blanks_out = (
+            "EARLY_NOISE\n"
+            + ("filler line\n" * 100)
+            + "REAL_ASSERTION: expected 1 got 2\n"
+            + ("\n" * 1200)
+        )
+        head_trailing = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="REPRODUCED_REGRESSION",
+                head_compile_ok=True,
+                head_passed=False,
+                head_output_tail=trailing_blanks_out,
+            ),
+            extra_secrets=(),
+        )
+        self.assertIn("REAL_ASSERTION: expected 1 got 2", head_trailing)
+        self.assertLessEqual(len(head_trailing.encode("utf-8")), 1000)
+
+    def test_non_security_rationale_does_not_bleed_and_monotonicity_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = _make_cfg(tmp_path, max_findings=1, max_retries=2)
+            pr = _make_pr(121)
+            payload = _make_payload()
+            judge_body = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+                "- **`[Bug]`** *(code-reading)* Bug in `src/txgraph.cpp:10`.\n\n"
+                "Triage: help-wanted\n"
+            )
+
+            # 1. Non-security spec + deterministic floor hold -> non-security rationale must NOT bleed
+            spec_nonsec = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bleed1",
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": False,
+                    "security_reason": "Not a remote DoS; local unit-test-only behavioral bug",
+                }
+            )
+            summary1 = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend([_writer_stage_ok(spec_nonsec)]),
+                worker_client=_StubReproWorker(
+                    [
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="PRE_EXISTING",
+                            mode="boost_unit",
+                            deterministic_security_sensitive=True,
+                            deterministic_security_reason="Pre-existing failure reproduced in production source src/txgraph.cpp",
+                        )
+                    ]
+                ),
+            )
+            self.assertTrue(summary1.security_hold)
+            self.assertEqual(
+                summary1.security_hold_reasons,
+                ("Pre-existing failure reproduced in production source src/txgraph.cpp",),
+            )
+            self.assertNotIn("Not a remote DoS", summary1.results[0].security_reason)
+
+            # 2. Initial spec security_sensitive=True -> compile-fix retry flips to False with rationale:
+            #    monotonicity stays True, retry's non-security rationale must NOT bleed
+            spec_sec = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bleed2",
+                    "test_code": "bad();",
+                    "security_sensitive": True,
+                    "security_reason": "Remote P2P crash via malformed tx package",
+                }
+            )
+            spec_retry_false = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bleed2",
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": False,
+                    "security_reason": "Not actually exploitable; local test quirk",
+                }
+            )
+            summary2 = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend(
+                    [_writer_stage_ok(spec_sec), _writer_stage_ok(spec_retry_false)]
+                ),
+                worker_client=_StubReproWorker(
+                    [
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="COMPILE_ERROR",
+                            head_compile_ok=False,
+                            head_error_tail="undeclared bad",
+                        ),
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="REPRODUCED_REGRESSION",
+                            mode="boost_unit",
+                            head_compile_ok=True,
+                            head_passed=False,
+                            base_ran=True,
+                            base_passed=True,
+                        ),
+                    ]
+                ),
+            )
+            self.assertTrue(summary2.security_hold)
+            self.assertTrue(summary2.results[0].security_sensitive)
+            self.assertEqual(
+                summary2.security_hold_reasons,
+                ("Remote P2P crash via malformed tx package",),
+            )
+            self.assertNotIn("Not actually exploitable", summary2.results[0].security_reason)
+
+            # 3. Initial spec security_sensitive=True with EMPTY reason -> retry flips to False with rationale:
+            #    final fallback must NOT grab retry's non-security rationale
+            spec_sec_empty = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bleed3",
+                    "test_code": "bad();",
+                    "security_sensitive": True,
+                    "security_reason": "",
+                }
+            )
+            summary3 = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend(
+                    [_writer_stage_ok(spec_sec_empty), _writer_stage_ok(spec_retry_false)]
+                ),
+                worker_client=_StubReproWorker(
+                    [
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="COMPILE_ERROR",
+                            head_compile_ok=False,
+                            head_error_tail="undeclared bad",
+                        ),
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="REPRODUCED_REGRESSION",
+                            mode="boost_unit",
+                            head_compile_ok=True,
+                            head_passed=False,
+                            base_ran=True,
+                            base_passed=True,
+                        ),
+                    ]
+                ),
+            )
+            self.assertTrue(summary3.security_hold)
+            self.assertNotIn("Not actually exploitable", summary3.results[0].security_reason)
+            self.assertIn("Security-sensitive repro (REPRODUCED_REGRESSION)", summary3.results[0].security_reason)
+
+            # 4. Initial spec False -> retry flips to True: only retry's reason kept
+            spec_retry_true = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_bleed4",
+                    "test_code": "BOOST_CHECK(false);",
+                    "security_sensitive": True,
+                    "security_reason": "Confirmed remote heap OOB",
+                }
+            )
+            summary4 = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend(
+                    [_writer_stage_ok(spec_nonsec), _writer_stage_ok(spec_retry_true)]
+                ),
+                worker_client=_StubReproWorker(
+                    [
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="COMPILE_ERROR",
+                            head_compile_ok=False,
+                            head_error_tail="undeclared bad",
+                        ),
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="REPRODUCED_REGRESSION",
+                            mode="boost_unit",
+                            head_compile_ok=True,
+                            head_passed=False,
+                            base_ran=True,
+                            base_passed=True,
+                        ),
+                    ]
+                ),
+            )
+            self.assertTrue(summary4.security_hold)
+            self.assertEqual(summary4.security_hold_reasons, ("Confirmed remote heap OOB",))
+            self.assertNotIn("Not a remote DoS", summary4.results[0].security_reason)
+
+    def test_collect_security_hold_reasons_and_bundle_deduplication(self) -> None:
+        from bitcoin_review_bot.models import PipelineResult
+        from bitcoin_review_bot.repro_verify import collect_security_hold_reasons
+
+        # 1. Prefers PipelineResult.security_hold_reasons directly without splitting on '; '
+        r_structured = PipelineResult(
+            pr_number=121,
+            security_hold=True,
+            security_hold_reason="Crash in src/a.cpp; detail 1; Second reason",
+            security_hold_reasons=(
+                "Crash in src/a.cpp; detail 1",
+                "Second reason",
+                "Crash in src/a.cpp; detail 1",
+            ),
+            repro_result=ReproVerificationSummary(
+                ran=True,
+                security_hold=True,
+                security_hold_reasons=("Should not override structured tuple",),
+            ),
+        )
+        self.assertEqual(
+            collect_security_hold_reasons(r_structured),
+            ["Crash in src/a.cpp; detail 1", "Second reason"],
+        )
+
+        # 2. Legacy/manual PipelineResult with repro_result + matching joined security_hold_reason:
+        #    does NOT shatter '; ' and does NOT duplicate the joined string
+        r_legacy_match = PipelineResult(
+            pr_number=121,
+            security_hold=True,
+            security_hold_reason="Crash in src/a.cpp; detail 1; Second reason",
+            repro_result=ReproVerificationSummary(
+                ran=True,
+                security_hold=True,
+                security_hold_reasons=("Crash in src/a.cpp; detail 1", "Second reason"),
+            ),
+        )
+        self.assertEqual(
+            collect_security_hold_reasons(r_legacy_match),
+            ["Crash in src/a.cpp; detail 1", "Second reason"],
+        )
+
+        # 3. Legacy/manual PipelineResult with only security_hold_reason containing '; '
+        r_only_str = PipelineResult(
+            pr_number=121,
+            security_hold=True,
+            security_hold_reason="Phase 3a crash; ASan heap overflow",
+        )
+        self.assertEqual(
+            collect_security_hold_reasons(r_only_str),
+            ["Phase 3a crash; ASan heap overflow"],
+        )
+
+        # 4. Legacy/manual PipelineResult with repro_result + distinct extra security_hold_reason
+        r_both = PipelineResult(
+            pr_number=121,
+            security_hold=True,
+            security_hold_reason="Phase 3a sanitizer hit",
+            repro_result=ReproVerificationSummary(
+                ran=True,
+                security_hold=True,
+                security_hold_reasons=("Phase 3b crash; detail",),
+            ),
+        )
+        self.assertEqual(
+            collect_security_hold_reasons(r_both),
+            ["Phase 3b crash; detail", "Phase 3a sanitizer hit"],
+        )
+
+        # 5. persist_private_repro_bundle deduplicates redacted_reasons preserving order
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
+            hold_id = generate_hold_id(pr_number=121, head_sha="a" * 40)
+            md_path = persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_id,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=121,
+                head_sha="a" * 40,
+                base_sha="b" * 40,
+                title="Test dedup",
+                url="https://github.com/owner/repo/pull/121",
+                audit_markdown="Audit body",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=(
+                    "Crash in src/a.cpp; detail 1",
+                    "  Crash in src/a.cpp; detail 1  ",
+                    "Leak token=sec_one",
+                    "Leak token=sec_two",
+                    "   ",
+                    "Second reason",
+                ),
+                repro_summary=None,
+                publish_metadata={},
+                extra_secrets=("sec_one", "sec_two"),
+            )
+            loaded = load_private_repro_bundle(work_dir, hold_id)
+            self.assertEqual(
+                loaded["security_hold_reasons"],
+                [
+                    "Crash in src/a.cpp; detail 1",
+                    "Leak token=[REDACTED]",
+                    "Second reason",
+                ],
+            )
+            md_text = md_path.read_text(encoding="utf-8")
+            sec_section = md_text.split("## Security Hold Reasons\n", 1)[1].split("\n\n## ", 1)[0]
+            self.assertEqual(
+                sec_section.splitlines(),
+                [
+                    "- Crash in src/a.cpp; detail 1",
+                    "- Leak token=[REDACTED]",
+                    "- Second reason",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

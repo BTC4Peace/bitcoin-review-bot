@@ -1182,6 +1182,62 @@ app_private_key_path = "{pem.as_posix()}"
             self.assertEqual(rc_bad, 2)
             self.assertIn("days must be >= 0", stderr_bad.getvalue())
 
+    def test_cli_security_hold_preserves_semicolon_reasons_without_shattering(self) -> None:
+        from bitcoin_review_bot.models import ReproVerificationSummary
+        from bitcoin_review_bot.repro_verify import load_private_repro_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = _write_test_config(root)
+            cfg = load_config(cfg_path)
+            pr_held = _make_pr(121, labels=("needs-audit",), base_sha="1" * 40, head_sha="2" * 40)
+            combined_reason = "Crash in src/net.cpp: SIGSEGV; Remote P2P DoS; affects mainnet"
+            held_res = PipelineResult(
+                pr_number=121,
+                final_markdown="## Summary\nHold body\nTriage: help-wanted\n",
+                help_wanted=True,
+                ok=True,
+                repro_result=ReproVerificationSummary(
+                    ran=True,
+                    verified_count=1,
+                    security_hold=True,
+                    security_hold_reasons=(combined_reason,),
+                ),
+                security_hold=True,
+                security_hold_reason=combined_reason,
+                security_hold_reasons=(combined_reason,),
+            )
+            hold_alerts: list[dict[str, object]] = []
+
+            def _capture_hold_alert(self_notifier: object, **kwargs: object) -> bool:
+                hold_alerts.append(kwargs)
+                return True
+
+            env = {"GH_TOKEN": "ghp_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_held),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=held_res),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment") as m_comment,
+                mock.patch(
+                    "bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_security_hold",
+                    autospec=True,
+                    side_effect=_capture_hold_alert,
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc = main(["--config", str(cfg_path), "review-pr", "121"])
+
+            self.assertEqual(rc, 0)
+            m_comment.assert_not_called()
+            self.assertEqual(len(hold_alerts), 1)
+            hold_id = str(hold_alerts[0]["hold_id"])
+            bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
+            self.assertEqual(bundle["security_hold_reasons"], [combined_reason])
+            md_text = Path(str(hold_alerts[0]["private_repro_path"])).read_text(encoding="utf-8")
+            sec_section = md_text.split("## Security Hold Reasons\n", 1)[1].split("\n\n## ", 1)[0]
+            self.assertEqual(sec_section.splitlines(), [f"- {combined_reason}"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2622,6 +2622,10 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(res_fail_reconcile.ok)
             self.assertTrue(res_fail_reconcile.security_hold)
             self.assertIn("ASan heap overflow", res_fail_reconcile.security_hold_reason)
+            self.assertEqual(
+                res_fail_reconcile.security_hold_reasons,
+                ("ASan heap overflow in src/txgraph.cpp",),
+            )
             self.assertIn("Potential off-by-one risk", res_fail_reconcile.final_markdown)
             self.assertNotIn("Verified Repro", res_fail_reconcile.final_markdown)
             self.assertIn("reconcile: failed (fail-open to Pass 1)", res_fail_reconcile.bot_cycle_events)

@@ -45,6 +45,7 @@ from bitcoin_audit_worker.proc_utils import (
     read_process_group_rss_mb,
     scrub_subprocess_env,
     step_down_build_jobs,
+    strip_boost_disabled_lines,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
 from bitcoin_audit_worker.telemetry import TelemetryRecorder, format_snapshot_inline
@@ -2584,13 +2585,17 @@ class DynamicRunner:
                 if timed_out:
                     any_timeout = True
                     failed_cnt += 1
-                    tail = _tail_utf8(out or "unit_stress run timed out", MAX_TAIL_BYTES)
+                    cleaned_out = strip_boost_disabled_lines(out)
+                    tail = _tail_utf8(
+                        cleaned_out if cleaned_out.strip() else "unit_stress run timed out",
+                        MAX_TAIL_BYTES,
+                    )
                     break
                 if rc == 0:
                     passed_cnt += 1
                 else:
                     failed_cnt += 1
-                    tail = _tail_utf8(out, MAX_TAIL_BYTES)
+                    tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
             results.append(
                 {
                     "suite": suite,

@@ -49,7 +49,11 @@ from bitcoin_review_bot.pipeline import (
 )
 from bitcoin_review_bot.post_review import extract_worker_health_summary, run_post_review_audit
 from bitcoin_review_bot.prompt import _TRIAGE_RE
-from bitcoin_review_bot.repro_verify import generate_hold_id, persist_private_repro_bundle
+from bitcoin_review_bot.repro_verify import (
+    collect_security_hold_reasons,
+    generate_hold_id,
+    persist_private_repro_bundle,
+)
 from bitcoin_review_bot.stats import compute_review_stats, format_stats_report
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 
@@ -373,17 +377,7 @@ def _process_pr(
                 effective_secrets.append(url_val)
 
         hold_id = generate_hold_id(pr_number=pr.number, head_sha=pr.head_sha)
-        reasons: list[str] = []
-        if result.repro_result is not None:
-            for item in result.repro_result.security_hold_reasons:
-                cleaned = str(item or "").strip()
-                if cleaned and cleaned not in reasons:
-                    reasons.append(cleaned)
-        if result.security_hold_reason and result.security_hold_reason.strip():
-            for part in result.security_hold_reason.split("; "):
-                cleaned = part.strip()
-                if cleaned and cleaned not in reasons:
-                    reasons.append(cleaned)
+        reasons = collect_security_hold_reasons(result)
 
         bundle_md_path = persist_private_repro_bundle(
             cfg.repository.work_dir,

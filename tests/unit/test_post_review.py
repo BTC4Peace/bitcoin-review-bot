@@ -945,6 +945,25 @@ class PostReviewTests(unittest.TestCase):
         self.assertNotIn("Private repro bundle:", content)
         self.assertNotIn("queue-publish-held 20261218T120000Z_pr88_abcdef12", content)
 
+        # Structured security_hold_reasons without legacy security_hold_reason is still surfaced
+        pipe_structured_only = PipelineResult(
+            pr_number=90,
+            security_hold=True,
+            security_hold_reasons=("Structured ASan crash in src/net.cpp", "Second hold reason"),
+        )
+        structured_content = build_post_review_user_content(
+            clean_review,
+            pr_number=90,
+            head_sha="c" * 40,
+            pipeline_result=pipe_structured_only,
+            payload=payload,
+        )
+        self.assertIn("Security hold: True", structured_content)
+        self.assertIn(
+            "Security hold reason: Structured ASan crash in src/net.cpp; Second hold reason",
+            structured_content,
+        )
+
         matched_tags = [m.group(1) for m in _OFFLOAD_BLOCK_RE.finditer(content)]
         self.assertEqual(
             matched_tags,

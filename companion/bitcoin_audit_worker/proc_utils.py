@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -93,6 +94,36 @@ def unregister_active_child_pid(pid: int) -> None:
 def get_active_child_pids() -> frozenset[int]:
     with _ACTIVE_PIDS_LOCK:
         return frozenset(_ACTIVE_CHILD_PIDS)
+
+
+_BOOST_SKIPPED_DISABLED_LINE_RE = re.compile(
+    r'^[ \t]*'
+    r'(?:'
+    r'(?:'
+    r'unknown location'
+    r'|(?:[A-Za-z]:[\\/]+|/+|\\\\)'
+    r'(?:[^:\r\n"\s(/\\][^:\r\n"\t]*[^:\r\n"\s(/\\]|[^:\r\n"\s(/\\])'
+    r'|(?:[^:\r\n"\s()/\\]+[/\\]+)+[^:\r\n"\s()/\\]+'
+    r'|[^:\r\n"\s()/\\]+\.[A-Za-z0-9_+-]+'
+    r')\(\d+\):[ \t]+'
+    r')?'
+    r'Test (?:suite|case) "[^"\r\n]+" is skipped because disabled\.?[ \t]*$'
+)
+
+
+def strip_boost_disabled_lines(text: str) -> str:
+    """Remove noisy Boost.Test 'Test suite/case \"...\" is skipped because disabled' lines.
+
+    Matches both bare lines and compiler-format `<path>(<line>): ` prefixed lines
+    emitted by `test_bitcoin --log_level=test_suite`.
+    """
+    if not text:
+        return ""
+    return "".join(
+        line
+        for line in text.splitlines(keepends=True)
+        if not _BOOST_SKIPPED_DISABLED_LINE_RE.match(line.rstrip("\r\n"))
+    )
 
 
 def _tail_utf8(text: str, max_bytes: int = MAX_TAIL_BYTES) -> str:
@@ -706,6 +737,7 @@ __all__ = [
     "register_active_child_pid",
     "scrub_subprocess_env",
     "step_down_build_jobs",
+    "strip_boost_disabled_lines",
     "unregister_active_child_pid",
     "wait_for_host_memory",
 ]

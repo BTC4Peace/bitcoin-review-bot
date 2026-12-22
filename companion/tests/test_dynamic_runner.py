@@ -2141,6 +2141,60 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(len(u_res["results"]), 3)
             self.assertEqual([r["suite"] for r in u_res["results"]], ["net_tests", "peerman_tests", "txrequest_tests"])
 
+            # 5. unit_stress strips Boost.Test "is skipped because disabled" spam before _tail_utf8()
+            disabled_spam = "".join(
+                f'test/streams_tests.cpp({20 + i}): Test suite "skip_suite_{i}" is skipped because disabled\n'
+                f'wallet/test/db_tests.cpp({61 + i}): Test suite "db_skip_{i}" is skipped because disabled\n'
+                f'/data/worktrees/dynamic/src/test/net_tests.cpp({10 + i}): Test suite "abs_skip_{i}" is skipped because disabled\n'
+                f'unknown location(0): Test case "skip_suite_{i}/c_{i}" is skipped because disabled\n'
+                f'Test case "bare_skip_{i}/c_{i}" is skipped because disabled\n'
+                for i in range(150)
+            )
+            fail_out = (
+                'Entering test suite "net_tests"\n'
+                'src/test/net_tests.cpp(42): error: in "net_tests/case1": check ok has failed\n'
+                'Leaving test suite "net_tests"\n'
+                + disabled_spam
+            )
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                    return_value=(201, fail_out, False, 0.1),
+                ),
+            ):
+                u_fail, u_fail_to = runner._run_unit_stress(
+                    cfg.worktree_dir,
+                    ["src/net.cpp"],
+                    time.monotonic() + 60.0,
+                    candidate_unit_tests=["net_tests"],
+                )
+            self.assertFalse(u_fail_to)
+            self.assertFalse(u_fail["ok"])
+            fail_tail = u_fail["results"][0]["failure_tail"]
+            self.assertIn('Entering test suite "net_tests"', fail_tail)
+            self.assertIn("check ok has failed", fail_tail)
+            self.assertIn('Leaving test suite "net_tests"', fail_tail)
+            self.assertNotIn("is skipped because disabled", fail_tail)
+
+            # Timeout with only disabled spam (including surrounding blank lines) falls back to descriptive message
+            for spam_payload in (disabled_spam, f"\n{disabled_spam}\n   \n"):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                    mock.patch(
+                        "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                        return_value=(-1, spam_payload, True, 0.1),
+                    ),
+                ):
+                    u_to_res, u_to_flag = runner._run_unit_stress(
+                        cfg.worktree_dir,
+                        ["src/net.cpp"],
+                        time.monotonic() + 60.0,
+                        candidate_unit_tests=["net_tests"],
+                    )
+                self.assertTrue(u_to_flag)
+                self.assertEqual(u_to_res["results"][0]["failure_tail"], "unit_stress run timed out")
+
     def test_candidate_prefix_stripping_empty_fuzz_validation_and_dry_run_suites(self) -> None:
         from bitcoin_audit_worker import dynamic_runner as dr
 
