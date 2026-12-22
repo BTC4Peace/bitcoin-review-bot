@@ -288,6 +288,104 @@ jobs:
         run: |
           python scripts/run_ci_e2e.py --workers 4
 
+  worker-toolchain-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER: '1'
+      GIT_AUTHOR_NAME: 'CI'
+      GIT_AUTHOR_EMAIL: 'ci@example.invalid'
+      GIT_COMMITTER_NAME: 'CI'
+      GIT_COMMITTER_EMAIL: 'ci@example.invalid'
+      WORKER_REQUIRE_TOOLCHAIN_TESTS: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install native C++ / LLVM / Valgrind toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            valgrind \
+            libc6-dbg \
+            cmake \
+            ninja-build \
+            ccache
+          CLANG_MAJOR="$(clang++ -dumpversion | cut -d. -f1)"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends \
+            "libclang-rt-${CLANG_MAJOR}-dev" \
+            "llvm-${CLANG_MAJOR}" \
+            "lld-${CLANG_MAJOR}"
+          if [ -x "/usr/lib/llvm-${CLANG_MAJOR}/bin/llvm-symbolizer" ]; then
+            sudo ln -sf "/usr/lib/llvm-${CLANG_MAJOR}/bin/llvm-symbolizer" /usr/bin/llvm-symbolizer
+          fi
+          echo "/usr/lib/llvm-${CLANG_MAJOR}/bin" >> "$GITHUB_PATH"
+
+      - name: Verify native toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v clang clang++ ld.lld llvm-profdata llvm-cov llvm-symbolizer valgrind cmake ninja ccache
+          clang --version
+          clang++ --version
+          ld.lld --version
+          llvm-profdata --version
+          llvm-cov --version
+          llvm-symbolizer --version
+          /usr/bin/llvm-symbolizer --version
+          valgrind --version
+          cmake --version
+          ninja --version
+          ccache --version
+
+      - name: Run real-toolchain worker integration tests (blocking, zero skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=companion python - <<'PY'
+          import sys
+          import unittest
+
+          loader = unittest.TestLoader()
+          suite = loader.discover(
+              start_dir="companion/tests",
+              pattern="test_toolchain_integration.py",
+          )
+          runner = unittest.TextTestRunner(verbosity=2)
+          result = runner.run(suite)
+          print(
+              f"\nToolchain integration summary: run={result.testsRun}, "
+              f"failures={len(result.failures)}, errors={len(result.errors)}, "
+              f"skipped={len(result.skipped)}"
+          )
+          if result.testsRun < 9:
+              print(
+                  f"ERROR: Expected at least 9 toolchain integration tests, discovered {result.testsRun}.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if result.skipped:
+              print(
+                  f"ERROR: {len(result.skipped)} toolchain test(s) were unexpectedly skipped.",
+                  file=sys.stderr,
+              )
+              for test, reason in result.skipped:
+                  print(f"  SKIPPED {test}: {reason}", file=sys.stderr)
+              sys.exit(1)
+          if not result.wasSuccessful():
+              sys.exit(1)
+          PY
+
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 15
