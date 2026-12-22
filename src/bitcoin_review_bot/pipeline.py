@@ -7,7 +7,7 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,11 @@ from typing import Any
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
+from bitcoin_review_bot.checklists import (
+    ChecklistLoadError,
+    render_subsystem_checklists,
+    validate_checklists_dir,
+)
 from bitcoin_review_bot.citation_verify import (
     CitationIssue,
     format_citation_issues_compact,
@@ -28,6 +33,9 @@ from bitcoin_review_bot.git_ops import (
     ensure_detached_clone,
     escape_tags,
     format_audit_user_content,
+    format_challenge_reconcile_user_content,
+    format_challenger_user_content,
+    format_checklist_audit_user_content,
     format_synthesizer_user_content,
 )
 from bitcoin_review_bot.models import (
@@ -43,7 +51,11 @@ from bitcoin_review_bot.models import (
 from bitcoin_review_bot.prompt import (
     AUDIT_A_LENS,
     AUDIT_B_LENS,
+    CHALLENGER_SYSTEM_PROMPT,
+    CHECKLIST_AUDITOR_SYSTEM_PROMPT,
     CITATION_REPAIR_SYSTEM_PROMPT,
+    PRE_MERGE_CHALLENGER_SYSTEM_PROMPT,
+    PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT,
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
@@ -56,6 +68,7 @@ from bitcoin_review_bot.prompt import (
     ensure_overlap_callout,
     format_combined_stats_table,
     format_dynamic_callout_chip,
+    format_judge_challenge_reconcile_prompt,
     format_judge_reconcile_prompt,
     inject_dynamic_callout,
     sanitize_markdown,
@@ -287,11 +300,15 @@ def run_preflight_checks(
     include_all_configured: bool = False,
     worker_client: AuditWorkerClient | None = None,
 ) -> tuple[bool, list[PreflightResult]]:
-    """Run zero-token credit/quota checks for active (or all) configured backends and companion worker."""
+    """Run zero-token credit/quota checks for active (or all) configured backends, checklists_dir, and companion worker."""
     ordered_names: list[str] = []
     role_backends = [cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge]
+    if cfg.pipeline.checklist_auditor:
+        role_backends.append(cfg.pipeline.checklist_auditor)
     if cfg.pipeline.test_auditor:
         role_backends.append(cfg.pipeline.test_auditor)
+    if cfg.pipeline.challenger:
+        role_backends.append(cfg.pipeline.challenger)
     if (
         cfg.direct_sync is not None
         and cfg.direct_sync.auto_resolve_conflicts
@@ -323,6 +340,27 @@ def run_preflight_checks(
         overall_ok = all(res_map[n].ok for n in active_names)
     else:
         overall_ok = res_map[cfg.pipeline.audit_a].ok or res_map[cfg.pipeline.audit_b].ok
+
+    if cfg.pipeline.checklists_dir is not None:
+        try:
+            recognized = validate_checklists_dir(cfg.pipeline.checklists_dir)
+            results.append(
+                PreflightResult(
+                    backend_name="checklists_dir",
+                    ok=True,
+                    summary=f"{len(recognized)} override(s) loaded",
+                )
+            )
+        except ChecklistLoadError as exc:
+            results.append(
+                PreflightResult(
+                    backend_name="checklists_dir",
+                    ok=False,
+                    summary="invalid",
+                    reason=redact_secrets(str(exc)),
+                )
+            )
+            overall_ok = False
 
     effective_worker = worker_client
     if effective_worker is None and cfg.audit_worker is not None and cfg.audit_worker.url:
@@ -360,8 +398,12 @@ def format_credit_report(
         ("Audit B", cfg.pipeline.audit_b),
         ("Judge", cfg.pipeline.judge),
     ]
+    if cfg.pipeline.checklist_auditor:
+        role_entries.append(("Checklist Auditor", cfg.pipeline.checklist_auditor))
     if cfg.pipeline.test_auditor:
         role_entries.append(("Test Auditor", cfg.pipeline.test_auditor))
+    if cfg.pipeline.challenger:
+        role_entries.append(("Challenger", cfg.pipeline.challenger))
     if (
         cfg.pipeline.conflict_resolver
         and (cfg.direct_sync is None or cfg.direct_sync.auto_resolve_conflicts)
@@ -386,6 +428,8 @@ def format_credit_report(
                 "fail-open" if (cfg.audit_worker and cfg.audit_worker.fail_open) else "fail-closed"
             )
             lines.append(f"[{status_tag}] audit_worker — worker (static+rag) ({mode_label})")
+        elif res.backend_name == "checklists_dir":
+            lines.append(f"[{status_tag}] checklists_dir — private subsystem checklists (fail-closed)")
         else:
             bcfg = cfg.backends.get(res.backend_name)
             roles = ", ".join(role_map.get(res.backend_name, ["unused"]))
@@ -627,108 +671,108 @@ def select_dynamic_suites(
     return tuple(s for s in selected if s in allowed)
 
 
+_NO_GAPS_LINE_RE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?[*_`]{0,4}NO_GAPS_FOUND[*_`]{0,4}[ \t]*$",
+    re.IGNORECASE,
+)
+_CHALLENGER_GAP_BULLET_RE = re.compile(
+    r"^[ \t]*(?:(?:#{1,6}|[-*+]|\d+[.)])[ \t]+)*[*_`]{0,4}\[\s*(?:Bug|Risk|Gap|Follow-up)\s*\][*_`]{0,4}",
+    re.IGNORECASE,
+)
+
+
+def _challenger_found_no_gaps(body: str) -> bool:
+    """Return True only when Challenger outputs a top-level unquoted/unfenced NO_GAPS_FOUND and zero gap bullets."""
+    if not body or not body.strip():
+        return False
+    non_fenced = strip_code_fences(body)
+    for line in non_fenced.splitlines():
+        if line.lstrip(" \t").startswith(">"):
+            continue
+        if _CHALLENGER_GAP_BULLET_RE.match(line):
+            return False
+
+    top_visible = strip_code_fences(strip_details_blocks(body))
+    for line in top_visible.splitlines():
+        if line.lstrip(" \t").startswith(">"):
+            continue
+        if _NO_GAPS_LINE_RE.match(line):
+            return True
+    return False
+
+
 def should_run_test_auditor(
     payload: DiffPayload,
     dyn_res: DynamicVerificationResult | None,
     *,
     min_uncovered_lines: int = TEST_AUDITOR_MIN_UNCOVERED_LINES,
 ) -> bool:
-    """Decide whether to invoke the specialist Test Auditor stage.
-
-    Always runs when test files changed, when dynamic verification failed, when any
-    mutation survived, or when at least `min_uncovered_lines` changed lines had 0 fuzz hits.
-    Avoids spending an extra LLM stage on small clean zero-test PRs with 0 survivors and
-    only 1-4 benign uncovered lines (e.g., static RPC help strings).
-    """
-    if payload.touches_tests:
-        return True
-    if dyn_res is not None and dyn_res.ran:
-        if not dyn_res.all_passed:
-            return True
-        if dyn_res.survivors_count > 0:
-            return True
-        if dyn_res.uncovered_lines_count >= min_uncovered_lines:
-            return True
-        return False
-    return bool(payload.mutation_testing) or bool(payload.fuzz_coverage)
+    """Return True unconditionally: whenever test_auditor is configured, it runs on every PR."""
+    _ = (payload, dyn_res, min_uncovered_lines)
+    return True
 
 
-def run_review_pipeline(
+@dataclass(slots=True)
+class _Phase0Context:
+    payload: DiffPayload
+    worker_res: WorkerAnalysisResult | None
+    dyn_res: DynamicVerificationResult | None
+    effective_worker: AuditWorkerClient | None
+    abort_result: PipelineResult | None = None
+
+
+@dataclass(slots=True)
+class _Phase1PanelResult:
+    audit_a: StageResult | None = None
+    audit_b: StageResult | None = None
+    checklist_auditor: StageResult | None = None
+    test_auditor: StageResult | None = None
+    matched_checklists: tuple[str, ...] = ()
+    synth_rounds: int = 10
+    abort_result: PipelineResult | None = None
+
+
+@dataclass(slots=True)
+class _Phase2Result:
+    judge: StageResult | None = None
+    challenger: StageResult | None = None
+    challenge_reconcile: StageResult | None = None
+    clean_body: str = ""
+    help_wanted: bool = False
+    stages: list[tuple[str, str, TokenUsage, float, int]] | None = None
+    banners: list[str] | None = None
+    degraded: bool = False
+    abort_result: PipelineResult | None = None
+
+
+def _run_phase0_context_and_dynamic(
     cfg: BotConfig,
     pr: PullRequestInfo,
     *,
-    backend_overrides: Mapping[str, ReviewerBackend] | None = None,
-    sync_clone: bool = True,
-    system_prompt: str = SYSTEM_PROMPT,
-    synthesizer_prompt: str = SYNTHESIZER_PROMPT,
-    skip_preflight: bool = False,
-    ci_status: str = "",
-    conflict_resolution: str = "",
-    overlapping_open_prs: str = "",
-    previous_review_delta: str = "",
-    overlap_summary: str = "",
-    test_system_prompt: str = TEST_HARNESS_SYSTEM_PROMPT,
-    worker_client: AuditWorkerClient | None = None,
-    repo_url: str = "",
-    worker_repo_url: str = "",
-    worker_base_sha: str = "",
-    worker_head_sha: str = "",
-    worker_patch_text: str = "",
-    worker_fallback_repo_url: str = "",
-    worker_fallback_base_sha: str = "",
-    worker_fallback_head_sha: str = "",
-    allow_dynamic: bool = False,
-    dynamic_result_override: DynamicVerificationResult | None = None,
-    dynamic_repo_url: str = "",
-    dynamic_base_sha: str = "",
-    dynamic_head_sha: str = "",
-    dynamic_patch_text: str = "",
-    abort_on_target_compile_fail: bool = False,
-    extra_secrets: Sequence[str] = (),
-    persist_private_repro: bool = True,
-) -> PipelineResult:
-    """Run Audit A + Audit B (+ optional Test Auditor) -> Judge with round caps, timeouts, and graceful fallback."""
-    cycle_events: list[str] = []
-    backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
-    backend_b = _resolve_backend(cfg.pipeline.audit_b, cfg, backend_overrides)
-    backend_judge = _resolve_backend(cfg.pipeline.judge, cfg, backend_overrides)
-    backend_test = (
-        _resolve_backend(cfg.pipeline.test_auditor, cfg, backend_overrides)
-        if cfg.pipeline.test_auditor
-        else None
-    )
-
-    if not skip_preflight:
-        preflight_ok, preflight_results = run_preflight_checks(
-            cfg,
-            backend_overrides=backend_overrides,
-            force=False,
-            worker_client=worker_client,
-        )
-        if not preflight_ok:
-            reasons = [
-                f"{r.backend_name}: {r.reason or r.summary or 'credit/quota check failed'}"
-                for r in preflight_results
-                if not r.ok
-            ]
-            llm_quota_failed = any(
-                (not r.ok) and r.backend_name != "audit_worker"
-                for r in preflight_results
-            )
-            msg = redact_secrets("Pre-audit credit/quota check failed: " + "; ".join(reasons), extra_secrets)
-            _log_pipeline(f"PR #{pr.number}: {msg}", extra_secrets)
-            cycle_events.append("preflight: failed")
-            return PipelineResult(
-                pr_number=pr.number,
-                degraded=True,
-                ok=False,
-                error=msg,
-                preflight_failed=True,
-                quota_blocked=llm_quota_failed,
-                bot_cycle_events=tuple(cycle_events),
-            )
-        cycle_events.append("preflight: ok")
-
+    sync_clone: bool,
+    ci_status: str,
+    conflict_resolution: str,
+    overlapping_open_prs: str,
+    worker_client: AuditWorkerClient | None,
+    repo_url: str,
+    worker_repo_url: str,
+    worker_base_sha: str,
+    worker_head_sha: str,
+    worker_patch_text: str,
+    worker_fallback_repo_url: str,
+    worker_fallback_base_sha: str,
+    worker_fallback_head_sha: str,
+    allow_dynamic: bool,
+    dynamic_result_override: DynamicVerificationResult | None,
+    dynamic_repo_url: str,
+    dynamic_base_sha: str,
+    dynamic_head_sha: str,
+    dynamic_patch_text: str,
+    abort_on_target_compile_fail: bool,
+    extra_secrets: Sequence[str],
+    cycle_events: list[str],
+) -> _Phase0Context:
+    """Phase 0: detached clone sync, diff extraction, static/RAG worker, and Phase 3a dynamic checks."""
     if sync_clone:
         ensure_detached_clone(
             cfg.repository.clone_url,
@@ -805,15 +849,21 @@ def run_review_pipeline(
                 msg = f"Audit worker analysis failed: {redacted_err}"
                 _log_pipeline(f"PR #{pr.number}: {msg}", extra_secrets)
                 cycle_events.append(f"audit_worker: failed ({redacted_err})")
-                return PipelineResult(
-                    pr_number=pr.number,
-                    degraded=True,
-                    ok=False,
-                    error=msg,
-                    preflight_failed=True,
+                return _Phase0Context(
                     payload=payload,
-                    worker_result=worker_res,
-                    bot_cycle_events=tuple(cycle_events),
+                    worker_res=worker_res,
+                    dyn_res=None,
+                    effective_worker=effective_worker,
+                    abort_result=PipelineResult(
+                        pr_number=pr.number,
+                        degraded=True,
+                        ok=False,
+                        error=msg,
+                        preflight_failed=True,
+                        payload=payload,
+                        worker_result=worker_res,
+                        bot_cycle_events=tuple(cycle_events),
+                    ),
                 )
             _log_pipeline(
                 f"PR #{pr.number}: warning: audit worker failed (fail_open=true): {redacted_err}",
@@ -926,16 +976,22 @@ def run_review_pipeline(
                     f"PR #{pr.number}: {msg} (fail_open=false; aborting before LLM audit).",
                     extra_secrets,
                 )
-                return PipelineResult(
-                    pr_number=pr.number,
-                    degraded=True,
-                    ok=False,
-                    error=msg,
-                    preflight_failed=True,
+                return _Phase0Context(
                     payload=payload,
-                    worker_result=worker_res,
-                    dynamic_result=dyn_res,
-                    bot_cycle_events=tuple(cycle_events),
+                    worker_res=worker_res,
+                    dyn_res=dyn_res,
+                    effective_worker=effective_worker,
+                    abort_result=PipelineResult(
+                        pr_number=pr.number,
+                        degraded=True,
+                        ok=False,
+                        error=msg,
+                        preflight_failed=True,
+                        payload=payload,
+                        worker_result=worker_res,
+                        dynamic_result=dyn_res,
+                        bot_cycle_events=tuple(cycle_events),
+                    ),
                 )
             _log_pipeline(
                 f"PR #{pr.number}: warning: dynamic verification unavailable (fail_open=true): {dyn_err}",
@@ -975,17 +1031,23 @@ def run_review_pipeline(
             f"PR #{pr.number}: Target-base compile failed; aborting before LLM audit (0 tokens spent)."
         )
         cycle_events.append("target_compile: failed (0 LLM tokens)")
-        return PipelineResult(
-            pr_number=pr.number,
-            degraded=False,
-            ok=False,
-            error=compile_err,
-            target_compile_failed=True,
-            target_compile_error=compile_err,
+        return _Phase0Context(
             payload=payload,
-            worker_result=worker_res,
-            dynamic_result=dyn_res,
-            bot_cycle_events=tuple(cycle_events),
+            worker_res=worker_res,
+            dyn_res=dyn_res,
+            effective_worker=effective_worker,
+            abort_result=PipelineResult(
+                pr_number=pr.number,
+                degraded=False,
+                ok=False,
+                error=compile_err,
+                target_compile_failed=True,
+                target_compile_error=compile_err,
+                payload=payload,
+                worker_result=worker_res,
+                dynamic_result=dyn_res,
+                bot_cycle_events=tuple(cycle_events),
+            ),
         )
 
     if dyn_res is not None and dyn_res.ran:
@@ -998,6 +1060,34 @@ def run_review_pipeline(
             dyn_updates["fuzz_coverage"] = dyn_res.coverage_markdown
         if dyn_updates:
             payload = replace(payload, **dyn_updates)
+
+    return _Phase0Context(
+        payload=payload,
+        worker_res=worker_res,
+        dyn_res=dyn_res,
+        effective_worker=effective_worker,
+    )
+
+
+def _run_phase1_audit_panel(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    phase0: _Phase0Context,
+    *,
+    backend_a: ReviewerBackend,
+    backend_b: ReviewerBackend,
+    backend_checklist: ReviewerBackend | None,
+    backend_test: ReviewerBackend | None,
+    system_prompt: str,
+    checklist_system_prompt: str,
+    test_system_prompt: str,
+    extra_secrets: Sequence[str],
+    cycle_events: list[str],
+) -> _Phase1PanelResult:
+    """Phase 1: run Audit A, Audit B, optional Audit C (Checklist Auditor), and optional Test Auditor."""
+    payload = phase0.payload
+    worker_res = phase0.worker_res
+    dyn_res = phase0.dyn_res
 
     if payload.touches_src:
         downgrade_src_caps = (
@@ -1016,6 +1106,40 @@ def run_review_pipeline(
     else:
         audit_rounds = cfg.pipeline.max_rounds_other
         synth_rounds = cfg.pipeline.synth_max_rounds_other
+
+    matched_checklists: tuple[str, ...] = ()
+    checklists_md = ""
+    try:
+        if backend_checklist is not None:
+            matched_checklists, checklists_md = render_subsystem_checklists(
+                payload,
+                checklists_dir=cfg.pipeline.checklists_dir,
+            )
+            cycle_events.append(f"checklists: {', '.join(matched_checklists)}")
+            _log_pipeline(
+                f"PR #{pr.number}: matched subsystem checklists: {', '.join(matched_checklists)}",
+                extra_secrets,
+            )
+        elif cfg.pipeline.checklists_dir is not None:
+            validate_checklists_dir(cfg.pipeline.checklists_dir)
+    except ChecklistLoadError as exc:
+        err_msg = redact_secrets(f"Checklist validation failed: {exc}", extra_secrets)
+        _log_pipeline(f"PR #{pr.number}: {err_msg}", extra_secrets)
+        cycle_events.append(f"checklists: failed ({err_msg})")
+        return _Phase1PanelResult(
+            synth_rounds=synth_rounds,
+            abort_result=PipelineResult(
+                pr_number=pr.number,
+                degraded=True,
+                ok=False,
+                error=err_msg,
+                preflight_failed=True,
+                payload=payload,
+                worker_result=worker_res,
+                dynamic_result=dyn_res,
+                bot_cycle_events=tuple(cycle_events),
+            ),
+        )
 
     audit_user = format_audit_user_content(payload)
     if system_prompt in (SYSTEM_PROMPT, PRE_MERGE_SYSTEM_PROMPT):
@@ -1048,12 +1172,32 @@ def run_review_pipeline(
         hard_timeout_s=cfg.pipeline.audit_hard_timeout_s,
     )
 
-    run_test_auditor = backend_test is not None and should_run_test_auditor(payload, dyn_res)
-    test_res: StageResult | None = None
+    stage_specs: list[tuple[str, ReviewerBackend, StageRequest]] = [
+        ("audit_a", backend_a, req_a),
+        ("audit_b", backend_b, req_b),
+    ]
+    stage_desc: list[str] = [
+        f"Audit A ({cfg.pipeline.audit_a})",
+        f"Audit B ({cfg.pipeline.audit_b})",
+    ]
 
-    if run_test_auditor:
-        if backend_test is None:
-            raise RuntimeError("Test Auditor backend is not initialized")
+    if backend_checklist is not None:
+        checklist_user = format_checklist_audit_user_content(payload, checklists_md)
+        req_checklist = StageRequest(
+            stage_name="Checklist Auditor",
+            mode="audit",
+            system_prompt=checklist_system_prompt,
+            user_content=checklist_user,
+            repo_root=cfg.repository.clone_dir,
+            work_dir=cfg.repository.work_dir,
+            max_rounds=cfg.pipeline.checklist_max_rounds,
+            soft_timeout_s=cfg.pipeline.checklist_soft_timeout_s,
+            hard_timeout_s=cfg.pipeline.checklist_hard_timeout_s,
+        )
+        stage_specs.append(("checklist_auditor", backend_checklist, req_checklist))
+        stage_desc.append(f"Checklist Auditor ({cfg.pipeline.checklist_auditor})")
+
+    if backend_test is not None and should_run_test_auditor(payload, dyn_res):
         req_test = StageRequest(
             stage_name="Test Auditor",
             mode="audit",
@@ -1065,75 +1209,158 @@ def run_review_pipeline(
             soft_timeout_s=cfg.pipeline.test_soft_timeout_s,
             hard_timeout_s=cfg.pipeline.test_hard_timeout_s,
         )
-        _log_pipeline(
-            f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + "
-            f"Audit B ({cfg.pipeline.audit_b}) + Test Auditor ({cfg.pipeline.test_auditor})..."
-        )
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            fut_a = pool.submit(_run_stage_safe, backend_a, req_a, extra_secrets=extra_secrets)
-            fut_b = pool.submit(_run_stage_safe, backend_b, req_b, extra_secrets=extra_secrets)
-            fut_t = pool.submit(_run_stage_safe, backend_test, req_test, extra_secrets=extra_secrets)
-            audit_a = fut_a.result()
-            audit_b = fut_b.result()
-            test_res = fut_t.result()
-        _log_pipeline(
-            f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
-            f"{_format_stage_summary('Audit B', audit_b)} | "
-            f"{_format_stage_summary('Test Auditor', test_res)}",
-            extra_secrets,
-        )
+        stage_specs.append(("test_auditor", backend_test, req_test))
+        stage_desc.append(f"Test Auditor ({cfg.pipeline.test_auditor})")
+
+    _log_pipeline(f"PR #{pr.number}: running {' + '.join(stage_desc)}...", extra_secrets)
+
+    # Group stages by lock key so heterogeneous backends run concurrently via ThreadPoolExecutor
+    # while stages sharing a serialized backend lock (e.g. "kind:agy_cli") run in deterministic order.
+    lock_groups: dict[str, list[tuple[str, ReviewerBackend, StageRequest]]] = {}
+    for spec in stage_specs:
+        lkey = _backend_lock_key(spec[1])
+        lock_groups.setdefault(lkey, []).append(spec)
+
+    def _run_group(
+        group_specs: list[tuple[str, ReviewerBackend, StageRequest]],
+    ) -> list[tuple[str, StageResult]]:
+        out: list[tuple[str, StageResult]] = []
+        for skey, bkd, req in group_specs:
+            out.append((skey, _run_stage_safe(bkd, req, extra_secrets=extra_secrets)))
+        return out
+
+    results_by_key: dict[str, StageResult] = {}
+    if len(lock_groups) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(lock_groups))) as pool:
+            futs = [pool.submit(_run_group, grp) for grp in lock_groups.values()]
+            for fut in futs:
+                for skey, sres in fut.result():
+                    results_by_key[skey] = sres
     else:
-        _log_pipeline(
-            f"PR #{pr.number}: running Audit A ({cfg.pipeline.audit_a}) + Audit B ({cfg.pipeline.audit_b})...",
-            extra_secrets,
-        )
-        if cfg.pipeline.audit_a != cfg.pipeline.audit_b:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                fut_a = pool.submit(_run_stage_safe, backend_a, req_a, extra_secrets=extra_secrets)
-                fut_b = pool.submit(_run_stage_safe, backend_b, req_b, extra_secrets=extra_secrets)
-                audit_a = fut_a.result()
-                audit_b = fut_b.result()
-        else:
-            audit_a = _run_stage_safe(backend_a, req_a, extra_secrets=extra_secrets)
-            audit_b = _run_stage_safe(backend_b, req_b, extra_secrets=extra_secrets)
-        _log_pipeline(
-            f"PR #{pr.number}: {_format_stage_summary('Audit A', audit_a)} | "
-            f"{_format_stage_summary('Audit B', audit_b)}",
-            extra_secrets,
-        )
+        for grp in lock_groups.values():
+            for skey, sres in _run_group(grp):
+                results_by_key[skey] = sres
+
+    audit_a = results_by_key["audit_a"]
+    audit_b = results_by_key["audit_b"]
+    checklist_res = results_by_key.get("checklist_auditor")
+    test_res = results_by_key.get("test_auditor")
+
+    summary_parts = [
+        _format_stage_summary("Audit A", audit_a),
+        _format_stage_summary("Audit B", audit_b),
+    ]
+    if checklist_res is not None:
+        summary_parts.append(_format_stage_summary("Checklist Auditor", checklist_res))
+    if test_res is not None:
+        summary_parts.append(_format_stage_summary("Test Auditor", test_res))
+    _log_pipeline(f"PR #{pr.number}: {' | '.join(summary_parts)}", extra_secrets)
 
     if audit_a.ok and audit_a.body:
         audit_a = replace(audit_a, body=strip_leading_review_preamble(audit_a.body))
     if audit_b.ok and audit_b.body:
         audit_b = replace(audit_b, body=strip_leading_review_preamble(audit_b.body))
+    if checklist_res is not None and checklist_res.ok and checklist_res.body:
+        checklist_res = replace(checklist_res, body=strip_leading_review_preamble(checklist_res.body))
     if test_res is not None and test_res.ok and test_res.body:
         test_res = replace(test_res, body=strip_leading_review_preamble(test_res.body))
 
     cycle_events.append(_format_stage_summary("Audit A", audit_a))
     cycle_events.append(_format_stage_summary("Audit B", audit_b))
+    if checklist_res is not None:
+        cycle_events.append(_format_stage_summary("Checklist Auditor", checklist_res))
     if test_res is not None:
         cycle_events.append(_format_stage_summary("Test Auditor", test_res))
 
+    return _Phase1PanelResult(
+        audit_a=audit_a,
+        audit_b=audit_b,
+        checklist_auditor=checklist_res,
+        test_auditor=test_res,
+        matched_checklists=matched_checklists,
+        synth_rounds=synth_rounds,
+    )
+
+
+def _run_phase2_judge_and_challenger(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    phase0: _Phase0Context,
+    phase1: _Phase1PanelResult,
+    *,
+    backend_judge: ReviewerBackend,
+    backend_challenger: ReviewerBackend | None,
+    synthesizer_prompt: str,
+    challenger_system_prompt: str,
+    previous_review_delta: str,
+    is_pre_merge: bool | None = None,
+    extra_secrets: Sequence[str],
+    cycle_events: list[str],
+) -> _Phase2Result:
+    """Phase 2: Judge Pass 1 synthesis, post-Judge Challenger, and conditional bounded Judge Pass 1b."""
+    payload = phase0.payload
+    worker_res = phase0.worker_res
+    dyn_res = phase0.dyn_res
+    audit_a = phase1.audit_a
+    audit_b = phase1.audit_b
+    if audit_a is None or audit_b is None:
+        raise RuntimeError("Phase 1 completed without Audit A or Audit B result.")
+    checklist_res = phase1.checklist_auditor
+    test_res = phase1.test_auditor
+    matched_checklists = phase1.matched_checklists
+
     judge_res: StageResult | None = None
+    challenger_res: StageResult | None = None
+    challenge_reconcile_res: StageResult | None = None
     banners: list[str] = []
     degraded = False
     chosen: StageResult
     stages: list[tuple[str, str, TokenUsage, float, int]]
 
+    if checklist_res is not None and not checklist_res.ok:
+        if not cfg.pipeline.fallback_on_failure:
+            return _Phase2Result(
+                abort_result=PipelineResult(
+                    pr_number=pr.number,
+                    audit_a=audit_a,
+                    audit_b=audit_b,
+                    checklist_auditor=checklist_res,
+                    test_auditor=test_res,
+                    matched_checklists=matched_checklists,
+                    degraded=True,
+                    ok=False,
+                    error=checklist_res.error
+                    or f"Checklist Auditor ({cfg.pipeline.checklist_auditor}) failed.",
+                    payload=payload,
+                    worker_result=worker_res,
+                    dynamic_result=dyn_res,
+                    bot_cycle_events=tuple(cycle_events),
+                )
+            )
+        banners.append(
+            f"> ⚠️ **Warning** (checklist auditor fallback): Checklist Auditor skipped "
+            f"(`{cfg.pipeline.checklist_auditor}` failed)."
+        )
+        degraded = True
+
     if test_res is not None and not test_res.ok:
         if not cfg.pipeline.fallback_on_failure:
-            return PipelineResult(
-                pr_number=pr.number,
-                audit_a=audit_a,
-                audit_b=audit_b,
-                test_auditor=test_res,
-                degraded=True,
-                ok=False,
-                error=test_res.error or f"Test Auditor ({cfg.pipeline.test_auditor}) failed.",
-                payload=payload,
-                worker_result=worker_res,
-                dynamic_result=dyn_res,
-                bot_cycle_events=tuple(cycle_events),
+            return _Phase2Result(
+                abort_result=PipelineResult(
+                    pr_number=pr.number,
+                    audit_a=audit_a,
+                    audit_b=audit_b,
+                    checklist_auditor=checklist_res,
+                    test_auditor=test_res,
+                    matched_checklists=matched_checklists,
+                    degraded=True,
+                    ok=False,
+                    error=test_res.error or f"Test Auditor ({cfg.pipeline.test_auditor}) failed.",
+                    payload=payload,
+                    worker_result=worker_res,
+                    dynamic_result=dyn_res,
+                    bot_cycle_events=tuple(cycle_events),
+                )
             )
         banners.append(
             f"> ⚠️ **Warning** (test auditor fallback): Test Auditor skipped "
@@ -1141,6 +1368,7 @@ def run_review_pipeline(
         )
         degraded = True
 
+    checklist_ok = checklist_res is not None and checklist_res.ok
     test_ok = test_res is not None and test_res.ok
 
     if audit_a.ok and audit_b.ok:
@@ -1153,6 +1381,9 @@ def run_review_pipeline(
             audit_a_model=audit_a.model,
             audit_b_provider=audit_b.backend_name,
             audit_b_model=audit_b.model,
+            checklist_audit=checklist_res.body if checklist_ok and checklist_res is not None else "",
+            checklist_audit_provider=checklist_res.backend_name if checklist_ok and checklist_res is not None else "",
+            checklist_audit_model=checklist_res.model if checklist_ok and checklist_res is not None else "",
             test_audit=test_res.body if test_ok and test_res is not None else "",
             test_audit_provider=test_res.backend_name if test_ok and test_res is not None else "",
             test_audit_model=test_res.model if test_ok and test_res is not None else "",
@@ -1170,7 +1401,7 @@ def run_review_pipeline(
             user_content=synth_user,
             repo_root=cfg.repository.clone_dir,
             work_dir=cfg.repository.work_dir,
-            max_rounds=synth_rounds,
+            max_rounds=phase1.synth_rounds,
             soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
             hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
         )
@@ -1185,6 +1416,16 @@ def run_review_pipeline(
                 ("Audit A", audit_a.model, audit_a.usage, audit_a.elapsed_s, audit_a.rounds_used),
                 ("Audit B", audit_b.model, audit_b.usage, audit_b.elapsed_s, audit_b.rounds_used),
             ]
+            if checklist_ok and checklist_res is not None:
+                stages.append(
+                    (
+                        "Checklist Auditor",
+                        checklist_res.model,
+                        checklist_res.usage,
+                        checklist_res.elapsed_s,
+                        checklist_res.rounds_used,
+                    )
+                )
             if test_ok and test_res is not None:
                 stages.append(
                     ("Test Auditor", test_res.model, test_res.usage, test_res.elapsed_s, test_res.rounds_used)
@@ -1208,19 +1449,23 @@ def run_review_pipeline(
             )
             degraded = True
         else:
-            return PipelineResult(
-                pr_number=pr.number,
-                audit_a=audit_a,
-                audit_b=audit_b,
-                judge=judge_res,
-                test_auditor=test_res,
-                degraded=True,
-                ok=False,
-                error=judge_res.error or "Judge stage failed.",
-                payload=payload,
-                worker_result=worker_res,
-                dynamic_result=dyn_res,
-                bot_cycle_events=tuple(cycle_events),
+            return _Phase2Result(
+                abort_result=PipelineResult(
+                    pr_number=pr.number,
+                    audit_a=audit_a,
+                    audit_b=audit_b,
+                    checklist_auditor=checklist_res,
+                    judge=judge_res,
+                    test_auditor=test_res,
+                    matched_checklists=matched_checklists,
+                    degraded=True,
+                    ok=False,
+                    error=judge_res.error or "Judge stage failed.",
+                    payload=payload,
+                    worker_result=worker_res,
+                    dynamic_result=dyn_res,
+                    bot_cycle_events=tuple(cycle_events),
+                )
             )
     elif cfg.pipeline.fallback_on_failure and (audit_a.ok or audit_b.ok):
         if audit_a.ok:
@@ -1241,19 +1486,23 @@ def run_review_pipeline(
             err_parts.append(f"Audit A ({cfg.pipeline.audit_a}): {audit_a.error or 'failed'}")
         if not audit_b.ok:
             err_parts.append(f"Audit B ({cfg.pipeline.audit_b}): {audit_b.error or 'failed'}")
-        return PipelineResult(
-            pr_number=pr.number,
-            audit_a=audit_a,
-            audit_b=audit_b,
-            judge=judge_res,
-            test_auditor=test_res,
-            degraded=True,
-            ok=False,
-            error="; ".join(err_parts) or "Review pipeline failed.",
-            payload=payload,
-            worker_result=worker_res,
-            dynamic_result=dyn_res,
-            bot_cycle_events=tuple(cycle_events),
+        return _Phase2Result(
+            abort_result=PipelineResult(
+                pr_number=pr.number,
+                audit_a=audit_a,
+                audit_b=audit_b,
+                checklist_auditor=checklist_res,
+                judge=judge_res,
+                test_auditor=test_res,
+                matched_checklists=matched_checklists,
+                degraded=True,
+                ok=False,
+                error="; ".join(err_parts) or "Review pipeline failed.",
+                payload=payload,
+                worker_result=worker_res,
+                dynamic_result=dyn_res,
+                bot_cycle_events=tuple(cycle_events),
+            )
         )
 
     clean_body = strip_leading_review_preamble(
@@ -1261,13 +1510,222 @@ def run_review_pipeline(
     ).strip()
     help_wanted = detect_help_wanted(clean_body)
 
+    if judge_res is not None and judge_res.ok and backend_challenger is not None:
+        challenger_user = format_challenger_user_content(
+            payload,
+            clean_body,
+            max_draft_bytes=cfg.repository.max_draft_bytes,
+            audit_a=audit_a.body if audit_a.ok else "",
+            audit_a_provider=audit_a.backend_name if audit_a.ok else "",
+            audit_a_model=audit_a.model if audit_a.ok else "",
+            audit_b=audit_b.body if audit_b.ok else "",
+            audit_b_provider=audit_b.backend_name if audit_b.ok else "",
+            audit_b_model=audit_b.model if audit_b.ok else "",
+            checklist_audit=checklist_res.body if checklist_ok and checklist_res is not None else "",
+            checklist_audit_provider=checklist_res.backend_name if checklist_ok and checklist_res is not None else "",
+            checklist_audit_model=checklist_res.model if checklist_ok and checklist_res is not None else "",
+            test_audit=test_res.body if test_ok and test_res is not None else "",
+            test_audit_provider=test_res.backend_name if test_ok and test_res is not None else "",
+            test_audit_model=test_res.model if test_ok and test_res is not None else "",
+            previous_review_delta=previous_review_delta,
+        )
+        req_challenger = StageRequest(
+            stage_name="Challenger",
+            mode="audit",
+            system_prompt=challenger_system_prompt,
+            user_content=challenger_user,
+            repo_root=cfg.repository.clone_dir,
+            work_dir=cfg.repository.work_dir,
+            max_rounds=cfg.pipeline.challenger_max_rounds,
+            soft_timeout_s=cfg.pipeline.challenger_soft_timeout_s,
+            hard_timeout_s=cfg.pipeline.challenger_hard_timeout_s,
+        )
+        _log_pipeline(f"PR #{pr.number}: running Challenger ({cfg.pipeline.challenger})...", extra_secrets)
+        challenger_res = _run_stage_safe(backend_challenger, req_challenger, extra_secrets=extra_secrets)
+        cycle_events.append(_format_stage_summary("Challenger", challenger_res))
+        _log_pipeline(f"PR #{pr.number}: {_format_stage_summary('Challenger', challenger_res)}", extra_secrets)
+
+        if not challenger_res.ok:
+            if not cfg.pipeline.fallback_on_failure:
+                return _Phase2Result(
+                    abort_result=PipelineResult(
+                        pr_number=pr.number,
+                        audit_a=audit_a,
+                        audit_b=audit_b,
+                        checklist_auditor=checklist_res,
+                        test_auditor=test_res,
+                        judge=judge_res,
+                        challenger=challenger_res,
+                        matched_checklists=matched_checklists,
+                        degraded=True,
+                        ok=False,
+                        error=challenger_res.error
+                        or f"Challenger ({cfg.pipeline.challenger}) failed.",
+                        payload=payload,
+                        worker_result=worker_res,
+                        dynamic_result=dyn_res,
+                        bot_cycle_events=tuple(cycle_events),
+                    )
+                )
+            banners.append(
+                f"> ⚠️ **Warning** (challenger fallback): Challenger skipped "
+                f"(`{cfg.pipeline.challenger}` failed); keeping Judge Pass 1 review."
+            )
+            degraded = True
+        else:
+            stages.append(
+                (
+                    "Challenger",
+                    challenger_res.model or cfg.pipeline.challenger,
+                    challenger_res.usage,
+                    challenger_res.elapsed_s,
+                    challenger_res.rounds_used,
+                )
+            )
+            if _challenger_found_no_gaps(challenger_res.body):
+                cycle_events.append("challenger: NO_GAPS_FOUND (skipped Judge Challenge Reconcile)")
+                _log_pipeline(
+                    f"PR #{pr.number}: Challenger reported NO_GAPS_FOUND; skipping Judge (Challenge Reconcile).",
+                    extra_secrets,
+                )
+            else:
+                eff_pre_merge = (
+                    is_pre_merge
+                    if is_pre_merge is not None
+                    else (synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT)
+                )
+                challenge_reconcile_prompt = format_judge_challenge_reconcile_prompt(
+                    pre_merge=eff_pre_merge
+                )
+                challenge_reconcile_user = format_challenge_reconcile_user_content(
+                    payload,
+                    clean_body,
+                    challenger_res.body,
+                    max_draft_bytes=cfg.repository.max_draft_bytes,
+                    challenger_provider=challenger_res.backend_name,
+                    challenger_model=challenger_res.model,
+                    previous_review_delta=previous_review_delta,
+                )
+                req_ch_reconcile = StageRequest(
+                    stage_name="Judge (Challenge Reconcile)",
+                    mode="synthesize",
+                    system_prompt=challenge_reconcile_prompt,
+                    user_content=challenge_reconcile_user,
+                    repo_root=cfg.repository.clone_dir,
+                    work_dir=cfg.repository.work_dir,
+                    max_rounds=cfg.pipeline.challenger_reconcile_max_rounds,
+                    soft_timeout_s=cfg.pipeline.judge_soft_timeout_s,
+                    hard_timeout_s=cfg.pipeline.judge_hard_timeout_s,
+                )
+                _log_pipeline(
+                    f"PR #{pr.number}: Challenger reported gap(s); running Judge (Challenge Reconcile) "
+                    f"({cfg.pipeline.judge})...",
+                    extra_secrets,
+                )
+                challenge_reconcile_res = _run_stage_safe(
+                    backend_judge, req_ch_reconcile, extra_secrets=extra_secrets
+                )
+                cycle_events.append(_format_stage_summary("Judge (Challenge Reconcile)", challenge_reconcile_res))
+                _log_pipeline(
+                    f"PR #{pr.number}: {_format_stage_summary('Judge (Challenge Reconcile)', challenge_reconcile_res)}",
+                    extra_secrets,
+                )
+                reconciled_clean = ""
+                if challenge_reconcile_res.ok:
+                    reconciled_clean = strip_leading_review_preamble(
+                        sanitize_markdown(challenge_reconcile_res.body, repo_root=cfg.repository.clone_dir)
+                    ).strip()
+                if challenge_reconcile_res.ok and reconciled_clean:
+                    stages.append(
+                        (
+                            "Judge (Challenge Reconcile)",
+                            challenge_reconcile_res.model or cfg.pipeline.judge,
+                            challenge_reconcile_res.usage,
+                            challenge_reconcile_res.elapsed_s,
+                            challenge_reconcile_res.rounds_used,
+                        )
+                    )
+                    clean_body = reconciled_clean
+                    help_wanted = detect_help_wanted(clean_body)
+                elif not cfg.pipeline.fallback_on_failure:
+                    return _Phase2Result(
+                        abort_result=PipelineResult(
+                            pr_number=pr.number,
+                            audit_a=audit_a,
+                            audit_b=audit_b,
+                            checklist_auditor=checklist_res,
+                            test_auditor=test_res,
+                            judge=judge_res,
+                            challenger=challenger_res,
+                            challenge_reconcile=challenge_reconcile_res,
+                            matched_checklists=matched_checklists,
+                            degraded=True,
+                            ok=False,
+                            error=challenge_reconcile_res.error
+                            or "Judge (Challenge Reconcile) stage failed.",
+                            payload=payload,
+                            worker_result=worker_res,
+                            dynamic_result=dyn_res,
+                            bot_cycle_events=tuple(cycle_events),
+                        )
+                    )
+                else:
+                    banners.append(
+                        f"> ⚠️ **Warning** (challenge reconciliation fallback): Judge (Challenge Reconcile) failed "
+                        f"(`{cfg.pipeline.judge}`); keeping Judge Pass 1 review."
+                    )
+                    degraded = True
+
+    return _Phase2Result(
+        judge=judge_res,
+        challenger=challenger_res,
+        challenge_reconcile=challenge_reconcile_res,
+        clean_body=clean_body,
+        help_wanted=help_wanted,
+        stages=stages,
+        banners=banners,
+        degraded=degraded,
+    )
+
+
+def _run_phase3b_repro(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    phase0: _Phase0Context,
+    *,
+    judge_res: StageResult | None,
+    backend_judge: ReviewerBackend,
+    backend_overrides: Mapping[str, ReviewerBackend] | None,
+    synthesizer_prompt: str,
+    previous_review_delta: str,
+    clean_body: str,
+    help_wanted: bool,
+    stages: list[tuple[str, str, TokenUsage, float, int]],
+    banners: list[str],
+    allow_dynamic: bool,
+    is_pre_merge: bool | None = None,
+    repo_url: str,
+    worker_repo_url: str,
+    worker_base_sha: str,
+    worker_head_sha: str,
+    worker_patch_text: str,
+    dynamic_repo_url: str,
+    dynamic_base_sha: str,
+    dynamic_head_sha: str,
+    dynamic_patch_text: str,
+    extra_secrets: Sequence[str],
+    cycle_events: list[str],
+) -> tuple[ReproVerificationSummary | None, str, bool, bool, list[str]]:
+    """Phase 3b: bounded PoC Repro Verifier + Judge Pass 2 evidence-guided reconciliation."""
+    payload = phase0.payload
+    dyn_res = phase0.dyn_res
+    effective_worker = phase0.effective_worker
+
     repro_summary: ReproVerificationSummary | None = None
     hold_reasons_acc: list[str] = []
     p3a_hold, p3a_hold_reason = _detect_phase3a_security_hold(dyn_res)
     if p3a_hold and p3a_hold_reason:
         hold_reasons_acc.append(redact_secrets(p3a_hold_reason, extra_secrets))
-    security_hold = bool(hold_reasons_acc)
-    security_hold_reason = "; ".join(hold_reasons_acc)
 
     worker_supports_repro = (
         getattr(effective_worker, "repro_verify_supported", lambda: None)() is not False
@@ -1348,8 +1806,12 @@ def run_review_pipeline(
                 )
             reconcile_ran_ok = False
             if repro_summary.ran:
-                is_pre_merge = synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT
-                reconcile_prompt = format_judge_reconcile_prompt(pre_merge=is_pre_merge)
+                eff_pre_merge = (
+                    is_pre_merge
+                    if is_pre_merge is not None
+                    else (synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT)
+                )
+                reconcile_prompt = format_judge_reconcile_prompt(pre_merge=eff_pre_merge)
                 reconcile_user = (
                     f"{format_audit_user_content(payload)}\n"
                     f"<judge_pass1>\n{escape_tags(clean_body)}\n</judge_pass1>\n\n"
@@ -1490,22 +1952,24 @@ def run_review_pipeline(
                 if not hold_reasons_acc:
                     hold_reasons_acc.append("Security-sensitive repro detected in Phase 3b")
 
-    security_hold = bool(hold_reasons_acc)
-    security_hold_reason = "; ".join(hold_reasons_acc)
-    if security_hold:
-        cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason, extra_secrets)})")
+    return repro_summary, clean_body, help_wanted, repro_confirmed_by_judge, hold_reasons_acc
 
-    has_verified_repro = bool(
-        repro_summary is not None
-        and repro_summary.verified_count > 0
-        and repro_confirmed_by_judge
-    )
-    clean_body = strip_provenance_tags(
-        clean_body,
-        keep_repro_verified=has_verified_repro,
-        keep_dynamic_tags=True,
-    )
 
+def _run_phase4_citation_verify(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    payload: DiffPayload,
+    *,
+    judge_res: StageResult | None,
+    backend_test: ReviewerBackend | None,
+    backend_judge: ReviewerBackend,
+    clean_body: str,
+    has_verified_repro: bool,
+    stages: list[tuple[str, str, TokenUsage, float, int]],
+    extra_secrets: Sequence[str],
+    cycle_events: list[str],
+) -> tuple[str, StageResult | None]:
+    """Phase 4: deterministic citation verifier and optional 1-turn citation repair."""
     repair_res: StageResult | None = None
     if judge_res is not None and judge_res.ok and cfg.repository.clone_dir.is_dir():
         citation_issues = verify_review_citations(
@@ -1608,6 +2072,271 @@ def run_review_pipeline(
                     f"PR #{pr.number}: Judge (Citation Repair) failed (fail-open to original): {fail_msg}",
                     extra_secrets,
                 )
+    return clean_body, repair_res
+
+
+def run_review_pipeline(
+    cfg: BotConfig,
+    pr: PullRequestInfo,
+    *,
+    backend_overrides: Mapping[str, ReviewerBackend] | None = None,
+    sync_clone: bool = True,
+    system_prompt: str = SYSTEM_PROMPT,
+    synthesizer_prompt: str = SYNTHESIZER_PROMPT,
+    skip_preflight: bool = False,
+    ci_status: str = "",
+    conflict_resolution: str = "",
+    overlapping_open_prs: str = "",
+    previous_review_delta: str = "",
+    overlap_summary: str = "",
+    test_system_prompt: str = TEST_HARNESS_SYSTEM_PROMPT,
+    checklist_system_prompt: str | None = None,
+    challenger_system_prompt: str | None = None,
+    worker_client: AuditWorkerClient | None = None,
+    repo_url: str = "",
+    worker_repo_url: str = "",
+    worker_base_sha: str = "",
+    worker_head_sha: str = "",
+    worker_patch_text: str = "",
+    worker_fallback_repo_url: str = "",
+    worker_fallback_base_sha: str = "",
+    worker_fallback_head_sha: str = "",
+    allow_dynamic: bool = False,
+    dynamic_result_override: DynamicVerificationResult | None = None,
+    dynamic_repo_url: str = "",
+    dynamic_base_sha: str = "",
+    dynamic_head_sha: str = "",
+    dynamic_patch_text: str = "",
+    abort_on_target_compile_fail: bool = False,
+    extra_secrets: Sequence[str] = (),
+    persist_private_repro: bool = True,
+) -> PipelineResult:
+    """Run multi-pass Audit Panel (A + B + optional C + optional Test) -> Judge -> optional Challenger -> Phase 3b -> Phase 4."""
+    cycle_events: list[str] = []
+    backend_a = _resolve_backend(cfg.pipeline.audit_a, cfg, backend_overrides)
+    backend_b = _resolve_backend(cfg.pipeline.audit_b, cfg, backend_overrides)
+    backend_judge = _resolve_backend(cfg.pipeline.judge, cfg, backend_overrides)
+    backend_checklist = (
+        _resolve_backend(cfg.pipeline.checklist_auditor, cfg, backend_overrides)
+        if cfg.pipeline.checklist_auditor
+        else None
+    )
+    backend_test = (
+        _resolve_backend(cfg.pipeline.test_auditor, cfg, backend_overrides)
+        if cfg.pipeline.test_auditor
+        else None
+    )
+    backend_challenger = (
+        _resolve_backend(cfg.pipeline.challenger, cfg, backend_overrides)
+        if cfg.pipeline.challenger
+        else None
+    )
+
+    is_pre_merge_audit = (
+        system_prompt == PRE_MERGE_SYSTEM_PROMPT
+        or synthesizer_prompt == PRE_MERGE_SYNTHESIZER_PROMPT
+    )
+    eff_checklist_prompt = (
+        checklist_system_prompt
+        if checklist_system_prompt is not None
+        else (
+            PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT
+            if is_pre_merge_audit
+            else CHECKLIST_AUDITOR_SYSTEM_PROMPT
+        )
+    )
+    eff_challenger_prompt = (
+        challenger_system_prompt
+        if challenger_system_prompt is not None
+        else (
+            PRE_MERGE_CHALLENGER_SYSTEM_PROMPT
+            if is_pre_merge_audit
+            else CHALLENGER_SYSTEM_PROMPT
+        )
+    )
+
+    if not skip_preflight:
+        preflight_ok, preflight_results = run_preflight_checks(
+            cfg,
+            backend_overrides=backend_overrides,
+            force=False,
+            worker_client=worker_client,
+        )
+        if not preflight_ok:
+            reasons = [
+                f"{r.backend_name}: {r.reason or r.summary or 'credit/quota check failed'}"
+                for r in preflight_results
+                if not r.ok
+            ]
+            llm_quota_failed = any(
+                (not r.ok) and r.backend_name not in ("audit_worker", "checklists_dir")
+                for r in preflight_results
+            )
+            prefix = (
+                "Pre-audit credit/quota check failed: "
+                if llm_quota_failed
+                else "Pre-audit preflight check failed: "
+            )
+            msg = redact_secrets(prefix + "; ".join(reasons), extra_secrets)
+            _log_pipeline(f"PR #{pr.number}: {msg}", extra_secrets)
+            cycle_events.append("preflight: failed")
+            return PipelineResult(
+                pr_number=pr.number,
+                degraded=True,
+                ok=False,
+                error=msg,
+                preflight_failed=True,
+                quota_blocked=llm_quota_failed,
+                bot_cycle_events=tuple(cycle_events),
+            )
+        cycle_events.append("preflight: ok")
+
+    # Phase 0: Detached clone, diff context, static/RAG worker, and dynamic verification
+    phase0 = _run_phase0_context_and_dynamic(
+        cfg,
+        pr,
+        sync_clone=sync_clone,
+        ci_status=ci_status,
+        conflict_resolution=conflict_resolution,
+        overlapping_open_prs=overlapping_open_prs,
+        worker_client=worker_client,
+        repo_url=repo_url,
+        worker_repo_url=worker_repo_url,
+        worker_base_sha=worker_base_sha,
+        worker_head_sha=worker_head_sha,
+        worker_patch_text=worker_patch_text,
+        worker_fallback_repo_url=worker_fallback_repo_url,
+        worker_fallback_base_sha=worker_fallback_base_sha,
+        worker_fallback_head_sha=worker_fallback_head_sha,
+        allow_dynamic=allow_dynamic,
+        dynamic_result_override=dynamic_result_override,
+        dynamic_repo_url=dynamic_repo_url,
+        dynamic_base_sha=dynamic_base_sha,
+        dynamic_head_sha=dynamic_head_sha,
+        dynamic_patch_text=dynamic_patch_text,
+        abort_on_target_compile_fail=abort_on_target_compile_fail,
+        extra_secrets=extra_secrets,
+        cycle_events=cycle_events,
+    )
+    if phase0.abort_result is not None:
+        return phase0.abort_result
+
+    # Phase 1: Audit Panel (Audit A + Audit B + optional Checklist Auditor + optional Test Auditor)
+    phase1 = _run_phase1_audit_panel(
+        cfg,
+        pr,
+        phase0,
+        backend_a=backend_a,
+        backend_b=backend_b,
+        backend_checklist=backend_checklist,
+        backend_test=backend_test,
+        system_prompt=system_prompt,
+        checklist_system_prompt=eff_checklist_prompt,
+        test_system_prompt=test_system_prompt,
+        extra_secrets=extra_secrets,
+        cycle_events=cycle_events,
+    )
+    if phase1.abort_result is not None:
+        return phase1.abort_result
+
+    # Phase 2: Judge Pass 1 + Post-Judge Challenger + Conditional Judge Pass 1b (Challenge Reconcile)
+    phase2 = _run_phase2_judge_and_challenger(
+        cfg,
+        pr,
+        phase0,
+        phase1,
+        backend_judge=backend_judge,
+        backend_challenger=backend_challenger,
+        synthesizer_prompt=synthesizer_prompt,
+        challenger_system_prompt=eff_challenger_prompt,
+        previous_review_delta=previous_review_delta,
+        is_pre_merge=is_pre_merge_audit,
+        extra_secrets=extra_secrets,
+        cycle_events=cycle_events,
+    )
+    if phase2.abort_result is not None:
+        return phase2.abort_result
+
+    payload = phase0.payload
+    worker_res = phase0.worker_res
+    dyn_res = phase0.dyn_res
+    audit_a = phase1.audit_a
+    audit_b = phase1.audit_b
+    if audit_a is None or audit_b is None:
+        raise RuntimeError("Phase 1 completed without Audit A or Audit B result.")
+    checklist_res = phase1.checklist_auditor
+    test_res = phase1.test_auditor
+    matched_checklists = phase1.matched_checklists
+    judge_res = phase2.judge
+    challenger_res = phase2.challenger
+    challenge_reconcile_res = phase2.challenge_reconcile
+    clean_body = phase2.clean_body
+    help_wanted = phase2.help_wanted
+    stages = phase2.stages if phase2.stages is not None else []
+    banners = phase2.banners if phase2.banners is not None else []
+    degraded = phase2.degraded
+
+    # Phase 3b: Bounded PoC Repro Verifier + Judge Pass 2 Reconciliation
+    repro_summary, clean_body, help_wanted, repro_confirmed_by_judge, hold_reasons_acc = (
+        _run_phase3b_repro(
+            cfg,
+            pr,
+            phase0,
+            judge_res=judge_res,
+            backend_judge=backend_judge,
+            backend_overrides=backend_overrides,
+            synthesizer_prompt=synthesizer_prompt,
+            previous_review_delta=previous_review_delta,
+            clean_body=clean_body,
+            help_wanted=help_wanted,
+            stages=stages,
+            banners=banners,
+            allow_dynamic=allow_dynamic,
+            is_pre_merge=is_pre_merge_audit,
+            repo_url=repo_url,
+            worker_repo_url=worker_repo_url,
+            worker_base_sha=worker_base_sha,
+            worker_head_sha=worker_head_sha,
+            worker_patch_text=worker_patch_text,
+            dynamic_repo_url=dynamic_repo_url,
+            dynamic_base_sha=dynamic_base_sha,
+            dynamic_head_sha=dynamic_head_sha,
+            dynamic_patch_text=dynamic_patch_text,
+            extra_secrets=extra_secrets,
+            cycle_events=cycle_events,
+        )
+    )
+
+    security_hold = bool(hold_reasons_acc)
+    security_hold_reason = "; ".join(hold_reasons_acc)
+    if security_hold:
+        cycle_events.append(f"security_hold: true ({redact_secrets(security_hold_reason, extra_secrets)})")
+
+    has_verified_repro = bool(
+        repro_summary is not None
+        and repro_summary.verified_count > 0
+        and repro_confirmed_by_judge
+    )
+    clean_body = strip_provenance_tags(
+        clean_body,
+        keep_repro_verified=has_verified_repro,
+        keep_dynamic_tags=True,
+    )
+
+    # Phase 4: Deterministic Citation Verifier + Optional 1-Turn Repair
+    clean_body, repair_res = _run_phase4_citation_verify(
+        cfg,
+        pr,
+        payload,
+        judge_res=judge_res,
+        backend_test=backend_test,
+        backend_judge=backend_judge,
+        clean_body=clean_body,
+        has_verified_repro=has_verified_repro,
+        stages=stages,
+        extra_secrets=extra_secrets,
+        cycle_events=cycle_events,
+    )
 
     if dyn_res is not None:
         if not dyn_res.ok and not dyn_res.ran:
@@ -1728,6 +2457,10 @@ def run_review_pipeline(
         degraded=degraded,
         ok=True,
         test_auditor=test_res,
+        checklist_auditor=checklist_res,
+        challenger=challenger_res,
+        challenge_reconcile=challenge_reconcile_res,
+        matched_checklists=matched_checklists,
         payload=payload,
         worker_result=worker_res,
         dynamic_result=dyn_res,

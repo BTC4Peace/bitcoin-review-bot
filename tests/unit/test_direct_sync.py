@@ -8147,6 +8147,152 @@ class DirectSyncTests(unittest.TestCase):
             sec_section = md_text.split("## Security Hold Reasons\n", 1)[1].split("\n\n## ", 1)[0]
             self.assertEqual(sec_section.splitlines(), [f"- {combined_reason}"])
 
+    def test_max_rigor_quota_classification_embed_tokens_and_dry_run_checklists_preflight(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        from bitcoin_review_bot.direct_sync import (
+            _extract_post_review_embed_meta,
+            _is_quota_blocked_result,
+            _preflight_quota_failure_details,
+        )
+        from bitcoin_review_bot.models import PreflightResult, StageResult, TokenUsage
+
+        # 1. checklists_dir and audit_worker preflight failures MUST NOT be classified as LLM quota blocks
+        cl_fail_new = PipelineResult(
+            pr_number=1,
+            ok=False,
+            degraded=True,
+            preflight_failed=True,
+            quota_blocked=False,
+            error="Pre-audit preflight check failed: checklists_dir: zero recognized files",
+        )
+        cl_fail_legacy = PipelineResult(
+            pr_number=1,
+            ok=False,
+            degraded=True,
+            preflight_failed=True,
+            quota_blocked=False,
+            error="Pre-audit credit/quota check failed: checklists_dir: zero recognized files",
+        )
+        worker_fail_legacy = PipelineResult(
+            pr_number=1,
+            ok=False,
+            degraded=True,
+            preflight_failed=True,
+            quota_blocked=False,
+            error="Pre-audit credit/quota check failed: audit_worker: warming",
+        )
+        llm_fail_flag = PipelineResult(
+            pr_number=1,
+            ok=False,
+            degraded=True,
+            preflight_failed=True,
+            quota_blocked=True,
+            error="Pre-audit credit/quota check failed: agy_cli_xhigh: low quota",
+        )
+        llm_fail_mixed = PipelineResult(
+            pr_number=1,
+            ok=False,
+            degraded=True,
+            preflight_failed=True,
+            quota_blocked=False,
+            error="Pre-audit credit/quota check failed: checklists_dir: bad; agy_cli_xhigh: low quota",
+        )
+        self.assertFalse(_is_quota_blocked_result(cl_fail_new))
+        self.assertFalse(_is_quota_blocked_result(cl_fail_legacy))
+        self.assertFalse(_is_quota_blocked_result(worker_fail_legacy))
+        self.assertTrue(_is_quota_blocked_result(llm_fail_flag))
+        self.assertTrue(_is_quota_blocked_result(llm_fail_mixed))
+
+        pf_non_llm = [
+            PreflightResult(backend_name="agy_cli_xhigh", ok=True, summary="ok"),
+            PreflightResult(backend_name="audit_worker", ok=False, reason="warming"),
+            PreflightResult(backend_name="checklists_dir", ok=False, reason="zero recognized files"),
+        ]
+        self.assertEqual(_preflight_quota_failure_details(pf_non_llm), "")
+        pf_with_llm = [
+            *pf_non_llm,
+            PreflightResult(backend_name="agy_cli_xhigh", ok=False, reason="5h quota below floor"),
+        ]
+        self.assertEqual(
+            _preflight_quota_failure_details(pf_with_llm),
+            "agy_cli_xhigh: 5h quota below floor",
+        )
+
+        # 2. _extract_post_review_embed_meta sums checklist_auditor, challenger, and challenge_reconcile tokens
+        def _mk_stage(name: str, total: int, calls: int) -> StageResult:
+            return StageResult(
+                stage_name=name,
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="ok",
+                usage=TokenUsage(prompt=total, total=total, api_calls=calls),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            )
+
+        pr_res = PipelineResult(
+            pr_number=42,
+            audit_a=_mk_stage("Audit A", 1000, 2),
+            audit_b=_mk_stage("Audit B", 1100, 2),
+            checklist_auditor=_mk_stage("Checklist Auditor", 1200, 3),
+            test_auditor=_mk_stage("Test Auditor", 900, 1),
+            judge=_mk_stage("Judge", 1500, 2),
+            challenger=_mk_stage("Challenger", 1300, 2),
+            challenge_reconcile=_mk_stage("Judge (Challenge Reconcile)", 800, 1),
+            ok=True,
+        )
+        triage, _dyn, tokens_summary, _health = _extract_post_review_embed_meta(
+            "## Summary\n\nTriage: help-wanted\n",
+            pr_res,
+        )
+        self.assertEqual(triage, "help-wanted")
+        self.assertEqual(tokens_summary, "7,800 tok (13 calls)")
+
+        # 3. dry_run=True triggers preflight when checklists_dir is configured (even with check_credits=False)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            cl_dir = root / "checklists"
+            cl_dir.mkdir()
+            (cl_dir / "general.md").write_text("# Valid\n- Check.\n", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() { return 0; }\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int f() { return 1; }\n"}, "feat: change")
+            run_git(["update-ref", "refs/remotes/upstream/master", c1], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            cfg = dc_replace(cfg, pipeline=dc_replace(cfg.pipeline, checklists_dir=cl_dir))
+            # Now remove recognized file so dry-run preflight reports checklists_dir=FAIL
+            (cl_dir / "general.md").unlink()
+            (cl_dir / "README.example.md").write_text("# Example\n", encoding="utf-8")
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_test_tok"}, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c1, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_t", "")),
+                mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("sys.stdout", stdout_buf),
+            ):
+                ok_dry = run_direct_sync_cycle(cfg, dry_run=True)
+            self.assertTrue(ok_dry)
+            dry_out = stdout_buf.getvalue()
+            self.assertIn("[dry-run] AI credits/quotas (PAUSED):", dry_out)
+            self.assertIn("checklists_dir=FAIL", dry_out)
+
 
 if __name__ == "__main__":
     unittest.main()

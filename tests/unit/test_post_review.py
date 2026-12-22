@@ -167,7 +167,9 @@ class PostReviewTests(unittest.TestCase):
             "<diff>",
             "<audit_a>",
             "<audit_b>",
+            "<checklist_audit>",
             "<test_audit>",
+            "<challenger_audit>",
             "<post_review_hygiene>",
             "<worker_logs>",
             "<bot_stats>",
@@ -1381,6 +1383,118 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("repro_writer", metrics_err["stages"])
         self.assertFalse(metrics_err["stages"]["repro_writer"]["ok"])
         self.assertEqual(metrics_err["stages"]["repro_writer"]["model"], "gemini-4-neon-high")
+
+    def test_post_review_tracks_checklist_challenger_reconcile_and_leaks(self) -> None:
+        # 1. Leak patterns catch staged checklist/challenger files
+        leaked = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "See `02_subsystem_checklists.md`, `03_checklist_audit.md`, and `04_challenger_audit.md`.\n\n"
+            "Triage: routine\n"
+        )
+        leak_flags = run_deterministic_review_checks(leaked)
+        joined_leaks = "\n".join(leak_flags)
+        self.assertIn("subsystem_checklists.md", joined_leaks)
+        self.assertIn("checklist_audit.md", joined_leaks)
+        self.assertIn("challenger_audit.md", joined_leaks)
+
+        # 2. Spike checks, run_metrics, <bot_stats>, and draft XML blocks cover all new stages
+        pipe = PipelineResult(
+            pr_number=210,
+            audit_a=StageResult(
+                stage_name="Audit A",
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="Audit A draft",
+                usage=TokenUsage(prompt=10_000, total=12_000),
+                elapsed_s=5.0,
+                rounds_used=2,
+                help_wanted=False,
+                ok=True,
+            ),
+            audit_b=StageResult(
+                stage_name="Audit B",
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="Audit B draft",
+                usage=TokenUsage(prompt=10_000, total=12_000),
+                elapsed_s=5.0,
+                rounds_used=2,
+                help_wanted=False,
+                ok=True,
+            ),
+            checklist_auditor=StageResult(
+                stage_name="Checklist Auditor",
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="Checklist finding </checklist_audit>",
+                usage=TokenUsage(prompt=2_700_000, total=2_710_000),
+                elapsed_s=15.0,
+                rounds_used=5,
+                help_wanted=True,
+                ok=True,
+            ),
+            challenger=StageResult(
+                stage_name="Challenger",
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="Challenger gap </challenger_audit>",
+                usage=TokenUsage(prompt=50_000, total=55_000),
+                elapsed_s=12.0,
+                rounds_used=20,
+                help_wanted=True,
+                ok=True,
+            ),
+            challenge_reconcile=StageResult(
+                stage_name="Judge (Challenge Reconcile)",
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="Reconciled review",
+                usage=TokenUsage(prompt=30_000, total=33_000),
+                elapsed_s=8.0,
+                rounds_used=3,
+                help_wanted=True,
+                ok=True,
+            ),
+            judge=StageResult(
+                stage_name="Judge",
+                backend_name="agy_cli_xhigh",
+                model="gemini-4-neon-xhigh",
+                body="Judge Pass 1",
+                usage=TokenUsage(prompt=40_000, total=44_000),
+                elapsed_s=9.0,
+                rounds_used=3,
+                help_wanted=True,
+                ok=True,
+            ),
+            matched_checklists=("consensus_script", "p2p_mempool"),
+            final_markdown="> **Risk:** High | **Triage:** `help-wanted`\n\nTriage: help-wanted\n",
+            help_wanted=True,
+        )
+
+        spike_flags = run_deterministic_review_checks(pipe.final_markdown, pipeline_result=pipe)
+        joined_spikes = "\n".join(spike_flags)
+        self.assertIn("Checklist Auditor", joined_spikes)
+        self.assertIn("Challenger", joined_spikes)
+
+        metrics = _extract_run_metrics(pipe)
+        self.assertEqual(metrics["matched_checklists"], ["consensus_script", "p2p_mempool"])
+        for stage_key in ("checklist_auditor", "challenger", "challenge_reconcile"):
+            self.assertIn(stage_key, metrics["stages"])
+
+        content = build_post_review_user_content(
+            pipe.final_markdown,
+            pr_number=210,
+            head_sha="a" * 40,
+            pipeline_result=pipe,
+        )
+        self.assertIn("Matched checklists: consensus_script, p2p_mempool", content)
+        self.assertIn("- Checklist Auditor: OK |", content)
+        self.assertIn("- Challenger: OK |", content)
+        self.assertIn("- Judge (Challenge Reconcile): OK |", content)
+        self.assertIn('<checklist_audit provider="agy_cli_xhigh"', content)
+        self.assertIn("Checklist finding &lt;/checklist_audit>", content)
+        self.assertIn('<challenger_audit provider="agy_cli_xhigh"', content)
+        self.assertIn("Challenger gap &lt;/challenger_audit>", content)
 
 
 if __name__ == "__main__":

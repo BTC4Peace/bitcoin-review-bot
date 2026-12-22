@@ -16,6 +16,23 @@ _TRIAGE_LINE_RE = re.compile(
     r"[*_`]{0,3}Triage[*_`]{0,3}[ \t]*:[ \t]*[*_`]{0,3}[ \t]*[*_`]{0,3}"
     r"(help-wanted|routine)[*_`]{0,3}(?![A-Za-z0-9_-])"
 )
+_CANONICAL_STAGE_ORDER: tuple[str, ...] = (
+    "audit_a",
+    "audit_b",
+    "checklist_auditor",
+    "test_auditor",
+    "judge",
+    "challenger",
+    "challenge_reconcile",
+    "repro_writer",
+    "repro_reconcile",
+    "citation_repair",
+)
+
+
+def _ordered_stage_keys(keys: Mapping[str, Any]) -> list[str]:
+    rank = {name: idx for idx, name in enumerate(_CANONICAL_STAGE_ORDER)}
+    return sorted(keys.keys(), key=lambda k: (rank.get(str(k), len(_CANONICAL_STAGE_ORDER)), str(k)))
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -344,7 +361,8 @@ def compute_review_stats(
                 total_rounds += _safe_int(parsed.get("rounds_used", 0))
 
     stages_summary: dict[str, dict[str, Any]] = {}
-    for skey, b in stage_buckets.items():
+    for skey in _ordered_stage_keys(stage_buckets):
+        b = stage_buckets[skey]
         runs = b["runs"]
         el_sorted = sorted(b["elapsed_vals"])
         prompt_sum = b["prompt"]
@@ -533,16 +551,19 @@ def format_stats_report(summary: Mapping[str, Any]) -> str:
 
     stages = summary.get("stages") or {}
     if isinstance(stages, Mapping) and stages:
+        ordered_keys = _ordered_stage_keys(stages)
+        stage_col_w = max(16, *(len(str(k)) for k in ordered_keys))
         lines.extend(["", "Per-Stage Breakdown:"])
         lines.append(
-            f"  {'Stage':<16} {'Runs':>4} {'OK':>4} {'Rounds':>6} {'Avg(s)':>7} "
+            f"  {'Stage':<{stage_col_w}} {'Runs':>4} {'OK':>4} {'Rounds':>6} {'Avg(s)':>7} "
             f"{'P95(s)':>7} {'AvgTok':>10} {'Cache%':>7}"
         )
-        for sname, sdata in stages.items():
+        for sname in ordered_keys:
+            sdata = stages[sname]
             if not isinstance(sdata, Mapping):
                 continue
             lines.append(
-                f"  {sname:<16} "
+                f"  {sname:<{stage_col_w}} "
                 f"{_safe_int(sdata.get('runs', 0)):>4} "
                 f"{_safe_int(sdata.get('ok_count', 0)):>4} "
                 f"{_safe_float(sdata.get('avg_rounds'), 0.0):>6.1f} "

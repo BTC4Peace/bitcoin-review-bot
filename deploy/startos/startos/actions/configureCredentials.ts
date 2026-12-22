@@ -1,5 +1,6 @@
 import { sdk } from '../sdk'
 import { storeJson } from '../fileModels/store.json'
+import { usesDeepseekBackend } from '../configBuilder'
 import { i18n } from '../i18n'
 
 const { InputSpec, Value } = sdk
@@ -39,7 +40,7 @@ const inputSpec = InputSpec.of({
   deepseekApiKey: Value.text({
     name: i18n('DeepSeek API Key'),
     description: i18n(
-      'API key for deepseek-v4-pro. Leave blank to keep saved key.',
+      'API key for deepseek-v4-pro (only required if a pipeline role uses DeepSeek API). Leave blank to keep saved key.',
     ),
     required: false,
     default: null,
@@ -113,11 +114,21 @@ export const configureCredentials = sdk.Action.withInput(
     const geminiApiKey =
       (input.geminiApiKey ?? '').trim() || existing?.geminiApiKey || ''
 
-    if (!ghToken || !deepseekApiKey || !appClientId || !githubAppPem) {
+    const requiresDeepseek = usesDeepseekBackend(existing)
+    if (
+      !ghToken ||
+      (requiresDeepseek && !deepseekApiKey) ||
+      !appClientId ||
+      !githubAppPem
+    ) {
       throw new Error(
-        i18n(
-          'Missing required credentials: GH_TOKEN, DeepSeek API Key, GitHub App Client ID, and GitHub App private key (.pem) must all be set.',
-        ),
+        requiresDeepseek
+          ? i18n(
+              'Missing required credentials: GH_TOKEN, DeepSeek API Key, GitHub App Client ID, and GitHub App private key (.pem) must all be set.',
+            )
+          : i18n(
+              'Missing required credentials: GH_TOKEN, GitHub App Client ID, and GitHub App private key (.pem) must all be set.',
+            ),
       )
     }
 

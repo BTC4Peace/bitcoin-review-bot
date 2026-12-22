@@ -12,10 +12,17 @@ from bitcoin_review_bot.post_review import (
     run_deterministic_review_checks,
 )
 from bitcoin_review_bot.prompt import (
+    BITCOIN_CPP_SEMANTICS_BASELINE,
+    BOOST_REPRO_RECIPES,
+    CHALLENGER_SYSTEM_PROMPT,
+    CHECKLIST_AUDITOR_SYSTEM_PROMPT,
     CITATION_REPAIR_SYSTEM_PROMPT,
     FINAL_ROUND_NUDGE,
+    JUDGE_CHALLENGE_RECONCILE_SYSTEM_PROMPT,
     JUDGE_RECONCILE_SYSTEM_PROMPT,
     MAX_GITHUB_COMMENT_CHARS,
+    PRE_MERGE_CHALLENGER_SYSTEM_PROMPT,
+    PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT,
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
@@ -31,6 +38,7 @@ from bitcoin_review_bot.prompt import (
     ensure_overlap_callout,
     format_combined_stats_table,
     format_dynamic_callout_chip,
+    format_judge_challenge_reconcile_prompt,
     format_judge_reconcile_prompt,
     format_stats_table,
     inject_dynamic_callout,
@@ -771,14 +779,19 @@ class PromptTests(unittest.TestCase):
 
     def test_sanitize_markdown_unescapes_echoed_prompt_tags_only_in_inline_code(self) -> None:
         raw = (
-            "Confirmed by `&lt;audit_b>` and `&lt;audit_a>` against `&lt;diff>` and `&lt;overlapping_open_prs>`.\n"
+            "Confirmed by `&lt;audit_b>`, `&lt;audit_a>`, `&lt;checklist_audit>`, `&lt;challenger_audit>`, "
+            "and `&lt;subsystem_checklists>` against `&lt;diff>` and `&lt;overlapping_open_prs>`.\n"
             "Outside code: &lt;audit_b> stays escaped, and `&lt;img src=x>` / `&lt;details>` stay escaped.\n"
             "```md\n"
             "`&lt;audit_b>` inside a code fence stays untouched\n"
             "```\n"
         )
         cleaned = sanitize_markdown(raw)
-        self.assertIn("Confirmed by `<audit_b>` and `<audit_a>` against `<diff>` and `<overlapping_open_prs>`.", cleaned)
+        self.assertIn(
+            "Confirmed by `<audit_b>`, `<audit_a>`, `<checklist_audit>`, `<challenger_audit>`, "
+            "and `<subsystem_checklists>` against `<diff>` and `<overlapping_open_prs>`.",
+            cleaned,
+        )
         self.assertIn("Outside code: &lt;audit_b> stays escaped", cleaned)
         self.assertIn("`&lt;img src=x>` / `&lt;details>` stay escaped.", cleaned)
         self.assertIn("`&lt;audit_b>` inside a code fence stays untouched", cleaned)
@@ -810,6 +823,76 @@ class PromptTests(unittest.TestCase):
         ):
             self.assertIn("TOOL EFFICIENCY:", rec_prompt)
             self.assertIn("already verified the diff and surrounding invariants", rec_prompt)
+
+    def test_max_rigor_multipass_prompts_and_boost_repro_isolation(self) -> None:
+        # 1. BITCOIN_CPP_SEMANTICS_BASELINE is embedded across audit, checklist, test, judge, challenger, and challenge-reconcile prompts
+        self.assertIn("BITCOIN CORE C++ SEMANTICS BASELINE", BITCOIN_CPP_SEMANTICS_BASELINE)
+        challenge_rec_post = format_judge_challenge_reconcile_prompt(pre_merge=False)
+        challenge_rec_pre = format_judge_challenge_reconcile_prompt(pre_merge=True)
+        self.assertEqual(JUDGE_CHALLENGE_RECONCILE_SYSTEM_PROMPT, challenge_rec_post)
+        self.assertIn("Cross-Audit Reconciliation", challenge_rec_post)
+        self.assertIn("Cross-Review Reconciliation", challenge_rec_pre)
+
+        audit_and_judge_prompts = (
+            SYSTEM_PROMPT,
+            PRE_MERGE_SYSTEM_PROMPT,
+            CHECKLIST_AUDITOR_SYSTEM_PROMPT,
+            PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT,
+            TEST_HARNESS_SYSTEM_PROMPT,
+            PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
+            SYNTHESIZER_PROMPT,
+            PRE_MERGE_SYNTHESIZER_PROMPT,
+            CHALLENGER_SYSTEM_PROMPT,
+            PRE_MERGE_CHALLENGER_SYSTEM_PROMPT,
+            challenge_rec_post,
+            challenge_rec_pre,
+        )
+        for p in audit_and_judge_prompts:
+            self.assertIn("BITCOIN CORE C++ SEMANTICS BASELINE", p)
+            self.assertIn("SECURITY RULE:", p)
+
+        # 2. BOOST_REPRO_RECIPES is injected ONLY in REPRO_WRITER_SYSTEM_PROMPT and REPRO_FIX_PROMPT
+        self.assertIn("BITCOIN CORE BOOST.TEST & FUZZ REPRO RECIPES", BOOST_REPRO_RECIPES)
+        self.assertIn("RegTestingSetup", BOOST_REPRO_RECIPES)
+        for repro_p in (REPRO_WRITER_SYSTEM_PROMPT, REPRO_FIX_PROMPT):
+            self.assertIn(BOOST_REPRO_RECIPES.strip(), repro_p)
+        for non_repro_p in (*audit_and_judge_prompts, JUDGE_RECONCILE_SYSTEM_PROMPT, CITATION_REPAIR_SYSTEM_PROMPT):
+            self.assertNotIn("BITCOIN CORE BOOST.TEST & FUZZ REPRO RECIPES", non_repro_p)
+            self.assertNotIn("RegTestingSetup", non_repro_p)
+
+        # 3. Safety Assumptions & Near-Misses in Audit A/B/C and referenced in Judge/Challenger
+        for audit_p in (
+            SYSTEM_PROMPT,
+            PRE_MERGE_SYSTEM_PROMPT,
+            CHECKLIST_AUDITOR_SYSTEM_PROMPT,
+            PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT,
+        ):
+            self.assertIn("Safety Assumptions & Near-Misses", audit_p)
+
+        for cl_p in (CHECKLIST_AUDITOR_SYSTEM_PROMPT, PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT):
+            self.assertIn("<subsystem_checklists>", cl_p)
+
+        for judge_p in (SYNTHESIZER_PROMPT, PRE_MERGE_SYNTHESIZER_PROMPT):
+            self.assertIn("<checklist_audit>", judge_p)
+            self.assertIn("Fair Base-vs-Head Comparison", judge_p)
+            self.assertIn("Unconfirmed-Caller Qualification", judge_p)
+            self.assertIn("Safety Assumptions & Near-Misses", judge_p)
+
+        for chal_p in (CHALLENGER_SYSTEM_PROMPT, PRE_MERGE_CHALLENGER_SYSTEM_PROMPT):
+            self.assertIn("<judge_pass1>", chal_p)
+            self.assertIn("<checklist_audit>", chal_p)
+            self.assertIn("NO_GAPS_FOUND", chal_p)
+            self.assertIn("[Gap]", chal_p)
+
+        for cre_p in (challenge_rec_post, challenge_rec_pre):
+            self.assertIn("<judge_pass1>", cre_p)
+            self.assertIn("<challenger_audit>", cre_p)
+
+        # 4. Unconditional Test & Harness Auditor covers missing coverage on production-only diffs & harness traps
+        for test_p in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
+            self.assertIn("production-only diffs", test_p)
+            self.assertIn("SetMockTime", test_p)
+            self.assertIn("LIMITED_WHILE", test_p)
 
 
 if __name__ == "__main__":

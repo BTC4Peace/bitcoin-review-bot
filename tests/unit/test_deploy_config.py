@@ -25,50 +25,79 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertEqual(cfg.repository.queue_label, "needs-audit")
         self.assertEqual(cfg.repository.reviewed_label, "audited")
         self.assertEqual(cfg.repository.help_wanted_label, "help wanted")
-        self.assertEqual(cfg.pipeline.audit_a, "deepseek_api")
-        self.assertEqual(cfg.pipeline.audit_b, "agy_cli")
-        self.assertEqual(cfg.pipeline.judge, "agy_cli")
-        self.assertEqual(cfg.pipeline.test_auditor, "agy_cli")
+        self.assertEqual(cfg.pipeline.audit_a, "agy_cli_xhigh")
+        self.assertEqual(cfg.pipeline.audit_b, "agy_cli_xhigh")
+        self.assertEqual(cfg.pipeline.judge, "agy_cli_xhigh")
+        self.assertEqual(cfg.pipeline.checklist_auditor, "agy_cli_xhigh")
+        self.assertEqual(cfg.pipeline.checklist_max_rounds, 12)
+        self.assertEqual(cfg.pipeline.checklist_soft_timeout_s, 480.0)
+        self.assertEqual(cfg.pipeline.checklist_hard_timeout_s, 660.0)
+        self.assertIsNone(cfg.pipeline.checklists_dir)
+        self.assertEqual(cfg.pipeline.test_auditor, "agy_cli_xhigh")
         self.assertEqual(cfg.pipeline.test_max_rounds, 8)
         self.assertEqual(cfg.pipeline.test_soft_timeout_s, 540.0)
         self.assertEqual(cfg.pipeline.test_hard_timeout_s, 720.0)
+        self.assertEqual(cfg.pipeline.challenger, "agy_cli_xhigh")
+        self.assertEqual(cfg.pipeline.challenger_max_rounds, 10)
+        self.assertEqual(cfg.pipeline.challenger_soft_timeout_s, 480.0)
+        self.assertEqual(cfg.pipeline.challenger_hard_timeout_s, 660.0)
+        self.assertEqual(cfg.pipeline.challenger_reconcile_max_rounds, 6)
+        self.assertEqual(cfg.pipeline.audit_soft_timeout_s, 600.0)
+        self.assertEqual(cfg.pipeline.audit_hard_timeout_s, 780.0)
+        self.assertEqual(cfg.pipeline.judge_soft_timeout_s, 480.0)
+        self.assertEqual(cfg.pipeline.judge_hard_timeout_s, 660.0)
         self.assertFalse(cfg.pipeline.fallback_on_failure)
         self.assertEqual(cfg.pipeline.conflict_resolver, "agy_cli")
-        self.assertEqual(cfg.pipeline.post_review_auditor, "")
+        self.assertEqual(cfg.pipeline.post_review_auditor, "agy_cli")
         self.assertEqual(cfg.pipeline.post_review_max_rounds, 6)
         self.assertEqual(cfg.pipeline.post_review_soft_timeout_s, 150.0)
         self.assertEqual(cfg.pipeline.post_review_hard_timeout_s, 210.0)
         self.assertEqual(cfg.pipeline.post_review_retain_reports, 100)
-        self.assertEqual(cfg.pipeline.repro_verifier, "")
-        self.assertEqual(cfg.pipeline.repro_max_findings, 2)
+        self.assertEqual(cfg.pipeline.repro_verifier, "agy_cli")
+        self.assertEqual(cfg.pipeline.repro_max_findings, 4)
         self.assertEqual(cfg.pipeline.repro_max_retries, 2)
         self.assertEqual(cfg.pipeline.repro_max_rounds, 6)
         self.assertEqual(cfg.pipeline.repro_soft_timeout_s, 450.0)
         self.assertEqual(cfg.pipeline.repro_hard_timeout_s, 630.0)
-        self.assertEqual(cfg.pipeline.repro_total_budget_s, 1800.0)
+        self.assertEqual(cfg.pipeline.repro_total_budget_s, 2400.0)
         self.assertEqual(cfg.pipeline.repro_single_run_timeout_s, 180.0)
         self.assertEqual(cfg.pipeline.repro_reconcile_max_rounds, 4)
+        self.assertIn("agy_cli_xhigh", cfg.backends)
+        self.assertEqual(cfg.backends["agy_cli_xhigh"].model, "gemini-4-neon-xhigh")
         self.assertIsNone(cfg.audit_worker)
         self.assertEqual(cfg.pipeline.max_comment_chars, 65_000)
 
         docker_cfg_path = _PROJECT_ROOT / "deploy" / "docker" / "config.example.toml"
         self.assertTrue(docker_cfg_path.is_file(), f"Missing {docker_cfg_path}")
         docker_cfg = load_config(docker_cfg_path)
+        self.assertEqual(docker_cfg.pipeline.audit_a, "agy_cli_xhigh")
+        self.assertEqual(docker_cfg.pipeline.audit_b, "agy_cli_xhigh")
+        self.assertEqual(docker_cfg.pipeline.judge, "agy_cli_xhigh")
+        self.assertEqual(docker_cfg.pipeline.checklist_auditor, "agy_cli_xhigh")
+        self.assertEqual(docker_cfg.pipeline.test_auditor, "agy_cli_xhigh")
+        self.assertEqual(docker_cfg.pipeline.challenger, "agy_cli_xhigh")
+        self.assertIsNone(docker_cfg.pipeline.checklists_dir)
+        self.assertEqual(docker_cfg.pipeline.audit_soft_timeout_s, 600.0)
+        self.assertEqual(docker_cfg.pipeline.audit_hard_timeout_s, 780.0)
+        self.assertEqual(docker_cfg.pipeline.judge_soft_timeout_s, 480.0)
+        self.assertEqual(docker_cfg.pipeline.judge_hard_timeout_s, 660.0)
         self.assertEqual(docker_cfg.pipeline.test_soft_timeout_s, 540.0)
         self.assertEqual(docker_cfg.pipeline.test_hard_timeout_s, 720.0)
         self.assertFalse(docker_cfg.pipeline.fallback_on_failure)
-        self.assertEqual(docker_cfg.pipeline.post_review_auditor, "")
+        self.assertEqual(docker_cfg.pipeline.post_review_auditor, "agy_cli")
         self.assertEqual(docker_cfg.pipeline.post_review_max_rounds, 6)
         self.assertEqual(docker_cfg.pipeline.post_review_soft_timeout_s, 150.0)
         self.assertEqual(docker_cfg.pipeline.post_review_hard_timeout_s, 210.0)
         self.assertEqual(docker_cfg.pipeline.post_review_retain_reports, 100)
-        self.assertEqual(docker_cfg.pipeline.repro_verifier, "")
-        self.assertEqual(docker_cfg.pipeline.repro_max_findings, 2)
+        self.assertEqual(docker_cfg.pipeline.repro_verifier, "agy_cli")
+        self.assertEqual(docker_cfg.pipeline.repro_max_findings, 4)
         self.assertEqual(docker_cfg.pipeline.repro_max_retries, 2)
         self.assertEqual(docker_cfg.pipeline.repro_soft_timeout_s, 450.0)
         self.assertEqual(docker_cfg.pipeline.repro_hard_timeout_s, 630.0)
-        self.assertEqual(docker_cfg.pipeline.repro_total_budget_s, 1800.0)
+        self.assertEqual(docker_cfg.pipeline.repro_total_budget_s, 2400.0)
         self.assertEqual(docker_cfg.pipeline.repro_single_run_timeout_s, 180.0)
+        self.assertIn("agy_cli_xhigh", docker_cfg.backends)
+        self.assertEqual(docker_cfg.backends["agy_cli_xhigh"].model, "gemini-4-neon-xhigh")
         self.assertIsNotNone(docker_cfg.webhook)
         assert docker_cfg.webhook is not None
         self.assertEqual(docker_cfg.webhook.post_review_url_env, "POST_REVIEW_WEBHOOK_URL")
@@ -83,6 +112,8 @@ class DeployAndConfigTests(unittest.TestCase):
         docker_compose_txt = (_PROJECT_ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
         docker_env_example_txt = (_PROJECT_ROOT / "deploy" / "docker" / ".env.example").read_text(encoding="utf-8")
         for compose_needle in (
+            'DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"',
+            "- ./checklists:/data/checklists:ro",
             'WORKER_BUILD_JOBS: "${WORKER_BUILD_JOBS:-6}"',
             'WORKER_CCACHE_MAX_GB: "${WORKER_CCACHE_MAX_GB:-50}"',
             '/v1/health?minimal=1',
@@ -95,6 +126,10 @@ class DeployAndConfigTests(unittest.TestCase):
             'WORKER_REPRO_VERIFY_ENABLED: "${WORKER_REPRO_VERIFY_ENABLED:-true}"',
         ):
             self.assertIn(compose_needle, docker_compose_txt)
+        self.assertTrue((_PROJECT_ROOT / "deploy" / "docker" / "checklists" / "README.example.md").is_file())
+        gitignore_txt = (_PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("deploy/docker/checklists/*.md", gitignore_txt)
+        self.assertIn("!deploy/docker/checklists/README.example.md", gitignore_txt)
         for env_needle in (
             "WORKER_BUILD_JOBS=6",
             "WORKER_CCACHE_MAX_GB=50",
@@ -123,6 +158,17 @@ class DeployAndConfigTests(unittest.TestCase):
             "conflictProtectedPaths",
             "workerDynamicEnabled",
             "workerDynamicTimeoutS",
+            "agyXhighModel",
+            "checklistAuditor",
+            "checklistMaxRounds",
+            "checklistSoftTimeoutS",
+            "checklistHardTimeoutS",
+            "checklistsDir",
+            "challenger",
+            "challengerMaxRounds",
+            "challengerSoftTimeoutS",
+            "challengerHardTimeoutS",
+            "challengerReconcileMaxRounds",
         ):
             self.assertIn(needle, store_ts)
             self.assertIn(needle, cfg_bot)
@@ -134,6 +180,17 @@ class DeployAndConfigTests(unittest.TestCase):
             "conflict_max_files",
             "conflict_max_hunks",
             "conflict_protected_paths",
+            "checklist_auditor",
+            "checklist_max_rounds",
+            "checklist_soft_timeout_s",
+            "checklist_hard_timeout_s",
+            "checklists_dir",
+            "challenger",
+            "challenger_max_rounds",
+            "challenger_soft_timeout_s",
+            "challenger_hard_timeout_s",
+            "challenger_reconcile_max_rounds",
+            "[backends.agy_cli_xhigh]",
             "dynamic_enabled",
             "dynamic_timeout_s",
             "dynamic_poll_interval_s",
@@ -144,20 +201,33 @@ class DeployAndConfigTests(unittest.TestCase):
         ):
             self.assertIn(toml_key, builder_ts)
 
-        # Verify Phase 3 bot defaults & 11-suite CI-complementing default in StartOS configBuilder / store / configureBot
+        creds_ts = (startos_dir / "actions" / "configureCredentials.ts").read_text(encoding="utf-8")
+        self.assertIn("usesDeepseekBackend", builder_ts)
+        self.assertIn("usesDeepseekBackend", creds_ts)
+
+        # Verify Phase 3 + Max-Rigor bot defaults & 11-suite CI-complementing default in StartOS configBuilder / store / configureBot
         self.assertIn("z.number().catch(3600)", store_ts)
+        self.assertIn("auditSoftTimeoutS: z.number().catch(600)", store_ts)
+        self.assertIn("auditHardTimeoutS: z.number().catch(780)", store_ts)
+        self.assertIn("judgeSoftTimeoutS: z.number().catch(480)", store_ts)
+        self.assertIn("judgeHardTimeoutS: z.number().catch(660)", store_ts)
+        self.assertIn("reproMaxFindings: z.number().catch(4)", store_ts)
         self.assertIn("reproSoftTimeoutS: z.number().catch(450)", store_ts)
         self.assertIn("reproHardTimeoutS: z.number().catch(630)", store_ts)
-        self.assertIn("reproTotalBudgetS: z.number().catch(1800)", store_ts)
+        self.assertIn("reproTotalBudgetS: z.number().catch(2400)", store_ts)
         self.assertIn("default: 3600", cfg_bot)
+        self.assertIn("default: 600", cfg_bot)
+        self.assertIn("default: 780", cfg_bot)
+        self.assertIn("default: 480", cfg_bot)
+        self.assertIn("default: 660", cfg_bot)
         self.assertIn("default: 450", cfg_bot)
         self.assertIn("default: 630", cfg_bot)
-        self.assertIn("default: 1800", cfg_bot)
+        self.assertIn("default: 2400", cfg_bot)
         self.assertIn("'test_soft_timeout_s = 540.0'", builder_ts)
         self.assertIn("'test_hard_timeout_s = 720.0'", builder_ts)
         self.assertIn("|| 450", builder_ts)
         self.assertIn("|| 630", builder_ts)
-        self.assertIn("|| 1800", builder_ts)
+        self.assertIn("|| 2400", builder_ts)
         self.assertIn("max_dynamic_bytes = 20000", builder_ts)
         self.assertIn("max_mutation_bytes = 12000", builder_ts)
         self.assertIn("max_coverage_bytes = 8000", builder_ts)
@@ -186,7 +256,22 @@ class DeployAndConfigTests(unittest.TestCase):
         for suite in disabled_suites:
             self.assertNotIn(suite, cfg_ex_suites)
 
-        # Verify every single-quoted i18n('...') call across deploy/startos/startos/**/*.ts exists in default.ts
+        # Verify sequential 0..N-1 integer IDs and every single-quoted i18n('...') call exists in default.ts
+        bot_dict_match = re.search(
+            r"const\s+dict\s*=\s*\{(?P<body>.*?)\}\s*as\s+const",
+            default_ts,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(bot_dict_match)
+        assert bot_dict_match is not None
+        bot_ids = [
+            int(m.group(1))
+            for m in re.finditer(
+                r"(?:'(?:[^'\\]|\\.)+'|[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\d+)\s*,?",
+                bot_dict_match.group("body"),
+            )
+        ]
+        self.assertEqual(sorted(bot_ids), list(range(len(bot_ids))), "Bot default.ts i18n IDs must be sequential 0..N-1")
 
         for ts_path in startos_dir.rglob("*.ts"):
             ts_text = ts_path.read_text(encoding="utf-8")

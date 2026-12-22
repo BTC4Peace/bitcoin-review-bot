@@ -11,6 +11,7 @@ from .gh_shim import build_pe_shim
 _AGY_MAIN_TEMPLATE = r'''
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -120,6 +121,13 @@ def main():
             stdin_text = ""
 
     prompt_text = _extract_prompt(argv, stdin_text)
+    staged_files = {}
+    for _m in re.finditer(r'<([a-z0-9_]+)\s+staged_file="([^"]+)"\s+bytes="\d+"\s*/>', prompt_text):
+        _tag, _fpath = _m.group(1), _m.group(2)
+        try:
+            staged_files[_tag] = Path(_fpath).read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     env_snapshot = dict(os.environ)
 
     lock_path = LOG_PATH.with_suffix(".lock")
@@ -138,6 +146,7 @@ def main():
             "env": env_snapshot,
             "stdin": stdin_text,
             "prompt": prompt_text,
+            "staged_files": staged_files,
         }
         with LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")

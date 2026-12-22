@@ -3614,15 +3614,24 @@ def _is_quota_blocked_result(result: PipelineResult) -> bool:
     if not bool(result.preflight_failed):
         return False
     err = str(result.error or "")
-    return "Pre-audit credit/quota check failed:" in err
+    if "Pre-audit credit/quota check failed:" not in err:
+        return False
+    tail = err.split("Pre-audit credit/quota check failed:", 1)[1].strip()
+    if not tail:
+        return True
+    parts = [p.strip() for p in tail.split(";") if p.strip()]
+    return any(
+        not p.startswith(("audit_worker:", "checklists_dir:"))
+        for p in parts
+    )
 
 
 def _preflight_quota_failure_details(pf_results: Sequence[Any]) -> str:
-    """Format failing non-audit_worker backend credit/quota reasons, or '' if none failed."""
+    """Format failing LLM backend credit/quota reasons (excluding audit_worker and checklists_dir), or '' if none failed."""
     reasons = [
         f"{r.backend_name}: {r.reason or r.summary or 'credit/quota check failed'}"
         for r in pf_results
-        if (not r.ok) and getattr(r, "backend_name", "") != "audit_worker"
+        if (not r.ok) and getattr(r, "backend_name", "") not in ("audit_worker", "checklists_dir")
     ]
     return "; ".join(reasons)
 
@@ -3743,8 +3752,11 @@ def _extract_post_review_embed_meta(
         for stage in (
             pipeline_result.audit_a,
             pipeline_result.audit_b,
+            pipeline_result.checklist_auditor,
             pipeline_result.test_auditor,
             pipeline_result.judge,
+            pipeline_result.challenger,
+            pipeline_result.challenge_reconcile,
         ):
             if stage is not None:
                 usage_total.add(stage.usage)
@@ -7272,13 +7284,22 @@ def run_direct_sync_cycle(
 
     if dry_run:
         active_names = {cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge}
+        if cfg.pipeline.checklist_auditor:
+            active_names.add(cfg.pipeline.checklist_auditor)
         if cfg.pipeline.test_auditor:
             active_names.add(cfg.pipeline.test_auditor)
+        if cfg.pipeline.challenger:
+            active_names.add(cfg.pipeline.challenger)
         if cfg.pipeline.repro_verifier:
             active_names.add(cfg.pipeline.repro_verifier)
         has_worker = bool(cfg.audit_worker and cfg.audit_worker.url)
-        if has_worker or any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):
-            pf_ok, pf_results = run_preflight_checks(cfg, force=False)
+        has_checklists = cfg.pipeline.checklists_dir is not None
+        if has_worker or has_checklists or any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):
+            pf_ok, pf_results = run_preflight_checks(
+                cfg,
+                force=False,
+                worker_client=effective_worker,
+            )
             summary = "; ".join(
                 f"{r.backend_name}={'OK' if r.ok else 'FAIL'} ({r.summary or r.reason})"
                 for r in pf_results

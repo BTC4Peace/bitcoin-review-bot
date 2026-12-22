@@ -22,6 +22,8 @@ config.toml
 !deploy/docker/config.example.toml
 !deploy/docker-fuzzer/.env.example
 !deploy/docker-fuzzer/config.example.toml
+deploy/docker/checklists/*.md
+!deploy/docker/checklists/README.example.md
 *.pem
 *.key
 secrets/

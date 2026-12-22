@@ -12,11 +12,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from bitcoin_review_bot.checklists import ChecklistLoadError, validate_checklists_dir
 from bitcoin_review_bot.credentials import (
     credential_manager_enabled,
     credential_target_name,
     lookup_credential_manager,
 )
+from bitcoin_review_bot.fs_utils import is_symlink_or_reparse
 from bitcoin_review_bot.http_client import is_allowed_local_http_host
 
 _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -45,6 +47,16 @@ _PIPELINE_KEYS = frozenset(
         "audit_a",
         "audit_b",
         "judge",
+        "checklist_auditor",
+        "checklist_max_rounds",
+        "checklist_soft_timeout_s",
+        "checklist_hard_timeout_s",
+        "checklists_dir",
+        "challenger",
+        "challenger_max_rounds",
+        "challenger_soft_timeout_s",
+        "challenger_hard_timeout_s",
+        "challenger_reconcile_max_rounds",
         "test_auditor",
         "test_max_rounds",
         "conflict_resolver",
@@ -212,11 +224,21 @@ class PipelineConfig:
     max_rounds_other: int = 10
     synth_max_rounds_src: int = 10
     synth_max_rounds_other: int = 8
-    audit_soft_timeout_s: float = 330.0
-    audit_hard_timeout_s: float = 420.0
-    judge_soft_timeout_s: float = 240.0
-    judge_hard_timeout_s: float = 300.0
+    audit_soft_timeout_s: float = 600.0
+    audit_hard_timeout_s: float = 780.0
+    judge_soft_timeout_s: float = 480.0
+    judge_hard_timeout_s: float = 660.0
     max_comment_chars: int = 65_000
+    checklist_auditor: str = ""
+    checklist_max_rounds: int = 12
+    checklist_soft_timeout_s: float = 480.0
+    checklist_hard_timeout_s: float = 660.0
+    checklists_dir: Path | None = None
+    challenger: str = ""
+    challenger_max_rounds: int = 10
+    challenger_soft_timeout_s: float = 480.0
+    challenger_hard_timeout_s: float = 660.0
+    challenger_reconcile_max_rounds: int = 6
     test_auditor: str = ""
     test_max_rounds: int = 8
     test_soft_timeout_s: float = 540.0
@@ -233,12 +255,12 @@ class PipelineConfig:
     post_review_hard_timeout_s: float = 210.0
     post_review_retain_reports: int = 100
     repro_verifier: str = ""
-    repro_max_findings: int = 2
+    repro_max_findings: int = 4
     repro_max_retries: int = 2
     repro_max_rounds: int = 6
     repro_soft_timeout_s: float = 450.0
     repro_hard_timeout_s: float = 630.0
-    repro_total_budget_s: float = 1800.0
+    repro_total_budget_s: float = 2400.0
     repro_single_run_timeout_s: float = 180.0
     repro_reconcile_max_rounds: int = 4
 
@@ -781,6 +803,79 @@ def load_config(path: Path) -> BotConfig:
         raise ConfigError(
             f"pipeline.test_auditor references unknown backend {test_auditor!r} (available: {sorted(backends)})."
         )
+    checklist_auditor = _as_str(pipe_tbl.get("checklist_auditor", ""), "pipeline.checklist_auditor")
+    if checklist_auditor and checklist_auditor not in backends:
+        raise ConfigError(
+            f"pipeline.checklist_auditor references unknown backend {checklist_auditor!r} "
+            f"(available: {sorted(backends)})."
+        )
+    checklist_max_rounds = _as_positive_int(
+        pipe_tbl.get("checklist_max_rounds", 12),
+        "pipeline.checklist_max_rounds",
+    )
+    checklist_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("checklist_soft_timeout_s", 480.0),
+        "pipeline.checklist_soft_timeout_s",
+    )
+    checklist_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("checklist_hard_timeout_s", 660.0),
+        "pipeline.checklist_hard_timeout_s",
+    )
+    if checklist_hard_timeout_s < checklist_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.checklist_hard_timeout_s ({checklist_hard_timeout_s}) must be >= "
+            f"pipeline.checklist_soft_timeout_s ({checklist_soft_timeout_s})."
+        )
+    checklists_dir: Path | None = None
+    if "checklists_dir" in pipe_tbl:
+        raw_checklists_dir = _as_str(pipe_tbl["checklists_dir"], "pipeline.checklists_dir")
+        if raw_checklists_dir:
+            raw_candidate = Path(raw_checklists_dir).expanduser()
+            if not raw_candidate.is_absolute():
+                raw_candidate = base_dir / raw_candidate
+            if is_symlink_or_reparse(raw_candidate):
+                raise ConfigError("pipeline.checklists_dir must not be a symlink or reparse point.")
+            try:
+                resolved_checklists_dir = raw_candidate.resolve()
+            except OSError as exc:
+                reason = exc.strerror or type(exc).__name__
+                raise ConfigError(f"Invalid pipeline.checklists_dir: {reason}") from exc
+            if resolved_checklists_dir == clone_dir or resolved_checklists_dir.is_relative_to(clone_dir):
+                raise ConfigError(
+                    "pipeline.checklists_dir must be strictly outside repository.clone_dir."
+                )
+            try:
+                validate_checklists_dir(raw_candidate)
+            except ChecklistLoadError as exc:
+                raise ConfigError(f"Invalid pipeline.checklists_dir: {exc}") from exc
+            checklists_dir = resolved_checklists_dir
+
+    challenger = _as_str(pipe_tbl.get("challenger", ""), "pipeline.challenger")
+    if challenger and challenger not in backends:
+        raise ConfigError(
+            f"pipeline.challenger references unknown backend {challenger!r} (available: {sorted(backends)})."
+        )
+    challenger_max_rounds = _as_positive_int(
+        pipe_tbl.get("challenger_max_rounds", 10),
+        "pipeline.challenger_max_rounds",
+    )
+    challenger_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("challenger_soft_timeout_s", 480.0),
+        "pipeline.challenger_soft_timeout_s",
+    )
+    challenger_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("challenger_hard_timeout_s", 660.0),
+        "pipeline.challenger_hard_timeout_s",
+    )
+    if challenger_hard_timeout_s < challenger_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.challenger_hard_timeout_s ({challenger_hard_timeout_s}) must be >= "
+            f"pipeline.challenger_soft_timeout_s ({challenger_soft_timeout_s})."
+        )
+    challenger_reconcile_max_rounds = _as_positive_int(
+        pipe_tbl.get("challenger_reconcile_max_rounds", 6),
+        "pipeline.challenger_reconcile_max_rounds",
+    )
     conflict_resolver = _as_str(pipe_tbl.get("conflict_resolver", ""), "pipeline.conflict_resolver")
     if conflict_resolver and conflict_resolver not in backends:
         raise ConfigError(
@@ -829,11 +924,11 @@ def load_config(path: Path) -> BotConfig:
         "pipeline.synth_max_rounds_other",
     )
     audit_soft_timeout_s = _as_positive_float(
-        pipe_tbl.get("audit_soft_timeout_s", 330.0),
+        pipe_tbl.get("audit_soft_timeout_s", 600.0),
         "pipeline.audit_soft_timeout_s",
     )
     audit_hard_timeout_s = _as_positive_float(
-        pipe_tbl.get("audit_hard_timeout_s", 420.0),
+        pipe_tbl.get("audit_hard_timeout_s", 780.0),
         "pipeline.audit_hard_timeout_s",
     )
     if audit_hard_timeout_s < audit_soft_timeout_s:
@@ -842,11 +937,11 @@ def load_config(path: Path) -> BotConfig:
             f"pipeline.audit_soft_timeout_s ({audit_soft_timeout_s})."
         )
     judge_soft_timeout_s = _as_positive_float(
-        pipe_tbl.get("judge_soft_timeout_s", 240.0),
+        pipe_tbl.get("judge_soft_timeout_s", 480.0),
         "pipeline.judge_soft_timeout_s",
     )
     judge_hard_timeout_s = _as_positive_float(
-        pipe_tbl.get("judge_hard_timeout_s", 300.0),
+        pipe_tbl.get("judge_hard_timeout_s", 660.0),
         "pipeline.judge_hard_timeout_s",
     )
     if judge_hard_timeout_s < judge_soft_timeout_s:
@@ -903,7 +998,7 @@ def load_config(path: Path) -> BotConfig:
             f"(available: {sorted(backends)})."
         )
     repro_max_findings = _as_positive_int(
-        pipe_tbl.get("repro_max_findings", 2),
+        pipe_tbl.get("repro_max_findings", 4),
         "pipeline.repro_max_findings",
     )
     repro_max_retries = _as_nonneg_int(
@@ -928,7 +1023,7 @@ def load_config(path: Path) -> BotConfig:
             f"pipeline.repro_soft_timeout_s ({repro_soft_timeout_s})."
         )
     repro_total_budget_s = _as_positive_float(
-        pipe_tbl.get("repro_total_budget_s", 1800.0),
+        pipe_tbl.get("repro_total_budget_s", 2400.0),
         "pipeline.repro_total_budget_s",
     )
     repro_single_run_timeout_s = _as_positive_float(
@@ -954,6 +1049,16 @@ def load_config(path: Path) -> BotConfig:
         judge_soft_timeout_s=judge_soft_timeout_s,
         judge_hard_timeout_s=judge_hard_timeout_s,
         max_comment_chars=max_comment_chars,
+        checklist_auditor=checklist_auditor,
+        checklist_max_rounds=checklist_max_rounds,
+        checklist_soft_timeout_s=checklist_soft_timeout_s,
+        checklist_hard_timeout_s=checklist_hard_timeout_s,
+        checklists_dir=checklists_dir,
+        challenger=challenger,
+        challenger_max_rounds=challenger_max_rounds,
+        challenger_soft_timeout_s=challenger_soft_timeout_s,
+        challenger_hard_timeout_s=challenger_hard_timeout_s,
+        challenger_reconcile_max_rounds=challenger_reconcile_max_rounds,
         test_auditor=test_auditor,
         test_max_rounds=test_max_rounds,
         test_soft_timeout_s=test_soft_timeout_s,
@@ -1381,8 +1486,10 @@ def apply_pipeline_overrides(
     audit_a: str | None = None,
     audit_b: str | None = None,
     judge: str | None = None,
+    checklist_auditor: str | None = None,
+    challenger: str | None = None,
 ) -> BotConfig:
-    """Return a BotConfig with validated runtime overrides for audit_a/audit_b/judge."""
+    """Return a BotConfig with validated runtime overrides for pipeline roles."""
     updates: dict[str, Any] = {}
     for role, flag, raw in (
         ("audit_a", "--audit-a", audit_a),
@@ -1398,6 +1505,20 @@ def apply_pipeline_overrides(
                 f"(available: {sorted(cfg.backends)})."
             )
         updates[role] = chosen
+
+    for role, flag, raw in (
+        ("checklist_auditor", "--checklist-auditor", checklist_auditor),
+        ("challenger", "--challenger", challenger),
+    ):
+        if raw is None:
+            continue
+        chosen_opt = _as_str(raw, flag)
+        if chosen_opt and chosen_opt not in cfg.backends:
+            raise ConfigError(
+                f"{flag} references unknown backend {chosen_opt!r} "
+                f"(available: {sorted(cfg.backends)})."
+            )
+        updates[role] = chosen_opt
 
     if not updates:
         return cfg

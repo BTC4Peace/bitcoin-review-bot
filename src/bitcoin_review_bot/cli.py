@@ -203,7 +203,15 @@ def _run_standalone_post_review(
                     dyn_summary = "unavailable (fail-open)"
             worker_health = extract_worker_health_summary(dyn_res)
             usage_total = TokenUsage()
-            for stage in (result.audit_a, result.audit_b, result.test_auditor, result.judge):
+            for stage in (
+                result.audit_a,
+                result.audit_b,
+                result.checklist_auditor,
+                result.test_auditor,
+                result.judge,
+                result.challenger,
+                result.challenge_reconcile,
+            ):
                 if stage is not None:
                     usage_total.add(stage.usage)
             tokens_summary = ""
@@ -831,6 +839,20 @@ def _add_role_override_args(parser: argparse.ArgumentParser, *, default: object)
         metavar="BACKEND",
         help="Override [pipeline].judge with a named backend from [backends.<name>].",
     )
+    parser.add_argument(
+        "--checklist-auditor",
+        dest="checklist_auditor",
+        default=default,
+        metavar="BACKEND",
+        help="Override [pipeline].checklist_auditor with a named backend from [backends.<name>] (or '' to disable).",
+    )
+    parser.add_argument(
+        "--challenger",
+        dest="challenger",
+        default=default,
+        metavar="BACKEND",
+        help="Override [pipeline].challenger with a named backend from [backends.<name>] (or '' to disable).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1025,8 +1047,12 @@ def _validate_active_backend_kinds(cfg: BotConfig) -> None:
         ("audit_b", cfg.pipeline.audit_b),
         ("judge", cfg.pipeline.judge),
     ]
+    if cfg.pipeline.checklist_auditor:
+        role_entries.append(("checklist_auditor", cfg.pipeline.checklist_auditor))
     if cfg.pipeline.test_auditor:
         role_entries.append(("test_auditor", cfg.pipeline.test_auditor))
+    if cfg.pipeline.challenger:
+        role_entries.append(("challenger", cfg.pipeline.challenger))
     if cfg.pipeline.post_review_auditor:
         role_entries.append(("post_review_auditor", cfg.pipeline.post_review_auditor))
     if cfg.pipeline.repro_verifier:
@@ -1052,6 +1078,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             audit_a=args.audit_a,
             audit_b=args.audit_b,
             judge=args.judge,
+            checklist_auditor=args.checklist_auditor,
+            challenger=args.challenger,
         )
         _validate_active_backend_kinds(cfg)
     except ConfigError as exc:

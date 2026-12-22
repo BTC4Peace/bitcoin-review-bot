@@ -11,13 +11,32 @@ function parseCsvList(raw: string): string[] {
     .filter((s) => s.length > 0)
 }
 
+export function usesDeepseekBackend(
+  store: BotStore | null | undefined,
+): boolean {
+  if (!store) return false
+  const activeRoles = [
+    store.auditA,
+    store.auditB,
+    store.judge,
+    store.checklistAuditor,
+    store.testAuditor,
+    store.challenger,
+    store.autoResolveConflicts ? store.conflictResolver : 'disabled',
+    store.conflictAuditor,
+    store.postReviewAuditor,
+    store.reproVerifier,
+  ]
+  return activeRoles.includes('deepseek_api')
+}
+
 export function hasRequiredCredentials(
   store: BotStore | null | undefined,
 ): boolean {
   return Boolean(
     store &&
       store.ghToken.trim() &&
-      store.deepseekApiKey.trim() &&
+      (!usesDeepseekBackend(store) || store.deepseekApiKey.trim()) &&
       store.appClientId.trim() &&
       store.githubAppPem.trim(),
   )
@@ -52,6 +71,26 @@ export function renderBotConfigToml(
   const trustedAssociationsToml = `[${trustedAssociations.map(tomlString).join(', ')}]`
   const conflictProtectedPaths = parseCsvList(store.conflictProtectedPaths)
   const conflictProtectedPathsToml = `[${conflictProtectedPaths.map(tomlString).join(', ')}]`
+  const auditSoftS = Math.max(60, Number(store.auditSoftTimeoutS) || 600)
+  const auditHardS = Math.max(auditSoftS, Number(store.auditHardTimeoutS) || 780)
+  const judgeSoftS = Math.max(60, Number(store.judgeSoftTimeoutS) || 480)
+  const judgeHardS = Math.max(judgeSoftS, Number(store.judgeHardTimeoutS) || 660)
+  const checklistSoftS = Math.max(
+    30,
+    Number(store.checklistSoftTimeoutS) || 480,
+  )
+  const checklistHardS = Math.max(
+    checklistSoftS,
+    Number(store.checklistHardTimeoutS) || 660,
+  )
+  const challengerSoftS = Math.max(
+    30,
+    Number(store.challengerSoftTimeoutS) || 480,
+  )
+  const challengerHardS = Math.max(
+    challengerSoftS,
+    Number(store.challengerHardTimeoutS) || 660,
+  )
   const conflictAuditSoftS = Math.max(
     15,
     Number(store.conflictAuditSoftTimeoutS) || 90,
@@ -88,8 +127,18 @@ export function renderBotConfigToml(
     `audit_a = ${tomlString(store.auditA)}`,
     `audit_b = ${tomlString(store.auditB)}`,
     `judge = ${tomlString(store.judge)}`,
+    `checklist_auditor = ${tomlString(store.checklistAuditor === 'disabled' ? '' : store.checklistAuditor)}`,
+    `checklist_max_rounds = ${Math.max(1, Math.trunc(store.checklistMaxRounds || 12))}`,
+    `checklist_soft_timeout_s = ${checklistSoftS.toFixed(1)}`,
+    `checklist_hard_timeout_s = ${checklistHardS.toFixed(1)}`,
+    `checklists_dir = ${tomlString((store.checklistsDir ?? '').trim())}`,
     `test_auditor = ${tomlString(store.testAuditor === 'disabled' ? '' : store.testAuditor)}`,
     `test_max_rounds = ${Math.max(1, Math.trunc(store.testMaxRounds))}`,
+    `challenger = ${tomlString(store.challenger === 'disabled' ? '' : store.challenger)}`,
+    `challenger_max_rounds = ${Math.max(1, Math.trunc(store.challengerMaxRounds || 10))}`,
+    `challenger_soft_timeout_s = ${challengerSoftS.toFixed(1)}`,
+    `challenger_hard_timeout_s = ${challengerHardS.toFixed(1)}`,
+    `challenger_reconcile_max_rounds = ${Math.max(1, Math.trunc(store.challengerReconcileMaxRounds || 6))}`,
     `conflict_resolver = ${tomlString(store.conflictResolver === 'disabled' ? '' : store.conflictResolver)}`,
     `conflict_auditor = ${tomlString(store.conflictAuditor === 'disabled' ? '' : store.conflictAuditor)}`,
     `conflict_audit_max_rounds = ${Math.max(1, Math.trunc(store.conflictAuditMaxRounds || 4))}`,
@@ -101,10 +150,10 @@ export function renderBotConfigToml(
     'max_rounds_other = 10',
     'synth_max_rounds_src = 10',
     'synth_max_rounds_other = 8',
-    `audit_soft_timeout_s = ${Number(store.auditSoftTimeoutS).toFixed(1)}`,
-    `audit_hard_timeout_s = ${Number(store.auditHardTimeoutS).toFixed(1)}`,
-    `judge_soft_timeout_s = ${Number(store.judgeSoftTimeoutS).toFixed(1)}`,
-    `judge_hard_timeout_s = ${Number(store.judgeHardTimeoutS).toFixed(1)}`,
+    `audit_soft_timeout_s = ${auditSoftS.toFixed(1)}`,
+    `audit_hard_timeout_s = ${auditHardS.toFixed(1)}`,
+    `judge_soft_timeout_s = ${judgeSoftS.toFixed(1)}`,
+    `judge_hard_timeout_s = ${judgeHardS.toFixed(1)}`,
     'test_soft_timeout_s = 540.0',
     'test_hard_timeout_s = 720.0',
     'max_comment_chars = 65000',
@@ -114,12 +163,12 @@ export function renderBotConfigToml(
     `post_review_hard_timeout_s = ${postReviewHardS.toFixed(1)}`,
     `post_review_retain_reports = ${Math.max(1, Math.trunc(store.postReviewRetainReports || 100))}`,
     `repro_verifier = ${tomlString(store.reproVerifier === 'disabled' ? '' : store.reproVerifier)}`,
-    `repro_max_findings = ${Math.max(1, Math.trunc(store.reproMaxFindings || 2))}`,
+    `repro_max_findings = ${Math.max(1, Math.trunc(store.reproMaxFindings || 4))}`,
     `repro_max_retries = ${Math.max(0, Math.trunc(store.reproMaxRetries ?? 2))}`,
     `repro_max_rounds = ${Math.max(1, Math.trunc(store.reproMaxRounds || 6))}`,
     `repro_soft_timeout_s = ${reproSoftS.toFixed(1)}`,
     `repro_hard_timeout_s = ${reproHardS.toFixed(1)}`,
-    `repro_total_budget_s = ${Math.max(60, Number(store.reproTotalBudgetS) || 1800).toFixed(1)}`,
+    `repro_total_budget_s = ${Math.max(60, Number(store.reproTotalBudgetS) || 2400).toFixed(1)}`,
     `repro_single_run_timeout_s = ${Math.max(30, Number(store.reproSingleRunTimeoutS) || 180).toFixed(1)}`,
     `repro_reconcile_max_rounds = ${Math.max(1, Math.trunc(store.reproReconcileMaxRounds || 4))}`,
     '',
@@ -134,6 +183,17 @@ export function renderBotConfigToml(
     '[backends.agy_cli]',
     'kind = "agy_cli"',
     `model = ${tomlString(store.agyModel.trim() || 'gemini-4-neon-high')}`,
+    'cli_path = "/usr/local/bin/agy"',
+    'extra_args = []',
+    'sandbox = true',
+    'check_credits = true',
+    `min_quota_5h = ${(Math.max(0, Math.min(100, Number(store.agyMinQuota5hPct))) / 100).toFixed(2)}`,
+    `min_quota_weekly = ${(Math.max(0, Math.min(100, Number(store.agyMinQuotaWeeklyPct))) / 100).toFixed(2)}`,
+    `use_g1_credits = ${store.agyUseG1Credits ? 'true' : 'false'}`,
+    '',
+    '[backends.agy_cli_xhigh]',
+    'kind = "agy_cli"',
+    `model = ${tomlString((store.agyXhighModel ?? '').trim() || 'gemini-4-neon-xhigh')}`,
     'cli_path = "/usr/local/bin/agy"',
     'extra_args = []',
     'sandbox = true',

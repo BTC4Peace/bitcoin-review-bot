@@ -34,6 +34,7 @@ from bitcoin_review_bot.models import (
     WorkerReproResult,
 )
 from bitcoin_review_bot.pipeline import (
+    _challenger_found_no_gaps,
     format_credit_report,
     run_preflight_checks,
     run_review_pipeline,
@@ -43,11 +44,14 @@ from bitcoin_review_bot.pipeline import (
 from bitcoin_review_bot.prompt import (
     AUDIT_A_LENS,
     AUDIT_B_LENS,
+    PRE_MERGE_CHALLENGER_SYSTEM_PROMPT,
+    PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT,
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
     SYNTHESIZER_PROMPT,
     SYSTEM_PROMPT,
+    format_judge_challenge_reconcile_prompt,
 )
 
 
@@ -91,12 +95,20 @@ def _commit_files(repo_dir: Path, files: dict[str, str], msg: str) -> str:
 
 def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
     audit_worker = pipe_kwargs.pop("audit_worker", None)
+    extra_backends = pipe_kwargs.pop("extra_backends", None) or {}
     pipe = PipelineConfig(
         audit_a=pipe_kwargs.get("audit_a", "deepseek_api"),
         audit_b=pipe_kwargs.get("audit_b", "agy_cli"),
         judge=pipe_kwargs.get("judge", "agy_cli"),
+        checklist_auditor=pipe_kwargs.get("checklist_auditor", ""),
+        checklist_max_rounds=pipe_kwargs.get("checklist_max_rounds", 12),
+        checklists_dir=pipe_kwargs.get("checklists_dir", None),
         test_auditor=pipe_kwargs.get("test_auditor", ""),
         test_max_rounds=pipe_kwargs.get("test_max_rounds", 8),
+        challenger=pipe_kwargs.get("challenger", ""),
+        challenger_max_rounds=pipe_kwargs.get("challenger_max_rounds", 10),
+        challenger_reconcile_max_rounds=pipe_kwargs.get("challenger_reconcile_max_rounds", 6),
+        repro_verifier=pipe_kwargs.get("repro_verifier", ""),
         fallback_on_failure=pipe_kwargs.get("fallback_on_failure", True),
         max_rounds_src=pipe_kwargs.get("max_rounds_src", 16),
         max_rounds_other=pipe_kwargs.get("max_rounds_other", 10),
@@ -114,6 +126,7 @@ def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
         backends={
             "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="deepseek-reasoner"),
             "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gemini-neon"),
+            **extra_backends,
         },
         audit_worker=audit_worker,
     )
@@ -706,7 +719,7 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("| Test Auditor | `gemini-neon` |", res.final_markdown)
             self.assertIn("*Companion worker (`audit_worker`): static (", res.final_markdown)
 
-            # Doc-only PR skips Test Auditor even when test_auditor is configured
+            # Doc-only PR still runs Test Auditor unconditionally when test_auditor is configured
             doc_sha = _commit_files(clone_dir, {"doc/readme.md": "updated\n"}, "doc: update readme")
             doc_pr = PullRequestInfo(
                 number=203,
@@ -723,6 +736,7 @@ class PipelineTests(unittest.TestCase):
                 "agy_cli",
                 [
                     _stage_ok("Audit B", "agy_cli", "B DOC"),
+                    _stage_ok("Test Auditor", "agy_cli", "TEST DOC OK\nTriage: routine"),
                     _stage_ok("Judge", "agy_cli", "J DOC\nTriage: routine"),
                 ],
             )
@@ -735,9 +749,9 @@ class PipelineTests(unittest.TestCase):
                 worker_client=_FakeWorkerOk(),  # type: ignore[arg-type]
             )
             self.assertTrue(res_doc.ok)
-            self.assertIsNone(res_doc.test_auditor)
-            self.assertEqual([r.stage_name for r in stub_b_doc.requests], ["Audit B", "Judge"])
-            self.assertNotIn("Test Auditor", res_doc.final_markdown)
+            self.assertIsNotNone(res_doc.test_auditor)
+            self.assertEqual([r.stage_name for r in stub_b_doc.requests], ["Audit B", "Test Auditor", "Judge"])
+            self.assertIn("Test Auditor", res_doc.final_markdown)
 
     def test_test_auditor_failure_strict_abort_and_accumulated_fallback_banners(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1781,6 +1795,7 @@ class PipelineTests(unittest.TestCase):
                 "agy_cli",
                 [
                     _stage_ok("Audit B", "agy_cli", "B OK"),
+                    _stage_ok("Test Auditor", "agy_cli", "TEST OK\nTriage: routine"),
                     _stage_ok("Judge", "agy_cli", "J OK\nTriage: routine"),
                 ],
             )
@@ -1804,9 +1819,9 @@ class PipelineTests(unittest.TestCase):
                 dynamic_result_override=clean_dyn,
             )
             self.assertTrue(res.ok)
-            # Test Auditor was skipped (0 test files, 0 survivors, only 1 uncovered line)
-            self.assertIsNone(res.test_auditor)
-            self.assertEqual([r.stage_name for r in stub_b.requests], ["Audit B", "Judge"])
+            # Test Auditor now runs unconditionally even on production-only PRs (0 test files)
+            self.assertIsNotNone(res.test_auditor)
+            self.assertEqual([r.stage_name for r in stub_b.requests], ["Audit B", "Test Auditor", "Judge"])
             # Patch-aware analyze attempted first, then fell back cleanly to upstream SHAs
             self.assertEqual(len(worker.calls), 2)
             self.assertEqual(worker.calls[0]["repo_url"], "https://github.com/example-org/bitcoin.git")
@@ -1822,7 +1837,7 @@ class PipelineTests(unittest.TestCase):
             self.assertIn(AUDIT_A_LENS.strip(), stub_a.requests[0].system_prompt)
             self.assertIn(AUDIT_B_LENS.strip(), stub_b.requests[0].system_prompt)
 
-            # 2. Direct unit check of should_run_test_auditor thresholds
+            # 2. Direct unit check: should_run_test_auditor always returns True (unconditional Test Auditor)
             payload_no_tests = DiffPayload(
                 base_sha=base_sha,
                 merge_sha=head_sha,
@@ -1834,7 +1849,7 @@ class PipelineTests(unittest.TestCase):
                 changed_files=("src/httprpc.cpp",),
                 fuzz_coverage="uncovered",
             )
-            self.assertFalse(
+            self.assertTrue(
                 should_run_test_auditor(
                     payload_no_tests,
                     DynamicVerificationResult(ok=True, ran=True, all_passed=True, survivors_count=0, uncovered_lines_count=4),
@@ -3187,6 +3202,7 @@ class PipelineTests(unittest.TestCase):
                 "agy_cli",
                 [
                     _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Test Auditor", "agy_cli", "TEST OK\nTriage: routine"),
                     _stage_ok("Judge (Citation Repair)", "agy_cli", clean_review),
                 ],
             )
@@ -3540,6 +3556,598 @@ class PipelineTests(unittest.TestCase):
             assert res2.repro_result is not None
             self.assertTrue(res2.repro_result.writer_ok)
             self.assertFalse(res2.repro_result.reconcile_ok)
+
+    def test_challenger_no_gaps_defensive_parser_edge_cases(self) -> None:
+        # 1. Clean standalone NO_GAPS_FOUND -> True
+        self.assertTrue(_challenger_found_no_gaps("NO_GAPS_FOUND"))
+        self.assertTrue(
+            _challenger_found_no_gaps("Checked all assumptions and dropped items.\n\n**NO_GAPS_FOUND**\n")
+        )
+        # Benign prose after standalone NO_GAPS_FOUND (no finding bullets) -> True
+        self.assertTrue(
+            _challenger_found_no_gaps(
+                "Verified no missed [Bug] or [Risk] findings in this diff.\n\nNO_GAPS_FOUND\n"
+            )
+        )
+
+        # 2. Empty or missing marker -> False
+        self.assertFalse(_challenger_found_no_gaps(""))
+        self.assertFalse(_challenger_found_no_gaps("All looks fine."))
+
+        # 3. Code-fenced, blockquoted, or <details>-wrapped NO_GAPS_FOUND must NOT skip reconciliation
+        self.assertFalse(_challenger_found_no_gaps("```text\nNO_GAPS_FOUND\n```\n"))
+        self.assertFalse(_challenger_found_no_gaps("> NO_GAPS_FOUND\n"))
+        self.assertFalse(
+            _challenger_found_no_gaps("<details>\n<summary>Notes</summary>\nNO_GAPS_FOUND\n</details>\n")
+        )
+
+        # 4. NO_GAPS_FOUND paired with any finding bullet ([Bug]/[Risk]/[Gap]/[Follow-up]) — even
+        #    with bold+italic+code (4 formatting chars) or inside <details> — must NOT skip
+        for tag in ("Bug", "Risk", "Gap", "Follow-up"):
+            with self.subTest(tag=tag):
+                self.assertFalse(
+                    _challenger_found_no_gaps(
+                        f"- **[{tag}]** Missed overflow in `src/validation.cpp:10`.\n\nNO_GAPS_FOUND\n"
+                    )
+                )
+                self.assertFalse(
+                    _challenger_found_no_gaps(
+                        f"1. **`[{tag}]`** Missed invariant check.\n\nNO_GAPS_FOUND\n"
+                    )
+                )
+                self.assertFalse(
+                    _challenger_found_no_gaps(
+                        f"NO_GAPS_FOUND\n\n- ***`[{tag}]`*** Missed edge case.\n"
+                    )
+                )
+                self.assertFalse(
+                    _challenger_found_no_gaps(
+                        f"NO_GAPS_FOUND\n\n<details>\n<summary>Gaps</summary>\n- **[{tag}]** Hidden gap.\n</details>\n"
+                    )
+                )
+
+    def test_max_rigor_six_stage_happy_path_challenger_no_gaps_skips_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(
+                clone_dir,
+                {"src/consensus/tx_verify.cpp": "bool CheckTx() { return true; }\n"},
+                "Base",
+            )
+            head_sha = _commit_files(
+                clone_dir,
+                {"src/consensus/tx_verify.cpp": "bool CheckTx() { return false; }\n"},
+                "consensus: tighten CheckTx",
+            )
+            pr = PullRequestInfo(
+                number=901,
+                title="consensus: tighten CheckTx",
+                url="https://github.com/o/r/pull/901",
+                base_ref="master",
+                head_ref="tx-verify",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_a="agy_cli_xhigh",
+                audit_b="agy_cli_xhigh",
+                judge="agy_cli_xhigh",
+                checklist_auditor="agy_cli_xhigh",
+                test_auditor="agy_cli_xhigh",
+                challenger="agy_cli_xhigh",
+                fallback_on_failure=False,
+                extra_backends={
+                    "agy_cli_xhigh": BackendConfig(
+                        name="agy_cli_xhigh",
+                        kind="agy_cli",
+                        model="gemini-4-neon-xhigh",
+                    ),
+                },
+            )
+            judge_draft = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n- Tightens `CheckTx`.\n\nTriage: routine"
+            )
+            stub_xhi = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    _stage_ok("Audit A", "agy_cli_xhigh", "A_FINDING\n## Safety Assumptions & Near-Misses\n- Safe.\nTriage: routine", model="gemini-4-neon-xhigh"),
+                    _stage_ok("Audit B", "agy_cli_xhigh", "B_FINDING\n## Safety Assumptions & Near-Misses\n- Safe.\nTriage: routine", model="gemini-4-neon-xhigh"),
+                    _stage_ok("Checklist Auditor", "agy_cli_xhigh", "CHECKLIST_FINDING\nTriage: routine", model="gemini-4-neon-xhigh"),
+                    _stage_ok("Test Auditor", "agy_cli_xhigh", "TEST_FINDING\nTriage: routine", model="gemini-4-neon-xhigh"),
+                    _stage_ok("Judge", "agy_cli_xhigh", judge_draft, model="gemini-4-neon-xhigh"),
+                    _stage_ok("Challenger", "agy_cli_xhigh", "All verified.\n\nNO_GAPS_FOUND", model="gemini-4-neon-xhigh"),
+                ],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"agy_cli_xhigh": stub_xhi},
+                sync_clone=False,
+                skip_preflight=True,
+                system_prompt=PRE_MERGE_SYSTEM_PROMPT,
+                synthesizer_prompt=PRE_MERGE_SYNTHESIZER_PROMPT,
+            )
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertFalse(res.degraded)
+            self.assertEqual(res.matched_checklists, ("consensus_script",))
+            self.assertIsNotNone(res.checklist_auditor)
+            self.assertIsNotNone(res.test_auditor)
+            self.assertIsNotNone(res.challenger)
+            self.assertIsNone(res.challenge_reconcile)
+            self.assertEqual(
+                [r.stage_name for r in stub_xhi.requests],
+                ["Audit A", "Audit B", "Checklist Auditor", "Test Auditor", "Judge", "Challenger"],
+            )
+            cl_req = stub_xhi.requests[2]
+            self.assertEqual(cl_req.system_prompt, PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT)
+            self.assertIn("<subsystem_checklists>", cl_req.user_content)
+            self.assertIn("`consensus_script`", cl_req.user_content)
+
+            judge_req = stub_xhi.requests[4]
+            self.assertIn("<checklist_audit ", judge_req.user_content)
+            self.assertIn("CHECKLIST_FINDING", judge_req.user_content)
+            self.assertIn("<test_audit ", judge_req.user_content)
+
+            chal_req = stub_xhi.requests[5]
+            self.assertEqual(chal_req.system_prompt, PRE_MERGE_CHALLENGER_SYSTEM_PROMPT)
+            self.assertIn("<judge_pass1>", chal_req.user_content)
+            self.assertIn("CHECKLIST_FINDING", chal_req.user_content)
+
+            self.assertIn("| Checklist Auditor |", res.final_markdown)
+            self.assertIn("| Test Auditor |", res.final_markdown)
+            self.assertIn("| Challenger |", res.final_markdown)
+            self.assertNotIn("Judge (Challenge Reconcile)", res.final_markdown)
+            self.assertIn("checklists: consensus_script", res.bot_cycle_events)
+            self.assertIn("challenger: NO_GAPS_FOUND (skipped Judge Challenge Reconcile)", res.bot_cycle_events)
+
+    def test_challenger_gaps_trigger_judge_challenge_reconcile_feeding_phase3b_repro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(
+                clone_dir,
+                {"src/txmempool.cpp": "int AddTx(int x) { return x; }\n"},
+                "Base",
+            )
+            head_sha = _commit_files(
+                clone_dir,
+                {"src/txmempool.cpp": "int AddTx(int x) { return x + 1; }\n"},
+                "mempool: adjust AddTx",
+            )
+            pr = PullRequestInfo(
+                number=902,
+                title="mempool: adjust AddTx",
+                url="https://github.com/o/r/pull/902",
+                base_ref="master",
+                head_ref="mempool-fix",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                checklist_auditor="agy_cli",
+                challenger="agy_cli",
+                repro_verifier="agy_cli",
+                fallback_on_failure=False,
+            )
+            # Judge Pass 1 misses the bug (Triage: routine), so Phase 3b wouldn't run without Pass 1b!
+            judge_pass1 = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues found.\n\n"
+                "## Summary\n- Adjusts `AddTx`.\n\nTriage: routine"
+            )
+            challenger_gap = (
+                "- **[Bug]** Integer overflow in `AddTx` (`src/txmempool.cpp:1`) when `x == INT_MAX`.\n"
+            )
+            # Judge Pass 1b reconciles Challenger's gap -> elevates to [Bug] + help-wanted!
+            judge_pass1b = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n"
+                "> **Findings:** Signed overflow in `AddTx`.\n\n"
+                "## Security, P2P & DoS\n"
+                "- **`[Bug]`** Signed integer overflow in `AddTx` (`src/txmempool.cpp:1`).\n\n"
+                "Triage: help-wanted"
+            )
+            repro_spec = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "functional_py",
+                    "test_code": "assert False\n",
+                    "security_sensitive": False,
+                }
+            )
+            judge_pass2 = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n"
+                "> **Findings:** Verified signed overflow in `AddTx`.\n\n"
+                "## Security, P2P & DoS\n"
+                "- **`[Bug]`** *(repro-verified)* Signed integer overflow in `AddTx` (`src/txmempool.cpp:1`).\n\n"
+                "Triage: help-wanted"
+            )
+
+            class _FakeReproWorker:
+                def analyze(self, *a, **kw):  # noqa: ANN002, ANN003, ANN202
+                    return WorkerAnalysisResult(ok=True)
+
+                def repro_verify_supported(self) -> bool:
+                    return True
+
+                def run_repro_verification(self, *a, **kw):  # noqa: ANN002, ANN003, ANN202
+                    return WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_REGRESSION",
+                        mode="functional_py",
+                        head_compile_ok=True,
+                        head_passed=False,
+                        base_ran=True,
+                        base_compile_ok=True,
+                        base_passed=True,
+                        elapsed_s=2.0,
+                    )
+
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Checklist Auditor", "agy_cli", "CL\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", judge_pass1),
+                    _stage_ok("Challenger", "agy_cli", challenger_gap),
+                    _stage_ok("Judge (Challenge Reconcile)", "agy_cli", judge_pass1b),
+                    _stage_ok("Repro Verifier", "agy_cli", repro_spec),
+                    _stage_ok("Judge (Reconcile)", "agy_cli", judge_pass2),
+                ],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                worker_client=_FakeReproWorker(),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertTrue(res.help_wanted)
+            self.assertIsNotNone(res.challenge_reconcile)
+            self.assertIsNotNone(res.repro_result)
+            assert res.repro_result is not None
+            self.assertEqual(res.repro_result.verified_count, 1)
+            self.assertIn("*(repro-verified)*", res.final_markdown)
+            self.assertIn("| Judge Challenge Reconcile |", res.final_markdown)
+            self.assertEqual(
+                [r.stage_name for r in stub_b.requests],
+                [
+                    "Audit B",
+                    "Checklist Auditor",
+                    "Judge",
+                    "Challenger",
+                    "Judge (Challenge Reconcile)",
+                    "Repro Verifier",
+                    "Judge (Reconcile)",
+                ],
+            )
+            chal_rec_req = stub_b.requests[4]
+            self.assertEqual(chal_rec_req.system_prompt, format_judge_challenge_reconcile_prompt(pre_merge=False))
+            self.assertEqual(chal_rec_req.max_rounds, 6)
+            self.assertIn("<challenger_audit ", chal_rec_req.user_content)
+            self.assertIn("Integer overflow", chal_rec_req.user_content)
+
+    def test_checklist_auditor_challenger_and_reconcile_strict_abort_and_fallback_banners(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/net.cpp": "int n = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/net.cpp": "int n = 2;\n"}, "net: update")
+            pr = PullRequestInfo(
+                number=903,
+                title="net: update",
+                url="https://github.com/o/r/pull/903",
+                base_ref="master",
+                head_ref="net-up",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            judge_ok = "> **Risk:** Low | **Triage:** `routine`\n\n## Summary\n- OK.\n\nTriage: routine"
+
+            # 1. Checklist Auditor failure aborts when fallback_on_failure=False
+            cfg_strict = _make_cfg(
+                clone_dir,
+                work_dir,
+                checklist_auditor="agy_cli",
+                challenger="agy_cli",
+                fallback_on_failure=False,
+            )
+            res_cl_strict = run_review_pipeline(
+                cfg_strict,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_fail("Checklist Auditor", "agy_cli", "cl boom"),
+                        ],
+                    ),
+                },
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertFalse(res_cl_strict.ok)
+            self.assertTrue(res_cl_strict.degraded)
+            self.assertIn("cl boom", res_cl_strict.error)
+            self.assertIsNotNone(res_cl_strict.checklist_auditor)
+
+            # 2. Challenger failure aborts when fallback_on_failure=False
+            res_ch_strict = run_review_pipeline(
+                cfg_strict,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Checklist Auditor", "agy_cli", "CL"),
+                            _stage_ok("Judge", "agy_cli", judge_ok),
+                            _stage_fail("Challenger", "agy_cli", "challenger timeout"),
+                        ],
+                    ),
+                },
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertFalse(res_ch_strict.ok)
+            self.assertTrue(res_ch_strict.degraded)
+            self.assertIn("challenger timeout", res_ch_strict.error)
+            self.assertIsNotNone(res_ch_strict.challenger)
+
+            # 3. Judge (Challenge Reconcile) failure aborts when fallback_on_failure=False
+            res_rec_strict = run_review_pipeline(
+                cfg_strict,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_ok("Checklist Auditor", "agy_cli", "CL"),
+                            _stage_ok("Judge", "agy_cli", judge_ok),
+                            _stage_ok("Challenger", "agy_cli", "- **[Bug]** Real gap."),
+                            _stage_fail("Judge (Challenge Reconcile)", "agy_cli", "reconcile boom"),
+                        ],
+                    ),
+                },
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertFalse(res_rec_strict.ok)
+            self.assertTrue(res_rec_strict.degraded)
+            self.assertIn("reconcile boom", res_rec_strict.error)
+            self.assertIsNotNone(res_rec_strict.challenge_reconcile)
+
+            # 4. When fallback_on_failure=True, Checklist + Challenge Reconcile failures degrade with banners
+            cfg_fb = _make_cfg(
+                clone_dir,
+                work_dir,
+                checklist_auditor="agy_cli",
+                challenger="agy_cli",
+                fallback_on_failure=True,
+            )
+            res_fb = run_review_pipeline(
+                cfg_fb,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B"),
+                            _stage_fail("Checklist Auditor", "agy_cli", "cl fail"),
+                            _stage_ok("Judge", "agy_cli", judge_ok),
+                            _stage_ok("Challenger", "agy_cli", "- **[Risk]** Gap."),
+                            _stage_fail("Judge (Challenge Reconcile)", "agy_cli", "rec fail"),
+                        ],
+                    ),
+                },
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res_fb.ok)
+            self.assertTrue(res_fb.degraded)
+            self.assertIn("Checklist Auditor skipped", res_fb.banner)
+            self.assertIn("Judge (Challenge Reconcile) failed", res_fb.banner)
+
+    def test_phase1_agy_cli_lock_serialization_across_four_stages_with_concurrent_deepseek(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/rpc/misc.cpp": "int x = 1;\n"}, "Base")
+            head_sha = _commit_files(clone_dir, {"src/rpc/misc.cpp": "int x = 2;\n"}, "rpc: tweak")
+            pr = PullRequestInfo(
+                number=904,
+                title="rpc: tweak",
+                url="https://github.com/o/r/pull/904",
+                base_ref="master",
+                head_ref="rpc-tweak",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            agy_in_flight = 0
+            max_agy_in_flight = 0
+            agy_order: list[str] = []
+            deepseek_overlapped_agy = False
+            guard = threading.Lock()
+
+            class _ConcurrencySpyBackend(ReviewerBackend):
+                def __init__(self, name: str, kind: str) -> None:
+                    super().__init__(name)
+                    self.cfg = BackendConfig(name=name, kind=kind, model=f"m-{name}")
+
+                def run_stage(self, request: StageRequest) -> StageResult:
+                    nonlocal agy_in_flight, max_agy_in_flight, deepseek_overlapped_agy
+                    if self.cfg.kind == "agy_cli":
+                        with guard:
+                            agy_in_flight += 1
+                            max_agy_in_flight = max(max_agy_in_flight, agy_in_flight)
+                            agy_order.append(request.stage_name)
+                        time.sleep(0.05)
+                        with guard:
+                            agy_in_flight -= 1
+                    else:
+                        # Poll briefly to verify deepseek overlaps with agy_cli Phase 1 work
+                        deadline = time.monotonic() + 0.3
+                        while time.monotonic() < deadline:
+                            with guard:
+                                if agy_in_flight > 0:
+                                    deepseek_overlapped_agy = True
+                                    break
+                            time.sleep(0.005)
+                    return _stage_ok(request.stage_name, self.name, f"{request.stage_name} OK\nTriage: routine")
+
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_a="deepseek_api",
+                audit_b="agy_cli",
+                checklist_auditor="agy_cli_xhigh",
+                test_auditor="agy_cli",
+                judge="agy_cli_xhigh",
+                extra_backends={
+                    "agy_cli_xhigh": BackendConfig(
+                        name="agy_cli_xhigh",
+                        kind="agy_cli",
+                        model="gemini-4-neon-xhigh",
+                    ),
+                },
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _ConcurrencySpyBackend("deepseek_api", "deepseek_api"),
+                    "agy_cli": _ConcurrencySpyBackend("agy_cli", "agy_cli"),
+                    "agy_cli_xhigh": _ConcurrencySpyBackend("agy_cli_xhigh", "agy_cli"),
+                },
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res.ok, msg=res.error)
+            # Even across distinct agy_cli backend names (agy_cli & agy_cli_xhigh), never > 1 concurrent agy_cli
+            self.assertEqual(max_agy_in_flight, 1)
+            self.assertEqual(agy_order, ["Audit B", "Checklist Auditor", "Test Auditor", "Judge"])
+            self.assertTrue(deepseek_overlapped_agy)
+
+    def test_preflight_and_credit_report_include_checklist_challenger_and_checklists_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            cl_dir = root / "checklists"
+            clone_dir.mkdir()
+            work_dir.mkdir()
+            cl_dir.mkdir()
+            (cl_dir / "general.md").write_text("# Private General\n- Check invariants.\n", encoding="utf-8")
+
+            class _CreditStub(ReviewerBackend):
+                def __init__(self, name: str, ok: bool = True) -> None:
+                    super().__init__(name)
+                    self._ok = ok
+
+                def check_credits(self, *, force: bool = False) -> PreflightResult:
+                    return PreflightResult(
+                        backend_name=self.name,
+                        ok=self._ok,
+                        summary="ok" if self._ok else "below floor",
+                        reason="" if self._ok else "quota low",
+                    )
+
+                def run_stage(self, request: StageRequest) -> StageResult:
+                    raise NotImplementedError
+
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_a="agy_cli",
+                audit_b="agy_cli",
+                judge="agy_cli",
+                checklist_auditor="cl_backend",
+                challenger="ch_backend",
+                checklists_dir=cl_dir,
+                fallback_on_failure=False,
+                extra_backends={
+                    "cl_backend": BackendConfig(name="cl_backend", kind="agy_cli", model="m-cl"),
+                    "ch_backend": BackendConfig(name="ch_backend", kind="agy_cli", model="m-ch"),
+                },
+            )
+            overrides = {
+                "agy_cli": _CreditStub("agy_cli", ok=True),
+                "cl_backend": _CreditStub("cl_backend", ok=True),
+                "ch_backend": _CreditStub("ch_backend", ok=True),
+            }
+            ok, results = run_preflight_checks(cfg, backend_overrides=overrides, force=True)
+            self.assertTrue(ok)
+            names = [r.backend_name for r in results]
+            self.assertIn("cl_backend", names)
+            self.assertIn("ch_backend", names)
+            self.assertIn("checklists_dir", names)
+            report = format_credit_report(cfg, results, ok)
+            self.assertIn("Checklist Auditor", report)
+            self.assertIn("Challenger", report)
+            self.assertIn("checklists_dir", report)
+
+            # Deleting recognized checklist file makes preflight fail closed on checklists_dir
+            # without falsely setting quota_blocked=True
+            (cl_dir / "general.md").unlink()
+            (cl_dir / "README.example.md").write_text("# Example only\n", encoding="utf-8")
+            ok_bad, results_bad = run_preflight_checks(cfg, backend_overrides=overrides, force=True)
+            self.assertFalse(ok_bad)
+            cl_preflight = next(r for r in results_bad if r.backend_name == "checklists_dir")
+            self.assertFalse(cl_preflight.ok)
+            self.assertIn("zero recognized", cl_preflight.reason)
+
+            pr_bad_cl = PullRequestInfo(
+                number=905,
+                title="bad checklists_dir preflight",
+                url="https://github.com/o/r/pull/905",
+                base_ref="master",
+                head_ref="bad-cl",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                is_cross_repository=False,
+            )
+            res_bad_cl = run_review_pipeline(
+                cfg,
+                pr_bad_cl,
+                backend_overrides=overrides,
+                sync_clone=False,
+                skip_preflight=False,
+            )
+            self.assertFalse(res_bad_cl.ok)
+            self.assertTrue(res_bad_cl.preflight_failed)
+            self.assertFalse(res_bad_cl.quota_blocked)
+            self.assertIn("Pre-audit preflight check failed:", res_bad_cl.error)
+            self.assertNotIn("Pre-audit credit/quota check failed:", res_bad_cl.error)
+            self.assertIn("checklists_dir", res_bad_cl.error)
 
 
 if __name__ == "__main__":

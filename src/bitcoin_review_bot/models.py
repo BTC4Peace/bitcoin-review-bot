@@ -280,6 +280,10 @@ class PipelineResult:
     security_hold_reasons: tuple[str, ...] = ()
     private_repro_path: Path | None = None
     citation_repair: StageResult | None = None
+    checklist_auditor: StageResult | None = None
+    challenger: StageResult | None = None
+    challenge_reconcile: StageResult | None = None
+    matched_checklists: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

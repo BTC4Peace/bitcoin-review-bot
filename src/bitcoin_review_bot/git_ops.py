@@ -18,7 +18,7 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _REVIEWED_PR_REF_PREFIX = "refs/audit-reviewed/"
 _REVIEWED_PR_REF_RE = re.compile(r"^refs/audit-reviewed/pr-(\d+)(?:-base)?$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|test_audit|judge_pass1|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta|draft_review|citation_mismatches)\b)",
+    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|subsystem_checklists|checklist_audit|test_audit|judge_pass1|challenger_audit|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta|draft_review|citation_mismatches)\b)",
     re.IGNORECASE,
 )
 _UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -638,6 +638,23 @@ def _format_audit_attrs(provider: str, model: str) -> str:
     return (" " + " ".join(parts)) if parts else ""
 
 
+def format_checklist_audit_user_content(
+    payload: DiffPayload,
+    checklists_markdown: str,
+) -> str:
+    """Render Audit C (Checklist Auditor) user content with <subsystem_checklists> wrapped safely."""
+    base_content = format_audit_user_content(payload)
+    cleaned = (checklists_markdown or "").strip()
+    if not cleaned:
+        return base_content
+    return (
+        f"{base_content}\n"
+        "<subsystem_checklists>\n"
+        f"{escape_tags(cleaned)}\n"
+        "</subsystem_checklists>\n"
+    )
+
+
 def format_synthesizer_user_content(
     payload: DiffPayload,
     audit_a: str,
@@ -648,6 +665,9 @@ def format_synthesizer_user_content(
     audit_a_model: str = "",
     audit_b_provider: str = "",
     audit_b_model: str = "",
+    checklist_audit: str = "",
+    checklist_audit_provider: str = "",
+    checklist_audit_model: str = "",
     test_audit: str = "",
     test_audit_provider: str = "",
     test_audit_model: str = "",
@@ -667,6 +687,14 @@ def format_synthesizer_user_content(
         f"{escape_tags(draft_b)}\n"
         "</audit_b>\n"
     )
+    if checklist_audit:
+        draft_checklist, _, _ = _truncate_utf8_bytes(checklist_audit, max_draft_bytes)
+        attrs_checklist = _format_audit_attrs(checklist_audit_provider, checklist_audit_model)
+        out += (
+            f"\n<checklist_audit{attrs_checklist}>\n"
+            f"{escape_tags(draft_checklist)}\n"
+            "</checklist_audit>\n"
+        )
     if test_audit:
         draft_test, _, _ = _truncate_utf8_bytes(test_audit, max_draft_bytes)
         attrs_test = _format_audit_attrs(test_audit_provider, test_audit_model)
@@ -674,6 +702,82 @@ def format_synthesizer_user_content(
             f"\n<test_audit{attrs_test}>\n"
             f"{escape_tags(draft_test)}\n"
             "</test_audit>\n"
+        )
+    return out
+
+
+def format_challenger_user_content(
+    payload: DiffPayload,
+    judge_pass1: str,
+    *,
+    max_draft_bytes: int = 60_000,
+    audit_a: str = "",
+    audit_a_provider: str = "",
+    audit_a_model: str = "",
+    audit_b: str = "",
+    audit_b_provider: str = "",
+    audit_b_model: str = "",
+    checklist_audit: str = "",
+    checklist_audit_provider: str = "",
+    checklist_audit_model: str = "",
+    test_audit: str = "",
+    test_audit_provider: str = "",
+    test_audit_model: str = "",
+    previous_review_delta: str = "",
+) -> str:
+    """Render post-Judge Challenger user content bundling diff/worker context, drafts, and <judge_pass1>."""
+    out = format_audit_user_content(payload)
+    for tag, body, provider, model in (
+        ("audit_a", audit_a, audit_a_provider, audit_a_model),
+        ("audit_b", audit_b, audit_b_provider, audit_b_model),
+        ("checklist_audit", checklist_audit, checklist_audit_provider, checklist_audit_model),
+        ("test_audit", test_audit, test_audit_provider, test_audit_model),
+    ):
+        if not body:
+            continue
+        draft, _, _ = _truncate_utf8_bytes(body, max_draft_bytes)
+        attrs = _format_audit_attrs(provider, model)
+        out += f"\n<{tag}{attrs}>\n{escape_tags(draft)}\n</{tag}>\n"
+
+    judge_cap = max(max_draft_bytes, 65_000)
+    draft_judge, _, _ = _truncate_utf8_bytes(judge_pass1, judge_cap)
+    out += f"\n<judge_pass1>\n{escape_tags(draft_judge)}\n</judge_pass1>\n"
+    if previous_review_delta and previous_review_delta.strip():
+        out += (
+            "\n<previous_review_delta>\n"
+            f"{escape_tags(previous_review_delta.strip())}\n"
+            "</previous_review_delta>\n"
+        )
+    return out
+
+
+def format_challenge_reconcile_user_content(
+    payload: DiffPayload,
+    judge_pass1: str,
+    challenger_audit: str,
+    *,
+    max_draft_bytes: int = 60_000,
+    challenger_provider: str = "",
+    challenger_model: str = "",
+    previous_review_delta: str = "",
+) -> str:
+    """Render bounded Judge Pass 1b (Challenge Reconcile) user content with <judge_pass1> and <challenger_audit>."""
+    out = format_audit_user_content(payload)
+    judge_cap = max(max_draft_bytes, 65_000)
+    draft_judge, _, _ = _truncate_utf8_bytes(judge_pass1, judge_cap)
+    draft_challenger, _, _ = _truncate_utf8_bytes(challenger_audit, max_draft_bytes)
+    attrs_challenger = _format_audit_attrs(challenger_provider, challenger_model)
+    out += (
+        f"\n<judge_pass1>\n{escape_tags(draft_judge)}\n</judge_pass1>\n\n"
+        f"<challenger_audit{attrs_challenger}>\n"
+        f"{escape_tags(draft_challenger)}\n"
+        "</challenger_audit>\n"
+    )
+    if previous_review_delta and previous_review_delta.strip():
+        out += (
+            "\n<previous_review_delta>\n"
+            f"{escape_tags(previous_review_delta.strip())}\n"
+            "</previous_review_delta>\n"
         )
     return out
 

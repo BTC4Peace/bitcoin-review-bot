@@ -379,10 +379,18 @@ class CliTests(unittest.TestCase):
             root = Path(td)
             cfg_path = _write_test_config(root)
             pr = _make_pr(55, labels=("needs-audit",))
-            seen_pipelines: list[tuple[str, str, str]] = []
+            seen_pipelines: list[tuple[str, str, str, str, str]] = []
 
             def _capture_pipeline(cfg, pr_obj, **_kwargs):  # noqa: ANN001
-                seen_pipelines.append((cfg.pipeline.audit_a, cfg.pipeline.audit_b, cfg.pipeline.judge))
+                seen_pipelines.append(
+                    (
+                        cfg.pipeline.audit_a,
+                        cfg.pipeline.audit_b,
+                        cfg.pipeline.judge,
+                        cfg.pipeline.checklist_auditor,
+                        cfg.pipeline.challenger,
+                    )
+                )
                 return PipelineResult(pr_number=pr_obj.number, final_markdown="OK", ok=True)
 
             env = {"GH_TOKEN": "ghp_cli_test_12345", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
@@ -393,9 +401,22 @@ class CliTests(unittest.TestCase):
                 mock.patch("bitcoin_review_bot.cli.post_pr_comment"),
                 mock.patch("bitcoin_review_bot.cli.update_pr_labels"),
             ):
-                # Override after subcommand: DeepSeek Audit A, Gemini Audit B, DeepSeek Judge
-                rc1 = main(["--config", str(cfg_path), "review-pr", "55", "--judge", "deepseek_api"])
-                # Override before subcommand: swap A and B, DeepSeek Judge
+                # Override after subcommand: DeepSeek Audit A, Gemini Audit B, DeepSeek Judge, Checklist + Challenger enabled
+                rc1 = main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "review-pr",
+                        "55",
+                        "--judge",
+                        "deepseek_api",
+                        "--checklist-auditor",
+                        "agy_cli",
+                        "--challenger",
+                        "deepseek_api",
+                    ]
+                )
+                # Override before subcommand: swap A and B, DeepSeek Judge, explicit empty disable
                 rc2 = main(
                     [
                         "--config",
@@ -406,6 +427,10 @@ class CliTests(unittest.TestCase):
                         "deepseek_api",
                         "--judge",
                         "deepseek_api",
+                        "--checklist-auditor",
+                        "",
+                        "--challenger",
+                        "agy_cli",
                         "review-pr",
                         "55",
                     ]
@@ -415,8 +440,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(
                 seen_pipelines,
                 [
-                    ("deepseek_api", "agy_cli", "deepseek_api"),
-                    ("agy_cli", "deepseek_api", "deepseek_api"),
+                    ("deepseek_api", "agy_cli", "deepseek_api", "agy_cli", "deepseek_api"),
+                    ("agy_cli", "deepseek_api", "deepseek_api", "", "agy_cli"),
                 ],
             )
 

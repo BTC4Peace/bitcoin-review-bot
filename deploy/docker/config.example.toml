@@ -14,10 +14,23 @@ max_draft_bytes = 60000
 github_token_env = "GH_TOKEN"
 
 [pipeline]
-audit_a = "deepseek_api"
-audit_b = "agy_cli"
-judge = "agy_cli"
-test_auditor = "agy_cli"
+audit_a = "agy_cli_xhigh"
+audit_b = "agy_cli_xhigh"
+checklist_auditor = "agy_cli_xhigh"
+checklist_max_rounds = 12
+checklist_soft_timeout_s = 480.0
+checklist_hard_timeout_s = 660.0
+# Private local checklists override directory (mounted read-only at /data/checklists by docker-compose.yml).
+# Leave empty to use packaged open-source baselines, or uncomment below once you place <domain>.md files in deploy/docker/checklists/:
+# checklists_dir = "/data/checklists"
+checklists_dir = ""
+judge = "agy_cli_xhigh"
+challenger = "agy_cli_xhigh"
+challenger_max_rounds = 10
+challenger_soft_timeout_s = 480.0
+challenger_hard_timeout_s = 660.0
+challenger_reconcile_max_rounds = 6
+test_auditor = "agy_cli_xhigh"
 test_max_rounds = 8
 conflict_resolver = "agy_cli"
 # Optional Conflict Auditor (set conflict_auditor = "agy_cli" to enable, or "" for deterministic fallback).
@@ -31,37 +44,40 @@ max_rounds_src = 16
 max_rounds_other = 10
 synth_max_rounds_src = 10
 synth_max_rounds_other = 8
-audit_soft_timeout_s = 330.0
-audit_hard_timeout_s = 420.0
-judge_soft_timeout_s = 240.0
-judge_hard_timeout_s = 300.0
+audit_soft_timeout_s = 600.0
+audit_hard_timeout_s = 780.0
+judge_soft_timeout_s = 480.0
+judge_hard_timeout_s = 660.0
 test_soft_timeout_s = 540.0
 test_hard_timeout_s = 720.0
 max_comment_chars = 65000
-# Optional Post-Review QA & Meta-Auditor (set post_review_auditor = "agy_cli" to enable).
-post_review_auditor = ""
+# Optional Post-Review QA & Meta-Auditor (set post_review_auditor = "agy_cli" to enable, or "" to disable).
+post_review_auditor = "agy_cli"
 post_review_max_rounds = 6
 post_review_soft_timeout_s = 150.0
 post_review_hard_timeout_s = 210.0
 post_review_retain_reports = 100
-# Optional Phase 3b Bounded PoC Repro Verifier (set repro_verifier = "agy_cli" to enable).
-repro_verifier = ""
-repro_max_findings = 2
+# Optional Phase 3b Bounded PoC Repro Verifier (set repro_verifier = "agy_cli" to enable, or "" to disable).
+repro_verifier = "agy_cli"
+repro_max_findings = 4
 repro_max_retries = 2
 repro_max_rounds = 6
 repro_soft_timeout_s = 450.0
 repro_hard_timeout_s = 630.0
-repro_total_budget_s = 1800.0
+repro_total_budget_s = 2400.0
 repro_single_run_timeout_s = 180.0
 repro_reconcile_max_rounds = 4
 
-[backends.deepseek_api]
-kind = "deepseek_api"
-model = "deepseek-v4-pro"
-api_url = "https://api.deepseek.com/chat/completions"
-api_key_env = "DEEPSEEK_API_KEY"
+[backends.agy_cli_xhigh]
+kind = "agy_cli"
+model = "gemini-4-neon-xhigh"
+cli_path = "/usr/local/bin/agy"
+extra_args = []
+sandbox = true
 check_credits = true
-min_balance = 0.50
+min_quota_5h = 0.30
+min_quota_weekly = 0.10
+use_g1_credits = false
 
 [backends.agy_cli]
 kind = "agy_cli"
@@ -73,6 +89,15 @@ check_credits = true
 min_quota_5h = 0.30
 min_quota_weekly = 0.10
 use_g1_credits = false
+
+# Optional DeepSeek backend (DEEPSEEK_API_KEY is only required if an active [pipeline] role uses "deepseek_api"):
+[backends.deepseek_api]
+kind = "deepseek_api"
+model = "deepseek-v4-pro"
+api_url = "https://api.deepseek.com/chat/completions"
+api_key_env = "DEEPSEEK_API_KEY"
+check_credits = true
+min_balance = 0.50
 
 [direct_sync]
 upstream_url = "https://github.com/bitcoin/bitcoin.git"

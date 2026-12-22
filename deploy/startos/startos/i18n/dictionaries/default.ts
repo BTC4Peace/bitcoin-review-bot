@@ -197,6 +197,29 @@ const dict = {
   'Conflict Audit Hard Timeout (seconds)': 167,
   'Conflict Audits Max Per Cycle': 168,
   'Maximum LLM conflict audits executed per sync cycle (1 to 20).': 169,
+
+  // Max-rigor multi-pass audit (Audit C Checklists, Challenger, xHigh)
+  'API key for deepseek-v4-pro (only required if a pipeline role uses DeepSeek API). Leave blank to keep saved key.': 170,
+  'Missing required credentials: GH_TOKEN, GitHub App Client ID, and GitHub App private key (.pem) must all be set.': 171,
+  'Antigravity CLI xHigh (agy)': 172,
+  'Antigravity (agy) xHigh Model': 173,
+  'Checklist Auditor Backend (Audit C)': 174,
+  'Optional specialist auditor that runs matched Bitcoin Core subsystem failure-mode checklists on every PR.': 175,
+  'Checklist Auditor Max Rounds': 176,
+  'Maximum agentic rounds for the Checklist Auditor (1 to 32).': 177,
+  'Checklist Auditor Soft Timeout (seconds)': 178,
+  'Checklist Auditor Hard Timeout (seconds)': 179,
+  'Private Checklists Directory (optional)': 180,
+  'Optional directory containing private <domain>.md checklist overrides (e.g. /data/checklists). Leave blank to use built-in open-source baselines.': 181,
+  'Maximum agentic rounds for the Test & Harness Auditor (runs unconditionally on every PR).': 182,
+  'Adversarial Challenger Backend': 183,
+  'Optional post-Judge adversarial Challenger that hunts for missed bugs, unverified assumptions, and drops before publishing.': 184,
+  'Challenger Max Rounds': 185,
+  'Maximum agentic rounds for the Adversarial Challenger (1 to 32).': 186,
+  'Challenger Soft Timeout (seconds)': 187,
+  'Challenger Hard Timeout (seconds)': 188,
+  'Judge Challenge Reconcile Max Rounds': 189,
+  'Maximum agentic rounds for Judge Pass 1b when reconciling gaps reported by the Challenger (1 to 32).': 190,
 } as const
 
 /**

@@ -257,8 +257,9 @@ class TestTier2ConfigGitPrompt(unittest.TestCase):
             proc = ws.run_cli(["poll-once"])
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             judge_call = ws.agy_shim.read_calls()[1]
-            m = re.search(r"<audit_a(?:\s[^>]*)?>\n(.*?)\n</audit_a>", judge_call["prompt"], re.DOTALL)
-            self.assertIsNotNone(m, "Missing <audit_a> wrapper in judge prompt")
+            audit_a_source = judge_call.get("staged_files", {}).get("audit_a") or judge_call["prompt"]
+            m = re.search(r"<audit_a(?:\s[^>]*)?>\n(.*?)\n</audit_a>", audit_a_source, re.DOTALL)
+            self.assertIsNotNone(m, "Missing <audit_a> wrapper in judge prompt or staged context")
             assert m is not None
             self.assertIn("AUDIT_DRAFT_", m.group(1))
             self.assertLessEqual(len(m.group(0).encode("utf-8")), 11_000)

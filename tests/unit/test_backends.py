@@ -1252,6 +1252,35 @@ time.sleep(10.0)
             self.assertEqual(res_fb.usage.tool_calls, 1)
             self.assertIn("(reached 1 rounds, 1 tool calls before timeout)", res_fb.error)
 
+    def test_agy_cli_offload_registry_includes_checklist_and_challenger_tags(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import (
+            _OFFLOAD_SECTION_TAGS,
+            _stage_large_prompt_context,
+        )
+
+        for tag in ("subsystem_checklists", "checklist_audit", "challenger_audit"):
+            self.assertIn(tag, _OFFLOAD_SECTION_TAGS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prompt_dir = Path(tmp)
+            huge_cl = "Checklist item\n" * 600
+            huge_ca = "Checklist finding\n" * 600
+            huge_ch = "Challenger gap\n" * 600
+            user_content = (
+                f"<subsystem_checklists>\n{huge_cl}\n</subsystem_checklists>\n\n"
+                f'<checklist_audit provider="agy_cli_xhigh" model="m">\n{huge_ca}\n</checklist_audit>\n\n'
+                f'<challenger_audit provider="agy_cli_xhigh" model="m">\n{huge_ch}\n</challenger_audit>\n'
+            )
+            rewritten, ctx_dir = _stage_large_prompt_context("SYS", user_content, prompt_dir, max_inline_bytes=4000)
+            self.assertIsNotNone(ctx_dir)
+            assert ctx_dir is not None
+            staged_files = sorted(p.name for p in ctx_dir.iterdir())
+            self.assertTrue(any("subsystem_checklists" in name for name in staged_files), staged_files)
+            self.assertTrue(any("checklist_audit" in name for name in staged_files), staged_files)
+            self.assertTrue(any("challenger_audit" in name for name in staged_files), staged_files)
+            self.assertIn("checklist_audit", rewritten)
+            self.assertIn("challenger_audit", rewritten)
+
 
 if __name__ == "__main__":
     unittest.main()

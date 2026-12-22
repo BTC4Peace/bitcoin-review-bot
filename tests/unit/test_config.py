@@ -7,6 +7,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bitcoin_review_bot.config import (
     _ALLOWED_DYNAMIC_SUITES,
@@ -906,15 +907,19 @@ post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
             root = Path(tmp)
 
             cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "repro_def.toml"))
+            self.assertEqual(cfg_def.pipeline.audit_soft_timeout_s, 600.0)
+            self.assertEqual(cfg_def.pipeline.audit_hard_timeout_s, 780.0)
+            self.assertEqual(cfg_def.pipeline.judge_soft_timeout_s, 480.0)
+            self.assertEqual(cfg_def.pipeline.judge_hard_timeout_s, 660.0)
             self.assertEqual(cfg_def.pipeline.test_soft_timeout_s, 540.0)
             self.assertEqual(cfg_def.pipeline.test_hard_timeout_s, 720.0)
             self.assertEqual(cfg_def.pipeline.repro_verifier, "")
-            self.assertEqual(cfg_def.pipeline.repro_max_findings, 2)
+            self.assertEqual(cfg_def.pipeline.repro_max_findings, 4)
             self.assertEqual(cfg_def.pipeline.repro_max_retries, 2)
             self.assertEqual(cfg_def.pipeline.repro_max_rounds, 6)
             self.assertEqual(cfg_def.pipeline.repro_soft_timeout_s, 450.0)
             self.assertEqual(cfg_def.pipeline.repro_hard_timeout_s, 630.0)
-            self.assertEqual(cfg_def.pipeline.repro_total_budget_s, 1800.0)
+            self.assertEqual(cfg_def.pipeline.repro_total_budget_s, 2400.0)
             self.assertEqual(cfg_def.pipeline.repro_single_run_timeout_s, 180.0)
             self.assertEqual(cfg_def.pipeline.repro_reconcile_max_rounds, 4)
 
@@ -1015,6 +1020,130 @@ post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
                     )
                     with self.assertRaises(ConfigError):
                         load_config(_write_toml(root, bad_toml, f"ca_bad_{label}.toml"))
+
+    def test_checklist_auditor_challenger_and_checklists_dir_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Defaults
+            cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "mr_def.toml"))
+            self.assertEqual(cfg_def.pipeline.checklist_auditor, "")
+            self.assertEqual(cfg_def.pipeline.checklist_max_rounds, 12)
+            self.assertEqual(cfg_def.pipeline.checklist_soft_timeout_s, 480.0)
+            self.assertEqual(cfg_def.pipeline.checklist_hard_timeout_s, 660.0)
+            self.assertIsNone(cfg_def.pipeline.checklists_dir)
+            self.assertEqual(cfg_def.pipeline.challenger, "")
+            self.assertEqual(cfg_def.pipeline.challenger_max_rounds, 10)
+            self.assertEqual(cfg_def.pipeline.challenger_soft_timeout_s, 480.0)
+            self.assertEqual(cfg_def.pipeline.challenger_hard_timeout_s, 660.0)
+            self.assertEqual(cfg_def.pipeline.challenger_reconcile_max_rounds, 6)
+
+            # 2. Valid explicit values + valid checklists_dir with recognized <domain>.md
+            cl_dir = root / "my_checklists"
+            cl_dir.mkdir()
+            (cl_dir / "README.example.md").write_text("# ignored\n", encoding="utf-8")
+            (cl_dir / "consensus_script.md").write_text("# Private Consensus\n- Check SigOps.\n", encoding="utf-8")
+            valid_toml = _BASE_VALID_TOML.replace(
+                'judge = "agy_cli"',
+                'judge = "agy_cli"\n'
+                'checklist_auditor = "agy_cli"\n'
+                "checklist_max_rounds = 14\n"
+                "checklist_soft_timeout_s = 300.0\n"
+                "checklist_hard_timeout_s = 300.0\n"
+                f'checklists_dir = "{cl_dir.as_posix()}"\n'
+                'challenger = "deepseek_api"\n'
+                "challenger_max_rounds = 9\n"
+                "challenger_soft_timeout_s = 250.0\n"
+                "challenger_hard_timeout_s = 250.0\n"
+                "challenger_reconcile_max_rounds = 5",
+            )
+            cfg_ok = load_config(_write_toml(root, valid_toml, "mr_ok.toml"))
+            self.assertEqual(cfg_ok.pipeline.checklist_auditor, "agy_cli")
+            self.assertEqual(cfg_ok.pipeline.checklist_max_rounds, 14)
+            self.assertEqual(cfg_ok.pipeline.checklist_soft_timeout_s, 300.0)
+            self.assertEqual(cfg_ok.pipeline.checklist_hard_timeout_s, 300.0)
+            self.assertEqual(cfg_ok.pipeline.checklists_dir, cl_dir.resolve())
+            self.assertEqual(cfg_ok.pipeline.challenger, "deepseek_api")
+            self.assertEqual(cfg_ok.pipeline.challenger_max_rounds, 9)
+            self.assertEqual(cfg_ok.pipeline.challenger_soft_timeout_s, 250.0)
+            self.assertEqual(cfg_ok.pipeline.challenger_hard_timeout_s, 250.0)
+            self.assertEqual(cfg_ok.pipeline.challenger_reconcile_max_rounds, 5)
+
+            # 3. apply_pipeline_overrides supports setting and disabling checklist_auditor / challenger
+            overridden = apply_pipeline_overrides(
+                cfg_ok,
+                checklist_auditor="deepseek_api",
+                challenger="",
+            )
+            self.assertEqual(overridden.pipeline.checklist_auditor, "deepseek_api")
+            self.assertEqual(overridden.pipeline.challenger, "")
+            with self.assertRaises(ConfigError):
+                apply_pipeline_overrides(cfg_ok, checklist_auditor="unknown_backend")
+            with self.assertRaises(ConfigError):
+                apply_pipeline_overrides(cfg_ok, challenger="unknown_backend")
+
+            # 4. Fail-closed validation cases
+            readme_only = root / "readme_only_cl"
+            readme_only.mkdir()
+            (readme_only / "README.example.md").write_text("# Example only\n", encoding="utf-8")
+
+            empty_file_dir = root / "empty_file_cl"
+            empty_file_dir.mkdir()
+            (empty_file_dir / "general.md").write_bytes(b"")
+
+            inside_clone = (root / "clone" / "sub_cl")
+            inside_clone.mkdir(parents=True)
+            (inside_clone / "general.md").write_text("# Inside clone\n- Bad\n", encoding="utf-8")
+
+            base_with_local_clone = _BASE_VALID_TOML.replace(
+                'clone_dir = "./clones/bitcoin"',
+                f'clone_dir = "{(root / "clone").as_posix()}"',
+            )
+
+            bad_cases = [
+                ("unknown_checklist_auditor", 'checklist_auditor = "nope"'),
+                ("zero_checklist_rounds", "checklist_max_rounds = 0"),
+                ("bool_checklist_rounds", "checklist_max_rounds = true"),
+                ("checklist_hard_lt_soft", "checklist_soft_timeout_s = 500.0\nchecklist_hard_timeout_s = 400.0"),
+                ("checklist_zero_soft", "checklist_soft_timeout_s = 0.0"),
+                ("unknown_challenger", 'challenger = "nope"'),
+                ("zero_challenger_rounds", "challenger_max_rounds = 0"),
+                ("bool_challenger_rounds", "challenger_max_rounds = false"),
+                ("challenger_hard_lt_soft", "challenger_soft_timeout_s = 500.0\nchallenger_hard_timeout_s = 400.0"),
+                ("zero_challenger_reconcile", "challenger_reconcile_max_rounds = 0"),
+                ("missing_checklists_dir", f'checklists_dir = "{(root / "missing_cl").as_posix()}"'),
+                ("readme_only_checklists_dir", f'checklists_dir = "{readme_only.as_posix()}"'),
+                ("empty_file_checklists_dir", f'checklists_dir = "{empty_file_dir.as_posix()}"'),
+                ("inside_clone_checklists_dir", f'checklists_dir = "{inside_clone.as_posix()}"'),
+                ("non_string_checklists_dir", "checklists_dir = 123"),
+            ]
+            for label, injection in bad_cases:
+                with self.subTest(label=label):
+                    bad_toml = base_with_local_clone.replace(
+                        'judge = "agy_cli"',
+                        f'judge = "agy_cli"\n{injection}',
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, bad_toml, f"mr_bad_{label}.toml"))
+
+            # Symlinked checklists_dir rejected BEFORE resolve()
+            with mock.patch("bitcoin_review_bot.config.is_symlink_or_reparse", return_value=True):
+                with self.assertRaises(ConfigError):
+                    load_config(_write_toml(root, valid_toml, "mr_bad_symlink.toml"))
+
+            # Empty directory inside clone_dir must reject containment BEFORE calling validate_checklists_dir
+            empty_inside_clone = root / "clone" / "empty_untrusted_sub"
+            empty_inside_clone.mkdir(parents=True)
+            inside_empty_toml = base_with_local_clone.replace(
+                'judge = "agy_cli"',
+                f'judge = "agy_cli"\nchecklists_dir = "{empty_inside_clone.as_posix()}"',
+            )
+            with mock.patch(
+                "bitcoin_review_bot.config.validate_checklists_dir",
+                side_effect=AssertionError("validate_checklists_dir must not read inside clone_dir"),
+            ):
+                with self.assertRaisesRegex(ConfigError, "strictly outside repository.clone_dir"):
+                    load_config(_write_toml(root, inside_empty_toml, "mr_bad_inside_empty.toml"))
 
 
 if __name__ == "__main__":

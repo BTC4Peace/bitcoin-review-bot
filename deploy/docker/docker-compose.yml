@@ -119,7 +119,8 @@ services:
     environment:
       HOME: "/data/home"
       GH_TOKEN: "${GH_TOKEN:?Set GH_TOKEN in deploy/docker/.env}"
-      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY in deploy/docker/.env}"
+      # Optional: required only when an active [pipeline] role uses deepseek_api
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
       AUDIT_WORKER_API_KEY: "${AUDIT_WORKER_API_KEY:?Set AUDIT_WORKER_API_KEY in deploy/docker/.env}"
       # Legacy/unused by agy_cli (stripped from subprocess env; authenticate agy via `agy login` OAuth):
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
@@ -129,6 +130,7 @@ services:
     volumes:
       - bot_data:/data
       - ./config.toml:/data/config.toml:ro
+      - ./checklists:/data/checklists:ro
       - ${GITHUB_APP_PEM_HOST_PATH:?Set GITHUB_APP_PEM_HOST_PATH in deploy/docker/.env}:/run/secrets/github-app.pem:ro
     networks:
       - audit_net

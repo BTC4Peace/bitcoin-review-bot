@@ -41,7 +41,7 @@ class CiDiffMutateTests(unittest.TestCase):
                 if dm.is_eligible_module(rel):
                     discovered_prod.add(rel)
 
-        self.assertEqual(len(discovered_prod), 62)
+        self.assertEqual(len(discovered_prod), 63)
         self.assertEqual(set(dm.MODULE_TEST_MAP.keys()), discovered_prod)
 
         for mod_rel, test_list in dm.MODULE_TEST_MAP.items():

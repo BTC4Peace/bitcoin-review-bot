@@ -214,6 +214,71 @@ class StatsTests(unittest.TestCase):
             self.assertIn("Mutation: runs=1 | kill_rate=80.0%", rendered)
             self.assertIn("Repro Verification:", rendered)
 
+    def test_stage_ordering_and_alignment_for_multipass_stages(self) -> None:
+        now_utc = datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td) / "work"
+            pr_dir = work_dir / "post_reviews"
+            pr_dir.mkdir(parents=True, exist_ok=True)
+            stage_stub = {
+                "model": "gemini-4-neon-xhigh",
+                "ok": True,
+                "rounds": 2,
+                "elapsed_s": 10.0,
+                "prompt": 1000,
+                "cache_hit": 500,
+                "completion": 100,
+                "reasoning": 50,
+                "total": 1150,
+            }
+            _write_json(
+                pr_dir / "20261222T110000Z_pr301_dddddddd.json",
+                {
+                    "created_at_utc": (now_utc - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "pr_number": 301,
+                    "verdict": "good",
+                    "hygiene_findings": [],
+                    "metadata": {
+                        "run_metrics": {
+                            "triage": "routine",
+                            "degraded": False,
+                            "pipeline_elapsed_s": 70.0,
+                            "total_tokens": 8050,
+                            "total_prompt": 7000,
+                            "total_cache_hit": 3500,
+                            "total_completion": 700,
+                            "total_reasoning": 350,
+                            "total_rounds": 14,
+                            "stages": {
+                                "challenge_reconcile": dict(stage_stub),
+                                "challenger": dict(stage_stub),
+                                "judge": dict(stage_stub),
+                                "test_auditor": dict(stage_stub),
+                                "checklist_auditor": dict(stage_stub),
+                                "audit_b": dict(stage_stub),
+                                "audit_a": dict(stage_stub),
+                            },
+                            "dynamic": {"ran": False},
+                            "repro": {"ran": False},
+                        }
+                    },
+                },
+            )
+            stats = compute_review_stats(work_dir, days=14, now_utc=now_utc)
+            expected_order = [
+                "audit_a",
+                "audit_b",
+                "checklist_auditor",
+                "test_auditor",
+                "judge",
+                "challenger",
+                "challenge_reconcile",
+            ]
+            self.assertEqual(list(stats["stages"].keys()), expected_order)
+            rendered = format_stats_report(stats)
+            positions = [rendered.index(name) for name in expected_order]
+            self.assertEqual(positions, sorted(positions))
+
 
 if __name__ == "__main__":
     unittest.main()
