@@ -3217,6 +3217,33 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(res_split.citation_repair.ok)
             self.assertEqual(res_split.citation_repair.stage_name, "Judge (Citation Repair)")
 
+            # 6. Hard-error guard: repair that introduces a blank_or_brace_line is rejected even if count drops
+            bare_brace_repair = clean_review.replace(
+                "- Checks `tor_controller` at `src/node/context.h:3`.",
+                "- Checks context at `src/node/context.h:4`.",
+            )
+            stub_a_bb = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b_bb = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", drifted_review),
+                    _stage_ok("Judge (Citation Repair)", "agy_cli", bare_brace_repair),
+                ],
+            )
+            res_bb = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_bb, "agy_cli": stub_b_bb},
+                sync_clone=False,
+            )
+            self.assertTrue(res_bb.ok)
+            self.assertIn("src/node/context.h:2", res_bb.final_markdown)
+            self.assertTrue(
+                any("introduced hard citation error(s) (0 -> 1)" in ev for ev in res_bb.bot_cycle_events),
+                msg=res_bb.bot_cycle_events,
+            )
+
     def test_repro_verified_appendix_suppressed_when_judge_reconcile_rejects_broken_poc(self) -> None:
         class _BrokenReproWorker:
             def check_health(self) -> PreflightResult:

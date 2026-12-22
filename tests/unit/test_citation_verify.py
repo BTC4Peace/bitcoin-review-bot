@@ -266,7 +266,10 @@ class CitationVerifyTests(unittest.TestCase):
             self.assertEqual([i.raw_citation for i in bad_issues], ["src/app.cpp:4"])
 
             # PR #116 pattern: "corrected `Symbol` from `file:A` to `file:B`" or "`file:A` -> `file:B`"
-            # must NOT let the refutation cue bleed into `file:B`, and must inherit `Symbol` for `file:B`.
+            # must NOT let the refutation cue bleed into `file:B`:
+            # - `from A to B` on a blank target line is caught deterministically via `blank_or_brace_line`
+            #   with surrounding context snippet showing the real declaration at L236.
+            # - `(A -> B)` also inherits `Symbol` across the arrow and catches both blank and non-blank drifts.
             key_lines = ["// header\n"] * 234 + ["\n", "void GenerateRandomKey();\n"]
             key_sha = _commit_files(repo, {"src/key.h": "".join(key_lines)}, "Add key.h")
             bad_adjust_from_to = (
@@ -274,14 +277,24 @@ class CitationVerifyTests(unittest.TestCase):
             )
             issues_from_to = verify_review_citations(bad_adjust_from_to, repo_root=repo, head_sha=key_sha)
             self.assertEqual([i.raw_citation for i in issues_from_to], ["src/key.h:235"])
-            self.assertEqual(issues_from_to[0].suggested_lines, (236,))
+            self.assertEqual(issues_from_to[0].kind, "blank_or_brace_line")
+            self.assertIn("236: void GenerateRandomKey();", issues_from_to[0].cited_snippet)
 
             bad_adjust_arrow = (
                 "- Adjusted `GenerateRandomKey` (`src/key.h:236` -> `src/key.h:235`).\n"
             )
             issues_arrow = verify_review_citations(bad_adjust_arrow, repo_root=repo, head_sha=key_sha)
             self.assertEqual([i.raw_citation for i in issues_arrow], ["src/key.h:235"])
+            self.assertEqual(issues_arrow[0].kind, "symbol_mismatch")
             self.assertEqual(issues_arrow[0].suggested_lines, (236,))
+
+            bad_adjust_arrow_nonblank = (
+                "- Adjusted `GenerateRandomKey` (`src/key.h:236` -> `src/key.h:234`).\n"
+            )
+            issues_arrow_nb = verify_review_citations(bad_adjust_arrow_nonblank, repo_root=repo, head_sha=key_sha)
+            self.assertEqual([i.raw_citation for i in issues_arrow_nb], ["src/key.h:234"])
+            self.assertEqual(issues_arrow_nb[0].kind, "symbol_mismatch")
+            self.assertEqual(issues_arrow_nb[0].suggested_lines, (236,))
 
             good_adjust = (
                 "- Corrected `GenerateRandomKey` from `src/key.h:235` to `src/key.h:236`.\n"
@@ -484,30 +497,26 @@ class CitationVerifyTests(unittest.TestCase):
                 [],
             )
 
-            # Single-file citation with `are` MUST still be checked
-            single_file = "- Lines `src/test/util/txmempool.cpp:114-121` are `MempoolAcceptResult` checks.\n"
-            issues_single = verify_review_citations(single_file, repo_root=repo, head_sha=head_sha)
-            self.assertEqual([i.raw_citation for i in issues_single], ["src/test/util/txmempool.cpp:114-121"])
-
-            # Distinct file in a PREVIOUS sentence MUST NOT suppress checking in the next sentence
-            separate_sent = (
-                "- See `src/validation.cpp:1741-1765`. "
-                "Lines `src/test/util/txmempool.cpp:114-121` are `MempoolAcceptResult` checks.\n"
-            )
-            issues_sep = verify_review_citations(separate_sent, repo_root=repo, head_sha=head_sha)
-            self.assertEqual([i.raw_citation for i in issues_sep], ["src/test/util/txmempool.cpp:114-121"])
-
-            # Multi-file direct-action verb and progressive action MUST still be checked
-            for active_case in (
+            # Wide-prose verb phrases do NOT sweep symbols across English verbs
+            for prose_case in (
+                "- Lines `src/test/util/txmempool.cpp:114-121` are `MempoolAcceptResult` checks.\n",
                 "- Both `src/validation.cpp:1741-1765` and `src/test/util/txmempool.cpp:114-121` check `MempoolAcceptResult`.\n",
-                "- Both `src/validation.cpp:1741-1765` and `src/test/util/txmempool.cpp:114-121` are checking `MempoolAcceptResult`.\n",
             ):
-                issues_act = verify_review_citations(active_case, repo_root=repo, head_sha=head_sha)
                 self.assertEqual(
-                    [i.raw_citation for i in issues_act],
-                    ["src/test/util/txmempool.cpp:114-121"],
-                    msg=active_case,
+                    verify_review_citations(prose_case, repo_root=repo, head_sha=head_sha),
+                    [],
+                    msg=prose_case,
                 )
+
+            # Immediately bound symbol mismatch on txmempool.cpp:114-121 MUST still be caught
+            direct_bad = (
+                "- See `src/validation.cpp:1741-1765`. "
+                "`MempoolAcceptResult` (`src/test/util/txmempool.cpp:114-121`) is checked.\n"
+            )
+            issues_direct = verify_review_citations(direct_bad, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in issues_direct], ["src/test/util/txmempool.cpp:114-121"])
+            self.assertEqual(issues_direct[0].kind, "symbol_mismatch")
+            self.assertIn(112, issues_direct[0].suggested_lines)
 
             # Out-of-bounds line on last item of compound subject MUST still be caught
             oob_case = (
@@ -560,27 +569,29 @@ class CitationVerifyTests(unittest.TestCase):
                 [],
             )
 
-            # True positives MUST still be caught:
-            # 1. Leading prepositional citation ("In file:L, `WrongSym` ...")
-            prep_bad = (
+            # Strict immediate-binding checks:
+            # 1. Comma-separated prose ("In file:L, `Sym` ...") does NOT sweep across commas
+            comma_prose = (
                 "- In `src/validation.cpp:1741-1765`, `AcceptSingleTransactionInternal()` is invoked, "
                 "and `src/validation.cpp:1393-1394` returns `FeeFailure()`.\n"
             )
-            prep_issues = verify_review_citations(prep_bad, repo_root=repo, head_sha=head_sha)
-            self.assertEqual([i.raw_citation for i in prep_issues], ["src/validation.cpp:1741-1765"])
-            self.assertEqual(prep_issues[0].kind, "symbol_mismatch")
+            self.assertEqual(verify_review_citations(comma_prose, repo_root=repo, head_sha=head_sha), [])
 
-            # 2. Drifted [C2] in PR #120 sentence MUST still be caught
-            c2_bad = (
-                "  - Verified the production change in `src/validation.cpp:1741-1765` is memory- and optional-safe, "
-                "matches `AcceptSingleTransactionInternal()`'s `TX_RECONSIDERABLE` `FeeFailure()` return "
-                "(`src/validation.cpp:100-101`).\n"
+            # 2. Immediately bound symbol drift MUST still be caught
+            bound_bad = (
+                "- `AcceptSingleTransactionInternal()` (`src/validation.cpp:1741-1765`) is invoked, "
+                "and `FeeFailure()` (`src/validation.cpp:100-101`) returns.\n"
             )
-            c2_issues = verify_review_citations(c2_bad, repo_root=repo, head_sha=head_sha)
-            self.assertEqual([i.raw_citation for i in c2_issues], ["src/validation.cpp:100-101"])
+            bound_issues = verify_review_citations(bound_bad, repo_root=repo, head_sha=head_sha)
+            self.assertEqual(
+                [i.raw_citation for i in bound_issues],
+                ["src/validation.cpp:1741-1765", "src/validation.cpp:100-101"],
+            )
+            self.assertEqual(bound_issues[0].kind, "symbol_mismatch")
+            self.assertEqual(bound_issues[1].kind, "symbol_mismatch")
 
             # 3. Compact issue summary formatter includes citation, kind, symbol, and suggested line
-            compact = format_citation_issues_compact(prep_issues)
+            compact = format_citation_issues_compact(bound_issues[:1])
             self.assertIn("src/validation.cpp:1741-1765(symbol_mismatch:", compact)
             self.assertIn("AcceptSingleTransactionInternal", compact)
             self.assertIn("->L", compact)
@@ -834,7 +845,7 @@ class CitationVerifyTests(unittest.TestCase):
             for review_line, expected_raw in (
                 ("- `ProtoOnly` (`src/node/txorphanage.cpp:83`) initializes field.\n", "src/node/txorphanage.cpp:83"),
                 ("- `LocalDirectInit` (`src/node/txorphanage.cpp:615`) sets variable.\n", "src/node/txorphanage.cpp:615"),
-                ("- Asserts `m_mutex` is held at `src/node/txorphanage.cpp:585`.\n", "src/node/txorphanage.cpp:585"),
+                ("- Asserts `m_mutex` at `src/node/txorphanage.cpp:585`.\n", "src/node/txorphanage.cpp:585"),
                 ("- Checks `handover_reconsider` at `src/node/txorphanage.cpp:585`.\n", "src/node/txorphanage.cpp:585"),
                 ("- Off-by-1 bare brace `AddChildrenToWorkSet` (`src/node/txorphanage.cpp:554-560`).\n", "src/node/txorphanage.cpp:554-560"),
                 ("- Off-by-1 bare brace `WrappedOpenParen` (`src/node/txorphanage.cpp:573-576`).\n", "src/node/txorphanage.cpp:573-576"),
@@ -986,7 +997,7 @@ class CitationVerifyTests(unittest.TestCase):
                 # ShortFunc ended at L23; L25 is in LaterInNamespace
                 ("- Inside `ShortFunc` (`src/node/txorphanage.cpp:25`), something happens.\n", "src/node/txorphanage.cpp:25"),
                 # Single-line decl header scan on ShortFunc (L21) must NOT bleed into LaterInNamespace (L25)
-                ("- `src/node/txorphanage.cpp:21` calls `UniqueLaterSymbol`.\n", "src/node/txorphanage.cpp:21"),
+                ("- `src/node/txorphanage.cpp:21` (`UniqueLaterSymbol`).\n", "src/node/txorphanage.cpp:21"),
                 # orphan_ns ended at L27; L30 is in OutsideNamespace
                 ("- Inside `orphan_ns` (`src/node/txorphanage.cpp:30`), sets value.\n", "src/node/txorphanage.cpp:30"),
                 # Single-line inline method InlineOneLiner does NOT enclose m_member_field at L52
@@ -1043,14 +1054,12 @@ class CitationVerifyTests(unittest.TestCase):
             )
             self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
 
-            # 2. Genuine intra-function symbol drifts MUST STILL be caught!
+            # 2. Genuine immediately-bound intra-function symbol drifts MUST STILL be caught!
             for drift_line in (
                 "- `SanityCheck()` checks `m_reconsiderable_wtxids` (`src/node/txorphanage.cpp:765`).\n",
                 "- `m_reconsiderable_wtxids` in `SanityCheck()` (`src/node/txorphanage.cpp:765`).\n",
-                "- `m_reconsiderable_wtxids` (the reconsiderable set) is checked in `SanityCheck()` (`src/node/txorphanage.cpp:765`).\n",
                 "- (See `SanityCheck()` checking `m_reconsiderable_wtxids` at `src/node/txorphanage.cpp:765`).\n",
                 "- 1) `SanityCheck()` checks `m_reconsiderable_wtxids` (`src/node/txorphanage.cpp:765`).\n",
-                "| Note (unclosed | `SanityCheck()` checks `m_reconsiderable_wtxids` (aside)) (`src/node/txorphanage.cpp:765`) |\n",
                 "- Check ``foo(`)`` and `m_reconsiderable_wtxids` (`src/node/txorphanage.cpp:765`).\n",
             ):
                 issues = verify_review_citations(drift_line, repo_root=repo, head_sha=head_sha)
@@ -1061,6 +1070,637 @@ class CitationVerifyTests(unittest.TestCase):
                 )
                 self.assertEqual(issues[0].kind, "symbol_mismatch", msg=drift_line)
                 self.assertIn(760, issues[0].suggested_lines, msg=drift_line)
+
+    def test_blank_or_brace_line_deterministic_check_and_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            cpp_lines = [
+                "class ExampleStruct",  # 1
+                "{",  # 2
+                "public:",  # 3
+                "    void DoWork()",  # 4
+                "    {",  # 5
+                "        int x = 1;",  # 6
+                "   ",  # 7 (whitespace-only blank line)
+                "        if (x > 0) {",  # 8
+                "            x += 1;",  # 9
+                "        }",  # 10 (bare closing brace)
+                "        // explanatory comment line",  # 11
+                "    }",  # 12 (bare closing brace of DoWork)
+                "};",  # 13 (bare closing struct brace)
+                "} // namespace example",  # 14 (brace with comment -> valid)
+                "",  # 15 (empty blank line)
+                "void GenerateRandomKey();",  # 16
+            ]
+            head_sha = _init_repo(
+                repo,
+                {"src/example.h": "\n".join(cpp_lines) + "\n"},
+            )
+
+            # 1. Single-line citations to blank, bare `{`, bare `}`, bare `};` are caught with zero NLP
+            for bad_line, expected_ln, expected_tok in (
+                ("- See `src/example.h:2`.\n", 2, "bare brace"),
+                ("- See `src/example.h:5`.\n", 5, "bare brace"),
+                ("- See `src/example.h:7`.\n", 7, "blank line"),
+                ("- See `src/example.h:10`.\n", 10, "bare brace"),
+                ("- See `src/example.h:12`.\n", 12, "bare brace"),
+                ("- See `src/example.h:13`.\n", 13, "bare brace"),
+                ("- See `src/example.h:15`.\n", 15, "blank line"),
+                ("- See `src/example.h#L15`.\n", 15, "blank line"),
+                # Blank line INSIDE an enclosing function still triggers blank_or_brace_line
+                ("- Inside `DoWork` (`src/example.h:7`), initializes state.\n", 7, "blank line"),
+                # Proposed-fix sentence still catches blank line deterministically
+                ("- **Fix:** At `src/example.h:15`, use `GenerateRandomKey()`.\n", 15, "blank line"),
+                # Degenerate single-line range (s_ln == e_ln) still catches blank line
+                ("- See `src/example.h:15-15`.\n", 15, "blank line"),
+                # Blank-line prose cue MUST NOT exempt a bare brace line (not actually blank)
+                ("- Line `src/example.h:12` is a blank line.\n", 12, "bare brace"),
+                ("- Empty line at `src/example.h:5`.\n", 5, "bare brace"),
+                # Negated "non-blank" / "non-empty" / "not a blank" / "no blank" prose MUST NOT exempt blank lines
+                ("- Line `src/example.h:15` is a non-blank line.\n", 15, "blank line"),
+                ("- Line `src/example.h:7` is a non-empty line.\n", 7, "blank line"),
+                ("- Line `src/example.h:15` is not a blank line.\n", 15, "blank line"),
+                ("- Line `src/example.h:7` is a non blank line.\n", 7, "blank line"),
+                ("- Line `src/example.h:15` isn't a blank line.\n", 15, "blank line"),
+                ("- There are no blank lines at `src/example.h:15`.\n", 15, "blank line"),
+            ):
+                issues = verify_review_citations(bad_line, repo_root=repo, head_sha=head_sha)
+                self.assertEqual(len(issues), 1, msg=bad_line)
+                self.assertEqual(issues[0].kind, "blank_or_brace_line", msg=bad_line)
+                self.assertEqual(issues[0].start_line, expected_ln, msg=bad_line)
+                self.assertEqual(issues[0].end_line, expected_ln, msg=bad_line)
+                self.assertIn(expected_tok, issues[0].detail, msg=bad_line)
+                self.assertTrue(issues[0].cited_snippet, msg=bad_line)
+
+            # Single-line inner `}` inside an enclosing function emits blank_or_brace_line with
+            # adjacent body context (not a misleading symbol_mismatch pointing back to the header)
+            inner_brace = verify_review_citations(
+                "- Inside `DoWork` (`src/example.h:10`), updates `x`.\n",
+                repo_root=repo,
+                head_sha=head_sha,
+            )
+            self.assertEqual(len(inner_brace), 1)
+            self.assertEqual(inner_brace[0].kind, "blank_or_brace_line")
+            self.assertEqual(inner_brace[0].start_line, 10)
+            self.assertIn("9:             x += 1;", inner_brace[0].cited_snippet)
+
+            # Multi-line range starting on an inner `}` inside an enclosing function MUST NOT false-positive
+            self.assertEqual(
+                verify_review_citations(
+                    "- Inside `DoWork` (`src/example.h:10-11`), updates `x`.\n",
+                    repo_root=repo,
+                    head_sha=head_sha,
+                ),
+                [],
+            )
+
+            # Opening `{` or closing `}` of `DoWork` itself with immediately-bound symbol emits symbol_mismatch
+            for boundary_line in (
+                "- `DoWork` (`src/example.h:5`) initializes state.\n",
+                "- `DoWork` (`src/example.h:12`) returns.\n",
+            ):
+                bound_brace = verify_review_citations(
+                    boundary_line,
+                    repo_root=repo,
+                    head_sha=head_sha,
+                )
+                self.assertEqual(len(bound_brace), 1, msg=boundary_line)
+                self.assertEqual(bound_brace[0].kind, "symbol_mismatch", msg=boundary_line)
+                self.assertEqual(bound_brace[0].suggested_lines, (4,), msg=boundary_line)
+
+            # 2. Compact summary and repair report render `blank_or_brace_line` cleanly
+            blank_issues = verify_review_citations("- See `src/example.h:15`.\n", repo_root=repo, head_sha=head_sha)
+            self.assertEqual(
+                format_citation_issues_compact(blank_issues),
+                "src/example.h:15(blank_or_brace_line)",
+            )
+            repair_text = format_citation_mismatches_for_repair(blank_issues)
+            self.assertIn("1. [blank_or_brace_line]", repair_text)
+            self.assertIn("16: void GenerateRandomKey();", repair_text)
+
+            # 3. Exemptions: multi-line ranges, multi-span lists, explicit blank/empty-line notes,
+            #    comment lines, brace-with-comment, refutations, removals
+            clean = (
+                "- Multi-line range starting on `{` and ending on `}`: `src/example.h:5-12`.\n"
+                "- Multi-line range spanning blank line: `src/example.h:6-8`.\n"
+                "- Multi-line range spanning struct close: `src/example.h:12-13`.\n"
+                "- Multi-span comma list including blank/brace lines: `src/example.h:6,15` and `src/example.h:4-6,7,10,15`.\n"
+                "- Line `src/example.h:15` is a blank line.\n"
+                "- Whitespace-only empty line at `src/example.h:7`.\n"
+                "- Verified 0-hit changed line (`src/example.h:15`) is an empty line.\n"
+                "- Verified 0-hit changed lines (`src/example.h:7` and `src/example.h:15`) are blank lines.\n"
+                "- Verified 0-hit lines (e.g. `src/example.h:7`, `src/example.h:15`) are comments, blank lines, or signatures.\n"
+                "- Verified 0-hit lines `src/example.h:7`, `src/example.h:15` are blank lines.\n"
+                "- Blank lines: `src/example.h:7`, `src/example.h:15`.\n"
+                "- Verified `src/example.h:7` or `src/example.h:15` is a blank line.\n"
+                "- No executable code, only blank lines at `src/example.h:15`.\n"
+                "- Blank-line separator at `src/example.h:15`.\n"
+                "- Comment line is valid: `src/example.h:11`.\n"
+                "- Brace with namespace comment is valid: `src/example.h:14`.\n"
+                "- Corrected `GenerateRandomKey` from `src/example.h:15` to `src/example.h:16`.\n"
+                "- Audit B mis-cited `src/example.h:5`; real line is `src/example.h:4`.\n"
+                "- Removed dead statement at `src/example.h:15`.\n"
+                "- Deleted block ending at `src/example.h:12`.\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            # 4. Blank-line cue isolation, symbol precedence, and multi-span hard-error preservation
+            for check_md, exp_raw, exp_kind in (
+                # Blank-line cue does NOT bleed across sentence boundary or non-list clause (either direction)
+                ("- Line `src/example.h:7` is a blank line; see also `src/example.h:15`.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Added blank line at `src/example.h:7` and updated logic at `src/example.h:15`.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Updated logic at `src/example.h:15` and added blank line at `src/example.h:7`.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Updated logic at `src/example.h:15`, and added blank line at `src/example.h:7`.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Updated logic at `src/example.h:15`, blank line at `src/example.h:7`.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Line `src/example.h:7` is a blank line and `src/example.h:15` updates logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- (`src/example.h:7` is a blank line), and (`src/example.h:15` is logic).\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Line `src/example.h:7` is a blank line, whereas `src/example.h:15` updates logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- `src/example.h:7` (comments, blank lines), `src/example.h:15` updates logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- `src/example.h:7` is comments and blank lines, while `src/example.h:15` is logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Verified (`src/example.h:7`) is comments, blank lines, or signatures and `src/example.h:15` is logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                # Independent clauses separated only by `and` / `, and` must NOT share blank-line exemptions
+                ("- Logic is at `src/example.h:15` and `src/example.h:7` is a blank line.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Logic is at `src/example.h:15`, and `src/example.h:7` is a blank line.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Blank line at `src/example.h:7` and `src/example.h:15` updates logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                ("- Blank line at `src/example.h:7`, and `src/example.h:15` updates logic.\n", "src/example.h:15", "blank_or_brace_line"),
+                # Bound symbol mismatch still takes precedence over blank-line prose note
+                ("- `GenerateRandomKey` (`src/example.h:15`) is a blank line.\n", "src/example.h:15", "symbol_mismatch"),
+                # Multi-span lists still catch hard errors (out_of_bounds, invalid_range)
+                ("- See `src/example.h:6,15,99`.\n", "src/example.h:6,15,99", "out_of_bounds"),
+                ("- See `src/example.h:6,15-10`.\n", "src/example.h:6,15-10", "invalid_range"),
+            ):
+                got = verify_review_citations(check_md, repo_root=repo, head_sha=head_sha)
+                self.assertEqual([i.raw_citation for i in got], [exp_raw], msg=check_md)
+                self.assertEqual(got[0].kind, exp_kind, msg=check_md)
+
+    def test_immediate_binding_whitelist_and_no_prose_sweeping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            cpp_lines = [
+                "void AlphaFunc() {",  # 1
+                "    int local_a = 1;",  # 2
+                "    TargetHelper();",  # 3
+                "}",  # 4
+                "void BetaFunc() {",  # 5
+                "    int local_b = 2;",  # 6
+                "    OtherHelper();",  # 7
+                "}",  # 8
+            ]
+            head_sha = _init_repo(repo, {"src/demo.cpp": "\n".join(cpp_lines) + "\n"})
+
+            # 1. All whitelisted immediate syntactic bindings catch drifted lines
+            for bound_drift, expected_raw in (
+                ("- `TargetHelper` (`src/demo.cpp:6`).\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` (at `src/demo.cpp:6`).\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` (in `src/demo.cpp:6`).\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` (see `src/demo.cpp:6`).\n", "src/demo.cpp:6"),
+                ("- **`TargetHelper`** (`src/demo.cpp:6`).\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` at `src/demo.cpp:6`.\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` in `src/demo.cpp:6`.\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` is at `src/demo.cpp:6`.\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` is actually at `src/demo.cpp:6`.\n", "src/demo.cpp:6"),
+                ("- `src/demo.cpp:6` (`TargetHelper`).\n", "src/demo.cpp:6"),
+                ("- `src/demo.cpp:6` (in `AlphaFunc`).\n", "src/demo.cpp:6"),
+                ("- `src/demo.cpp:6` (inside `AlphaFunc`).\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` (`src/demo.cpp:3`, `src/demo.cpp:6`).\n", "src/demo.cpp:6"),
+                ("- `TargetHelper` in `AlphaFunc` (`src/demo.cpp:2`).\n", "src/demo.cpp:2"),
+                ("- `TargetHelper` inside `AlphaFunc` at `src/demo.cpp:2`.\n", "src/demo.cpp:2"),
+            ):
+                issues = verify_review_citations(bound_drift, repo_root=repo, head_sha=head_sha)
+                self.assertEqual([i.raw_citation for i in issues], [expected_raw], msg=bound_drift)
+                self.assertEqual(issues[0].kind, "symbol_mismatch", msg=bound_drift)
+
+            # 2. Citing the Outer function header directly in a 2-hop binding is valid
+            self.assertEqual(
+                verify_review_citations(
+                    "- `TargetHelper` in `AlphaFunc` (`src/demo.cpp:1`).\n",
+                    repo_root=repo,
+                    head_sha=head_sha,
+                ),
+                [],
+            )
+
+            # 3. Non-whitelisted prose patterns MUST NOT sweep or bind symbols (zero false positives)
+            non_bound_prose = (
+                # `path:line` for `Sym` is topic/purpose prose, not location binding
+                "- Updated `src/demo.cpp:6` for `TargetHelper` compatibility.\n"
+                # Across commas, colons, prose words, or table cells
+                "- In `src/demo.cpp:6`, `TargetHelper` is discussed.\n"
+                "- `src/demo.cpp:6`: `TargetHelper` behavior.\n"
+                "- `TargetHelper` return (`src/demo.cpp:6`).\n"
+                "- `TargetHelper` is invoked at `src/demo.cpp:6`.\n"
+                "| `src/demo.cpp:6` | `TargetHelper` |\n"
+                # Prose parenthetical after citation
+                "- `src/demo.cpp:6` (`TargetHelper` is called earlier).\n"
+                # Prose clause inside parens starting with citation
+                "- Uses `TargetHelper` (`src/demo.cpp:6` explains why).\n"
+                "- Uses `TargetHelper` (`src/demo.cpp:6` and `src/demo.cpp:7` handle fallback).\n"
+                # Separate sentences or comma-and clauses must NOT merge into the previous citation's group
+                "- `TargetHelper` (`src/demo.cpp:3`). `src/demo.cpp:6` sets `local_b`.\n"
+                "- `TargetHelper` at `src/demo.cpp:3`, and `src/demo.cpp:6` checks `OtherHelper`.\n"
+            )
+            self.assertEqual(
+                verify_review_citations(non_bound_prose, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # 4. Pathological long connector inputs must stay linear-time (no ReDoS)
+            evil_lines = (
+                "- `TargetHelper`" + " *_(" * 500 + "`src/demo.cpp:3`" + " *_" * 500 + "\n"
+                "- `TargetHelper`" + " is actually " * 200 + "`src/demo.cpp:3`\n"
+                "- `src/demo.cpp:3`" + ", and " * 200 + "`src/demo.cpp:6`\n"
+                "- `TargetHelper`, " + " *_" * 500 + "and " + " *_" * 500 + "`OtherHelper` (`src/demo.cpp:3`)\n"
+                "- `A::" + "<T>" * 200 + "TargetHelper` (`src/demo.cpp:3`)\n"
+                "- `" + ">" * 110 + "::TargetHelper` (`src/demo.cpp:3`)\n"
+                "- `" + "<" * 55 + ">" * 55 + "::TargetHelper` (`src/demo.cpp:3`)\n"
+            )
+            t0 = time.perf_counter()
+            verify_review_citations(evil_lines, repo_root=repo, head_sha=head_sha)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 200.0, msg=f"ReDoS regression ({elapsed_ms:.1f}ms)")
+
+    def test_pr93_depends_makefile_and_funcs_mk_drift_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            makefile_lines = ["# depends makefile"] * 190
+            makefile_lines[181] = "meta_depends = Makefile config.guess config.sub funcs.mk"
+
+            funcs_lines = ["# depends funcs"] * 100
+            funcs_lines[64] = "define int_get_build_recipe_hash"
+            funcs_lines[66] = "$(eval $(1)_all_file_checksums:=$(shell sha256sum $(meta_depends)))"
+            funcs_lines[74] = "endef"
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "depends/Makefile": "\n".join(makefile_lines) + "\n",
+                    "depends/funcs.mk": "\n".join(funcs_lines) + "\n",
+                },
+            )
+
+            clean = (
+                "- Build recipe hashing includes `meta_depends` (`depends/Makefile:182`) "
+                "and `int_get_build_recipe_hash` (`depends/funcs.mk:65`).\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            drifted = (
+                "- Build recipe hashing includes `meta_depends` (`depends/Makefile:160`) "
+                "and `int_get_build_recipe_hash` at `depends/funcs.mk:40`.\n"
+            )
+            issues = verify_review_citations(drifted, repo_root=repo, head_sha=head_sha)
+            by_raw = {i.raw_citation: i for i in issues}
+            self.assertEqual(set(by_raw.keys()), {"depends/Makefile:160", "depends/funcs.mk:40"})
+            self.assertEqual(by_raw["depends/Makefile:160"].kind, "symbol_mismatch")
+            self.assertIn(182, by_raw["depends/Makefile:160"].suggested_lines)
+            self.assertEqual(by_raw["depends/funcs.mk:40"].kind, "symbol_mismatch")
+            self.assertIn(65, by_raw["depends/funcs.mk:40"].suggested_lines)
+
+    def test_pr124_comma_list_qualified_names_and_all_9_zero_fp_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+
+            # Model src/psbt.h with PSBTInput::Serialize at L360 (body L371), Merge at L327,
+            # and Taproot/MuSig2 switch cases at L794, L867, L885.
+            psbt_h = ["// pad"] * 920
+            psbt_h[280] = "class PSBTInput"
+            psbt_h[281] = "{"
+            psbt_h[282] = "public:"
+            psbt_h[309] = "    XOnlyPubKey m_tap_internal_key;"
+            psbt_h[326] = "    void Merge(const PSBTInput& input);"
+            psbt_h[358] = "    template <typename Stream>"
+            psbt_h[359] = "    inline void Serialize(Stream& s) const {"
+            psbt_h[370] = "        if (final_script_sig.empty() && final_script_witness.empty()) {"
+            psbt_h[373] = "            SerializeToVector(s, CompactSizeWriter(PSBT_IN_PARTIAL_SIG));"
+            psbt_h[380] = "        }"
+            psbt_h[381] = "    }"
+            psbt_h[793] = "                case PSBT_IN_TAP_SCRIPT_SIG:"
+            psbt_h[794] = "                {"
+            psbt_h[809] = "                    break;"
+            psbt_h[810] = "                }"
+            psbt_h[866] = "                case PSBT_IN_MUSIG2_PUB_NONCE:"
+            psbt_h[867] = "                {"
+            psbt_h[882] = "                    break;"
+            psbt_h[883] = "                }"
+            psbt_h[884] = "                case PSBT_IN_MUSIG2_PARTIAL_SIG:"
+            psbt_h[885] = "                {"
+            psbt_h[898] = "                    break;"
+            psbt_h[899] = "                }"
+            psbt_h[918] = "};"
+
+            # Synthetic header where PSBTInput is only forward-declared elsewhere (NOT enclosing Serialize)
+            psbt_split_h = [
+                "class PSBTInput;",  # 1
+                "template <typename Stream>",  # 2
+                "inline void Serialize(Stream& s) const {",  # 3
+                "    if (final_script_sig.empty()) {",  # 4
+                "        return;",  # 5
+                "    }",  # 6
+                "}",  # 7
+            ]
+
+            psbt_cpp = ["// pad"] * 210
+            psbt_cpp[160] = "bool PartiallySignedTransaction::AddInput(const PSBTInput& psbtin)"
+            psbt_cpp[161] = "{"
+            psbt_cpp[168] = "    if (std::find_if(inputs.begin(), inputs.end(), [psbtin](const PSBTInput& psbt) {"
+            psbt_cpp[170] = "            return psbt.prev_txid == psbtin.prev_txid && psbt.prev_out == psbtin.prev_out;"
+            psbt_cpp[173] = "        }) != inputs.end()) {"
+            psbt_cpp[174] = "        return false;"
+            psbt_cpp[176] = "    if (GetVersion() < 2) {"
+            psbt_cpp[178] = "        inputs.push_back(psbtin);"
+            psbt_cpp[182] = "        return true;"
+            psbt_cpp[183] = "    }"
+            psbt_cpp[185] = "    // Check inputs modifiable flag"
+            psbt_cpp[186] = "    if (!m_tx_modifiable.has_value() || !m_tx_modifiable->test(0)) {"
+            psbt_cpp[187] = "        return false;"
+            psbt_cpp[195] = "}"
+
+            rpc_psbt = ["# pad"] * 1810
+            rpc_psbt[399] = "    def test_combinepsbt_proprietary(self):"
+            rpc_psbt[409] = '        assert_equal(decoded["outputs"][0]["proprietary"], ['
+            rpc_psbt[411] = '            proprietary_entry(key=output_key_b, value=b"\\xff", identifier=b"out", subtype=6),'
+            rpc_psbt[412] = "        ])"
+            rpc_psbt[1768] = "        psbt = PSBT()"
+            rpc_psbt[1769] = "        psbt.g = PSBTMap({PSBT_GLOBAL_UNSIGNED_TX: tx.serialize()})"
+            rpc_psbt[1770] = "        psbt.i = [PSBTMap({bytes([PSBT_IN_WITNESS_UTXO]): acs_prevout.serialize()})]"
+            rpc_psbt[1771] = "        psbt.o = [PSBTMap()]"
+            rpc_psbt[1791] = '        descriptor = descsum_create(f"wpkh({key})")'
+            rpc_psbt[1792] = "        utxo = self.create_outpoints(self.nodes[0], outputs=[{address: 1}])[0]"
+            rpc_psbt[1793] = "        self.sync_all()"
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/psbt.h": "\n".join(psbt_h) + "\n",
+                    "src/psbt_split.h": "\n".join(psbt_split_h) + "\n",
+                    "src/psbt.cpp": "\n".join(psbt_cpp) + "\n",
+                    "test/functional/rpc_psbt.py": "\n".join(rpc_psbt) + "\n",
+                },
+            )
+
+            # All 9 PR #124 cases MUST produce ZERO false positives
+            pr124_clean = (
+                "- Taproot/MuSig2 input fields (`PSBT_IN_TAP_SCRIPT_SIG` at `src/psbt.h:794`, "
+                "`PSBT_IN_MUSIG2_PUB_NONCE` at `src/psbt.h:867`, `PSBT_IN_MUSIG2_PARTIAL_SIG` at `src/psbt.h:885`) "
+                "validate key lengths.\n"
+                "- In `PSBTInput::Serialize` (`src/psbt.h:371`), omits non-final fields when finalized.\n"
+                "- `PSBTInput::Serialize()` (`src/psbt.h:371`) guards `PSBT_IN_PARTIAL_SIG`.\n"
+                "- `PSBTInput::Serialize` (`src/psbt_split.h:4`) works even when `PSBTInput` is only forward-declared.\n"
+                "- `PartiallySignedTransaction::AddInput` rejects duplicate outpoints (`src/psbt.cpp:169-175`), "
+                "handles v0/v2 paths (`src/psbt.cpp:177-188`), and exits early on v0 (`src/psbt.cpp:183-186`) "
+                "before checking `m_tx_modifiable`.\n"
+                "- `PartiallySignedTransaction::AddInput` (`src/psbt.cpp:169-175`) checks `prev_txid`.\n"
+                "- Existing `PSBTMap` tests (`test/functional/rpc_psbt.py:1770-1772`/`test/functional/rpc_psbt.py:1792-1794`) "
+                "exercise `finalizepsbt` and `descriptorprocesspsbt`.\n"
+                "- Proprietary output assertion (`test/functional/rpc_psbt.py:412-413`) verifies `PSBT_OUT_PROPRIETARY`.\n"
+            )
+            self.assertEqual(verify_review_citations(pr124_clean, repo_root=repo, head_sha=head_sha), [])
+
+            # Genuine drifts inside the PR #124 comma list or qualified Class::Method MUST still be caught
+            pr124_drift = (
+                "- Taproot/MuSig2 (`PSBT_IN_TAP_SCRIPT_SIG` at `src/psbt.h:794`, "
+                "`PSBT_IN_MUSIG2_PUB_NONCE` at `src/psbt.h:810`, `PSBT_IN_MUSIG2_PARTIAL_SIG` at `src/psbt.h:885`).\n"
+                "- `PSBTInput::Serialize` (`src/psbt.h:310`) omits non-final fields.\n"
+                "- `PSBTInput::Serialize` (`src/psbt.h:327`) omits non-final fields.\n"
+            )
+            drift_issues = verify_review_citations(pr124_drift, repo_root=repo, head_sha=head_sha)
+            by_raw = {i.raw_citation: i for i in drift_issues}
+            self.assertEqual(set(by_raw.keys()), {"src/psbt.h:810", "src/psbt.h:310", "src/psbt.h:327"})
+            self.assertIn(867, by_raw["src/psbt.h:810"].suggested_lines)
+            self.assertIn(360, by_raw["src/psbt.h:310"].suggested_lines)
+            self.assertIn(360, by_raw["src/psbt.h:327"].suggested_lines)
+
+            # Compound symbol lists, trailing right-paren bindings, inner-brace ranges, and nested
+            # template qualifiers must produce ZERO false positives when citations are accurate
+            pr124_advanced_clean = (
+                "- `PartiallySignedTransaction::AddInput` (`src/psbt.cpp:184-188`) transitions to v2 checks.\n"
+                "- Updated `src/psbt.cpp:169-175` and `src/psbt.cpp:187` (`m_tx_modifiable`).\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG` at `src/psbt.h:794` and `src/psbt.h:867` (`PSBT_IN_MUSIG2_PUB_NONCE`).\n"
+                "- (`src/psbt.h:794`, `src/psbt.h:867` (`PSBT_IN_MUSIG2_PUB_NONCE`)).\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG` and `PSBT_IN_MUSIG2_PUB_NONCE` (`src/psbt.h:794`, `src/psbt.h:867`).\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG` / `PSBT_IN_MUSIG2_PUB_NONCE` (`src/psbt.h:794`/`src/psbt.h:867`).\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG`, `PSBT_IN_MUSIG2_PUB_NONCE`, and `PSBT_IN_MUSIG2_PARTIAL_SIG` "
+                "(`src/psbt.h:794`, `src/psbt.h:867`, `src/psbt.h:885`).\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG` or `PSBT_IN_MUSIG2_PUB_NONCE` at `src/psbt.h:794`.\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG` and `PSBT_IN_MUSIG2_PUB_NONCE` in `PSBTInput` "
+                "(`src/psbt.h:794`, `src/psbt.h:867`).\n"
+                "- `finalizepsbt` / `create_outpoints` "
+                "(`test/functional/rpc_psbt.py:1770-1772`/`test/functional/rpc_psbt.py:1792-1794`).\n"
+                "- `std::vector<std::pair<PSBTInput, int>>::Serialize` (`src/psbt.h:371`) checks scripts.\n"
+                "- `std::move` (`src/psbt.h:310`) is not falsely anchored.\n"
+            )
+            self.assertEqual(
+                verify_review_citations(pr124_advanced_clean, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # Nested template qualifiers must NOT leak `PSBTInput` to mask `Serialize` drift on L327,
+            # compound lists and trailing right-paren bindings must still catch genuine drifts,
+            # and single-line inner `}` inside AddInput emits `blank_or_brace_line`
+            pr124_advanced_drift = (
+                "- `std::vector<PSBTInput>::Serialize` (`src/psbt.h:327`) omits fields.\n"
+                "- `OuterContainer<Inner<PSBTInput>>::Serialize` (`src/psbt.h:327`) omits fields.\n"
+                "- Updated `src/psbt.cpp:169-175` and `src/psbt.cpp:186` (`m_tx_modifiable`).\n"
+                "- `PSBT_IN_TAP_SCRIPT_SIG` and `PSBT_IN_MUSIG2_PUB_NONCE` (`src/psbt.h:794`, `src/psbt.h:810`).\n"
+                "- `PartiallySignedTransaction::AddInput` (`src/psbt.cpp:184`) exits v0.\n"
+            )
+            adv_issues = verify_review_citations(pr124_advanced_drift, repo_root=repo, head_sha=head_sha)
+            adv_by_raw = {i.raw_citation: i for i in adv_issues}
+            self.assertEqual(
+                set(adv_by_raw.keys()),
+                {"src/psbt.h:327", "src/psbt.cpp:186", "src/psbt.h:810", "src/psbt.cpp:184"},
+            )
+            self.assertEqual(adv_by_raw["src/psbt.h:327"].kind, "symbol_mismatch")
+            self.assertIn(360, adv_by_raw["src/psbt.h:327"].suggested_lines)
+            self.assertEqual(adv_by_raw["src/psbt.cpp:186"].kind, "symbol_mismatch")
+            self.assertIn(187, adv_by_raw["src/psbt.cpp:186"].suggested_lines)
+            self.assertEqual(adv_by_raw["src/psbt.h:810"].kind, "symbol_mismatch")
+            self.assertEqual(adv_by_raw["src/psbt.cpp:184"].kind, "blank_or_brace_line")
+
+    def test_qualified_member_variants_digits_lowercase_allcaps_and_operator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            hdr = [
+                "class PSBTInput",  # 1
+                "{",  # 2
+                "public:",  # 3
+                "    enum class ResultType { VALID, INVALID };",  # 4
+                "    bool operator()(const PSBTInput& other) const;",  # 5
+                "    void Serialize2(int mode) {",  # 6
+                "        int a = mode;",  # 7
+                "    }",  # 8
+                "    void deserialize(int mode) {",  # 9
+                "        int b = mode;",  # 10
+                "    }",  # 11
+                "    void Merge(const PSBTInput& other) {",  # 12
+                "        int c = 0;",  # 13
+                "    }",  # 14
+                "};",  # 15
+            ]
+            head_sha = _init_repo(repo, {"src/qual.h": "\n".join(hdr) + "\n"})
+
+            clean = (
+                "- `PSBTInput::Serialize2` (`src/qual.h:7`) assigns `a`.\n"
+                "- `PSBTInput::deserialize` (`src/qual.h:10`) assigns `b`.\n"
+                "- `PSBTInput::ResultType::VALID` (`src/qual.h:4`) defines enum.\n"
+                "- `PSBTInput::operator()` (`src/qual.h:5`) compares inputs.\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            # Drifting onto `Merge(const PSBTInput& other)` MUST NOT be masked by the `PSBTInput` qualifier
+            for md, exp_raw, exp_line in (
+                ("- `PSBTInput::Serialize2` (`src/qual.h:12`) assigns `a`.\n", "src/qual.h:12", 6),
+                ("- `PSBTInput::deserialize` (`src/qual.h:13`) assigns `b`.\n", "src/qual.h:13", 9),
+                ("- `PSBTInput::ResultType::VALID` (`src/qual.h:12`) defines enum.\n", "src/qual.h:12", 4),
+            ):
+                one = verify_review_citations(md, repo_root=repo, head_sha=head_sha)
+                self.assertEqual([i.raw_citation for i in one], [exp_raw], msg=md)
+                self.assertEqual(one[0].kind, "symbol_mismatch", msg=md)
+                self.assertIn(exp_line, one[0].suggested_lines, msg=md)
+
+    def test_pr122_multispans_blank_line_notes_and_branch_state_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+
+            net_proc = ["// pad"] * 870
+            net_proc[861] = ""  # 862 (blank line)
+            net_proc[862] = "// comment"
+
+            txdl = ["// pad"] * 505
+            txdl[493] = "// 0-hit comment"
+            txdl[498] = ""  # 499 (blank line)
+
+            txo = ["// pad"] * 320
+            txo[174] = "// signature comment"
+            txo[272] = ""  # 273 (blank line inside 6-span coverage list)
+            txo[277] = "void TxOrphanageImpl::EraseForPeer(NodeId peer, bool handover_reconsider)"
+            txo[278] = "{"
+            txo[279] = "    if (handover_reconsider) {"  # 280
+            txo[284] = "        bool m_reconsider = true;"  # 285
+            txo[285] = "        int max_orphans = 0;"  # 286
+            txo[286] = "        auto m_state = Mode::NONE;"  # 287
+            txo[287] = "        m_reconsiderable_wtxids.erase(wtxid);"  # 288 (true-branch body)
+            txo[288] = ""  # 289 (blank line inside function)
+            txo[289] = "    } else {"  # 290
+            txo[290] = "        m_reconsiderable_wtxids.erase(wtxid);"  # 291 (false-branch body)
+            txo[291] = "    }"  # 292
+            txo[292] = "    ProcessHandover(wtxid);"  # 293
+            txo[293] = "    if (tx_opts.allow_reconsider && pwallet_ptr->m_signal_rbf && m_opt_val.has_value()) {"  # 294
+            txo[294] = "        ApplyOptPolicy();"  # 295
+            txo[295] = "    }"  # 296
+            txo[296] = "}"  # 297
+            txo[308] = "void TxOrphanageImpl::OtherMethod()"
+            txo[309] = "{"
+            txo[310] = "    int unrelated = 1;"  # 311
+            txo[311] = "}"
+
+            py_test = ["# pad"] * 25
+            py_test[9] = "def run_branch_case(use_rbf=False, rbf_opt=None):"  # 10
+            py_test[10] = "    if use_rbf:"  # 11
+            py_test[11] = "        send_tx(1)"  # 12
+            py_test[12] = "    else:"  # 13
+            py_test[13] = "        send_tx(2)"  # 14
+            py_test[14] = "    if rbf_opt is None:"  # 15
+            py_test[15] = "        send_tx(3)"  # 16
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/net_processing.cpp": "\n".join(net_proc) + "\n",
+                    "src/node/txdownloadman_impl.cpp": "\n".join(txdl) + "\n",
+                    "src/node/txorphanage.cpp": "\n".join(txo) + "\n",
+                    "test/functional/p2p_orphan.py": "\n".join(py_test) + "\n",
+                },
+            )
+
+            # 1. Exact PR #122 regressions + all 6 standalone unspaced branch/parameter-state labels
+            clean = (
+                "- Verified all 0-hit changed lines reported by fuzz coverage "
+                "(src/net_processing.cpp:862-866, src/node/txdownloadman_impl.cpp:494-496,499, "
+                "src/node/txorphanage.cpp:175-177,179,241,273,275-277) are comments, blank lines, "
+                "or declarations/signatures; all executable changed lines were covered.\n"
+                "- Verified all 0-hit changed lines reported by fuzz coverage "
+                "(src/net_processing.cpp:862, src/node/txorphanage.cpp:175-177,273) are comments, "
+                "blank lines, or declarations/signatures; all executable changed lines were covered.\n"
+                "- Verified 0-hit changed lines (e.g. `src/net_processing.cpp:862`, `src/node/txdownloadman_impl.cpp:499`, "
+                "or `src/node/txorphanage.cpp:273`) are comments, blank lines, or signatures.\n"
+                "- Verified 0-hit changed lines `src/net_processing.cpp:862`, `src/node/txdownloadman_impl.cpp:499`, "
+                "and `src/node/txorphanage.cpp:273` are blank lines.\n"
+                "- Blank lines at `src/net_processing.cpp:862`, `src/node/txdownloadman_impl.cpp:499`, "
+                "and `src/node/txorphanage.cpp:273`.\n"
+                "- Splitting `m_reconsiderable_wtxids.erase(wtxid)` between the `handover_reconsider=true` "
+                "(src/node/txorphanage.cpp:288) and `handover_reconsider=false` "
+                "(src/node/txorphanage.cpp:291) branches preserves parity.\n"
+                "- Splitting `m_reconsiderable_wtxids.erase(wtxid)` between the `handover_reconsider=true` "
+                "(`src/node/txorphanage.cpp:288`) and `handover_reconsider=false` "
+                "(`src/node/txorphanage.cpp:291`) branches preserves parity.\n"
+                "- Handles `use_rbf=True` (`test/functional/p2p_orphan.py:12`), "
+                "`use_rbf=False` (`test/functional/p2p_orphan.py:14`), "
+                "and `rbf_opt=None` (`test/functional/p2p_orphan.py:16`).\n"
+                "- Handles `pwallet_ptr=nullptr` (`src/node/txorphanage.cpp:291`) fallback.\n"
+                "- Handles `tx_opts.allow_reconsider=true` (`src/node/txorphanage.cpp:295`), "
+                "`pwallet_ptr->m_signal_rbf=false` (`src/node/txorphanage.cpp:295`), "
+                "`m_opt_val=std::nullopt` (`src/node/txorphanage.cpp:295`), "
+                "`handover_reconsider=true/false` (`src/node/txorphanage.cpp:288`), "
+                "`handover_reconsider=true|false` (`src/node/txorphanage.cpp:291`), "
+                "and `handover_reconsider=true, allow_reconsider=false` (`src/node/txorphanage.cpp:295`).\n"
+                "- Branch body `src/node/txorphanage.cpp:288` (`handover_reconsider=true`) erases wtxid.\n"
+                "- `handover_reconsider=true` in `EraseForPeer` (`src/node/txorphanage.cpp:288`) erases wtxid.\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            # 2. Real code expressions, spaced assignments, comparisons, calls, plain idents,
+            #    numeric/allcaps RHS, outer-scope drift, blank lines, and OOB MUST STILL be caught
+            for bad_md, exp_raw, exp_kind, exp_suggested in (
+                # Spaced assignment is real code, NOT a prose state label
+                ("- Sets `m_reconsider = true` (`src/node/txorphanage.cpp:291`).\n", "src/node/txorphanage.cpp:291", "symbol_mismatch", 285),
+                # Semicolon-terminated statement is real code
+                ("- Sets `m_reconsider=true;` (`src/node/txorphanage.cpp:291`).\n", "src/node/txorphanage.cpp:291", "symbol_mismatch", 285),
+                # Equality comparison (spaced or unspaced) is real code
+                ("- Checks `handover_reconsider == true` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 280),
+                ("- Checks `handover_reconsider==true` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 280),
+                # Call with keyword/bool arg is real code
+                ("- Calls `ProcessHandover(handover_reconsider=true)` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 293),
+                # Plain identifier without `=true`/`=false` still verifies
+                ("- Checks `handover_reconsider` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 280),
+                # Numeric RHS and case-sensitive uppercase enum/macro RHS still verify
+                ("- Sets `max_orphans=0` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 286),
+                ("- Sets `m_state=NONE` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 287),
+                ("- Checks `handover_reconsider=TRUE` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 280),
+                # Spaced/semicolon/comparison/trailing-comma member and optional expressions still verify
+                ("- Sets `tx_opts.allow_reconsider = true` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 294),
+                ("- Sets `tx_opts.allow_reconsider=true;` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 294),
+                ("- Checks `tx_opts.allow_reconsider==true` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 294),
+                ("- Sets `m_opt_val = std::nullopt` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 294),
+                ("- Checks `!handover_reconsider` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 280),
+                ("- Passes `handover_reconsider=true,` (`src/node/txorphanage.cpp:288`).\n", "src/node/txorphanage.cpp:288", "symbol_mismatch", 280),
+                # Cross-file independent clauses must NOT share blank-line exemptions across `, and`
+                ("- Logic at `src/net_processing.cpp:862`, and `src/node/txdownloadman_impl.cpp:499` and `src/node/txorphanage.cpp:273` are blank lines.\n", "src/net_processing.cpp:862", "blank_or_brace_line", None),
+                ("- Logic at `src/net_processing.cpp:862` and `src/node/txdownloadman_impl.cpp:499` is a blank line.\n", "src/net_processing.cpp:862", "blank_or_brace_line", None),
+                # 2-hop outer enclosing function still verifies when citation drifts outside it
+                ("- `handover_reconsider=true` in `EraseForPeer` (`src/node/txorphanage.cpp:311`).\n", "src/node/txorphanage.cpp:311", "symbol_mismatch", 278),
+                # Blank line and OOB after a state label are still caught deterministically
+                ("- The `handover_reconsider=true` (`src/node/txorphanage.cpp:289`) branch.\n", "src/node/txorphanage.cpp:289", "blank_or_brace_line", None),
+                ("- The `handover_reconsider=true` (`src/node/txorphanage.cpp:999`) branch.\n", "src/node/txorphanage.cpp:999", "out_of_bounds", None),
+            ):
+                got = verify_review_citations(bad_md, repo_root=repo, head_sha=head_sha)
+                self.assertEqual([i.raw_citation for i in got], [exp_raw], msg=bad_md)
+                self.assertEqual(got[0].kind, exp_kind, msg=bad_md)
+                if exp_suggested is not None:
+                    self.assertIn(exp_suggested, got[0].suggested_lines, msg=bad_md)
+
+            # 3. ReDoS guard on blank-line list/gap/negation and branch-state regexes
+            evil_pr122 = (
+                "- `src/node/txorphanage.cpp:288`" + "," + " *_` " * 400 + "`src/node/txorphanage.cpp:291`\n"
+                "- `" + "a." * 55 + "x=true!` (`src/node/txorphanage.cpp:288`)\n"
+                "- `" + "a=true," * 15 + "x=bad` (`src/node/txorphanage.cpp:288`)\n"
+                "- " + "not " * 300 + "blank line at `src/node/txorphanage.cpp:289`\n"
+                "- `src/node/txorphanage.cpp:288` " + ", and " * 300 + "blank line at `src/node/txorphanage.cpp:289`\n"
+            )
+            t0 = time.perf_counter()
+            verify_review_citations(evil_pr122, repo_root=repo, head_sha=head_sha)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 200.0, msg=f"ReDoS regression ({elapsed_ms:.1f}ms)")
 
 
 if __name__ == "__main__":

@@ -183,7 +183,7 @@ def _resolve_backend(
 
 
 _HARD_CITATION_KINDS: frozenset[str] = frozenset(
-    {"path_traversal", "missing_file", "invalid_range", "out_of_bounds"}
+    {"path_traversal", "missing_file", "invalid_range", "out_of_bounds", "blank_or_brace_line"}
 )
 
 
