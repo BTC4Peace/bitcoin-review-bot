@@ -4,7 +4,7 @@ Automated Bitcoin code review, dynamic verification, PoC reproduction, and conti
 
 The repository contains three services that work together or independently:
 
-- **`bitcoin-review-bot`:** Tracks upstream merges and open PRs on `target_repo`, runs blind dual-model audits plus a Test & Harness Auditor, Verification Judge, optional PoC Repro Verifier, Conflict Resolver/Auditor, and Post-Review QA Auditor, and publishes reviews to GitHub.
+- **`bitcoin-review-bot`:** Tracks upstream merges and open PRs on `target_repo`, runs blind multi-pass audits (`Audit A`, `Audit B`, optional `Checklist Auditor`, and `Test Auditor`), a `Judge`, optional `Challenger`, optional `Repro Verifier`, Conflict Resolver/Auditor, and Post-Review Auditor, and publishes reviews to GitHub.
 - **`bitcoin-audit-worker`:** Runs target-base patch-aware static AST/test mapping, historical bug RAG, full-sanitizer/Valgrind builds, unit/functional/flake tests, coverage-filtered libFuzzer runs, LLVM diff coverage, RAM-aware parallel `clang-tidy`, diff-scoped C++ mutation testing, and base-vs-head PoC verification.
 - **`bitcoin-fuzz-lab`:** Runs continuous 24/7 fuzzing against your target branch using Ephyra, AFL++, Honggfuzz, and libFuzzer, pauses automatically when `bitcoin-audit-worker` is busy, and supports opt-in bounded LLM harness generation.
 
@@ -16,20 +16,23 @@ flowchart LR
     BOT -->|"1. checkout + check-runs + open PRs"| GIT["Isolated Git Clone"]
     BOT -->|"2. patch-aware static + RAG"| WRK["bitcoin-audit-worker"]
     BOT -->|"3. 11 default (15 toggleable) suites"| WRK
-    subgraph PIPE["4. Parallel Blind Audits"]
-        A["Audit A (Control Flow & Compat)"]
+    subgraph PIPE["4. Blind Audits"]
+        A["Audit A (Control Flow & Contract)"]
         B["Audit B (Security & Concurrency)"]
+        C["Audit C (Subsystem Checklists)"]
         T["Test & Harness Auditor"]
     end
     GIT -->|"diff + ci_status + open_prs"| PIPE
     WRK -->|"static + RAG + dynamic + mutation + cov"| PIPE
-    A --> JUDGE["5. Hostile Falsifier Judge"]
+    A --> JUDGE["5. Verification Judge"]
     B --> JUDGE
+    C --> JUDGE
     T --> JUDGE
-    JUDGE -->|"6. optional base-vs-head PoC"| REPRO["Repro Verifier"]
+    JUDGE -->|"6. optional gap check"| CH["Challenger + Reconcile"]
+    CH -->|"7. optional base-vs-head PoC"| REPRO["Repro Verifier"]
     REPRO -->|"verified / disproved"| WRK
-    REPRO -->|"reconcile + failure gate"| GH["GitHub PR & Conflict Tracker"]
-    GH -.->|"7. optional post-publish QA"| QA["Post-Review Auditor -> Discord"]
+    REPRO -->|"reconcile + citation check"| GH["GitHub PR & Conflict Tracker"]
+    GH -.->|"8. optional post-publish QA"| QA["Post-Review Auditor -> Discord"]
     FUZZ["bitcoin-fuzz-lab\n(Ephyra / AFL++ / Honggfuzz / libFuzzer)"] -.->|"pauses while worker is active"| WRK
 ```
 
@@ -40,7 +43,7 @@ flowchart LR
 
 ## Pipeline Stages
 
-Every AI stage (`audit_a`, `audit_b`, `judge`, `test_auditor`, `conflict_resolver`, `conflict_auditor`, `repro_verifier`, `post_review_auditor`) can be assigned to any `[backends.<name>]` profile in `config.toml` (for example, assigning higher-reasoning profiles to `audit_b`/`judge`/`conflict_resolver` and faster profiles to helper stages), or overridden per run with `--audit-a`, `--audit-b`, and `--judge`.
+Every AI stage (`audit_a`, `audit_b`, `checklist_auditor`, `test_auditor`, `judge`, `challenger`, `conflict_resolver`, `conflict_auditor`, `repro_verifier`, `post_review_auditor`) can be assigned to any `[backends.<name>]` profile in `config.toml` (for example, `agy_cli_xhigh` for core audit/judge/challenger roles and `agy_cli` for helper stages), or overridden per run with `--audit-a`, `--audit-b`, `--judge`, `--checklist-auditor`, and `--challenger`.
 
 1. **Preflight, Quotas & Companion Analysis (`bitcoin-audit-worker`)**
    - Checks configured provider credits/quotas before starting an audit and sends a webhook alert if remaining margin drops below configured floors.
@@ -57,15 +60,17 @@ Every AI stage (`audit_a`, `audit_b`, `judge`, `test_auditor`, `conflict_resolve
    - Compiled resolutions open as Draft PRs and automatically promote to clean Ready PRs once prerequisite PRs land on `target_base`.
    - Unresolved textual conflicts and target-base compile failures are parked on a single rolling GitHub tracking issue. An optional fail-open **Hybrid Conflict Auditor** (`pipeline.conflict_auditor`) combines deterministic git-ancestor ranking, file overlaps, and compiler diagnostic header extraction (`note:` / `In file included from`) with a bounded read-only LLM check to attach validated clickable `#N` blockers and concise 1-sentence root-cause explanations.
    - Blocker-aware retry suppression skips wasted compile retries on unrelated `master` merges while a confirmed blocker PR remains open (with a watched-file safety valve), and semantic body hashing avoids redundant GitHub edits and duplicate webhook alerts.
-4. **Blind Audits, Diff Context Scaling & Test Auditor**
+4. **Blind Audits, Checklists & Test Auditor**
    - Extracts full-function `-W` diff context while automatically capping individual oversized functions (such as `AppInitMain()`) to `-U15` so large enclosing functions do not inflate token usage across tool rounds.
-   - Reads target-repo GitHub `check-runs` (`<ci_status>`) without blocking, then runs blind `Audit A` (control-flow/compatibility lens) and `Audit B` (security/invariants/concurrency lens).
+   - Reads target-repo GitHub `check-runs` (`<ci_status>`) without blocking, then runs blind `Audit A` (control flow, callers, and public contracts) and `Audit B` (security, invariants, concurrency, and state).
+   - When `pipeline.checklist_auditor` is set, **Audit C** runs matched Bitcoin Core subsystem checklists (using packaged baselines in `src/bitcoin_review_bot/checklists/`, or optional local overrides via `pipeline.checklists_dir` — mounted read-only at `/data/checklists` in Docker).
    - Large prompts passed to `agy` CLI are automatically staged as read-only files via `--add-dir` so stdin limits do not truncate diffs, audits, or dynamic reports.
-   - The **Test & Harness Auditor** runs when test files change, dynamic verification fails, or mutation/coverage produces actionable leads.
-5. **Hostile Falsifier Judge, Bounded PoC Repro Verifier & Failure Gate**
-   - The Judge applies an adversarial falsification checklist (try to disprove each claim first, confirm base-vs-PR attribution, check in-tree caller reachability, require a concrete trigger and trace).
-   - **Optional Bounded PoC Repro Verifier (`pipeline.repro_verifier`):** For actionable `[Bug]`/`[Risk]` findings (automatically skipping `*(mutation-survivor)*` coverage gaps and already-confirmed Phase 3a dynamic failures/warnings), generates a minimal Boost unit or functional Python test and executes it on both **head** and **base** via `POST /v1/dynamic/verify-repro`. A second Judge pass calibrates the review against mechanical results — attaching collapsible `Verified Repro` snippets for confirmed regressions, filtering pre-existing issues, and dropping disproved false positives.
-   - Formats a compact brief for `Triage: routine` or a findings-first report for `Triage: help-wanted` with collapsible `Minor Nits` and `Cross-Review Reconciliation`. Any hard-gating dynamic failure or timeout forces `help-wanted` and prepends a failure banner.
+   - When `pipeline.test_auditor` is set, the **Test & Harness Auditor** runs on every PR to check test changes, harness invariants, mutation/coverage leads, and missing regression tests for production diffs.
+5. **Judge, Challenger, PoC Repro Verifier & Citation Check**
+   - The **Judge** tries to disprove each claim against the repo (checking base-vs-PR attribution, caller reachability, concrete triggers, and safety assumptions from the audits).
+   - **Optional Challenger (`pipeline.challenger`):** Runs after Judge Pass 1 to look for missed bugs, wrongly dropped findings, or false safety assumptions. If it reports concrete gaps, one bounded Judge reconciliation pass integrates or refutes them before Phase 3b.
+   - **Optional PoC Repro Verifier (`pipeline.repro_verifier`):** For actionable `[Bug]`/`[Risk]` findings (skipping `*(mutation-survivor)*` coverage gaps and already-confirmed Phase 3a dynamic failures/warnings), generates a minimal Boost unit test, functional Python test, or fuzz input and runs it on **head** and **base** via `POST /v1/dynamic/verify-repro`. A Judge pass then updates the review from the results, attaching collapsible `Verified Repro` snippets for confirmed regressions and dropping disproved false positives.
+   - Before publishing, a deterministic citation check verifies cited `file:line` references against HEAD (with one bounded repair pass if mismatches are found). Formats a compact brief for `Triage: routine` or a findings-first report for `Triage: help-wanted`; any hard-gating dynamic failure or timeout forces `help-wanted` and adds a failure banner.
 6. **Post-Review Auditor (Optional QA Stage)**
    - Runs strictly post-publish and fail-open when `[pipeline].post_review_auditor` is set, never modifying GitHub comments or blocking publishing.
    - Combines deterministic hygiene checks (formatting, leaked staged context filenames, `[Bug]`/`Triage` consistency, citation line-bounds, stage round/token anomalies, and dynamic/worker telemetry) with a bounded read-only audit of the published comment, diff, draft audits, and per-job worker logs/telemetry, persisting redacted `.json`/`.md` reports under `work_dir/post_reviews/` (retained via `post_review_retain_reports`).
@@ -85,7 +90,7 @@ Every AI stage (`audit_a`, `audit_b`, `judge`, `test_auditor`, `conflict_resolve
 All three services support optional webhook alerts:
 
 - **`bitcoin-review-bot`:** New PR detected, Draft/Ready PR posted, rolling conflict issue updates, AI credit/quota margin exhausted, and Post-Review Auditor optionally routed to a webhook.
-- **`bitcoin-audit-worker`:** Infrastructure errors 
+- **`bitcoin-audit-worker`:** Infrastructure and OOM-guard errors.
 - **`bitcoin-fuzz-lab`:** Fuzz findings, Ephyra harness alerts, and quota/error alerts.
 
 ## Requirements
@@ -109,7 +114,7 @@ PYTHONPATH=src python -m bitcoin_review_bot --help
 | Secret | Purpose |
 | --- | --- |
 | `GH_TOKEN` | GitHub PAT for pushing mirror branches (or polling/commenting in `poll-once`). Stripped from all AI subprocesses. |
-| `DEEPSEEK_API_KEY` | DeepSeek API key for `deepseek_api` (`deepseek-flash`, `deepseek-chat`, `deepseek-reasoner`). |
+| `DEEPSEEK_API_KEY` *(optional)* | DeepSeek API key — required only if a configured pipeline stage uses `deepseek_api`. |
 | GitHub App Client ID + `.pem` | Required for `sync-upstream` to open PRs and post reviews on `target_repo` (`chmod 600` on Linux). |
 | `GEMINI_API_KEY` *(optional)* | Non-interactive API key auth for `agy_cli` (omit to use Google account OAuth). |
 | `AUDIT_WORKER_API_KEY` *(optional)* | Bearer token for `bitcoin-audit-worker` outside StartOS proxy auth. |
