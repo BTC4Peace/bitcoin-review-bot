@@ -463,6 +463,11 @@ def _extract_anchors_from_code_spans(
             dist_to_next = next_grp_start - sp_end
             if dist_to_next < dist_to_cur:
                 continue
+            if line:
+                left_prose = _INLINE_CODE_RE.sub(" ", line[exclude_end:sp_start])
+                right_prose = _INLINE_CODE_RE.sub(" ", line[sp_end:next_grp_start])
+                if re.search(r"[A-Za-z0-9_)\]]+[^,]*,", left_prose) and "," not in right_prose:
+                    continue
         if (
             exclude_start >= 0
             and prev_grp_end >= 0
@@ -477,6 +482,11 @@ def _extract_anchors_from_code_spans(
                 and (not line or not _SUBCLAUSE_SPLIT_RE.search(line[prev_grp_end:sp_start]))
             ):
                 continue
+            if line:
+                left_prose = _INLINE_CODE_RE.sub(" ", line[prev_grp_end:sp_start])
+                right_prose = _INLINE_CODE_RE.sub(" ", line[sp_end:exclude_start])
+                if "," not in left_prose and re.search(r",\s*[A-Za-z]", right_prose):
+                    continue
         code = raw_code.strip()
         if not code or len(code) > 120:
             continue
@@ -1092,3 +1102,30 @@ def format_citation_mismatches_for_repair(
         blocks.append(f"... (+{len(issues) - len(shown)} more citation mismatch(es) omitted)")
 
     return "\n\n".join(blocks)
+
+
+_MISMATCH_SYMBOL_RE = re.compile(r"does not contain `([^`]+)`")
+
+
+def format_citation_issues_compact(
+    issues: list[CitationIssue],
+    *,
+    max_items: int = 8,
+) -> str:
+    """Format a compact single-line summary of citation issues for logs and cycle_events."""
+    if not issues:
+        return ""
+    cap = max(1, int(max_items))
+    parts: list[str] = []
+    for issue in issues[:cap]:
+        tag = issue.kind
+        if issue.kind == "symbol_mismatch":
+            sym_m = _MISMATCH_SYMBOL_RE.search(issue.detail)
+            sym_part = f":{sym_m.group(1)}" if sym_m else ""
+            line_part = f"->L{issue.suggested_lines[0]}" if issue.suggested_lines else ""
+            tag = f"{issue.kind}{sym_part}{line_part}"
+        parts.append(f"{issue.raw_citation}({tag})")
+    summary = ", ".join(parts)
+    if len(issues) > cap:
+        summary += f" (+{len(issues) - cap} more)"
+    return summary

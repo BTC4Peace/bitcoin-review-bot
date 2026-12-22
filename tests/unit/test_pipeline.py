@@ -3077,7 +3077,46 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("src/node/context.h:3", res_fix.final_markdown)
             self.assertIn("src/init.cpp:32", res_fix.final_markdown)
             self.assertIn("| Judge Citation Repair |", res_fix.final_markdown)
+            self.assertTrue(
+                any(
+                    ev.startswith("citation_verify: 2 mismatch(es) [")
+                    and "src/node/context.h:2(symbol_mismatch:" in ev
+                    and "src/init.cpp:25(symbol_mismatch:" in ev
+                    for ev in res_fix.bot_cycle_events
+                ),
+                msg=res_fix.bot_cycle_events,
+            )
             self.assertIn("citation_repair: fixed 2/2 mismatch(es) (remaining=0)", res_fix.bot_cycle_events)
+            self.assertFalse(
+                any(ev.startswith("citation_repair_remaining:") for ev in res_fix.bot_cycle_events)
+            )
+
+            # 2b. Partial repair records citation_repair_remaining with the exact unresolved citation
+            partial_review = clean_review.replace("src/init.cpp:32", "src/init.cpp:25")
+            stub_a_part = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b_part = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", drifted_review),
+                    _stage_ok("Judge (Citation Repair)", "agy_cli", partial_review),
+                ],
+            )
+            res_part = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a_part, "agy_cli": stub_b_part},
+                sync_clone=False,
+            )
+            self.assertTrue(res_part.ok)
+            self.assertIn("citation_repair: fixed 1/2 mismatch(es) (remaining=1)", res_part.bot_cycle_events)
+            self.assertTrue(
+                any(
+                    ev.startswith("citation_repair_remaining:") and "src/init.cpp:25(symbol_mismatch:" in ev
+                    for ev in res_part.bot_cycle_events
+                ),
+                msg=res_part.bot_cycle_events,
+            )
 
             # 3. Fail-open guard: repair flipping Triage is rejected and original body is kept
             flipped_triage_repair = clean_review.replace("Triage: routine", "Triage: help-wanted")

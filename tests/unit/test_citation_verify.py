@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from bitcoin_review_bot.citation_verify import (
+    format_citation_issues_compact,
     format_citation_mismatches_for_repair,
     verify_review_citations,
 )
@@ -514,6 +515,74 @@ class CitationVerifyTests(unittest.TestCase):
             issues_oob = verify_review_citations(oob_case, repo_root=repo, head_sha=head_sha)
             self.assertEqual(len(issues_oob), 1)
             self.assertEqual(issues_oob[0].kind, "out_of_bounds")
+
+    def test_pr120_cross_comma_clause_isolation_and_compact_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            val_cpp = ["// pad"] * 1770
+            val_cpp[1392] = "    // AcceptSingleTransactionInternal trim path"
+            val_cpp[1393] = '    return MempoolAcceptResult::FeeFailure(TxValidationResult::TX_RECONSIDERABLE, "mempool full");'
+            val_cpp[1594] = "    auto single_res = AcceptSingleTransactionInternal(tx);"
+            val_cpp[1729] = '    // multi-tx subpackage FeeFailure branch'
+            val_cpp[1730] = '    return MempoolAcceptResult::FeeFailure(TxValidationResult::TX_RECONSIDERABLE, "mempool full");'
+            val_cpp[1740] = "    // loop 2 eviction handling"
+            val_cpp[1750] = "    if (it->second.m_result_type == MempoolAcceptResult::ResultType::VALID) {"
+            val_cpp[1754] = "        MempoolAcceptResult new_result = MempoolAcceptResult::FeeFailure(state, feerate, wtxids);"
+            val_cpp[1764] = "    }"
+
+            head_sha = _init_repo(
+                repo,
+                {"src/validation.cpp": "\n".join(val_cpp) + "\n"},
+            )
+
+            # Exact PR #120 Cross-Review Reconciliation sentence: [C1] (1741-1765) must NOT steal
+            # `AcceptSingleTransactionInternal()` across the comma predicate belonging to [C2] (1393-1394).
+            pr120_reconcile = (
+                "  - Verified the production change in `src/validation.cpp:1741-1765` is memory- and optional-safe, "
+                "matches `AcceptSingleTransactionInternal()`'s `TX_RECONSIDERABLE` `FeeFailure()` return "
+                "(`src/validation.cpp:1393-1394`) and the multi-tx subpackage `FeeFailure()` branch "
+                "(`src/validation.cpp:1730-1737`), preserves `submitpackage` RPC output.\n"
+            )
+            self.assertEqual(
+                verify_review_citations(pr120_reconcile, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # Symmetric left-side check: [C2] (1393-1394) must NOT steal `ResultType` from [C1]'s clause before `, matches`
+            sym_clause = (
+                "- In `src/validation.cpp:1741-1765` checks `ResultType`, "
+                "matches `AcceptSingleTransactionInternal()`'s `FeeFailure()` (`src/validation.cpp:1393-1394`).\n"
+            )
+            self.assertEqual(
+                verify_review_citations(sym_clause, repo_root=repo, head_sha=head_sha),
+                [],
+            )
+
+            # True positives MUST still be caught:
+            # 1. Leading prepositional citation ("In file:L, `WrongSym` ...")
+            prep_bad = (
+                "- In `src/validation.cpp:1741-1765`, `AcceptSingleTransactionInternal()` is invoked, "
+                "and `src/validation.cpp:1393-1394` returns `FeeFailure()`.\n"
+            )
+            prep_issues = verify_review_citations(prep_bad, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in prep_issues], ["src/validation.cpp:1741-1765"])
+            self.assertEqual(prep_issues[0].kind, "symbol_mismatch")
+
+            # 2. Drifted [C2] in PR #120 sentence MUST still be caught
+            c2_bad = (
+                "  - Verified the production change in `src/validation.cpp:1741-1765` is memory- and optional-safe, "
+                "matches `AcceptSingleTransactionInternal()`'s `TX_RECONSIDERABLE` `FeeFailure()` return "
+                "(`src/validation.cpp:100-101`).\n"
+            )
+            c2_issues = verify_review_citations(c2_bad, repo_root=repo, head_sha=head_sha)
+            self.assertEqual([i.raw_citation for i in c2_issues], ["src/validation.cpp:100-101"])
+
+            # 3. Compact issue summary formatter includes citation, kind, symbol, and suggested line
+            compact = format_citation_issues_compact(prep_issues)
+            self.assertIn("src/validation.cpp:1741-1765(symbol_mismatch:", compact)
+            self.assertIn("AcceptSingleTransactionInternal", compact)
+            self.assertIn("->L", compact)
+            self.assertEqual(format_citation_issues_compact([]), "")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResu
 from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.citation_verify import (
     CitationIssue,
+    format_citation_issues_compact,
     format_citation_mismatches_for_repair,
     verify_review_citations,
 )
@@ -1496,9 +1497,13 @@ def run_review_pipeline(
                 soft_timeout_s=min(180.0, cfg.pipeline.judge_soft_timeout_s),
                 hard_timeout_s=min(240.0, cfg.pipeline.judge_hard_timeout_s),
             )
+            initial_issues_summary = format_citation_issues_compact(citation_issues)
+            cycle_events.append(
+                f"citation_verify: {len(citation_issues)} mismatch(es) [{initial_issues_summary}]"
+            )
             _log_pipeline(
-                f"PR #{pr.number}: citation verifier detected {len(citation_issues)} mismatch(es); "
-                f"running Judge (Citation Repair) ({repair_backend_name})...",
+                f"PR #{pr.number}: citation verifier detected {len(citation_issues)} mismatch(es) "
+                f"[{initial_issues_summary}]; running Judge (Citation Repair) ({repair_backend_name})...",
                 extra_secrets,
             )
             repair_res = _run_stage_safe(repair_backend, req_repair, extra_secrets=extra_secrets)
@@ -1539,9 +1544,14 @@ def run_review_pipeline(
                         f"citation_repair: fixed {fixed_count}/{len(citation_issues)} mismatch(es) "
                         f"(remaining={len(after_issues)})"
                     )
+                    rem_suffix = ""
+                    if after_issues:
+                        rem_summary = format_citation_issues_compact(after_issues)
+                        cycle_events.append(f"citation_repair_remaining: {rem_summary}")
+                        rem_suffix = f"; remaining: {rem_summary}"
                     _log_pipeline(
                         f"PR #{pr.number}: {_format_stage_summary('Judge (Citation Repair)', repair_res)} "
-                        f"[fixed {fixed_count}/{len(citation_issues)}]",
+                        f"[fixed {fixed_count}/{len(citation_issues)}{rem_suffix}]",
                         extra_secrets,
                     )
                 else:
