@@ -125,6 +125,7 @@ class OpenAICompatProvider(BaseProvider):
             raise RuntimeError(f"{self._provider_name} returned no choices.")
 
         finish_reason = choices[0].get("finish_reason")
+        finish_reason_str = str(finish_reason).strip().lower() if isinstance(finish_reason, str) else ""
         msg = choices[0].get("message")
         if not isinstance(msg, dict):
             raise RuntimeError(f"{self._provider_name} returned malformed message object.")
@@ -151,7 +152,7 @@ class OpenAICompatProvider(BaseProvider):
                 f"{self._provider_name} returned empty content "
                 f"(finish_reason={finish_reason}, refusal={msg.get('refusal')})."
             )
-        if finish_reason == "length" and not parsed_tcs and text:
+        if finish_reason_str == "length" and not parsed_tcs and text:
             print(
                 f"Warning: {self._provider_name} output truncated (finish_reason=length).",
                 file=sys.stderr,
@@ -164,6 +165,7 @@ class OpenAICompatProvider(BaseProvider):
             usage=usage,
             model=str(resp.get("model") or self._model),
             raw_assistant=msg,
+            finish_reason=finish_reason_str,
         )
 
     def append_tool_results(

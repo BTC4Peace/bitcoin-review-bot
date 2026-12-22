@@ -742,6 +742,358 @@ class TestDynamicRunnerSuites(unittest.TestCase):
             self.assertFalse(res_to["all_passed"])
             self.assertTrue(res_to["suites"]["ctest_all"]["timed_out"])
 
+    def test_multiline_comment_detection_and_pure_comment_only_fast_path(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            _is_iwyu_or_comment_only_diff,
+            _is_pure_comment_only_cpp_pr,
+            _is_pure_iwyu_cpp_pr,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import dataclasses
+
+            root, upstream, _base_sha, _head_sha, pr_sha, cfg, gm, _runner = self._make_setup(
+                tmp,
+                functional_scope="full",
+            )
+            cfg = dataclasses.replace(cfg, tsan_enabled=True, compile_matrix_enabled=True)
+            runner = DynamicRunner(cfg, gm)
+
+            # Seed realistic C++ header with Doxygen /** ... */, digit separators, and literals
+            cs_path = upstream / "src" / "wallet" / "coinselection.h"
+            cs_path.parent.mkdir(parents=True, exist_ok=True)
+            base_header = (
+                "#include <vector>\n"
+                "#define FOO(x) (x)\n"
+                "/** Minimum change amount.\n"
+                " * \\param target target value\n"
+                " */\n"
+                "static constexpr int64_t MIN_CHANGE = 100'000'000;\n"
+                "const char* A = \"/* not a comment */\";\n"
+                "const char* B = R\"delim(/* raw comment */)delim\";\n"
+                "const char C = '/';\n"
+            )
+            cs_path.write_text(base_header, encoding="utf-8")
+            run_git(["add", "src/wallet/coinselection.h"], cwd=upstream)
+            run_git(["commit", "-m", "base coinselection.h"], cwd=upstream)
+            sha_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            # 1. Pure multi-line /** ... */ Doxygen comment edit
+            comment_header = base_header.replace(
+                "/** Minimum change amount.\n"
+                " * \\param target target value\n"
+                " */\n",
+                "/** Minimum change amount for coin selection.\n"
+                " * Clarifies rounding edge cases.\n"
+                " * \\param target target value in satoshis\n"
+                " * \\return minimum change threshold\n"
+                " */\n",
+            )
+            cs_path.write_text(comment_header, encoding="utf-8")
+            run_git(["add", "src/wallet/coinselection.h"], cwd=upstream)
+            run_git(["commit", "-m", "doc: clarify coinselection comment"], cwd=upstream)
+            sha_comment = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            self.assertTrue(
+                _is_iwyu_or_comment_only_diff(upstream, sha_base, sha_comment, ["src/wallet/coinselection.h"])
+            )
+            self.assertTrue(
+                _is_pure_comment_only_cpp_pr(upstream, sha_base, sha_comment, ["src/wallet/coinselection.h"])
+            )
+            # Companion doc file is allowed; .py / CMakeLists.txt / .supp / .github are rejected
+            self.assertTrue(
+                _is_pure_comment_only_cpp_pr(
+                    upstream, sha_base, sha_comment, ["src/wallet/coinselection.h", "doc/notes.md"]
+                )
+            )
+            for bad_companion in (
+                "test/functional/wallet_coinselection.py",
+                "CMakeLists.txt",
+                "test/sanitizer_suppressions/tsan.supp",
+                ".github/workflows/ci.yml",
+                "contrib/devtools/lint.sh",
+            ):
+                self.assertFalse(
+                    _is_pure_comment_only_cpp_pr(
+                        upstream, sha_base, sha_comment, ["src/wallet/coinselection.h", bad_companion]
+                    ),
+                    msg=f"Expected rejection for companion file {bad_companion}",
+                )
+
+            # 2. Mixed #include + multi-line comment -> IWYU fast path (NOT pure comment-only)
+            iwyu_header = "#include <set>\n" + comment_header
+            cs_path.write_text(iwyu_header, encoding="utf-8")
+            run_git(["add", "src/wallet/coinselection.h"], cwd=upstream)
+            run_git(["commit", "-m", "iwyu + comment"], cwd=upstream)
+            sha_iwyu = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            self.assertFalse(
+                _is_pure_comment_only_cpp_pr(upstream, sha_base, sha_iwyu, ["src/wallet/coinselection.h"])
+            )
+            self.assertTrue(
+                _is_iwyu_or_comment_only_diff(upstream, sha_base, sha_iwyu, ["src/wallet/coinselection.h"])
+            )
+            self.assertTrue(
+                _is_pure_iwyu_cpp_pr(upstream, sha_base, sha_iwyu, ["src/wallet/coinselection.h"])
+            )
+
+            # 3. Literal / macro / backslash-continuation edits MUST fail safe (False)
+            unsafe_variants = [
+                ("string_lit", base_header.replace("/* not a comment */", "/* changed literal */")),
+                ("raw_string_lit", base_header.replace("/* raw comment */", "/* changed raw */")),
+                ("char_lit", base_header.replace("const char C = '/';", "const char C = '*';")),
+                ("macro_spacing", base_header.replace("#define FOO(x) (x)", "#define FOO (x) (x)")),
+                ("bs_in_line_comment", "// spliced \\\n" + base_header),
+                ("bs_in_block_comment", "/* spliced *\\\n/\n" + base_header),
+                ("bs_before_block_open", "/\\\n* spliced */\n" + base_header),
+                ("bs_outside_preproc", base_header + "int foo\\\nbar = 1;\n"),
+                ("bs_macro_token_splice", base_header + "#define SPLICE foo\\\nbar\n"),
+            ]
+            for label, mutated in unsafe_variants:
+                cs_path.write_text(mutated, encoding="utf-8")
+                run_git(["add", "src/wallet/coinselection.h"], cwd=upstream)
+                run_git(["commit", "-m", f"unsafe {label}"], cwd=upstream)
+                sha_unsafe = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+                self.assertFalse(
+                    _is_pure_comment_only_cpp_pr(upstream, sha_base, sha_unsafe, ["src/wallet/coinselection.h"]),
+                    msg=f"pure comment fast path must reject {label}",
+                )
+                self.assertFalse(
+                    _is_iwyu_or_comment_only_diff(upstream, sha_base, sha_unsafe, ["src/wallet/coinselection.h"]),
+                    msg=f"iwyu/comment diff check must reject {label}",
+                )
+
+            # 3b. Adversarial preprocessor/raw-string/backslash-splice pairs MUST be rejected
+            adv_path = upstream / "src" / "wallet" / "adv_lex.h"
+            adv_pairs = [
+                (
+                    "multiline_comment_in_define_removed",
+                    "#define FOO /* multi\nline */ bar\n",
+                    "#define FOO\nbar\n",
+                ),
+                (
+                    "multiline_comment_in_define_removed_with_include",
+                    "#define FOO /* multi\nline */ bar\n",
+                    "#include <set>\n#define FOO\nbar\n",
+                ),
+                (
+                    "multiline_comment_splitting_define_expr",
+                    "#define FOO 1 /*\ncomment */ + 2\n",
+                    "#define FOO 1\n+ 2\n",
+                ),
+                (
+                    "multiline_comment_before_define_midline",
+                    "int x = 1; /* comment\n*/ #define FOO 1\n",
+                    "int x = 1;\n#define FOO 1\n",
+                ),
+                (
+                    "slash_slash_inside_multiline_raw_string",
+                    'const char* s = R"(\n// original runtime string\n)";\n',
+                    'const char* s = R"(\n// mutated runtime string\n)";\n',
+                ),
+                (
+                    "include_inside_multiline_raw_string_with_multiline_comment",
+                    '/* multi\nline */\nconst char* s = R"(\n#include <old>\n)";\n',
+                    '/* multi\nline updated */\nconst char* s = R"(\n#include <evil>\n)";\n',
+                ),
+                (
+                    "backslash_outside_preproc_with_comment",
+                    "int foo\\\n/* comment */bar = 1;\n",
+                    "int foo\\\nbar = 1;\n",
+                ),
+            ]
+            for label, adv_base, adv_head in adv_pairs:
+                adv_path.write_text(adv_base, encoding="utf-8")
+                run_git(["add", "src/wallet/adv_lex.h"], cwd=upstream)
+                run_git(["commit", "-m", f"adv base {label}"], cwd=upstream)
+                sha_adv_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+                adv_path.write_text(adv_head, encoding="utf-8")
+                run_git(["add", "src/wallet/adv_lex.h"], cwd=upstream)
+                run_git(["commit", "-m", f"adv head {label}"], cwd=upstream)
+                sha_adv_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+                self.assertFalse(
+                    _is_pure_comment_only_cpp_pr(upstream, sha_adv_base, sha_adv_head, ["src/wallet/adv_lex.h"]),
+                    msg=f"pure comment fast path must reject {label}",
+                )
+                self.assertFalse(
+                    _is_iwyu_or_comment_only_diff(upstream, sha_adv_base, sha_adv_head, ["src/wallet/adv_lex.h"]),
+                    msg=f"iwyu/comment diff check must reject {label}",
+                )
+
+            # Normal multi-line #define macro with unrelated multi-line comment edit STILL passes
+            adv_path.write_text(
+                "#define M(x) \\\n    do { \\\n        foo(x); \\\n    } while (0)\n/* old\n * doc\n */\nint y = 1;\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "src/wallet/adv_lex.h"], cwd=upstream)
+            run_git(["commit", "-m", "macro base ok"], cwd=upstream)
+            sha_macro_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            adv_path.write_text(
+                "#define M(x) \\\n    do { \\\n        foo(x); \\\n    } while (0)\n/* new\n * doc\n */\nint y = 1;\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "src/wallet/adv_lex.h"], cwd=upstream)
+            run_git(["commit", "-m", "macro comment ok"], cwd=upstream)
+            sha_macro_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            self.assertTrue(
+                _is_pure_comment_only_cpp_pr(upstream, sha_macro_base, sha_macro_head, ["src/wallet/adv_lex.h"])
+            )
+            self.assertTrue(
+                _is_iwyu_or_comment_only_diff(upstream, sha_macro_base, sha_macro_head, ["src/wallet/adv_lex.h"])
+            )
+
+            # 4. DynamicRunner.run_job: pure comment-only runs ONLY build + clang_tidy; IWYU keeps tests
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                exe = Path(cmd_list[0]).name
+                if exe == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 5\n", False, 0.2
+                if exe.startswith("test_bitcoin"):
+                    return 0, "OK\n", False, 0.1
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text(
+                        "test,status,duration(seconds)\nwallet_basic.py,Passed,0.2\nALL,Passed,0.2\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 0.2
+                return 0, "", False, 0.1
+
+            fake_tidy = (
+                {"ran": True, "ok": True, "elapsed_s": 0.1, "warning_count": 0, "warnings": [], "error_tail": ""},
+                False,
+            )
+            non_draft_suites = [s for s in DYNAMIC_SUITES if s != "draft_compile_check"]
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy", return_value=fake_tidy),
+            ):
+                res_comment = runner.run_job(
+                    job_id="job_comment_only",
+                    repo_url=upstream.as_uri(),
+                    base_sha=sha_base,
+                    head_sha=sha_comment,
+                    suites=non_draft_suites,
+                    changed_files=["src/wallet/coinselection.h"],
+                    candidate_tests={"unit": ["coinselector_tests"], "fuzz": ["coinselection"]},
+                )
+                res_iwyu = runner.run_job(
+                    job_id="job_iwyu_only",
+                    repo_url=upstream.as_uri(),
+                    base_sha=sha_base,
+                    head_sha=sha_iwyu,
+                    suites=non_draft_suites,
+                    changed_files=["src/wallet/coinselection.h"],
+                    candidate_tests={"unit": ["coinselector_tests"], "fuzz": ["coinselection"]},
+                )
+
+            # Pure comment-only C++ PR: build + clang_tidy ONLY
+            self.assertTrue(res_comment["all_passed"])
+            self.assertTrue(res_comment["comment_only_fast_path"])
+            self.assertFalse(res_comment["iwyu_fast_path"])
+            self.assertTrue(res_comment["build"]["ran"])
+            self.assertTrue(res_comment["suites"]["clang_tidy"]["ran"])
+            for skipped in (
+                "nowallet_compile",
+                "gcc_compile",
+                "ctest_all",
+                "bench_sanity",
+                "unit_stress",
+                "functional_all",
+                "flake_stress",
+                "fuzz_smoke",
+                "valgrind_fuzz",
+                "fuzz_coverage",
+                "mutation_test",
+                "tsan_verify",
+            ):
+                self.assertFalse(
+                    res_comment["suites"][skipped]["ran"],
+                    msg=f"Pure comment-only PR should skip {skipped}",
+                )
+
+            # Pure IWYU (+ multi-line comment) PR: keeps build + clang_tidy + ctest_all + unit_stress + functional_all
+            self.assertTrue(res_iwyu["all_passed"])
+            self.assertFalse(res_iwyu["comment_only_fast_path"])
+            self.assertTrue(res_iwyu["iwyu_fast_path"])
+            self.assertTrue(res_iwyu["build"]["ran"])
+            for kept in ("clang_tidy", "ctest_all", "unit_stress", "functional_all"):
+                self.assertTrue(
+                    res_iwyu["suites"][kept]["ran"],
+                    msg=f"Pure IWYU PR should keep {kept}",
+                )
+            for skipped in ("flake_stress", "fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "mutation_test", "tsan_verify"):
+                self.assertFalse(
+                    res_iwyu["suites"][skipped]["ran"],
+                    msg=f"Pure IWYU PR should skip {skipped}",
+                )
+
+    def test_flake_stress_skips_interface_usdt_for_candidates_but_keeps_direct_edits(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _SLOW_CANDIDATE_FUNC_SUBSTRINGS
+
+        self.assertIn("interface_usdt_", _SLOW_CANDIDATE_FUNC_SUBSTRINGS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            build = root / "build"
+            func_dir = wt / "test" / "functional"
+            func_dir.mkdir(parents=True, exist_ok=True)
+            (func_dir / "interface_usdt_coinselection.py").write_text("print('usdt')\n", encoding="utf-8")
+            (func_dir / "wallet_coinselection.py").write_text("print('wallet')\n", encoding="utf-8")
+            (build / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (build / "test" / "functional" / "test_runner.py").write_text(
+                "BASE_SCRIPTS = ['interface_usdt_coinselection.py', 'wallet_coinselection.py']\n"
+                "EXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                flake_runs=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+            seen_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                script_args = [a for a in cmd_list if a.endswith(".py") and "test_runner.py" not in a]
+                rows = ["test,status,duration(seconds)"]
+                for sc in script_args:
+                    rows.append(f"{sc},Passed,0.1")
+                rows.append("ALL,Passed,0.2")
+                Path(res_arg.split("=", 1)[1]).write_text("\n".join(rows) + "\n", encoding="utf-8")
+                return 0, "ALL Passed\n", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                # 1. Candidate-selected flake_stress skips interface_usdt_coinselection.py
+                cand_res, cand_to = runner._run_flake_stress(
+                    wt,
+                    changed_files=["src/wallet/coinselection.cpp"],
+                    job_id="flake_cand",
+                    deadline=time.monotonic() + 60.0,
+                    candidate_functional_tests=["interface_usdt_coinselection.py", "wallet_coinselection.py"],
+                )
+                # 2. Directly edited interface_usdt_coinselection.py STILL runs
+                direct_res, direct_to = runner._run_flake_stress(
+                    wt,
+                    changed_files=["test/functional/interface_usdt_coinselection.py"],
+                    job_id="flake_direct",
+                    deadline=time.monotonic() + 60.0,
+                    candidate_functional_tests=[],
+                )
+
+            self.assertFalse(cand_to)
+            self.assertTrue(cand_res["ran"])
+            self.assertEqual([r["test"] for r in cand_res["results"]], ["wallet_coinselection.py"])
+            self.assertFalse(direct_to)
+            self.assertTrue(direct_res["ran"])
+            self.assertEqual([r["test"] for r in direct_res["results"]], ["interface_usdt_coinselection.py"])
+
 
 class TestDynamicJobManagerAndServer(unittest.TestCase):
     def test_two_stage_warmup_busy_guard_and_ring_buffer(self) -> None:

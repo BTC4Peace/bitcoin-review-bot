@@ -181,9 +181,12 @@ class ReproVerificationSummary:
     writer_usage: TokenUsage = field(default_factory=TokenUsage)
     writer_elapsed_s: float = 0.0
     writer_rounds: int = 0
+    writer_model: str = ""
+    writer_ok: bool = True
     reconcile_usage: TokenUsage = field(default_factory=TokenUsage)
     reconcile_elapsed_s: float = 0.0
     reconcile_rounds: int = 0
+    reconcile_ok: bool = True
     total_worker_elapsed_s: float = 0.0
     error: str = ""
 

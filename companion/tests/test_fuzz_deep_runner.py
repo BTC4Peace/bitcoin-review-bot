@@ -2730,6 +2730,151 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertTrue(vg_res["results"][0]["oom_guarded"])
             self.assertFalse(vg_res["results"][0]["timed_out"])
 
+    def test_fuzz_coverage_excludes_pure_cpp_comment_and_blank_lines(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _merge_fuzz_coverage_refresh
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            filter_cpp_comment_and_blank_lines,
+            strip_cpp_comments_with_lines,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "coinselection"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            (seed_dir / "s0").write_bytes(b"seed")
+
+            # Write a real C++ file in worktree_dir with pure comments, blank lines,
+            # trailing comment on code, multi-line raw string containing comment-like text, and code lines.
+            cpp_lines = [
+                "// Line 1: pure single-line comment",                     # 1 (exclude)
+                "",                                                         # 2 (exclude)
+                "/** Line 3: multi-line Doxygen comment",                   # 3 (exclude)
+                " *  Line 4: comment body",                                 # 4 (exclude)
+                " */",                                                      # 5 (exclude)
+                "int64_t a = 100'000; // Line 6: code + trailing comment",  # 6 (keep - covered)
+                "const char* s = R\"(",                                     # 7 (keep - covered)
+                "/* Line 8: inside raw string literal */",                  # 8 (keep - uncovered!)
+                ")\";",                                                     # 9 (keep - covered)
+                "int b = 2;",                                               # 10 (keep - uncovered!)
+                "   /* Line 11: inline block comment only */   ",           # 11 (exclude)
+            ]
+            target_file = cfg.worktree_dir / "src" / "wallet" / "coinselection.cpp"
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_text("\n".join(cpp_lines) + "\n", encoding="utf-8")
+
+            # Also write a file with backslash continuation touching a comment -> must fail safe (keep all lines)
+            unsafe_file = cfg.worktree_dir / "src" / "wallet" / "unsafe_cont.cpp"
+            unsafe_file.write_text("// spliced \\\nint keep_me = 1;\n", encoding="utf-8")
+            self.assertIsNone(strip_cpp_comments_with_lines("// spliced \\\nint keep_me = 1;\n"))
+            self.assertEqual(
+                filter_cpp_comment_and_blank_lines(cfg.worktree_dir, "src/wallet/unsafe_cont.cpp", {1, 2}),
+                {1, 2},
+            )
+            # File absent from worktree_dir (mock fixture) -> lines left untouched
+            self.assertEqual(
+                filter_cpp_comment_and_blank_lines(cfg.worktree_dir, "src/missing_mock.cpp", {1, 2, 3}),
+                {1, 2, 3},
+            )
+
+            def fake_cov(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    cov_payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{cfg.worktree_dir}/src/wallet/coinselection.cpp",
+                                        "segments": [
+                                            [6, 1, 5, True, True, False],
+                                            [7, 1, 5, True, True, False],
+                                            [8, 1, 0, True, True, False],
+                                            [9, 1, 5, True, True, False],
+                                            [10, 1, 0, True, True, False],
+                                        ],
+                                    },
+                                    {
+                                        "filename": f"{cfg.worktree_dir}/src/absent_mock.cpp",
+                                        "segments": [
+                                            [1, 1, 1, True, True, False],
+                                            [2, 1, 0, True, True, False],
+                                        ],
+                                    },
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(cov_payload), False, 0.05
+                return 0, "", False, 0.05
+
+            changed = {
+                "src/wallet/coinselection.cpp": set(range(1, 12)),
+                "src/absent_mock.cpp": {1, 2},
+            }
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov):
+                cov_res, cov_map, cov_to = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["coinselection"],
+                    changed,
+                    cfg,
+                    job_id="cov_comment_filter",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+
+            self.assertFalse(cov_to)
+            self.assertTrue(cov_res["ran"])
+            self.assertTrue(cov_res["ok"])
+            # coinselection.cpp executable/literal lines = {6, 7, 8, 9, 10} (5 lines; 1-5 & 11 excluded)
+            # absent_mock.cpp untouched = {1, 2} (2 lines) -> total 7, covered {6, 7, 9} + {1} = 4
+            self.assertEqual(cov_res["changed_lines_total"], 7)
+            self.assertEqual(cov_res["changed_lines_covered"], 4)
+            self.assertEqual(cov_res["coverage_pct"], 57.1)
+            self.assertEqual(
+                cov_res["uncovered_hunks"],
+                [
+                    {"file": "src/absent_mock.cpp", "lines": [2]},
+                    {"file": "src/wallet/coinselection.cpp", "lines": [8, 10]},
+                ],
+            )
+            self.assertEqual(cov_map["src/wallet/coinselection.cpp"], {6, 7, 9})
+
+            # _merge_fuzz_coverage_refresh with worktree_dir applies the exact same filter
+            merged, merged_lines = _merge_fuzz_coverage_refresh(
+                cov_res,
+                cov_map,
+                dict(cov_res),
+                {"src/wallet/coinselection.cpp": {10}},
+                changed,
+                worktree_dir=cfg.worktree_dir,
+            )
+            self.assertEqual(merged["changed_lines_total"], 7)
+            self.assertEqual(merged["changed_lines_covered"], 5)
+            self.assertEqual(merged_lines["src/wallet/coinselection.cpp"], {6, 7, 9, 10})
+            self.assertEqual(
+                merged["uncovered_hunks"],
+                [
+                    {"file": "src/absent_mock.cpp", "lines": [2]},
+                    {"file": "src/wallet/coinselection.cpp", "lines": [8]},
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from unittest import mock
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult
+from bitcoin_review_bot.backends.base import redact_secrets
 from bitcoin_review_bot.config import (
     AuditWorkerConfig,
     BackendConfig,
@@ -691,8 +692,8 @@ class PipelineTests(unittest.TestCase):
             judge_req = next(r for r in stub_b.requests if r.stage_name == "Judge")
             self.assertEqual(audit_b_req.max_rounds, 10)
             self.assertEqual(test_req.max_rounds, 8)
-            self.assertEqual(test_req.soft_timeout_s, 180.0)
-            self.assertEqual(test_req.hard_timeout_s, 240.0)
+            self.assertEqual(test_req.soft_timeout_s, 540.0)
+            self.assertEqual(test_req.hard_timeout_s, 720.0)
             self.assertEqual(test_req.system_prompt, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT)
             self.assertEqual(judge_req.max_rounds, 8)
 
@@ -3371,6 +3372,174 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(any(r.stage_name == "Judge (Reconcile)" for r in stub_b.requests))
             self.assertFalse(res.help_wanted)
             self.assertNotIn("Verified Repro", res.final_markdown)
+
+    def test_phase3b_writer_timeout_records_stats_logs_and_reconcile_ok_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/txgraph.cpp": "int f() { return 1; }\n"}, "init")
+            (clone_dir / "src" / "txgraph.cpp").write_text("int f() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=clone_dir)
+            run_git(["commit", "-m", "edit"], cwd=clone_dir)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+
+            pr = PullRequestInfo(
+                number=131,
+                title="PR 131 repro writer timeout telemetry",
+                url="https://github.com/example/repo/pull/131",
+                base_ref="master",
+                head_ref="pr-131",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            class _ReproWorkerStub:
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult(backend_name="audit_worker", ok=True, summary="ready")
+
+                def analyze(self, *_a: object, **_kw: object) -> WorkerAnalysisResult:
+                    return WorkerAnalysisResult(ok=True, has_prod_cpp_changes=True)
+
+                def run_dynamic_job(self, *_a: object, **_kw: object) -> DynamicVerificationResult:
+                    return DynamicVerificationResult(ok=True, ran=True, all_passed=True, summary_line="ctest 1/1")
+
+                def repro_verify_supported(self) -> bool:
+                    return True
+
+                def run_repro_verification(self, *_a: object, **_kw: object) -> WorkerReproResult:
+                    return WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="NOT_REPRODUCED",
+                        mode="functional_py",
+                        head_compile_ok=True,
+                        head_passed=True,
+                        head_output_tail="ok",
+                    )
+
+            cfg = BotConfig(
+                repository=RepositoryConfig(
+                    owner_repo="example/repo",
+                    clone_dir=clone_dir,
+                    work_dir=work_dir,
+                    clone_url="https://github.com/example/repo.git",
+                ),
+                pipeline=PipelineConfig(
+                    audit_a="deepseek_api",
+                    audit_b="agy_cli",
+                    judge="agy_cli",
+                    repro_verifier="agy_cli",
+                    fallback_on_failure=False,
+                ),
+                backends={
+                    "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
+                    "agy_cli": BackendConfig(name="agy_cli", kind="agy_cli", model="gemini-4-neon-xhigh"),
+                },
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+            pass1 = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n"
+                "> **Findings:** 1 bug.\n\n"
+                "## Code Quality & Test Coverage\n"
+                "- **`[Bug]`** Broken return value in `src/txgraph.cpp:1`.\n\n"
+                "Triage: help-wanted"
+            )
+            secret = "ghp_pipeline_log_secret_131"
+
+            # 1. Writer timeout (0 rounds, 0 tokens, writer_elapsed_s=210.0) still appears in stats_table & logs
+            writer_timeout = StageResult(
+                stage_name="Repro Verifier",
+                backend_name="agy_cli",
+                model="gemini-4-neon-xhigh",
+                body="",
+                usage=TokenUsage(),
+                elapsed_s=210.0,
+                rounds_used=0,
+                help_wanted=False,
+                ok=False,
+                error=f"agy_cli exceeded hard timeout (210.0s) secret={secret}",
+            )
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: help-wanted"),
+                    _stage_ok("Judge", "agy_cli", pass1),
+                    writer_timeout,
+                ],
+            )
+            logs: list[str] = []
+            with mock.patch(
+                "bitcoin_review_bot.pipeline._log_pipeline",
+                side_effect=lambda msg, extra=(): logs.append(redact_secrets(msg, extra)),
+            ):
+                res = run_review_pipeline(
+                    cfg,
+                    pr,
+                    backend_overrides={"deepseek_api": stub_a, "agy_cli": stub_b},
+                    worker_client=_ReproWorkerStub(),  # type: ignore[arg-type]
+                    allow_dynamic=True,
+                    sync_clone=False,
+                    extra_secrets=(secret,),
+                )
+            self.assertTrue(res.ok)
+            self.assertIn("Repro Verifier", res.stats_table)
+            self.assertIsNotNone(res.repro_result)
+            assert res.repro_result is not None
+            self.assertFalse(res.repro_result.writer_ok)
+            self.assertEqual(res.repro_result.writer_model, "gemini-4-neon-xhigh")
+            joined_logs = "\n".join(logs)
+            self.assertIn("Phase 3b Repro Verifier summary:", joined_logs)
+            self.assertIn("Phase 3b finding 1 [Bug]", joined_logs)
+            self.assertIn("INCONCLUSIVE", joined_logs)
+            self.assertNotIn(secret, joined_logs)
+
+            # 2. Judge (Reconcile) failure sets repro_result.reconcile_ok = False
+            repro_spec_json = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "functional_py",
+                    "test_code": "print('ok')\n",
+                    "security_sensitive": False,
+                }
+            )
+            reconcile_fail = StageResult(
+                stage_name="Judge (Reconcile)",
+                backend_name="agy_cli",
+                model="gemini-4-neon-xhigh",
+                body="",
+                usage=TokenUsage(),
+                elapsed_s=20.0,
+                rounds_used=0,
+                help_wanted=False,
+                ok=False,
+                error="reconcile timed out",
+            )
+            stub_a2 = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b2 = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: help-wanted"),
+                    _stage_ok("Judge", "agy_cli", pass1),
+                    _stage_ok("Repro Verifier", "agy_cli", repro_spec_json),
+                    reconcile_fail,
+                ],
+            )
+            res2 = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={"deepseek_api": stub_a2, "agy_cli": stub_b2},
+                worker_client=_ReproWorkerStub(),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+            )
+            self.assertTrue(res2.ok)
+            assert res2.repro_result is not None
+            self.assertTrue(res2.repro_result.writer_ok)
+            self.assertFalse(res2.repro_result.reconcile_ok)
 
 
 if __name__ == "__main__":

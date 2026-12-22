@@ -617,12 +617,60 @@ class _WindowsJobObject:
             self._handle = None
 
 
+def _coerce_pipe_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="replace")
+    return ""
+
+
+def _parse_partial_agy_ndjson(raw_stdout: str) -> tuple[str, int, int]:
+    """Best-effort parse of completed NDJSON lines captured before an agy CLI timeout.
+
+    Returns (init_model, completed_tool_calls, completed_agent_rounds).
+    """
+    init_model = ""
+    tool_calls = 0
+    agent_rounds = 0
+    if not raw_stdout:
+        return init_model, tool_calls, agent_rounds
+    for raw_line in raw_stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("event")
+        if ev_type == "init" and isinstance(ev.get("init"), dict):
+            m = ev["init"].get("model")
+            if isinstance(m, str) and m.strip():
+                init_model = redact_secrets(m.strip())
+        elif ev_type == "step_update" and isinstance(ev.get("step_update"), dict):
+            su = ev["step_update"]
+            if su.get("state") == "DONE":
+                step_type = su.get("step_type")
+                if step_type == "tool":
+                    tool_calls += 1
+                elif step_type == "agent_response":
+                    agent_rounds += 1
+        elif not init_model and ev_type == "result" and isinstance(ev.get("result"), dict):
+            m = ev["result"].get("model")
+            if isinstance(m, str) and m.strip():
+                init_model = redact_secrets(m.strip())
+    return init_model, tool_calls, agent_rounds
+
+
 def _terminate_process_tree(
     proc: subprocess.Popen[str],
     win_job: _WindowsJobObject | None = None,
     job_assigned: bool = False,
-) -> None:
-    """Terminate a subprocess and its entire descendant process tree."""
+) -> tuple[str, str]:
+    """Terminate a subprocess and its entire descendant process tree, returning partial (stdout, stderr)."""
     pid = getattr(proc, "pid", None)
     pid_int: int | None = pid if (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0) else None
     if os.name == "nt":
@@ -658,9 +706,15 @@ def _terminate_process_tree(
             except OSError:
                 pass
 
+    partial_stdout = ""
+    partial_stderr = ""
     try:
-        proc.communicate(timeout=5)
-    except (subprocess.TimeoutExpired, ValueError, TypeError, OSError):
+        out, err = proc.communicate(timeout=5)
+        partial_stdout = _coerce_pipe_text(out)
+        partial_stderr = _coerce_pipe_text(err)
+    except subprocess.TimeoutExpired as exc:
+        partial_stdout = _coerce_pipe_text(exc.stdout)
+        partial_stderr = _coerce_pipe_text(exc.stderr)
         try:
             proc.kill()
         except OSError:
@@ -671,6 +725,18 @@ def _terminate_process_tree(
                     pipe.close()
                 except (OSError, ValueError):
                     pass
+    except (ValueError, TypeError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+    return partial_stdout, partial_stderr
 
 
 def _select_agy_quota_groups(groups: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
@@ -995,6 +1061,7 @@ class AgyCliBackend(ReviewerBackend):
         request.work_dir.mkdir(parents=True, exist_ok=True)
         total_usage = TokenUsage()
         total_rounds = 0
+        last_resolved_model = default_model
         max_attempts = max(1, _AGY_EMPTY_RESPONSE_MAX_RETRIES + 1)
         resume_conversation_id = ""
         is_raw_json_mode = request.mode in ("resolve", "repro_json")
@@ -1002,17 +1069,23 @@ class AgyCliBackend(ReviewerBackend):
         for attempt in range(max_attempts):
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
+                progress_suffix = ""
+                if total_rounds > 0 or total_usage.tool_calls > 0:
+                    progress_suffix = (
+                        f" (reached {total_rounds} rounds, "
+                        f"{total_usage.tool_calls} tool calls before timeout)"
+                    )
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
-                    model=default_model,
+                    model=last_resolved_model,
                     body="",
                     usage=total_usage,
                     elapsed_s=time.monotonic() - start_time,
                     rounds_used=total_rounds,
                     help_wanted=False,
                     ok=False,
-                    error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
+                    error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s){progress_suffix}.",
                 )
 
             with (
@@ -1107,19 +1180,39 @@ class AgyCliBackend(ReviewerBackend):
                         stdout_text, stderr_text = proc.communicate(
                             timeout=max(0.1, deadline - time.monotonic()),
                         )
-                    except subprocess.TimeoutExpired:
-                        _terminate_process_tree(proc, win_job=win_job, job_assigned=job_assigned)
+                    except subprocess.TimeoutExpired as exc:
+                        partial_stdout, _partial_stderr = _terminate_process_tree(
+                            proc,
+                            win_job=win_job,
+                            job_assigned=job_assigned,
+                        )
+                        exc_stdout = _coerce_pipe_text(exc.stdout)
+                        if len(exc_stdout) > len(partial_stdout):
+                            partial_stdout = exc_stdout
+                        partial_model, partial_tool_calls, partial_rounds = _parse_partial_agy_ndjson(
+                            partial_stdout
+                        )
+                        if partial_tool_calls > 0:
+                            total_usage.tool_calls += partial_tool_calls
+                        total_rounds += partial_rounds
+                        resolved_timeout_model = partial_model or last_resolved_model
+                        progress_suffix = ""
+                        if total_rounds > 0 or total_usage.tool_calls > 0:
+                            progress_suffix = (
+                                f" (reached {total_rounds} rounds, "
+                                f"{total_usage.tool_calls} tool calls before timeout)"
+                            )
                         return StageResult(
                             stage_name=request.stage_name,
                             backend_name=self.name,
-                            model=default_model,
+                            model=resolved_timeout_model,
                             body="",
                             usage=total_usage,
                             elapsed_s=time.monotonic() - start_time,
                             rounds_used=total_rounds,
                             help_wanted=False,
                             ok=False,
-                            error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s).",
+                            error=f"{self.name} exceeded hard timeout ({request.hard_timeout_s:.1f}s){progress_suffix}.",
                         )
                 finally:
                     poll_fn = getattr(proc, "poll", None)
@@ -1234,6 +1327,8 @@ class AgyCliBackend(ReviewerBackend):
             )
             total_usage.add(usage)
             total_rounds += rounds_used
+            if resolved_model:
+                last_resolved_model = resolved_model
 
             raw_resp = (
                 data.get("response")

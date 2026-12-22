@@ -1322,14 +1322,21 @@ def run_review_pipeline(
             if (
                 repro_summary.writer_rounds > 0
                 or repro_summary.writer_usage.total > 0
+                or repro_summary.writer_elapsed_s > 0.0
                 or repro_summary.ran
+                or not repro_summary.writer_ok
             ):
                 repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
                 repro_model = (
-                    repro_bcfg.model
-                    if (repro_bcfg is not None and repro_bcfg.model)
-                    else backend_repro.name
+                    repro_summary.writer_model
+                    or (
+                        repro_bcfg.model
+                        if (repro_bcfg is not None and repro_bcfg.model)
+                        else backend_repro.name
+                    )
                 )
+                if not repro_summary.writer_model and repro_model:
+                    repro_summary = replace(repro_summary, writer_model=repro_model)
                 stages.append(
                     (
                         "Repro Verifier",
@@ -1367,12 +1374,6 @@ def run_review_pipeline(
                 )
                 _log_pipeline(f"PR #{pr.number}: running Judge (Reconcile) ({cfg.pipeline.judge})...", extra_secrets)
                 reconcile_res = _run_stage_safe(backend_judge, req_reconcile, extra_secrets=extra_secrets)
-                repro_summary = replace(
-                    repro_summary,
-                    reconcile_usage=reconcile_res.usage,
-                    reconcile_elapsed_s=reconcile_res.elapsed_s,
-                    reconcile_rounds=reconcile_res.rounds_used,
-                )
                 stages.append(
                     (
                         "Judge (Reconcile)",
@@ -1387,9 +1388,16 @@ def run_review_pipeline(
                     reconcile_clean = strip_leading_review_preamble(
                         sanitize_markdown(reconcile_res.body, repo_root=cfg.repository.clone_dir)
                     ).strip()
-                if reconcile_res.ok and reconcile_clean:
+                reconcile_ran_ok = bool(reconcile_res.ok and reconcile_clean)
+                repro_summary = replace(
+                    repro_summary,
+                    reconcile_usage=reconcile_res.usage,
+                    reconcile_elapsed_s=reconcile_res.elapsed_s,
+                    reconcile_rounds=reconcile_res.rounds_used,
+                    reconcile_ok=reconcile_ran_ok,
+                )
+                if reconcile_ran_ok:
                     clean_body = reconcile_clean
-                    reconcile_ran_ok = True
                     help_wanted = detect_help_wanted(clean_body)
                     cycle_events.append(_format_stage_summary("Judge (Reconcile)", reconcile_res))
                     _log_pipeline(
@@ -1430,13 +1438,43 @@ def run_review_pipeline(
                         hold_reasons_acc.append(clean_r)
                 if not hold_reasons_acc:
                     hold_reasons_acc.append("Security-sensitive repro detected in Phase 3b")
-            cycle_events.append(
-                f"repro: ran={str(repro_summary.ran).lower()}, "
+            repro_event_summary = (
+                f"ran={str(repro_summary.ran).lower()}, "
                 f"verified={repro_summary.verified_count}, "
                 f"disproved={repro_summary.disproved_count}, "
                 f"pre_existing={repro_summary.pre_existing_count}, "
                 f"inconclusive={repro_summary.inconclusive_count}"
             )
+            cycle_events.append(f"repro: {repro_event_summary}")
+            if repro_summary.results or repro_summary.error or repro_summary.ran or not repro_summary.writer_ok:
+                err_part = f", error={repro_summary.error}" if repro_summary.error else ""
+                _log_pipeline(
+                    f"PR #{pr.number}: Phase 3b Repro Verifier summary: {repro_event_summary} "
+                    f"(writer={repro_summary.writer_elapsed_s:.1f}s, "
+                    f"worker={repro_summary.total_worker_elapsed_s:.1f}s{err_part}).",
+                    extra_secrets,
+                )
+                for idx, item in enumerate(repro_summary.results, start=1):
+                    if item.outcome not in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API"):
+                        if item.security_sensitive:
+                            reason_suffix = " (details withheld: security_sensitive)"
+                        else:
+                            raw_reason = item.head_summary or item.base_summary or ""
+                            clean_reason = " ".join(redact_secrets(raw_reason, extra_secrets).split())
+                            if len(clean_reason) > 240:
+                                clean_reason = clean_reason[:237] + "..."
+                            reason_suffix = f": {clean_reason}" if clean_reason else ""
+                        _log_pipeline(
+                            f"PR #{pr.number}: Phase 3b finding {idx} [{item.severity}] "
+                            f"{item.finding_title} -> {item.outcome} "
+                            f"(attempts={item.attempts}, elapsed={item.elapsed_s:.1f}s){reason_suffix}",
+                            extra_secrets,
+                        )
+            else:
+                _log_pipeline(
+                    f"PR #{pr.number}: Phase 3b Repro Verifier skipped (0 executable candidate findings).",
+                    extra_secrets,
+                )
         except Exception as exc:
             err_3b = redact_secrets(str(exc), extra_secrets)
             _log_pipeline(

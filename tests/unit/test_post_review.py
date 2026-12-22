@@ -1306,6 +1306,82 @@ class PostReviewTests(unittest.TestCase):
         )
         self.assertNotIn("Judge (Citation Repair):", content_without)
 
+    def test_repro_writer_timeout_and_reconcile_failure_telemetry_in_metrics_and_bot_stats(self) -> None:
+        repro_failed = ReproVerificationSummary(
+            ran=False,
+            inconclusive_count=1,
+            writer_usage=TokenUsage(tool_calls=5),
+            writer_elapsed_s=210.4,
+            writer_rounds=0,
+            writer_model="gemini-4-neon-xhigh",
+            writer_ok=False,
+            reconcile_usage=TokenUsage(),
+            reconcile_elapsed_s=15.0,
+            reconcile_rounds=0,
+            reconcile_ok=False,
+            error="agy_cli exceeded hard timeout (210.0s) (reached 0 rounds, 5 tool calls before timeout).",
+            results=(
+                ReproFindingResult(
+                    finding_title="Timeout finding",
+                    severity="Bug",
+                    outcome="INCONCLUSIVE",
+                    head_summary="agy_cli exceeded hard timeout (210.0s).",
+                ),
+            ),
+        )
+        pipe = PipelineResult(
+            pr_number=131,
+            judge=StageResult(
+                stage_name="Judge",
+                backend_name="agy_cli",
+                model="gemini-4-neon-xhigh",
+                body="judge body",
+                usage=TokenUsage(prompt=100, total=150),
+                elapsed_s=5.0,
+                rounds_used=1,
+                help_wanted=True,
+                ok=True,
+            ),
+            repro_result=repro_failed,
+            final_markdown="> **Risk:** High | **Triage:** `help-wanted`\n\nTriage: help-wanted\n",
+            help_wanted=True,
+        )
+        metrics = _extract_run_metrics(pipe)
+        self.assertIn("repro_writer", metrics["stages"])
+        self.assertEqual(metrics["stages"]["repro_writer"]["model"], "gemini-4-neon-xhigh")
+        self.assertFalse(metrics["stages"]["repro_writer"]["ok"])
+        self.assertAlmostEqual(metrics["stages"]["repro_writer"]["elapsed_s"], 210.4)
+        self.assertIn("repro_reconcile", metrics["stages"])
+        self.assertFalse(metrics["stages"]["repro_reconcile"]["ok"])
+
+        content = build_post_review_user_content(
+            pipe.final_markdown,
+            pr_number=131,
+            head_sha="b" * 40,
+            pipeline_result=pipe,
+        )
+        self.assertIn("- Repro Verifier: FAILED (", content)
+        self.assertIn("model=gemini-4-neon-xhigh", content)
+        self.assertIn("- Judge (Reconcile): FAILED |", content)
+        self.assertIn("Repro error: agy_cli exceeded hard timeout", content)
+
+        # Error-only ReproVerificationSummary with 0 elapsed/rounds still reports repro_writer ok=False
+        repro_err_only = ReproVerificationSummary(
+            ran=False,
+            writer_model="gemini-4-neon-high",
+            writer_ok=True,
+            error="Audit worker unavailable",
+        )
+        pipe_err_only = PipelineResult(
+            pr_number=132,
+            repro_result=repro_err_only,
+            final_markdown="review",
+        )
+        metrics_err = _extract_run_metrics(pipe_err_only)
+        self.assertIn("repro_writer", metrics_err["stages"])
+        self.assertFalse(metrics_err["stages"]["repro_writer"]["ok"])
+        self.assertEqual(metrics_err["stages"]["repro_writer"]["model"], "gemini-4-neon-high")
+
 
 if __name__ == "__main__":
     unittest.main()

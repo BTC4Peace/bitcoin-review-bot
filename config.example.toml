@@ -64,8 +64,8 @@ audit_soft_timeout_s = 330.0
 audit_hard_timeout_s = 420.0
 judge_soft_timeout_s = 240.0
 judge_hard_timeout_s = 300.0
-test_soft_timeout_s = 180.0
-test_hard_timeout_s = 240.0
+test_soft_timeout_s = 540.0
+test_hard_timeout_s = 720.0
 max_comment_chars = 65000
 # Optional Post-Review QA & Meta-Auditor (runs strictly post-publish; fail-open).
 # Set post_review_auditor = "agy_cli" to enable, or "" to disable.
@@ -80,9 +80,9 @@ repro_verifier = ""
 repro_max_findings = 2
 repro_max_retries = 2
 repro_max_rounds = 6
-repro_soft_timeout_s = 150.0
-repro_hard_timeout_s = 210.0
-repro_total_budget_s = 600.0
+repro_soft_timeout_s = 450.0
+repro_hard_timeout_s = 630.0
+repro_total_budget_s = 1800.0
 repro_single_run_timeout_s = 180.0
 repro_reconcile_max_rounds = 4
 

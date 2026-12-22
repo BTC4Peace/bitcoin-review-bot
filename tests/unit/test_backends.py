@@ -1163,6 +1163,95 @@ child.wait()
             self.assertIn("Permission required for read_file(/data/worktrees/dynamic/src/foo.cpp)", diag)
             self.assertIn("permissions.allow.", diag)
 
+    def test_agy_cli_timeout_captures_partial_ndjson_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            bin_dir = root / "bin"
+            repo.mkdir()
+            work.mkdir()
+            bin_dir.mkdir()
+
+            helper_py = root / "partial_timeout_agy.py"
+            helper_py.write_text(
+                """
+import json, sys, time
+
+sys.stdin.read()
+events = [
+    {"event": "init", "init": {"model": "gemini-4-neon-xhigh"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "read_file"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "grep_code"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response"}},
+    {"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool", "tool_name": "read_file"}},
+    {"event": "step_update", "step_update": {"state": "RUNNING", "step_type": "tool", "tool_name": "list_dir"}},
+]
+for ev in events:
+    sys.stdout.write(json.dumps(ev) + "\\n")
+# Emit an incomplete truncated JSON line without trailing newline before hanging
+sys.stdout.write('{"event": "step_update", "step_upd')
+sys.stdout.flush()
+time.sleep(10.0)
+""",
+                encoding="utf-8",
+            )
+            shim_path = _make_executable_agy_shim(bin_dir, helper_py)
+            cfg = BackendConfig(
+                name="agy_cli",
+                kind="agy_cli",
+                model="gemini-4-neon-high",
+                cli_path=str(shim_path),
+                sandbox=True,
+            )
+            backend = AgyCliBackend("agy_cli", cfg)
+            req = StageRequest(
+                stage_name="Test Auditor",
+                mode="audit",
+                system_prompt="SYS",
+                user_content="USR",
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=8,
+                soft_timeout_s=0.2,
+                hard_timeout_s=0.6,
+            )
+            res = backend.run_stage(req)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.model, "gemini-4-neon-xhigh")
+            self.assertEqual(res.rounds_used, 2)
+            self.assertEqual(res.usage.tool_calls, 3)
+            self.assertIn("(reached 2 rounds, 3 tool calls before timeout)", res.error)
+            self.assertIn("hard timeout", res.error)
+
+            # Also verify TimeoutExpired.stdout bytes fallback when _terminate_process_tree drains less
+            exc_ndjson = (
+                json.dumps({"event": "init", "init": {"model": "gemini-4-posix"}}) + "\n"
+                + json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "agent_response"}}) + "\n"
+                + json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "tool"}}) + "\n"
+            ).encode("utf-8")
+
+            class _FakeTimedOutProc:
+                pid = 999999
+
+                def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+                    raise subprocess.TimeoutExpired(cmd=["agy"], timeout=timeout or 0.5, output=exc_ndjson)
+
+                def poll(self) -> int:
+                    return -9
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", return_value=_FakeTimedOutProc()),
+                mock.patch("bitcoin_review_bot.backends.agy_cli._terminate_process_tree", return_value=("", "")),
+            ):
+                res_fb = backend.run_stage(req)
+            self.assertFalse(res_fb.ok)
+            self.assertEqual(res_fb.model, "gemini-4-posix")
+            self.assertEqual(res_fb.rounds_used, 1)
+            self.assertEqual(res_fb.usage.tool_calls, 1)
+            self.assertIn("(reached 1 rounds, 1 tool calls before timeout)", res_fb.error)
+
 
 if __name__ == "__main__":
     unittest.main()

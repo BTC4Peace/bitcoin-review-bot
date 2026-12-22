@@ -219,8 +219,8 @@ class PipelineConfig:
     max_comment_chars: int = 65_000
     test_auditor: str = ""
     test_max_rounds: int = 8
-    test_soft_timeout_s: float = 180.0
-    test_hard_timeout_s: float = 240.0
+    test_soft_timeout_s: float = 540.0
+    test_hard_timeout_s: float = 720.0
     conflict_resolver: str = ""
     conflict_auditor: str = ""
     conflict_audit_max_rounds: int = 4
@@ -236,9 +236,9 @@ class PipelineConfig:
     repro_max_findings: int = 2
     repro_max_retries: int = 2
     repro_max_rounds: int = 6
-    repro_soft_timeout_s: float = 150.0
-    repro_hard_timeout_s: float = 210.0
-    repro_total_budget_s: float = 600.0
+    repro_soft_timeout_s: float = 450.0
+    repro_hard_timeout_s: float = 630.0
+    repro_total_budget_s: float = 1800.0
     repro_single_run_timeout_s: float = 180.0
     repro_reconcile_max_rounds: int = 4
 
@@ -855,11 +855,11 @@ def load_config(path: Path) -> BotConfig:
             f"pipeline.judge_soft_timeout_s ({judge_soft_timeout_s})."
         )
     test_soft_timeout_s = _as_positive_float(
-        pipe_tbl.get("test_soft_timeout_s", 180.0),
+        pipe_tbl.get("test_soft_timeout_s", 540.0),
         "pipeline.test_soft_timeout_s",
     )
     test_hard_timeout_s = _as_positive_float(
-        pipe_tbl.get("test_hard_timeout_s", 240.0),
+        pipe_tbl.get("test_hard_timeout_s", 720.0),
         "pipeline.test_hard_timeout_s",
     )
     if test_hard_timeout_s < test_soft_timeout_s:
@@ -915,11 +915,11 @@ def load_config(path: Path) -> BotConfig:
         "pipeline.repro_max_rounds",
     )
     repro_soft_timeout_s = _as_positive_float(
-        pipe_tbl.get("repro_soft_timeout_s", 150.0),
+        pipe_tbl.get("repro_soft_timeout_s", 450.0),
         "pipeline.repro_soft_timeout_s",
     )
     repro_hard_timeout_s = _as_positive_float(
-        pipe_tbl.get("repro_hard_timeout_s", 210.0),
+        pipe_tbl.get("repro_hard_timeout_s", 630.0),
         "pipeline.repro_hard_timeout_s",
     )
     if repro_hard_timeout_s < repro_soft_timeout_s:
@@ -928,7 +928,7 @@ def load_config(path: Path) -> BotConfig:
             f"pipeline.repro_soft_timeout_s ({repro_soft_timeout_s})."
         )
     repro_total_budget_s = _as_positive_float(
-        pipe_tbl.get("repro_total_budget_s", 600.0),
+        pipe_tbl.get("repro_total_budget_s", 1800.0),
         "pipeline.repro_total_budget_s",
     )
     repro_single_run_timeout_s = _as_positive_float(

@@ -1972,6 +1972,22 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("ctest 163/163", one_line)
         self.assertNotIn("0 reachable", one_line)
 
+        comment_job = {
+            "status": "completed",
+            "all_passed": True,
+            "iwyu_fast_path": False,
+            "comment_only_fast_path": True,
+            "elapsed_s": 18.2,
+            "build": {"ran": True, "ok": True, "targets": ["all"], "elapsed_s": 14.0},
+            "suites": {
+                "clang_tidy": {"ran": True, "ok": True, "timed_out": False, "files_checked": 1, "warning_count": 0, "elapsed_s": 4.0},
+                "ctest_all": {"ran": False, "ok": True, "timed_out": False, "total": 0, "passed": 0, "failed": 0, "elapsed_s": 0.0},
+            },
+        }
+        md_c, _ = format_dynamic_verification(comment_job)
+        self.assertIn("pure comment-only C++ diff", md_c)
+        self.assertIn("build + clang-tidy only", md_c)
+
     def test_dynamic_poll_exponential_backoff_recovers_after_many_503s_and_fails_fast_on_404(self) -> None:
         from bitcoin_review_bot.audit_worker import _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS
 

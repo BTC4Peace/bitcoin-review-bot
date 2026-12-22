@@ -26,6 +26,7 @@ logger = logging.getLogger("bitcoin_audit_worker.mutation")
 MAX_MUTATION_SURVIVORS = 25
 MAX_UNMAPPED_MUTANTS = 25
 MAX_FUNCTIONAL_MUTATION_SCRIPTS = 2
+MAX_STAGE2_RPC_SURVIVORS = 20
 MAX_STAGE2_FUNC_SURVIVORS = 3
 MAX_STAGE2_FUNC_SCRIPTS = 2
 MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER = 0.25
@@ -37,6 +38,21 @@ _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS = (
     "backwards_compatibility",
     "feature_pruning",
     "feature_reindex",
+    "interface_usdt_",
+)
+_UNBUILT_MUTATION_PREFIXES = (
+    "src/qt/",
+    "src/zmq/",
+    "src/ipc/",
+    "src/bench/",
+)
+_UNBUILT_MUTATION_EXACT = frozenset(
+    {
+        "src/bitcoin-tx.cpp",
+        "src/bitcoin-util.cpp",
+        "src/bitcoin-wallet.cpp",
+        "src/bitcoin.cpp",
+    }
 )
 
 _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
@@ -93,6 +109,22 @@ def _normalize_rel_path(path: str) -> str:
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
+
+
+def _is_unbuilt_mutation_path(path: str) -> bool:
+    """Return True if path belongs to a target disabled in build_mutation_cmake_configure_cmd."""
+    norm = _normalize_rel_path(path).lower()
+    if not norm:
+        return False
+    return norm in _UNBUILT_MUTATION_EXACT or norm.startswith(_UNBUILT_MUTATION_PREFIXES)
+
+
+def _is_rpc_cpp_path(path: str) -> bool:
+    """Return True if path is an RPC source/header under src/rpc/* or src/*/rpc/*."""
+    norm = _normalize_rel_path(path).lower()
+    if not norm.startswith("src/"):
+        return False
+    return norm.startswith("src/rpc/") or "/rpc/" in norm
 
 
 def is_production_cpp_path(path: str) -> bool:
@@ -509,7 +541,11 @@ def run_mutation_test(
     diff_head = effective_head_sha or head_sha
     changed_lines_by_file: dict[str, set[int]] = {}
     if not patch_text or (effective_head_sha and effective_head_sha != base_sha):
-        changed_lines_by_file = extract_diff_changed_lines(worktree_dir, base_sha, diff_head)
+        changed_lines_by_file = {
+            k: v
+            for k, v in extract_diff_changed_lines(worktree_dir, base_sha, diff_head).items()
+            if not _is_unbuilt_mutation_path(k)
+        }
         if not changed_lines_by_file:
             return _default_mutation_result(coverage_guided=coverage_guided), False
 
@@ -577,6 +613,12 @@ def run_mutation_test(
             recomputed = extract_diff_changed_lines(mutation_wt, base_sha, mutation_head)
             if recomputed:
                 changed_lines_by_file = recomputed
+
+        changed_lines_by_file = {
+            k: v
+            for k, v in changed_lines_by_file.items()
+            if not _is_unbuilt_mutation_path(k)
+        }
 
         if not changed_lines_by_file:
             return _default_mutation_result(coverage_guided=coverage_guided), False
@@ -950,22 +992,23 @@ def run_mutation_test(
                 killed += 1
             elif st == "survived":
                 survived += 1
-                if len(survivors) < MAX_MUTATION_SURVIVORS:
-                    survivors.append(
-                        {
-                            "id": int(mid),
-                            "file_path": str(fpath or ""),
-                            "operator": str(operator or ""),
-                            "diff": str(diff or ""),
-                            "command_to_test": str(cmd_to_test or ""),
-                        }
-                    )
+                survivors.append(
+                    {
+                        "id": int(mid),
+                        "file_path": str(fpath or ""),
+                        "operator": str(operator or ""),
+                        "diff": str(diff or ""),
+                        "command_to_test": str(cmd_to_test or ""),
+                    }
+                )
             elif st == "timeout":
                 timeout_cnt += 1
             elif st == "unviable":
                 unviable += 1
 
-        # Stage 2: Re-test up to MAX_STAGE2_FUNC_SURVIVORS unit-surviving mutants against fast functional scripts
+        # Stage 2: Re-test unit-surviving mutants against fast functional scripts, prioritizing
+        # RPC-path survivors (up to MAX_STAGE2_RPC_SURVIVORS) plus up to MAX_STAGE2_FUNC_SURVIVORS
+        # non-RPC survivors (capped at MAX_MUTATION_SURVIVORS) under an explicit wall-clock deadline.
         stage2_killed = 0
         functional_only_kills: list[dict[str, Any]] = []
         if (
@@ -975,6 +1018,21 @@ def run_mutation_test(
             and (not any_timeout)
             and (deadline - time.monotonic()) > 45.0
         ):
+            stage2_deadline = min(
+                deadline - 20.0,
+                time.monotonic() + float(config.mutation_timeout_s),
+            )
+            rpc_survivors = [
+                m for m in survivors if _is_rpc_cpp_path(str(m.get("file_path") or ""))
+            ]
+            non_rpc_survivors = [
+                m for m in survivors if not _is_rpc_cpp_path(str(m.get("file_path") or ""))
+            ]
+            stage2_candidates = (
+                rpc_survivors[:MAX_STAGE2_RPC_SURVIVORS]
+                + non_rpc_survivors[:MAX_STAGE2_FUNC_SURVIVORS]
+            )[:MAX_MUTATION_SURVIVORS]
+
             stage2_ready = False
             cfg2_cmd = build_mutation_cmake_configure_cmd(
                 mutation_wt,
@@ -983,21 +1041,24 @@ def run_mutation_test(
                 enable_daemon=True,
             )
             try:
-                rem2 = deadline - time.monotonic()
-                c2_rc, _c2_out, c2_to, _ = _exec_subproc(
-                    cfg2_cmd,
-                    cwd=mutation_wt,
-                    env=env,
-                    timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
-                    low_priority=True,
-                )
+                rem2 = stage2_deadline - time.monotonic()
+                if rem2 > 1.0:
+                    c2_rc, _c2_out, c2_to, _ = _exec_subproc(
+                        cfg2_cmd,
+                        cwd=mutation_wt,
+                        env=env,
+                        timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
+                        low_priority=True,
+                    )
+                else:
+                    c2_rc, c2_to = 1, True
             except OSError as exc:
                 logger.warning("mutation_test Stage-2 configure unavailable: %s", exc)
                 c2_rc, c2_to = 1, False
 
             if not c2_to and c2_rc == 0:
-                rem2 = deadline - time.monotonic()
-                if rem2 > 20.0:
+                rem2 = stage2_deadline - time.monotonic()
+                if rem2 > 1.0:
                     try:
                         b2_rc, _b2_out, b2_to, _ = _exec_subproc(
                             [
@@ -1021,9 +1082,9 @@ def run_mutation_test(
             if stage2_ready:
                 run_git(["reset", "--hard", "HEAD"], cwd=mutation_wt, timeout_s=60.0, check=False)
                 test_runner_path = mutation_build_dir / "test" / "functional" / "test_runner.py"
-                for mutant in list(survivors[:MAX_STAGE2_FUNC_SURVIVORS]):
-                    rem2 = deadline - time.monotonic()
-                    if rem2 <= 20.0:
+                for mutant in stage2_candidates:
+                    rem2 = stage2_deadline - time.monotonic()
+                    if rem2 <= 1.0:
                         break
                     diff_text = str(mutant.get("diff") or "")
                     if not diff_text:
@@ -1046,7 +1107,7 @@ def run_mutation_test(
                                 ap_proc.returncode,
                             )
                             continue
-                        rem2 = deadline - time.monotonic()
+                        rem2 = stage2_deadline - time.monotonic()
                         if rem2 <= 1.0:
                             break
                         try:
@@ -1072,7 +1133,7 @@ def run_mutation_test(
                             continue
 
                         mut_tmp.mkdir(parents=True, exist_ok=True)
-                        rem2 = deadline - time.monotonic()
+                        rem2 = stage2_deadline - time.monotonic()
                         if rem2 <= 1.0:
                             break
                         try:
@@ -1117,6 +1178,8 @@ def run_mutation_test(
                             patch_file.unlink(missing_ok=True)
                         except OSError:
                             pass
+
+        survivors = survivors[:MAX_MUTATION_SURVIVORS]
 
         if use_functional_kill:
             killed_by_unit = 0

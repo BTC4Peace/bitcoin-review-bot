@@ -695,10 +695,12 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
             repro_res.writer_rounds > 0
             or repro_res.writer_usage.total > 0
             or repro_res.writer_elapsed_s > 0.0
+            or not repro_res.writer_ok
+            or bool(repro_res.error)
         ):
             stages["repro_writer"] = _stage_metrics_dict(
-                model="",
-                ok=not bool(repro_res.error),
+                model=repro_res.writer_model,
+                ok=bool(repro_res.writer_ok) and not bool(repro_res.error),
                 rounds=repro_res.writer_rounds,
                 elapsed_s=repro_res.writer_elapsed_s,
                 usage=repro_res.writer_usage,
@@ -707,6 +709,7 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
             repro_res.reconcile_rounds > 0
             or repro_res.reconcile_usage.total > 0
             or repro_res.reconcile_elapsed_s > 0.0
+            or not repro_res.reconcile_ok
         ):
             judge_model = (
                 pipeline_result.judge.model or pipeline_result.judge.backend_name
@@ -715,7 +718,7 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
             )
             stages["repro_reconcile"] = _stage_metrics_dict(
                 model=judge_model,
-                ok=True,
+                ok=bool(repro_res.reconcile_ok),
                 rounds=repro_res.reconcile_rounds,
                 elapsed_s=repro_res.reconcile_elapsed_s,
                 usage=repro_res.reconcile_usage,
@@ -935,14 +938,19 @@ def _format_repro_stage_stats_line(
     rounds_used: int,
     usage: TokenUsage,
     elapsed_s: float,
+    ok: bool = True,
+    model: str = "",
+    error: str = "",
 ) -> str:
-    if not ran and rounds_used <= 0 and usage.total <= 0:
+    if not ran and rounds_used <= 0 and usage.total <= 0 and elapsed_s <= 0.0 and ok:
         return f"- {label}: not run"
+    status = "OK" if ok else (f"FAILED ({error})" if error else "FAILED")
+    model_suffix = f" | model={model}" if model else ""
     return (
-        f"- {label}: OK | rounds={rounds_used} | "
+        f"- {label}: {status} | rounds={rounds_used} | "
         f"prompt={usage.prompt:,} (cache_hit={usage.cache_hit:,}) | "
         f"completion={usage.completion:,} | total={usage.total:,} | "
-        f"elapsed={elapsed_s:.1f}s"
+        f"elapsed={elapsed_s:.1f}s{model_suffix}"
     )
 
 
@@ -1084,6 +1092,7 @@ def build_post_review_user_content(
             )
         repro_res = pipeline_result.repro_result
         if repro_res is not None:
+            writer_ok = bool(repro_res.writer_ok) and not bool(repro_res.error)
             stats_lines.append(
                 _format_repro_stage_stats_line(
                     "Repro Verifier",
@@ -1091,15 +1100,24 @@ def build_post_review_user_content(
                     rounds_used=repro_res.writer_rounds,
                     usage=repro_res.writer_usage,
                     elapsed_s=repro_res.writer_elapsed_s,
+                    ok=writer_ok,
+                    model=repro_res.writer_model,
+                    error=repro_res.error if not writer_ok else "",
                 )
             )
             stats_lines.append(
                 _format_repro_stage_stats_line(
                     "Judge (Reconcile)",
-                    ran=(repro_res.reconcile_rounds > 0 or repro_res.reconcile_usage.total > 0),
+                    ran=(
+                        repro_res.reconcile_rounds > 0
+                        or repro_res.reconcile_usage.total > 0
+                        or repro_res.reconcile_elapsed_s > 0.0
+                        or not repro_res.reconcile_ok
+                    ),
                     rounds_used=repro_res.reconcile_rounds,
                     usage=repro_res.reconcile_usage,
                     elapsed_s=repro_res.reconcile_elapsed_s,
+                    ok=bool(repro_res.reconcile_ok),
                 )
             )
             stats_lines.append(

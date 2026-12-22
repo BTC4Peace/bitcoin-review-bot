@@ -72,6 +72,293 @@ _EVAL_CRASH_MARKER_RE = re.compile(
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
 _COV_IGNORE_REGEX = r"(^|/)(src/crc32c/|src/leveldb/|src/minisketch/|src/secp256k1/|src/test/)"
+_CPP_COMMENT_STRIP_SUFFIXES: tuple[str, ...] = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".mm",
+    ".m",
+)
+_RAW_STRING_PREFIXES: tuple[str, ...] = ("u8R\"", "uR\"", "UR\"", "LR\"", "R\"")
+_NORMAL_STRING_PREFIXES: tuple[str, ...] = ("u8\"", "u\"", "U\"", "L\"")
+_CHAR_LITERAL_PREFIXES: tuple[str, ...] = ("u8'", "u'", "U'", "L'")
+_RAW_DELIM_FORBIDDEN = frozenset(" ()\\\t\v\f\n")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_NUMBER_BODY_CHARS = frozenset("0123456789abcdefABCDEFxXbBeEpPuUlL.")
+
+
+def _is_cpp_line_continuation(src: str, pos: int) -> bool:
+    """Return True if src[pos] == '\\\\' followed only by optional spaces/tabs before newline."""
+    j = pos + 1
+    n_src = len(src)
+    while j < n_src and src[j] in (" ", "\t"):
+        j += 1
+    return j < n_src and src[j] == "\n"
+
+
+def _is_cpp_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _strip_cpp_comments_core(
+    text: str,
+) -> tuple[list[str], set[int], set[int], str] | None:
+    """Core single-pass C/C++ comment stripper preserving literals and 1-based line alignment.
+
+    Returns (stripped_lines, literal_lines, phase3_continued_literal_lines, phase3_text):
+      - stripped_lines: 1-based line-aligned lines with comments removed.
+      - literal_lines: 1-based line numbers (in stripped_lines) touched by any string/char/raw-string literal.
+      - phase3_continued_literal_lines: 1-based line numbers (in phase3_text) that begin inside an
+        open multi-line raw string or backslash-continued string/char literal.
+      - phase3_text: ISO C++ [lex.phases] phase-3 comment-stripped text where every
+        /* ... */ comment (including multi-line) is replaced by a single space (no newline),
+        while real newlines outside comments are preserved.
+    Returns None (fail-safe) on unclosed comments/literals or backslash continuations
+    touching comments.
+    """
+    if not text:
+        return [], set(), set(), ""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    n = len(norm)
+    lines: list[str] = []
+    cur: list[str] = []
+    phase3: list[str] = []
+    literal_lines: set[int] = set()
+    phase3_continued_literal_lines: set[int] = set()
+    line_no = 1
+    phase3_line_no = 1
+    in_number = False
+    i = 0
+
+    def _scan_quoted(prefix: str, quote_ch: str) -> bool:
+        nonlocal i, line_no, phase3_line_no, in_number, cur
+        in_number = False
+        cur.append(prefix)
+        phase3.append(prefix)
+        literal_lines.add(line_no)
+        i += len(prefix)
+        while i < n:
+            c = norm[i]
+            if c == "\\":
+                if i + 1 >= n:
+                    return False
+                c2 = norm[i + 1]
+                if c2 == "\n":
+                    cur.append("\\")
+                    phase3.append("\\\n")
+                    literal_lines.add(line_no)
+                    lines.append("".join(cur))
+                    cur = []
+                    line_no += 1
+                    phase3_line_no += 1
+                    literal_lines.add(line_no)
+                    phase3_continued_literal_lines.add(phase3_line_no)
+                else:
+                    cur.append("\\")
+                    cur.append(c2)
+                    phase3.append("\\")
+                    phase3.append(c2)
+                    literal_lines.add(line_no)
+                i += 2
+                continue
+            if c == "\n":
+                return False
+            cur.append(c)
+            phase3.append(c)
+            literal_lines.add(line_no)
+            i += 1
+            if c == quote_ch:
+                return True
+        return False
+
+    while i < n:
+        ch = norm[i]
+
+        if ch == "\n":
+            lines.append("".join(cur))
+            cur = []
+            phase3.append("\n")
+            line_no += 1
+            phase3_line_no += 1
+            in_number = False
+            i += 1
+            continue
+
+        if ch == "/":
+            in_number = False
+            if i + 1 < n and norm[i + 1] == "/":
+                i += 2
+                while i < n and norm[i] != "\n":
+                    if norm[i] == "\\" and _is_cpp_line_continuation(norm, i):
+                        return None
+                    i += 1
+                continue
+            if i + 1 < n and norm[i + 1] == "*":
+                cur.append(" ")
+                phase3.append(" ")
+                i += 2
+                closed = False
+                while i < n:
+                    if norm[i] == "\\" and _is_cpp_line_continuation(norm, i):
+                        return None
+                    if norm[i] == "*" and i + 1 < n and norm[i + 1] == "/":
+                        i += 2
+                        closed = True
+                        break
+                    if norm[i] == "\n":
+                        lines.append("".join(cur))
+                        cur = []
+                        line_no += 1
+                    i += 1
+                if not closed:
+                    return None
+                continue
+            if i + 1 < n and norm[i + 1] == "\\" and _is_cpp_line_continuation(norm, i + 1):
+                return None
+            cur.append(ch)
+            phase3.append(ch)
+            i += 1
+            continue
+
+        prev_is_ident = i > 0 and _is_cpp_ident_char(norm[i - 1])
+        if not prev_is_ident and ch in ("R", "u", "U", "L"):
+            matched_raw = ""
+            for pref in _RAW_STRING_PREFIXES:
+                if norm.startswith(pref, i):
+                    matched_raw = pref
+                    break
+            if matched_raw:
+                in_number = False
+                delim_start = i + len(matched_raw)
+                paren_idx = norm.find("(", delim_start)
+                if paren_idx == -1:
+                    return None
+                delim = norm[delim_start:paren_idx]
+                if len(delim) > 16 or any(c in _RAW_DELIM_FORBIDDEN for c in delim):
+                    return None
+                close_seq = f"){delim}\""
+                close_idx = norm.find(close_seq, paren_idx + 1)
+                if close_idx == -1:
+                    return None
+                end_idx = close_idx + len(close_seq)
+                raw_chunk = norm[i:end_idx]
+                phase3.append(raw_chunk)
+                parts = raw_chunk.split("\n")
+                for p_idx, part in enumerate(parts):
+                    if p_idx > 0:
+                        lines.append("".join(cur))
+                        cur = []
+                        line_no += 1
+                        phase3_line_no += 1
+                        phase3_continued_literal_lines.add(phase3_line_no)
+                    cur.append(part)
+                    literal_lines.add(line_no)
+                i = end_idx
+                continue
+
+            matched_str = ""
+            for pref in _NORMAL_STRING_PREFIXES:
+                if norm.startswith(pref, i):
+                    matched_str = pref
+                    break
+            if matched_str:
+                if not _scan_quoted(matched_str, "\""):
+                    return None
+                continue
+
+            matched_chr = ""
+            for pref in _CHAR_LITERAL_PREFIXES:
+                if norm.startswith(pref, i):
+                    matched_chr = pref
+                    break
+            if matched_chr:
+                if not _scan_quoted(matched_chr, "'"):
+                    return None
+                continue
+
+        if ch == "\"":
+            if not _scan_quoted("\"", "\""):
+                return None
+            continue
+
+        if ch == "'":
+            if in_number and i + 1 < n and norm[i + 1] in _HEX_DIGITS:
+                cur.append(ch)
+                phase3.append(ch)
+                i += 1
+                continue
+            if not _scan_quoted("'", "'"):
+                return None
+            continue
+
+        if not in_number:
+            if ch.isdigit() and not prev_is_ident:
+                in_number = True
+        else:
+            if ch not in _NUMBER_BODY_CHARS:
+                in_number = False
+
+        cur.append(ch)
+        phase3.append(ch)
+        i += 1
+
+    if not norm.endswith("\n"):
+        lines.append("".join(cur))
+    return lines, literal_lines, phase3_continued_literal_lines, "".join(phase3)
+
+
+def strip_cpp_comments_with_lines(text: str) -> tuple[list[str], set[int]] | None:
+    """Strip C/C++ // and /* ... */ comments while preserving 1-based line alignment and literals.
+
+    Returns (stripped_lines, literal_lines) where `stripped_lines` aligns 1-to-1 with original
+    lines and `literal_lines` holds 1-based line numbers touched by string/char/raw-string
+    literals. Returns None (fail-safe) on unclosed comments/literals or backslash line
+    continuations touching comments.
+    """
+    core = _strip_cpp_comments_core(text)
+    if core is None:
+        return None
+    return core[0], core[1]
+
+
+def filter_cpp_comment_and_blank_lines(
+    worktree_dir: Path | None,
+    norm_rel: str,
+    chg_set: set[int],
+) -> set[int]:
+    """Exclude pure C/C++ comment and blank lines when `worktree_dir / norm_rel` exists on disk.
+
+    Leaves `chg_set` untouched when the file is absent (e.g. unit-test mock fixtures), non-C++,
+    or fails safe during comment lexing.
+    """
+    if worktree_dir is None or not norm_rel or not chg_set:
+        return set(chg_set)
+    if not norm_rel.lower().endswith(_CPP_COMMENT_STRIP_SUFFIXES):
+        return set(chg_set)
+    try:
+        wt_resolved = _strip_win_extended_prefix(worktree_dir.resolve())
+        cand = _strip_win_extended_prefix((worktree_dir / norm_rel).resolve())
+        if not cand.is_relative_to(wt_resolved) or not cand.is_file():
+            return set(chg_set)
+        text = cand.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set(chg_set)
+
+    stripped = strip_cpp_comments_with_lines(text)
+    if stripped is None:
+        return set(chg_set)
+    stripped_lines, literal_lines = stripped
+    line_count = len(stripped_lines)
+    return {
+        ln
+        for ln in chg_set
+        if ln > line_count or ln in literal_lines or bool(stripped_lines[ln - 1].strip())
+    }
 
 
 def is_safe_fuzz_target(target: str) -> bool:
@@ -2708,6 +2995,9 @@ def run_fuzz_coverage(
         for rel in sorted(changed_lines_by_file):
             norm_rel = _normalize_rel_path(rel)
             chg_set = {int(ln) for ln in changed_lines_by_file[rel] if int(ln) > 0}
+            if not chg_set:
+                continue
+            chg_set = filter_cpp_comment_and_blank_lines(worktree_dir, norm_rel, chg_set)
             if not chg_set:
                 continue
             cov_set = cov_covered_lines.get(norm_rel, set())

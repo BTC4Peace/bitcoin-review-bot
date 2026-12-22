@@ -1084,6 +1084,266 @@ class TestMutationRunner(unittest.TestCase):
             write_diff_filtered_lcov(lcov_only_exits, {"src/bitcoind.cpp": {3, 5, 6}}, worktree_dir=wt)
             self.assertEqual(lcov_only_exits.read_text(encoding="utf-8"), "")
 
+    def test_unbuilt_paths_excluded_rpc_stage2_prioritized_deadline_and_usdt_skipped(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import (
+            MAX_MUTATION_SURVIVORS,
+            MAX_STAGE2_RPC_SURVIVORS,
+            _is_rpc_cpp_path,
+            _is_unbuilt_mutation_path,
+            _select_mutation_functional_scripts,
+            is_high_risk_cpp_path,
+        )
+
+        # 1. Unbuilt path helper matches disabled targets while leaving is_production/is_high_risk untouched
+        for unbuilt in (
+            "src/qt/sendcoinsdialog.cpp",
+            "src/zmq/zmqpublishnotifier.cpp",
+            "src/ipc/capnp/init.cpp",
+            "src/bench/ccoins_caching.cpp",
+            "src/bitcoin-tx.cpp",
+            "src/bitcoin-util.cpp",
+            "src/bitcoin-wallet.cpp",
+            "src/bitcoin.cpp",
+        ):
+            self.assertTrue(_is_unbuilt_mutation_path(unbuilt), msg=unbuilt)
+        self.assertFalse(_is_unbuilt_mutation_path("src/validation.cpp"))
+        self.assertFalse(_is_unbuilt_mutation_path("src/rpc/blockchain.cpp"))
+        self.assertTrue(is_production_cpp_path("src/qt/sendcoinsdialog.cpp"))
+        self.assertTrue(is_high_risk_cpp_path("src/ipc/capnp/init.cpp"))
+
+        # RPC path helper matches src/rpc/* and src/*/rpc/*
+        self.assertTrue(_is_rpc_cpp_path("src/rpc/blockchain.cpp"))
+        self.assertTrue(_is_rpc_cpp_path("src/wallet/rpc/spend.cpp"))
+        self.assertFalse(_is_rpc_cpp_path("src/validation.cpp"))
+        self.assertFalse(_is_rpc_cpp_path("test/functional/rpc_blockchain.py"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, _pr_sha = _create_local_repo(root)
+
+            # interface_usdt_* excluded from mutation functional kill scripts
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "interface_usdt_coinselection.py").write_text(
+                "print('usdt')\n", encoding="utf-8"
+            )
+            (upstream / "test" / "functional" / "rpc_spend.py").write_text(
+                "print('rpc')\n", encoding="utf-8"
+            )
+            selected_scripts = _select_mutation_functional_scripts(
+                upstream,
+                changed_files=["test/functional/interface_usdt_coinselection.py"],
+                candidate_functional_tests=["interface_usdt_coinselection.py", "rpc_spend.py"],
+            )
+            self.assertEqual(selected_scripts, ["rpc_spend.py"])
+
+            # 2. PR touching ONLY unbuilt path (src/qt/foo.cpp) skips mutation early (0 subprocess calls)
+            (upstream / "src" / "qt").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "qt" / "foo.cpp").write_text("int q() { return 1; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add qt"], cwd=upstream)
+            qt_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            (upstream / "src" / "qt" / "foo.cpp").write_text("int q() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "edit qt only"], cwd=upstream)
+            qt_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                mutation_timeout_s=900.0,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            with _sandbox_safe_file_transport(upstream, qt_head):
+                wt_qt = gm.prepare_worktree(upstream.as_uri(), qt_base, qt_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess") as m_sub:
+                    res_qt, to_qt = run_mutation_test(
+                        wt_qt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=qt_base,
+                        head_sha=qt_head,
+                        changed_files=["src/qt/foo.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_qt_only",
+                        deadline=time.monotonic() + 180.0,
+                    )
+                self.assertFalse(to_qt)
+                self.assertFalse(res_qt["ran"])
+                m_sub.assert_not_called()
+
+            # 3. Mixed PR (unbuilt src/bitcoin-tx.cpp + src/validation.cpp + src/wallet/rpc/spend.cpp):
+            #    unbuilt file is NOT mutated; 25 non-RPC + 6 RPC survivors -> RPC survivors prioritized first
+            #    and NOT dropped before Stage 2, capped cleanly at MAX_MUTATION_SURVIVORS after Stage 2.
+            (upstream / "src" / "wallet" / "rpc").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "wallet" / "rpc" / "spend.cpp").write_text("int Spend() { return 1; }\n", encoding="utf-8")
+            (upstream / "src" / "bitcoin-tx.cpp").write_text("int TxCli() { return 1; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add rpc and tx"], cwd=upstream)
+            mix_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() {\n    return 9;\n}\n", encoding="utf-8")
+            (upstream / "src" / "wallet" / "rpc" / "spend.cpp").write_text("int Spend() { return 2; }\n", encoding="utf-8")
+            (upstream / "src" / "bitcoin-tx.cpp").write_text("int TxCli() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "mixed edit"], cwd=upstream)
+            mix_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            # Build real apply-able diffs for both built files
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() {\n    return 10;\n}\n", encoding="utf-8")
+            val_diff = run_git(["diff", "--", "src/validation.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            (upstream / "src" / "wallet" / "rpc" / "spend.cpp").write_text("int Spend() { return 3; }\n", encoding="utf-8")
+            rpc_diff = run_git(["diff", "--", "src/wallet/rpc/spend.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/wallet/rpc/spend.cpp"], cwd=upstream)
+
+            mutated_files: list[str] = []
+            stage2_order: list[str] = []
+
+            def fake_mix_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and "test_bitcoin" in cmd_list:
+                    bin_path = cfg.mutation_dir / "build" / "bin" / "test_bitcoin"
+                    bin_path.parent.mkdir(parents=True, exist_ok=True)
+                    bin_path.write_text("fake", encoding="utf-8")
+                    return 0, "", False, 0.05
+                if "--list_content" in cmd_list:
+                    return 0, "validation_tests*\n", False, 0.01
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    mutated_files.append(rel_file)
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS mutants (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                run_id INTEGER NOT NULL,
+                                file_path TEXT NOT NULL,
+                                operator TEXT NOT NULL,
+                                diff TEXT NOT NULL,
+                                command_to_test TEXT NOT NULL,
+                                status TEXT NOT NULL
+                            )
+                            """
+                        )
+                        if rel_file == "src/validation.cpp":
+                            for _ in range(25):
+                                conn.execute(
+                                    "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
+                                    "VALUES (?, ?, ?, ?, ?, ?)",
+                                    (1, rel_file, "ReturnVal", val_diff, "test_bitcoin", "pending"),
+                                )
+                        else:
+                            for _ in range(6):
+                                conn.execute(
+                                    "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
+                                    "VALUES (?, ?, ?, ?, ?, ?)",
+                                    (2, rel_file, "ReturnVal", rpc_diff, "test_bitcoin", "pending"),
+                                )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived' WHERE status != 'skipped'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if "test_runner.py" in " ".join(cmd_list):
+                    # Detect which file is currently mutated in the worktree
+                    st_out = run_git(["diff", "--name-only"], cwd=cwd).stdout.strip()
+                    stage2_order.append(st_out)
+                    # Kill all 6 RPC mutants, let non-RPC mutants survive
+                    if st_out == "src/wallet/rpc/spend.cpp":
+                        return 1, "RPC assertion failed", False, 0.1
+                    return 0, "ok", False, 0.1
+                return 0, "", False, 0.02
+
+            with _sandbox_safe_file_transport(upstream, mix_head):
+                wt_mix = gm.prepare_worktree(upstream.as_uri(), mix_base, mix_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_mix_subproc):
+                    res_mix, to_mix = run_mutation_test(
+                        wt_mix,
+                        repo_url=upstream.as_uri(),
+                        base_sha=mix_base,
+                        head_sha=mix_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["interface_usdt_coinselection.py", "rpc_spend.py"],
+                        changed_files=["src/bitcoin-tx.cpp", "src/validation.cpp", "src/wallet/rpc/spend.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_rpc_prio",
+                        deadline=time.monotonic() + 300.0,
+                    )
+
+            self.assertFalse(to_mix)
+            self.assertEqual(MAX_STAGE2_RPC_SURVIVORS, 20)
+            self.assertNotIn("src/bitcoin-tx.cpp", mutated_files)
+            self.assertEqual(set(mutated_files), {"src/validation.cpp", "src/wallet/rpc/spend.cpp"})
+            # All 6 RPC survivors tested FIRST, followed by MAX_STAGE2_FUNC_SURVIVORS (3) non-RPC survivors
+            self.assertEqual(len(stage2_order), 6 + MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(stage2_order[:6], ["src/wallet/rpc/spend.cpp"] * 6)
+            self.assertEqual(stage2_order[6:], ["src/validation.cpp"] * MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(res_mix["killed_by_functional"], 6)
+            self.assertEqual(res_mix["survived"], 25)
+            self.assertEqual(len(res_mix["survivors"]), MAX_MUTATION_SURVIVORS)
+
+            # 4. Stage-2 explicit wall-clock deadline respects config.mutation_timeout_s even with huge job deadline
+            cfg_short = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                mutation_timeout_s=5.0,
+            )
+            stage2_runs_short = 0
+            fake_clock_t = [1000.0]
+
+            def fake_short_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal stage2_runs_short
+                cmd_list = list(cmd)
+                if "test_runner.py" in " ".join(cmd_list):
+                    stage2_runs_short += 1
+                    # Advance monotonic clock past 5.0s Stage-2 budget on first functional test run
+                    fake_clock_t[0] += 10.0
+                    return 0, "ok", False, 10.0
+                return fake_mix_subproc(cmd, cwd=cwd, env=env, timeout_s=timeout_s, low_priority=low_priority)
+
+            with _sandbox_safe_file_transport(upstream, mix_head):
+                wt_short = gm.prepare_worktree(upstream.as_uri(), mix_base, mix_head, cfg_short.worktree_dir)
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_short_subproc),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.time.monotonic", side_effect=lambda: fake_clock_t[0]),
+                ):
+                    res_short, to_short = run_mutation_test(
+                        wt_short,
+                        repo_url=upstream.as_uri(),
+                        base_sha=mix_base,
+                        head_sha=mix_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["rpc_spend.py"],
+                        changed_files=["src/validation.cpp", "src/wallet/rpc/spend.cpp"],
+                        config=cfg_short,
+                        git_manager=gm,
+                        job_id="mut_stage2_deadline",
+                        deadline=fake_clock_t[0] + 3600.0,
+                    )
+            self.assertFalse(to_short)
+            self.assertTrue(res_short["ran"])
+            self.assertEqual(stage2_runs_short, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1667,6 +1667,107 @@ class ReproVerifyTests(unittest.TestCase):
                 ],
             )
 
+    def test_repro_writer_failure_and_malformed_json_track_error_model_and_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp), max_findings=1, max_retries=1)
+            pr = _make_pr(131)
+            payload = _make_payload()
+            judge_body = (
+                "> **Risk:** High | **Triage:** `help-wanted`\n\n"
+                "- **`[Bug]`** *(code-reading)* Null deref in `src/txgraph.cpp:10`.\n\n"
+                "Triage: help-wanted\n"
+            )
+            secret = "ghp_secret_repro_writer_tok"
+
+            # 1. Initial writer timeout -> writer_ok=False, writer_model populated, error propagated & redacted
+            timeout_stage = StageResult(
+                stage_name="Repro Verifier",
+                backend_name="agy_cli",
+                model="gemini-4-neon-xhigh",
+                body="",
+                usage=TokenUsage(tool_calls=4),
+                elapsed_s=210.0,
+                rounds_used=2,
+                help_wanted=False,
+                ok=False,
+                error=f"agy_cli exceeded hard timeout (210.0s) token={secret}",
+            )
+            summary_to = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend([timeout_stage]),
+                worker_client=_StubReproWorker([]),
+                extra_secrets=(secret,),
+            )
+            self.assertFalse(summary_to.ran)
+            self.assertFalse(summary_to.writer_ok)
+            self.assertEqual(summary_to.writer_model, "gemini-4-neon-xhigh")
+            self.assertAlmostEqual(summary_to.writer_elapsed_s, 210.0)
+            self.assertEqual(summary_to.writer_rounds, 2)
+            self.assertIn("exceeded hard timeout", summary_to.error)
+            self.assertNotIn(secret, summary_to.error)
+            self.assertIn("[REDACTED]", summary_to.error)
+
+            # 2. Initial writer returns malformed JSON -> writer_ok=False & error populated
+            summary_bad_json = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend([_writer_stage_ok("not valid json at all")]),
+                worker_client=_StubReproWorker([]),
+            )
+            self.assertFalse(summary_bad_json.writer_ok)
+            self.assertEqual(summary_bad_json.writer_model, "gemini-4-neon-high")
+            self.assertIn("Malformed repro writer JSON", summary_bad_json.error)
+
+            # 3. Compile-fix writer failure -> writer_ok=False & error populated
+            valid_spec = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txgraph_tests.cpp",
+                    "test_case_name": "audit_repro_fix_fail",
+                    "test_code": "bad_call();",
+                    "security_sensitive": False,
+                }
+            )
+            fix_fail_stage = StageResult(
+                stage_name="Repro Verifier",
+                backend_name="agy_cli",
+                model="gemini-4-neon-high",
+                body="",
+                usage=TokenUsage(),
+                elapsed_s=30.0,
+                rounds_used=0,
+                help_wanted=False,
+                ok=False,
+                error="fix timed out",
+            )
+            summary_fix_fail = run_repro_verification_loop(
+                cfg,
+                pr,
+                payload,
+                judge_body,
+                repro_backend=_StubReproBackend([_writer_stage_ok(valid_spec), fix_fail_stage]),
+                worker_client=_StubReproWorker(
+                    [
+                        WorkerReproResult(
+                            ok=True,
+                            ran=True,
+                            outcome="COMPILE_ERROR",
+                            head_compile_ok=False,
+                            head_error_tail="undeclared bad_call",
+                        )
+                    ]
+                ),
+            )
+            self.assertTrue(summary_fix_fail.ran)
+            self.assertFalse(summary_fix_fail.writer_ok)
+            self.assertIn("Compile fix writer failed: fix timed out", summary_fix_fail.error)
+
 
 if __name__ == "__main__":
     unittest.main()

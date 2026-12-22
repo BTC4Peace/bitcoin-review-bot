@@ -65,8 +65,8 @@ export function renderBotConfigToml(
     postReviewSoftS,
     Number(store.postReviewHardTimeoutS) || 210,
   )
-  const reproSoftS = Math.max(30, Number(store.reproSoftTimeoutS) || 150)
-  const reproHardS = Math.max(reproSoftS, Number(store.reproHardTimeoutS) || 210)
+  const reproSoftS = Math.max(30, Number(store.reproSoftTimeoutS) || 450)
+  const reproHardS = Math.max(reproSoftS, Number(store.reproHardTimeoutS) || 630)
   const hasWebhook = Boolean(
     store.webhookUrl.trim() || store.postReviewWebhookUrl.trim(),
   )
@@ -105,8 +105,8 @@ export function renderBotConfigToml(
     `audit_hard_timeout_s = ${Number(store.auditHardTimeoutS).toFixed(1)}`,
     `judge_soft_timeout_s = ${Number(store.judgeSoftTimeoutS).toFixed(1)}`,
     `judge_hard_timeout_s = ${Number(store.judgeHardTimeoutS).toFixed(1)}`,
-    'test_soft_timeout_s = 180.0',
-    'test_hard_timeout_s = 240.0',
+    'test_soft_timeout_s = 540.0',
+    'test_hard_timeout_s = 720.0',
     'max_comment_chars = 65000',
     `post_review_auditor = ${tomlString(store.postReviewAuditor === 'disabled' ? '' : store.postReviewAuditor)}`,
     `post_review_max_rounds = ${Math.max(1, Math.trunc(store.postReviewMaxRounds || 6))}`,
@@ -119,7 +119,7 @@ export function renderBotConfigToml(
     `repro_max_rounds = ${Math.max(1, Math.trunc(store.reproMaxRounds || 6))}`,
     `repro_soft_timeout_s = ${reproSoftS.toFixed(1)}`,
     `repro_hard_timeout_s = ${reproHardS.toFixed(1)}`,
-    `repro_total_budget_s = ${Math.max(60, Number(store.reproTotalBudgetS) || 600).toFixed(1)}`,
+    `repro_total_budget_s = ${Math.max(60, Number(store.reproTotalBudgetS) || 1800).toFixed(1)}`,
     `repro_single_run_timeout_s = ${Math.max(30, Number(store.reproSingleRunTimeoutS) || 180).toFixed(1)}`,
     `repro_reconcile_max_rounds = ${Math.max(1, Math.trunc(store.reproReconcileMaxRounds || 4))}`,
     '',

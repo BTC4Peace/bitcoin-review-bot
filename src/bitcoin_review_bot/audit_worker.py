@@ -427,7 +427,12 @@ def format_dynamic_verification(
         lines.append(f"Failure summary: {failure_summary}")
     if job_error:
         lines.append(f"Error: {job_error}")
-    if bool(data.get("iwyu_fast_path", False)):
+    if bool(data.get("comment_only_fast_path", False)):
+        lines.append(
+            "- **Fast-path**: pure comment-only C++ diff (ran build + clang-tidy only; "
+            "skipped ctest, unit/functional/flake, fuzz, valgrind, mutation, and TSan)"
+        )
+    elif bool(data.get("iwyu_fast_path", False)):
         lines.append(
             "- **Fast-path**: pure IWYU/comment-only C++ diff (skipped fuzz/valgrind/mutation/TSan "
             "and unedited flake stress; primary ASan/UBSan build still compiles all targets including fuzz binaries)"

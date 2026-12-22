@@ -127,6 +127,7 @@ class TurnResult:
     usage: TokenUsage = field(default_factory=TokenUsage)
     model: str = ""
     raw_assistant: Any = None
+    finish_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,11 +273,42 @@ def run_provider_stage(
 
         raw_text = turn.text
         is_raw_json_mode = mode in ("resolve", "repro_json")
+        turn_truncated = (turn.finish_reason or "").strip().lower() == "length"
         if is_raw_json_mode:
             # Never run sanitize_markdown() or aggressive _LEAKED_TOOL_BLOCKS_RE on raw JSON/code modes:
             # C++ templates/code inside JSON payloads can match XML/JSON tool patterns and get corrupted.
             final_content = raw_text.strip()
-            if not final_content:
+            if turn_truncated:
+                remaining_retry = hard_deadline - clock()
+                if remaining_retry <= 0:
+                    raise RuntimeError(
+                        f"{stage_label} output truncated by model max-token limit (finish_reason=length)."
+                    )
+                print(
+                    f"[{stage_label} round {round_idx + 1}] output truncated (finish_reason=length); "
+                    "retrying once without tools with concise-completion nudge.",
+                    file=sys.stderr,
+                )
+                provider.append_final_nudge(
+                    "Your previous response was truncated by the max-token limit (finish_reason=length). "
+                    "Tools are disabled for this final response. Keep reasoning brief and concise, "
+                    "and emit ONLY the single complete required raw JSON object directly now."
+                )
+                retry_turn = provider.call_turn(
+                    allow_tools=False,
+                    timeout_s=min(HTTP_TIMEOUT_SECONDS, remaining_retry),
+                    deadline_monotonic=hard_deadline,
+                )
+                rounds_used += 1
+                totals.add(retry_turn.usage)
+                if retry_turn.model:
+                    resolved_model = retry_turn.model
+                if (retry_turn.finish_reason or "").strip().lower() == "length":
+                    raise RuntimeError(
+                        f"{stage_label} output truncated by model max-token limit (finish_reason=length) after retry."
+                    )
+                final_content = retry_turn.text.strip()
+            elif not final_content:
                 remaining_retry = hard_deadline - clock()
                 if remaining_retry > 0:
                     provider.append_final_nudge(
@@ -292,13 +324,65 @@ def run_provider_stage(
                     totals.add(retry_turn.usage)
                     if retry_turn.model:
                         resolved_model = retry_turn.model
+                    if (retry_turn.finish_reason or "").strip().lower() == "length":
+                        raise RuntimeError(
+                            f"{stage_label} output truncated by model max-token limit (finish_reason=length)."
+                        )
                     final_content = retry_turn.text.strip()
+            break
+
+        expects_audit_markdown = ("Triage:" in system_prompt) and ("Meta-Verdict:" not in system_prompt)
+
+        if turn_truncated:
+            remaining_retry = hard_deadline - clock()
+            if remaining_retry <= 0:
+                raise RuntimeError(
+                    f"{stage_label} output truncated by model max-token limit (finish_reason=length)."
+                )
+            print(
+                f"[{stage_label} round {round_idx + 1}] output truncated (finish_reason=length); "
+                "retrying once without tools with concise-completion nudge.",
+                file=sys.stderr,
+            )
+            provider.append_final_nudge(
+                "Your previous response was truncated by the max-token limit (finish_reason=length). "
+                "Tools are disabled for this final response. Keep reasoning brief and concise, "
+                "do NOT emit XML, DSML, JSON, <tool_call>, <function_calls>, <invoke>, or special "
+                "tool-call tokens, and emit your complete structured Markdown review directly now."
+            )
+            retry_turn = provider.call_turn(
+                allow_tools=False,
+                timeout_s=min(HTTP_TIMEOUT_SECONDS, remaining_retry),
+                deadline_monotonic=hard_deadline,
+            )
+            rounds_used += 1
+            totals.add(retry_turn.usage)
+            if retry_turn.model:
+                resolved_model = retry_turn.model
+            if (retry_turn.finish_reason or "").strip().lower() == "length":
+                raise RuntimeError(
+                    f"{stage_label} output truncated by model max-token limit (finish_reason=length) after retry."
+                )
+            retry_leaked = has_leaked_tool_markup(retry_turn.text)
+            retry_cleaned = (
+                strip_leaked_tool_markup(retry_turn.text) if retry_leaked else retry_turn.text
+            )
+            final_content = sanitize_markdown(retry_cleaned).strip()
+            if not final_content or ((retry_leaked or expects_audit_markdown) and _looks_like_leaked_stub(final_content)):
+                if retry_leaked:
+                    raise RuntimeError(
+                        f"{stage_label} emitted leaked tool-call XML without final review."
+                    )
+                if final_content:
+                    raise RuntimeError(
+                        f"{stage_label} emitted malformed stub output without final review."
+                    )
+                raise RuntimeError(f"{stage_label} produced an empty final review.")
             break
 
         leaked = has_leaked_tool_markup(raw_text)
         cleaned_text = strip_leaked_tool_markup(raw_text) if leaked else raw_text
         final_content = sanitize_markdown(cleaned_text).strip()
-        expects_audit_markdown = ("Triage:" in system_prompt) and ("Meta-Verdict:" not in system_prompt)
 
         if (leaked or expects_audit_markdown) and _looks_like_leaked_stub(final_content):
             remaining_retry = hard_deadline - clock()
@@ -327,6 +411,10 @@ def run_provider_stage(
                 totals.add(retry_turn.usage)
                 if retry_turn.model:
                     resolved_model = retry_turn.model
+                if (retry_turn.finish_reason or "").strip().lower() == "length":
+                    raise RuntimeError(
+                        f"{stage_label} output truncated by model max-token limit (finish_reason=length)."
+                    )
                 retry_leaked = has_leaked_tool_markup(retry_turn.text)
                 retry_cleaned = (
                     strip_leaked_tool_markup(retry_turn.text) if retry_leaked else retry_turn.text

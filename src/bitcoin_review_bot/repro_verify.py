@@ -1061,6 +1061,9 @@ def run_repro_verification_loop(
     writer_usage = TokenUsage()
     writer_elapsed_s = 0.0
     writer_rounds = 0
+    writer_model = ""
+    writer_ok = True
+    writer_called = False
     total_worker_elapsed_s = 0.0
     any_worker_ran = False
     worker_unavailable = False
@@ -1113,19 +1116,25 @@ def run_repro_verification_loop(
             hard_timeout_s=eff_writer_hard,
         )
         writer_res = _run_repro_stage_safe(repro_backend, writer_req, extra_secrets)
+        writer_called = True
         writer_usage.add(writer_res.usage)
         writer_elapsed_s += float(writer_res.elapsed_s or 0.0)
         writer_rounds += int(writer_res.rounds_used or 0)
+        if not writer_model and writer_res.model:
+            writer_model = redact_secrets(writer_res.model.strip(), extra_secrets)
 
         if not writer_res.ok:
+            writer_ok = False
+            writer_err = redact_secrets(
+                writer_res.error or "Repro writer stage failed.", extra_secrets
+            )
+            error_notes.append(writer_err)
             results.append(
                 ReproFindingResult(
                     finding_title=title,
                     severity=severity,
                     outcome="INCONCLUSIVE",
-                    head_summary=redact_secrets(
-                        writer_res.error or "Repro writer stage failed.", extra_secrets
-                    ),
+                    head_summary=writer_err,
                     elapsed_s=max(0.0, time.monotonic() - finding_start),
                 )
             )
@@ -1134,14 +1143,17 @@ def run_repro_verification_loop(
         try:
             cur_spec = parse_repro_writer_json(writer_res.body)
         except ValueError as exc:
+            writer_ok = False
+            parse_err = redact_secrets(
+                f"Malformed repro writer JSON: {exc}", extra_secrets
+            )
+            error_notes.append(parse_err)
             results.append(
                 ReproFindingResult(
                     finding_title=title,
                     severity=severity,
                     outcome="INCONCLUSIVE",
-                    head_summary=redact_secrets(
-                        f"Malformed repro writer JSON: {exc}", extra_secrets
-                    ),
+                    head_summary=parse_err,
                     elapsed_s=max(0.0, time.monotonic() - finding_start),
                 )
             )
@@ -1280,22 +1292,31 @@ def run_repro_verification_loop(
                         hard_timeout_s=eff_fix_hard,
                     )
                     fix_res = _run_repro_stage_safe(repro_backend, fix_req, extra_secrets)
+                    writer_called = True
                     writer_usage.add(fix_res.usage)
                     writer_elapsed_s += float(fix_res.elapsed_s or 0.0)
                     writer_rounds += int(fix_res.rounds_used or 0)
+                    if not writer_model and fix_res.model:
+                        writer_model = redact_secrets(fix_res.model.strip(), extra_secrets)
                     if not fix_res.ok:
-                        final_outcome = "INCONCLUSIVE"
-                        override_head_summary = redact_secrets(
+                        writer_ok = False
+                        fix_err = redact_secrets(
                             f"Compile fix writer failed: {fix_res.error}", extra_secrets
                         )
+                        error_notes.append(fix_err)
+                        final_outcome = "INCONCLUSIVE"
+                        override_head_summary = fix_err
                         break
                     try:
                         fixed_spec = parse_repro_writer_json(fix_res.body)
                     except ValueError as exc:
-                        final_outcome = "INCONCLUSIVE"
-                        override_head_summary = redact_secrets(
+                        writer_ok = False
+                        fix_parse_err = redact_secrets(
                             f"Malformed compile-fix repro writer JSON: {exc}", extra_secrets
                         )
+                        error_notes.append(fix_parse_err)
+                        final_outcome = "INCONCLUSIVE"
+                        override_head_summary = fix_parse_err
                         break
                     fix_is_sec = bool(fixed_spec.get("security_sensitive", False))
                     any_spec_sec |= fix_is_sec
@@ -1462,6 +1483,14 @@ def run_repro_verification_loop(
         if r.outcome in ("INCONCLUSIVE", "COMPILE_ERROR", "TIMEOUT", "SKIPPED")
     )
 
+    if writer_called and not writer_model:
+        repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
+        writer_model = (
+            repro_bcfg.model
+            if (repro_bcfg is not None and repro_bcfg.model)
+            else repro_backend.name
+        )
+
     return ReproVerificationSummary(
         ran=bool(any_worker_ran),
         results=tuple(results),
@@ -1474,6 +1503,8 @@ def run_repro_verification_loop(
         writer_usage=writer_usage,
         writer_elapsed_s=writer_elapsed_s,
         writer_rounds=writer_rounds,
+        writer_model=writer_model,
+        writer_ok=writer_ok,
         total_worker_elapsed_s=total_worker_elapsed_s,
         error="; ".join(dict.fromkeys(error_notes)),
     )

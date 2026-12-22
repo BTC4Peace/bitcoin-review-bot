@@ -141,6 +141,8 @@ class ProvidersTests(unittest.TestCase):
             t2 = prov.call_turn(allow_tools=False)
 
         self.assertIn("Output truncated by model max-token limit.", t2.text)
+        self.assertEqual(t1.finish_reason, "tool_calls")
+        self.assertEqual(t2.finish_reason, "length")
         self.assertEqual(captured_calls[0][1]["Authorization"], "Bearer sk-secret-abc")
         self.assertNotIn("sk-secret-abc", str(captured_calls[0][2]))
         self.assertEqual(captured_calls[0][2]["tool_choice"], "auto")
@@ -475,6 +477,112 @@ class ProvidersTests(unittest.TestCase):
             self.assertEqual(oai._messages[-1]["role"], "user")
             self.assertIn("First nudge.", oai._messages[-1]["content"])
             self.assertIn("Second nudge.", oai._messages[-1]["content"])
+
+    def test_run_provider_stage_length_truncation_guard_markdown_and_raw_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            # 1. Markdown mode: finish_reason=length retries once with allow_tools=False and recovers
+            prov_md_ok = _ScriptedProvider(
+                [
+                    TurnResult(
+                        text="## 1. Summary\nCut off mid-sentence...\n\n> ⚠️ Output truncated by model max-token limit.",
+                        usage=TokenUsage(prompt=100, completion=8000, total=8100, api_calls=1),
+                        model="deepseek-flash",
+                        finish_reason="length",
+                    ),
+                    TurnResult(
+                        text="## 1. Summary\nConcise complete review.\n\nTriage: routine",
+                        usage=TokenUsage(prompt=120, completion=300, total=420, api_calls=1),
+                        model="deepseek-flash",
+                        finish_reason="stop",
+                    ),
+                ]
+            )
+            res_md = run_provider_stage(
+                prov_md_ok,
+                repo_root=repo,
+                system_prompt="Audit prompt. End with Triage: routine or Triage: help-wanted.",
+                user_content="u",
+                stage_label="Audit A",
+            )
+            self.assertEqual(res_md.rounds_used, 2)
+            self.assertEqual(prov_md_ok.allow_tools_history, [True, False])
+            self.assertEqual(len(prov_md_ok.nudges), 1)
+            self.assertIn("finish_reason=length", prov_md_ok.nudges[0])
+            self.assertIn("Concise complete review.", res_md.text)
+
+            # 2. Markdown mode: retry STILL truncated -> raises RuntimeError (fails stage)
+            prov_md_fail = _ScriptedProvider(
+                [
+                    TurnResult(text="Truncated 1", usage=TokenUsage(api_calls=1), finish_reason="length"),
+                    TurnResult(text="Truncated 2", usage=TokenUsage(api_calls=1), finish_reason="length"),
+                ]
+            )
+            with self.assertRaises(RuntimeError) as ctx_md_fail:
+                run_provider_stage(
+                    prov_md_fail,
+                    repo_root=repo,
+                    system_prompt="Audit prompt. Triage: routine",
+                    user_content="u",
+                    stage_label="Audit A",
+                )
+            self.assertIn("finish_reason=length", str(ctx_md_fail.exception))
+            self.assertEqual(prov_md_fail.allow_tools_history, [True, False])
+
+            # 3. Markdown mode: out of hard time budget -> raises RuntimeError without extra turn
+            prov_md_oob = _ScriptedProvider(
+                [TurnResult(text="Truncated OOB", usage=TokenUsage(api_calls=1), finish_reason="length")]
+            )
+            with self.assertRaises(RuntimeError) as ctx_md_oob:
+                run_provider_stage(
+                    prov_md_oob,
+                    repo_root=repo,
+                    system_prompt="Audit prompt. Triage: routine",
+                    user_content="u",
+                    hard_timeout_s=1.5,
+                    clock=_FakeClock(step=1.0),
+                    stage_label="Audit A",
+                )
+            self.assertIn("finish_reason=length", str(ctx_md_oob.exception))
+            self.assertEqual(prov_md_oob.allow_tools_history, [True])
+
+            # 4. Raw JSON modes (resolve and repro_json): retry recovers, persistent length raises
+            for raw_mode in ("resolve", "repro_json"):
+                prov_json_ok = _ScriptedProvider(
+                    [
+                        TurnResult(text='{"action": "run", "test_code": "cut', finish_reason="length"),
+                        TurnResult(text='{"action": "skip", "skip_reason": "n/a"}', finish_reason="stop"),
+                    ]
+                )
+                res_json = run_provider_stage(
+                    prov_json_ok,
+                    repo_root=repo,
+                    system_prompt="JSON only",
+                    user_content="u",
+                    mode=raw_mode,
+                    stage_label="Repro Verifier",
+                )
+                self.assertEqual(res_json.rounds_used, 2)
+                self.assertEqual(prov_json_ok.allow_tools_history, [True, False])
+                self.assertEqual(res_json.text, '{"action": "skip", "skip_reason": "n/a"}')
+
+                prov_json_fail = _ScriptedProvider(
+                    [
+                        TurnResult(text='{"action": "run"', finish_reason="length"),
+                        TurnResult(text='{"action": "run"', finish_reason="length"),
+                    ]
+                )
+                with self.assertRaises(RuntimeError) as ctx_jf:
+                    run_provider_stage(
+                        prov_json_fail,
+                        repo_root=repo,
+                        system_prompt="JSON only",
+                        user_content="u",
+                        mode=raw_mode,
+                        stage_label="Repro Verifier",
+                    )
+                self.assertIn("finish_reason=length", str(ctx_jf.exception))
 
 
 if __name__ == "__main__":

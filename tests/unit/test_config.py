@@ -906,13 +906,15 @@ post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
             root = Path(tmp)
 
             cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "repro_def.toml"))
+            self.assertEqual(cfg_def.pipeline.test_soft_timeout_s, 540.0)
+            self.assertEqual(cfg_def.pipeline.test_hard_timeout_s, 720.0)
             self.assertEqual(cfg_def.pipeline.repro_verifier, "")
             self.assertEqual(cfg_def.pipeline.repro_max_findings, 2)
             self.assertEqual(cfg_def.pipeline.repro_max_retries, 2)
             self.assertEqual(cfg_def.pipeline.repro_max_rounds, 6)
-            self.assertEqual(cfg_def.pipeline.repro_soft_timeout_s, 150.0)
-            self.assertEqual(cfg_def.pipeline.repro_hard_timeout_s, 210.0)
-            self.assertEqual(cfg_def.pipeline.repro_total_budget_s, 600.0)
+            self.assertEqual(cfg_def.pipeline.repro_soft_timeout_s, 450.0)
+            self.assertEqual(cfg_def.pipeline.repro_hard_timeout_s, 630.0)
+            self.assertEqual(cfg_def.pipeline.repro_total_budget_s, 1800.0)
             self.assertEqual(cfg_def.pipeline.repro_single_run_timeout_s, 180.0)
             self.assertEqual(cfg_def.pipeline.repro_reconcile_max_rounds, 4)
 

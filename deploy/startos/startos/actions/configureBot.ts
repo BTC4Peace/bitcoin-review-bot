@@ -304,7 +304,7 @@ const inputSpec = InputSpec.of({
   reproSoftTimeoutS: Value.number({
     name: i18n('Repro Verifier Soft Timeout (seconds)'),
     required: true,
-    default: 150,
+    default: 450,
     integer: true,
     min: 30,
     max: 3600,
@@ -312,7 +312,7 @@ const inputSpec = InputSpec.of({
   reproHardTimeoutS: Value.number({
     name: i18n('Repro Verifier Hard Timeout (seconds)'),
     required: true,
-    default: 210,
+    default: 630,
     integer: true,
     min: 30,
     max: 3600,
@@ -320,7 +320,7 @@ const inputSpec = InputSpec.of({
   reproTotalBudgetS: Value.number({
     name: i18n('Repro Verifier Total Budget (seconds)'),
     required: true,
-    default: 600,
+    default: 1800,
     integer: true,
     min: 60,
     max: 7200,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import difflib
 import hashlib
 import inspect
 import logging
@@ -92,6 +93,7 @@ _SLOW_CANDIDATE_FUNC_SUBSTRINGS = (
     "backwards_compatibility",
     "feature_pruning",
     "feature_reindex",
+    "interface_usdt_",
 )
 _FUZZ_TARGET_RE = re.compile(
     r"\bFUZZ_TARGET(?:_INIT)?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
@@ -289,6 +291,8 @@ def _merge_fuzz_coverage_refresh(
     post_res: Mapping[str, Any],
     post_lines: Mapping[str, set[int]],
     changed_lines_by_file: Mapping[str, set[int]],
+    *,
+    worktree_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, set[int]]]:
     """Union pre-filter and post-merge fuzz coverage so target capping never drops hits."""
     merged_res: dict[str, Any] = dict(post_res)
@@ -329,27 +333,31 @@ def _merge_fuzz_coverage_refresh(
     for norm_rel, lines_set in post_norm_lines.items():
         merged_lines.setdefault(norm_rel, set()).update(lines_set)
 
+    filtered_changed: dict[str, set[int]] = {}
     has_prefilter_only_changed_hits = False
     for raw_rel, raw_chg in changed_lines_by_file.items():
         norm_rel = _normalize_rel_path(raw_rel)
         if not norm_rel:
             continue
         chg_set = {int(ln) for ln in raw_chg if int(ln) > 0}
+        if worktree_dir is not None and chg_set:
+            chg_set = fuzz_deep_runner.filter_cpp_comment_and_blank_lines(
+                worktree_dir,
+                norm_rel,
+                chg_set,
+            )
         if not chg_set:
             continue
+        filtered_changed[norm_rel] = chg_set
         if (pre_norm_lines.get(norm_rel, set()) & chg_set) - post_norm_lines.get(norm_rel, set()):
             has_prefilter_only_changed_hits = True
-            break
 
     if has_prefilter_only_changed_hits:
         total_lines = 0
         covered_lines = 0
         uncovered_hunks: list[dict[str, Any]] = []
-        for raw_rel in sorted(changed_lines_by_file):
-            norm_rel = _normalize_rel_path(raw_rel)
-            chg_set = {int(ln) for ln in changed_lines_by_file[raw_rel] if int(ln) > 0}
-            if not chg_set:
-                continue
+        for norm_rel in sorted(filtered_changed):
+            chg_set = filtered_changed[norm_rel]
             cov_set = merged_lines.get(norm_rel, set())
             hit_set = chg_set & cov_set
             miss_lines = sorted(chg_set - cov_set)
@@ -775,6 +783,8 @@ def _is_benign_iwyu_diff_line(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return True
+    if stripped.endswith("\\"):
+        return False
     return bool(
         _IWYU_INCLUDE_RE.fullmatch(stripped)
         or _IWYU_FWD_DECL_RE.fullmatch(stripped)
@@ -782,6 +792,353 @@ def _is_benign_iwyu_diff_line(text: str) -> bool:
         or _IWYU_NS_CLOSE_LABELED_RE.fullmatch(stripped)
         or _IWYU_SINGLE_COMMENT_RE.fullmatch(stripped)
     )
+
+
+_CPP_3CHAR_OPS = frozenset({"<=>", "->*", "<<=", ">>=", "..."})
+_CPP_2CHAR_OPS = frozenset(
+    {
+        "::",
+        "->",
+        ".*",
+        "++",
+        "--",
+        "<<",
+        ">>",
+        "<=",
+        ">=",
+        "==",
+        "!=",
+        "&&",
+        "||",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "&=",
+        "|=",
+        "^=",
+        "##",
+    }
+)
+_COMMENT_ONLY_REJECT_PREFIXES = (
+    "test/sanitizer_suppressions/",
+    "ci/",
+    "depends/",
+    "test/lint/",
+    "cmake/",
+)
+_COMMENT_ONLY_REJECT_SUFFIXES = (
+    ".py",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".supp",
+    ".cmake",
+)
+
+
+def _tokenize_cpp_without_comments(text: str) -> tuple[str, ...] | None:
+    """Strip C++ comments and emit normalized non-whitespace tokens (preserving literals & # directives).
+
+    Uses ISO C++ phase-3 comment replacement (each /* ... */ becomes a single space, not newlines)
+    so multi-line comments inside preprocessor directives never spoof directive boundaries.
+    Returns None (fail-safe) if comment/literal lexing fails or an unsafe backslash continuation occurs.
+    """
+    core = fuzz_deep_runner._strip_cpp_comments_core(text)
+    if core is None:
+        return None
+    src = core[3]
+    if not src:
+        return ()
+    n = len(src)
+    tokens: list[str] = []
+    at_line_start = True
+    in_preproc = False
+    pending_preproc_space = False
+    i = 0
+
+    def _emit(tok: str) -> None:
+        nonlocal pending_preproc_space, at_line_start
+        if in_preproc and pending_preproc_space and tokens and tokens[-1] != "#":
+            tokens.append(" ")
+        pending_preproc_space = False
+        tokens.append(tok)
+        at_line_start = False
+
+    while i < n:
+        ch = src[i]
+
+        if ch == "\n":
+            if in_preproc:
+                tokens.append("\n")
+                in_preproc = False
+                pending_preproc_space = False
+            at_line_start = True
+            i += 1
+            continue
+
+        if ch in (" ", "\t", "\v", "\f"):
+            while i < n and src[i] in (" ", "\t", "\v", "\f"):
+                i += 1
+            if in_preproc and not at_line_start:
+                pending_preproc_space = True
+            continue
+
+        if ch == "\\" and fuzz_deep_runner._is_cpp_line_continuation(src, i):
+            if not in_preproc:
+                return None
+            j = i + 1
+            while j < n and src[j] in (" ", "\t"):
+                j += 1
+            next_idx = j + 1  # first character after '\n'
+            if (
+                i > 0
+                and fuzz_deep_runner._is_cpp_ident_char(src[i - 1])
+                and next_idx < n
+                and (
+                    fuzz_deep_runner._is_cpp_ident_char(src[next_idx])
+                    or src[next_idx] in ("/", "*")
+                )
+            ):
+                return None
+            i = next_idx  # consume '\n' and stay in_preproc
+            pending_preproc_space = True
+            continue
+
+        if ch == "#" and at_line_start and not in_preproc:
+            in_preproc = True
+            pending_preproc_space = False
+            at_line_start = False
+            tokens.append("#")
+            i += 1
+            continue
+
+        prev_is_ident = i > 0 and fuzz_deep_runner._is_cpp_ident_char(src[i - 1])
+        if not prev_is_ident and ch in ("R", "u", "U", "L"):
+            matched_raw = ""
+            for pref in fuzz_deep_runner._RAW_STRING_PREFIXES:
+                if src.startswith(pref, i):
+                    matched_raw = pref
+                    break
+            if matched_raw:
+                delim_start = i + len(matched_raw)
+                paren_idx = src.find("(", delim_start)
+                if paren_idx == -1:
+                    return None
+                delim = src[delim_start:paren_idx]
+                close_seq = f"){delim}\""
+                close_idx = src.find(close_seq, paren_idx + 1)
+                if close_idx == -1:
+                    return None
+                end_idx = close_idx + len(close_seq)
+                _emit(src[i:end_idx])
+                i = end_idx
+                continue
+
+            matched_str = ""
+            for pref in fuzz_deep_runner._NORMAL_STRING_PREFIXES:
+                if src.startswith(pref, i):
+                    matched_str = pref
+                    break
+            if matched_str:
+                start = i
+                i += len(matched_str)
+                while i < n:
+                    c = src[i]
+                    if c == "\\":
+                        i += 2
+                        continue
+                    i += 1
+                    if c == "\"":
+                        break
+                _emit(src[start:i])
+                continue
+
+            matched_chr = ""
+            for pref in fuzz_deep_runner._CHAR_LITERAL_PREFIXES:
+                if src.startswith(pref, i):
+                    matched_chr = pref
+                    break
+            if matched_chr:
+                start = i
+                i += len(matched_chr)
+                while i < n:
+                    c = src[i]
+                    if c == "\\":
+                        i += 2
+                        continue
+                    i += 1
+                    if c == "'":
+                        break
+                _emit(src[start:i])
+                continue
+
+        if ch == "\"":
+            start = i
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                i += 1
+                if c == "\"":
+                    break
+            _emit(src[start:i])
+            continue
+
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                i += 1
+                if c == "'":
+                    break
+            _emit(src[start:i])
+            continue
+
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and fuzz_deep_runner._is_cpp_ident_char(src[i]):
+                i += 1
+            _emit(src[start:i])
+            continue
+
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n:
+                c = src[i]
+                if c in fuzz_deep_runner._NUMBER_BODY_CHARS:
+                    i += 1
+                elif c == "'" and i + 1 < n and src[i + 1] in fuzz_deep_runner._HEX_DIGITS:
+                    i += 2
+                else:
+                    break
+            _emit(src[start:i])
+            continue
+
+        if i + 3 <= n and src[i : i + 3] in _CPP_3CHAR_OPS:
+            _emit(src[i : i + 3])
+            i += 3
+            continue
+        if i + 2 <= n and src[i : i + 2] in _CPP_2CHAR_OPS:
+            _emit(src[i : i + 2])
+            i += 2
+            continue
+
+        _emit(ch)
+        i += 1
+
+    if in_preproc:
+        tokens.append("\n")
+    return tuple(tokens)
+
+
+def _worktree_file_exists(worktree_dir: Path, rel: str) -> bool:
+    try:
+        wt_resolved = fuzz_deep_runner._strip_win_extended_prefix(worktree_dir.resolve())
+        cand = fuzz_deep_runner._strip_win_extended_prefix((worktree_dir / rel).resolve())
+        return cand.is_relative_to(wt_resolved) and cand.is_file()
+    except OSError:
+        return False
+
+
+def _load_git_blob_text(worktree_dir: Path, rev: str, rel: str) -> str | None:
+    try:
+        proc = run_git(
+            ["show", f"{rev}:{rel}"],
+            cwd=worktree_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _check_benign_iwyu_diff_lines(diff_lines: Sequence[str]) -> bool:
+    saw_change = False
+    open_ns: dict[str, int] = {"+": 0, "-": 0}
+    for raw_line in diff_lines:
+        if raw_line.startswith(("+++", "---", "@@")):
+            continue
+        if raw_line.startswith(("+", "-")):
+            saw_change = True
+            sign = raw_line[0]
+            content = raw_line[1:].strip()
+            if not content:
+                continue
+            if content.endswith("\\"):
+                return False
+            if _IWYU_NS_OPEN_RE.fullmatch(content):
+                open_ns[sign] += 1
+                continue
+            if _IWYU_NS_CLOSE_RE.fullmatch(content):
+                if open_ns[sign] > 0:
+                    open_ns[sign] -= 1
+                    continue
+                if _IWYU_NS_CLOSE_LABELED_RE.fullmatch(content):
+                    continue
+                return False
+            if not _is_benign_iwyu_diff_line(content):
+                return False
+    return saw_change and open_ns["+"] == 0 and open_ns["-"] == 0
+
+
+def _is_iwyu_or_comment_only_file_via_strip(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    rel: str,
+) -> bool:
+    """Verify a C++ file on disk via full-file C++ comment & literal lexing."""
+    if not rel or not rel.lower().endswith(_CPP_SOURCE_SUFFIXES):
+        return False
+    if not _worktree_file_exists(worktree_dir, rel):
+        return False
+    base_text = _load_git_blob_text(worktree_dir, base_sha, rel)
+    head_text = _load_git_blob_text(worktree_dir, head_sha, rel)
+    if base_text is None or head_text is None:
+        return False
+    base_tokens = _tokenize_cpp_without_comments(base_text)
+    head_tokens = _tokenize_cpp_without_comments(head_text)
+    if base_tokens is None or head_tokens is None:
+        return False
+    if base_tokens == head_tokens:
+        return True
+
+    base_core = fuzz_deep_runner._strip_cpp_comments_core(base_text)
+    head_core = fuzz_deep_runner._strip_cpp_comments_core(head_text)
+    if base_core is None or head_core is None:
+        return False
+    _, _, base_cont_lit, base_phase3 = base_core
+    _, _, head_cont_lit, head_phase3 = head_core
+    base_norm = [
+        f"\x00LIT:{ln}" if (idx in base_cont_lit) else ln.strip()
+        for idx, ln in enumerate(base_phase3.splitlines(), start=1)
+        if (idx in base_cont_lit) or ln.strip()
+    ]
+    head_norm = [
+        f"\x00LIT:{ln}" if (idx in head_cont_lit) else ln.strip()
+        for idx, ln in enumerate(head_phase3.splitlines(), start=1)
+        if (idx in head_cont_lit) or ln.strip()
+    ]
+    diff_lines = list(difflib.unified_diff(base_norm, head_norm, n=0))
+    return _check_benign_iwyu_diff_lines(diff_lines)
 
 
 def _is_iwyu_or_comment_only_diff(
@@ -792,8 +1149,11 @@ def _is_iwyu_or_comment_only_diff(
 ) -> bool:
     """Return True iff every changed line in `files` is strictly #include / forward decl / comment.
 
-    Fails safe (returns False) if diff cannot be read, is empty, or touches any constant,
-    macro, struct field, enum value, or function body so high-risk header edits keep deep fuzzing.
+    Supports multi-line /* ... */ and /** ... */ block comments via a C++ comment-stripping
+    fallback on base_sha/head_sha when files exist on disk in `worktree_dir`.
+    Fails safe (returns False) if diff cannot be read, is empty, has backslash continuations
+    touching comments, edits inside raw/multi-line string literals, or touches any constant,
+    macro, struct field, enum value, or function body.
     """
     norm_files = [_normalize_rel_path(p) for p in files if _normalize_rel_path(p)]
     if not norm_files or not base_sha or not head_sha or base_sha == head_sha:
@@ -809,20 +1169,60 @@ def _is_iwyu_or_comment_only_diff(
         return False
     if proc.returncode != 0 or not proc.stdout:
         return False
+
     saw_change = False
     open_ns: dict[str, int] = {"+": 0, "-": 0}
+    current_file = ""
+    current_failed = False
+    unattributed_failure = False
+    seen_files: list[str] = []
+    failed_files: list[str] = []
+
+    def _finish_file() -> None:
+        nonlocal current_failed, unattributed_failure
+        if current_file and current_file not in seen_files:
+            seen_files.append(current_file)
+        if current_failed or open_ns["+"] != 0 or open_ns["-"] != 0:
+            if current_file:
+                if current_file not in failed_files:
+                    failed_files.append(current_file)
+            else:
+                unattributed_failure = True
+        open_ns["+"] = 0
+        open_ns["-"] = 0
+        current_failed = False
+
     for raw_line in proc.stdout.splitlines():
         if raw_line.startswith("diff --git "):
-            if open_ns["+"] != 0 or open_ns["-"] != 0:
-                return False
+            _finish_file()
+            rest = raw_line[len("diff --git ") :]
+            if " b/" in rest:
+                current_file = _normalize_rel_path(rest.rsplit(" b/", 1)[1])
+            else:
+                current_file = ""
             continue
-        if raw_line.startswith(("+++", "---", "@@", "index ", "new file", "deleted file", "rename ", "similarity ")):
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target != "/dev/null":
+                if target.startswith("b/"):
+                    target = target[2:]
+                current_file = _normalize_rel_path(target)
+            continue
+        if raw_line.startswith(("new file", "deleted file", "rename ")):
+            current_failed = True
+            continue
+        if raw_line.startswith(("---", "@@", "index ", "similarity ")):
             continue
         if raw_line.startswith(("+", "-")):
             saw_change = True
+            if current_failed:
+                continue
             sign = raw_line[0]
             content = raw_line[1:].strip()
             if not content:
+                continue
+            if content.endswith("\\"):
+                current_failed = True
                 continue
             if _IWYU_NS_OPEN_RE.fullmatch(content):
                 open_ns[sign] += 1
@@ -833,11 +1233,98 @@ def _is_iwyu_or_comment_only_diff(
                     continue
                 if _IWYU_NS_CLOSE_LABELED_RE.fullmatch(content):
                     continue
-                return False
+                current_failed = True
+                continue
             if not _is_benign_iwyu_diff_line(content):
-                return False
-    if open_ns["+"] != 0 or open_ns["-"] != 0:
+                current_failed = True
+    _finish_file()
+
+    if not saw_change or unattributed_failure:
         return False
+
+    failed_set = set(failed_files)
+    for rel in failed_files:
+        if not _is_iwyu_or_comment_only_file_via_strip(worktree_dir, base_sha, head_sha, rel):
+            return False
+
+    # Also verify changed C++ files present on disk so edits inside multi-line raw string
+    # literals (e.g. `// ...` or `#include ...` inside R"(...)") cannot spoof the diff regex.
+    for rel in seen_files:
+        if rel in failed_set:
+            continue
+        if rel.lower().endswith(_CPP_SOURCE_SUFFIXES) and _worktree_file_exists(worktree_dir, rel):
+            if not _is_iwyu_or_comment_only_file_via_strip(worktree_dir, base_sha, head_sha, rel):
+                return False
+    return True
+
+
+def _is_pure_doc_path_for_comment_fast_path(path: str) -> bool:
+    lowered = path.lower()
+    name = path.rsplit("/", 1)[-1]
+    if lowered.endswith(_COMMENT_ONLY_REJECT_SUFFIXES):
+        return False
+    if path.startswith("doc/"):
+        return True
+    if lowered.endswith(".md"):
+        return True
+    if name.startswith(("README", "COPYING", "SECURITY")):
+        return True
+    if _QT_LOCALE_TS_RE.fullmatch(path):
+        return True
+    return False
+
+
+def _is_pure_comment_only_cpp_pr(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    changed_files: Sequence[str],
+) -> bool:
+    """Return True iff every changed C++ file has zero non-whitespace token diffs after stripping comments.
+
+    Rejects any non-doc, build, script, .py, or .supp files and fails safe on missing files,
+    git show failures, unclosed comments/literals, or backslash continuations touching comments.
+    """
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return False
+    cpp_files: list[str] = []
+    for raw in changed_files:
+        rel = _normalize_rel_path(raw)
+        if not rel:
+            continue
+        low = rel.lower()
+        name = low.rsplit("/", 1)[-1]
+        if (
+            rel.startswith(_COMMENT_ONLY_REJECT_PREFIXES)
+            or low.endswith(_COMMENT_ONLY_REJECT_SUFFIXES)
+            or name == "cmakelists.txt"
+        ):
+            return False
+        if low.endswith(_CPP_SOURCE_SUFFIXES):
+            cpp_files.append(rel)
+            continue
+        if _is_pure_doc_path_for_comment_fast_path(rel):
+            continue
+        return False
+    if not cpp_files:
+        return False
+
+    saw_change = False
+    for rel in cpp_files:
+        if not _worktree_file_exists(worktree_dir, rel):
+            return False
+        base_text = _load_git_blob_text(worktree_dir, base_sha, rel)
+        head_text = _load_git_blob_text(worktree_dir, head_sha, rel)
+        if base_text is None or head_text is None:
+            return False
+        if base_text != head_text:
+            saw_change = True
+        base_tokens = _tokenize_cpp_without_comments(base_text)
+        head_tokens = _tokenize_cpp_without_comments(head_text)
+        if base_tokens is None or head_tokens is None:
+            return False
+        if base_tokens != head_tokens:
+            return False
     return saw_change
 
 
@@ -3899,6 +4386,7 @@ class DynamicRunner:
         suite_results = _default_suites_payload(self.config)
         patch_applied = False
         is_pure_iwyu_pr = False
+        is_pure_comment_only_pr = False
         job_warnings: list[str] = []
 
         def _finalize(status: str, error: str = "") -> dict[str, Any]:
@@ -3968,6 +4456,7 @@ class DynamicRunner:
                 "suites_requested": suites_requested,
                 "patch_applied": patch_applied,
                 "iwyu_fast_path": is_pure_iwyu_pr,
+                "comment_only_fast_path": is_pure_comment_only_pr,
                 "elapsed_s": elapsed_total,
                 "error": error,
                 "warnings": list(job_warnings),
@@ -4101,15 +4590,30 @@ class DynamicRunner:
             draft_compile_check=False,
             has_patch=False,
         )
-        is_pure_iwyu_pr = change_class in ("full", "fuzz_only") and _is_pure_iwyu_cpp_pr(
-            wt,
-            base_sha,
-            effective_head,
-            norm_changed,
+        is_pure_comment_only_pr = (
+            (not is_draft_compile)
+            and change_class in ("full", "fuzz_only", "unit_only")
+            and _is_pure_comment_only_cpp_pr(
+                wt,
+                base_sha,
+                effective_head,
+                norm_changed,
+            )
+        )
+        is_pure_iwyu_pr = (
+            (not is_pure_comment_only_pr)
+            and change_class in ("full", "fuzz_only")
+            and _is_pure_iwyu_cpp_pr(
+                wt,
+                base_sha,
+                effective_head,
+                norm_changed,
+            )
         )
         high_risk_files = [p for p in norm_changed if mutation_runner.is_high_risk_cpp_path(p)]
         is_high_risk_pr = (
             bool(high_risk_files)
+            and not is_pure_comment_only_pr
             and not is_pure_iwyu_pr
             and not _is_iwyu_or_comment_only_diff(
                 wt,
@@ -4175,7 +4679,13 @@ class DynamicRunner:
             self.config.max_worker_ram_gb,
             self.config.min_host_free_ram_gb,
         )
-        if is_pure_iwyu_pr:
+        if is_pure_comment_only_pr:
+            logger.info(
+                "[job %s] pure comment-only C++ diff detected; running primary build + clang_tidy only "
+                "(skipping ctest_all, unit_stress, functional_all, flake_stress, fuzz, valgrind, mutation, tsan).",
+                job_tag,
+            )
+        elif is_pure_iwyu_pr:
             has_edited_func_py = any(
                 p.startswith("test/functional/") and p.lower().endswith(".py")
                 for p in norm_changed
@@ -4235,11 +4745,13 @@ class DynamicRunner:
             "nowallet_compile" in requested_set
             and self.config.compile_matrix_enabled
             and (is_draft_compile or change_class == "full")
+            and not is_pure_comment_only_pr
         )
         want_gcc = (
             "gcc_compile" in requested_set
             and self.config.compile_matrix_enabled
             and (is_draft_compile or change_class == "full")
+            and not is_pure_comment_only_pr
         )
         any_timeout = bool(build_timed_out)
         if is_draft_compile and not build["ok"]:
@@ -4324,16 +4836,21 @@ class DynamicRunner:
         # 4. CTest -> bench_sanity -> unit_stress -> flake_stress -> functional_all
         # Run flake_stress BEFORE functional_all so 10x concurrent consecutive-portseed
         # stress testing on modified functional tests is never starved by a long functional_all run.
-        want_ctest = "ctest_all" in requested_set and (
-            change_class in ("unit_only", "full")
-            or (change_class == "framework_or_util" and any(p.startswith("test/util/") for p in norm_changed))
-            or (is_draft_compile and change_class in ("empty", "docs") and has_prod_cpp_changes)
+        want_ctest = (
+            "ctest_all" in requested_set
+            and not is_pure_comment_only_pr
+            and (
+                change_class in ("unit_only", "full")
+                or (change_class == "framework_or_util" and any(p.startswith("test/util/") for p in norm_changed))
+                or (is_draft_compile and change_class in ("empty", "docs") and has_prod_cpp_changes)
+            )
         )
-        want_bench = "bench_sanity" in requested_set and change_class == "full"
-        want_unit = "unit_stress" in requested_set and change_class in ("unit_only", "full")
-        want_func = "functional_all" in requested_set and change_class in ("framework_or_util", "full")
+        want_bench = "bench_sanity" in requested_set and change_class == "full" and not is_pure_comment_only_pr
+        want_unit = "unit_stress" in requested_set and change_class in ("unit_only", "full") and not is_pure_comment_only_pr
+        want_func = "functional_all" in requested_set and change_class in ("framework_or_util", "full") and not is_pure_comment_only_pr
         want_flake = (
             "flake_stress" in requested_set
+            and not is_pure_comment_only_pr
             and change_class in ("functional_only", "framework_or_util", "full")
             and (
                 not is_pure_iwyu_pr
@@ -4558,6 +5075,7 @@ class DynamicRunner:
             and self.config.tsan_enabled
             and change_class in ("unit_only", "full")
             and not is_pure_iwyu_pr
+            and not is_pure_comment_only_pr
         )
         if want_tsan and self._remaining_s(deadline) > 0:
             mem_ok, mem_reason = wait_for_host_memory(
@@ -4634,13 +5152,14 @@ class DynamicRunner:
         # 6. Coverage-guided fuzz pre-filter -> fuzz_smoke -> valgrind_fuzz -> optional post-merge cov refresh
         fuzz_targets = (
             self._collect_fuzz_targets(wt, norm_changed, effective_candidates)
-            if (change_class in ("fuzz_only", "full") and not is_pure_iwyu_pr)
+            if (change_class in ("fuzz_only", "full") and not is_pure_iwyu_pr and not is_pure_comment_only_pr)
             else []
         )
         want_fuzz = (
             "fuzz_smoke" in requested_set
             and change_class in ("fuzz_only", "full")
             and not is_pure_iwyu_pr
+            and not is_pure_comment_only_pr
         )
         want_fuzz_cov_req = (
             "fuzz_coverage" in requested_set
@@ -4648,12 +5167,14 @@ class DynamicRunner:
             and bool(fuzz_targets)
             and change_class in ("fuzz_only", "full")
             and not is_pure_iwyu_pr
+            and not is_pure_comment_only_pr
         )
         want_mutation = (
             "mutation_test" in requested_set
             and self.config.mutation_enabled
             and change_class == "full"
             and not is_pure_iwyu_pr
+            and not is_pure_comment_only_pr
         )
         cov_covered_lines: dict[str, set[int]] = {}
         changed_lines_by_file: dict[str, set[int]] = {}
@@ -4904,6 +5425,7 @@ class DynamicRunner:
             and bool(valid_fuzz_targets)
             and change_class in ("fuzz_only", "full")
             and not is_pure_iwyu_pr
+            and not is_pure_comment_only_pr
         )
         if want_valgrind and self._remaining_s(deadline) > 0:
             new_seeds_by_target: dict[str, list[str]] | None = None
@@ -5032,6 +5554,7 @@ class DynamicRunner:
                         fc_res,
                         post_cov_lines,
                         changed_lines_by_file,
+                        worktree_dir=wt,
                     )
                 else:
                     cov_covered_lines = post_cov_lines
