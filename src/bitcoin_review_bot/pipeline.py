@@ -1454,20 +1454,20 @@ def run_review_pipeline(
                     f"worker={repro_summary.total_worker_elapsed_s:.1f}s{err_part}).",
                     extra_secrets,
                 )
-                for idx, item in enumerate(repro_summary.results, start=1):
-                    if item.outcome not in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API"):
-                        if item.security_sensitive:
+                for idx, finding in enumerate(repro_summary.results, start=1):
+                    if finding.outcome not in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API"):
+                        if finding.security_sensitive:
                             reason_suffix = " (details withheld: security_sensitive)"
                         else:
-                            raw_reason = item.head_summary or item.base_summary or ""
+                            raw_reason = finding.head_summary or finding.base_summary or ""
                             clean_reason = " ".join(redact_secrets(raw_reason, extra_secrets).split())
                             if len(clean_reason) > 240:
                                 clean_reason = clean_reason[:237] + "..."
                             reason_suffix = f": {clean_reason}" if clean_reason else ""
                         _log_pipeline(
-                            f"PR #{pr.number}: Phase 3b finding {idx} [{item.severity}] "
-                            f"{item.finding_title} -> {item.outcome} "
-                            f"(attempts={item.attempts}, elapsed={item.elapsed_s:.1f}s){reason_suffix}",
+                            f"PR #{pr.number}: Phase 3b finding {idx} [{finding.severity}] "
+                            f"{finding.finding_title} -> {finding.outcome} "
+                            f"(attempts={finding.attempts}, elapsed={finding.elapsed_s:.1f}s){reason_suffix}",
                             extra_secrets,
                         )
             else:
