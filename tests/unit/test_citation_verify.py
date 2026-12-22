@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 from bitcoin_review_bot.citation_verify import (
+    _DECL_HEADER_RE,
     format_citation_issues_compact,
     format_citation_mismatches_for_repair,
     verify_review_citations,
@@ -583,6 +585,482 @@ class CitationVerifyTests(unittest.TestCase):
             self.assertIn("AcceptSingleTransactionInternal", compact)
             self.assertIn("->L", compact)
             self.assertEqual(format_citation_issues_compact([]), "")
+
+    def test_pr122_decl_header_templates_destructors_annotations_and_wrapped_signatures(self) -> None:
+        # Direct _DECL_HEADER_RE checks: positive cases
+        for header in (
+            "std::vector<std::pair<Wtxid, NodeId>> TxOrphanageImpl::AddChildrenToWorkSet(const CTransaction& tx, FastRandomContext& rng)",
+            "BasicTestingSetup::~BasicTestingSetup()",
+            "virtual ~TxOrphanage() {",
+            "BasicTestingSetup::BasicTestingSetup(const ChainType chain_type, const std::vector<const char*>& extra_args)",
+            "void TxOrphanageImpl::EraseTxInternal(const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(m_mutex)",
+            "void Foo() const LOCKS_EXCLUDED(cs_main) NO_THREAD_SAFETY_ANALYSIS LIFETIMEBOUND {",
+            "void Foo() EXCLUSIVE_LOCKS_REQUIRED(m_chainman.GetMutex(), ::cs_main)",
+            "void Foo() const noexcept(noexcept(bar())) override final {",
+            "std::vector<std::pair<Wtxid, NodeId>> TxOrphanageImpl::AddChildrenToWorkSet(",
+            "void TxOrphanageImpl::EraseTxInternal(const Wtxid& wtxid,",
+            "std::function<void(const CTransaction&)> MakeCallback()",
+            "template <typename K, typename V> std::map<K, std::vector<std::pair<K, V>>> Build(K k, V v)",
+            "[[nodiscard]] bool CheckBlock(const CBlock& block) const",
+            "bool CWallet::operator==(const CWallet& other) const {",
+            "bool Cmp::operator()(const int& a, const int& b) const {",
+            "explicit operator bool() const noexcept {",
+            "auto Foo(int x) const -> std::pair<Wtxid, NodeId> {",
+            "std::optional<std::pair<int, std::vector<std::span<const unsigned char>>>> MatchMultiA(const CScript& script)",
+            "inline std::vector<std::common_type_t<Args...>> MakeVec(Args&&... args)",
+            "std::unique_ptr<unsigned char[]> AllocBuf(size_t n)",
+            "decltype(auto) CustomReadField(TypeList<LocalType> t)",
+            'extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)',
+            'consteval uint64_t operator""_MiB(unsigned long long mebibytes)',
+            "class SCOPED_LOCKABLE UniqueLock : public MutexType::unique_lock",
+            "class MY_ALLCAPS_CLASS : public Base {",
+            "inline namespace hex_literals {",
+            "class DerivedClass :",
+            "std::vector<int> Empty() const { return {}; }",
+            "MyWidget::MyWidget() : m_map{{1, 2}}",
+            "void CheckInt(T x) requires std::integral<T> || std::floating_point<T>",
+        ):
+            self.assertIsNotNone(_DECL_HEADER_RE.match(header), msg=f"Should match: {header}")
+
+        # Direct _DECL_HEADER_RE checks: ordinary statements/calls/prototypes must NOT match
+        for non_header in (
+            "    if (cond) {",
+            "    else if (cond) {",
+            "    while (cond) {",
+            "    for (const auto& x : vec) {",
+            "    switch (val) {",
+            "    catch (const std::exception& e) {",
+            "    return Foo(x)",
+            "    return Foo(x,",
+            "    LogConnectFailure(",
+            "    MempoolAcceptResult::FeeFailure(",
+            "    std::make_unique<Foo>(",
+            "    BOOST_CHECK_EQUAL(a,",
+            "    foo, bar(x)",
+            "    auto x = Foo(y)",
+            "    obj.Method(x)",
+            "    ptr->Method(x)",
+            "    a && CheckSomething(x)) {",
+            "    a && CheckSomething(x)",
+            "    total * ComputeFee(tx,",
+            "    mask & CheckFlags(tx)",
+            "    a * static_cast<int>(x)",
+            "    EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {",
+            "    WITH_LOCK(cs_main) {",
+            "    LIMITED_WHILE(cond, 64) {",
+            "    void GenerateRandomKey();",
+            "    struct MempoolAcceptResult;",
+            "    virtual ~TxOrphanage() = default;",
+            "    BOOST_AUTO_TEST_SUITE_END()",
+        ):
+            self.assertIsNone(_DECL_HEADER_RE.match(non_header), msg=f"Must NOT match: {non_header}")
+
+        # ReDoS guard: pathological non-matching lines (including whitespace runs) must finish in milliseconds
+        for evil in (
+            "void foo() " + "-> a " * 60 + ";",
+            "void foo() -> " + " " * 300 + ";",
+            "void foo() requires " + " " * 300 + ";",
+            "void foo() : " + " " * 300 + ";",
+            "void foo() : " + " " * 150 + "a{}" + " " * 150 + ";",
+            "Foo() : " + " " * 300 + ";",
+            "class Foo : " + " " * 300 + ";",
+            "void foo() " + "const " * 60 + ";",
+            "void foo() " + "&" * 80 + ";",
+            "void foo() " + "EXCLUSIVE_LOCKS_REQUIRED(a(b)) " * 40 + ";",
+            "inline " * 80 + ";",
+            "std::foo<" + "<a>" * 60 + ";",
+            "std::foo<" + "(a)" * 60 + ";",
+            "void foo(" + "((a))" * 60 + ";",
+            "void foo(a," + " " * 300 + ";",
+            "void foo() : " + "m_x{1}, " * 60 + ";",
+            "a " * 120 + ";",
+            "a::" * 100 + "b();",
+        ):
+            t0 = time.perf_counter()
+            _DECL_HEADER_RE.match(evil)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 100.0, msg=f"ReDoS regression ({elapsed_ms:.1f}ms) on {evil[:60]!r}")
+
+        # End-to-end verification against repository files
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            txo = ["// pad"] * 650
+            txo[79] = "    void ProtoOnly(int a,"
+            txo[80] = "                   int b)"
+            txo[81] = "        EXCLUSIVE_LOCKS_REQUIRED(m_mutex);"
+            txo[82] = "    int m_other_field{0};"
+
+            # AddChildrenToWorkSet at L553 (comma in nested template return type)
+            txo[552] = "std::vector<std::pair<Wtxid, NodeId>> TxOrphanageImpl::AddChildrenToWorkSet(const CTransaction& tx, FastRandomContext& rng)"
+            txo[553] = "{"
+            txo[554] = "    // scan outpoint map"
+            txo[555] = "    auto it = m_outpoint_to_orphan_it.begin();"
+            txo[559] = "    return {};"
+            txo[560] = "}"
+
+            # Wrapped multi-line signature ending in `(` with trailing annotation
+            txo[569] = "std::vector<std::pair<Wtxid, NodeId>> TxOrphanageImpl::WrappedOpenParen("
+            txo[570] = "    const CTransaction& tx,"
+            txo[571] = "    FastRandomContext& rng) LOCKS_EXCLUDED(cs_main) NO_THREAD_SAFETY_ANALYSIS"
+            txo[572] = "{"
+            txo[575] = "    return {};"
+            txo[576] = "}"
+
+            # Wrapped multi-line signature ending in `,` + inline /* comment */ before `(` + trailing // comment
+            txo[579] = "/* helper */ void TxOrphanageImpl::WrappedComma(const Wtxid& wtxid, // comment"
+            txo[580] = "                                                bool handover_reconsider) EXCLUSIVE_LOCKS_REQUIRED(m_mutex)"
+            txo[581] = "{"
+            txo[584] = "    int local_only = 1;"
+            txo[588] = "    AssertLockHeld(m_mutex);"
+            txo[589] = "    if (handover_reconsider) { return; }"
+            txo[590] = "}"
+
+            # Split-line return type (return type on preceding line)
+            txo[599] = "std::vector<std::pair<Wtxid, NodeId>>"
+            txo[600] = "TxOrphanageImpl::SplitReturnMethod(const CTransaction& tx) const LIFETIMEBOUND"
+            txo[601] = "{"
+            txo[604] = "    return {};"
+            txo[605] = "}"
+
+            # Multi-line local variable direct-init (must NOT be misread as a function declaration!)
+            txo[610] = "void CallerFunc() {"
+            txo[611] = "    CTxIn LocalDirectInit("
+            txo[612] = "        outpoint,"
+            txo[613] = "        seq);"
+            txo[614] = "    int after_init = 1;"
+            txo[615] = "}"
+
+            # Real Bitcoin Core patterns: 4-level templates, variadic templates, split-line free func,
+            # FUZZ_TARGET with lambda init, LOCKABLE class, C++20 requires, and multi-line inline-closed ctor
+            extra_cpp = [
+                "std::optional<std::pair<int, std::vector<std::span<const unsigned char>>>> MatchMultiA(const CScript& script)",  # 1
+                "{",  # 2
+                "    return std::nullopt;",  # 3
+                "}",  # 4
+                "template <typename... Args>",  # 5
+                "inline std::vector<std::common_type_t<Args...>> MakeVec(Args&&... args)",  # 6
+                "{",  # 7
+                "    return {};",  # 8
+                "}",  # 9
+                "static CScript",  # 10
+                "sign_multisig(const CScript& scriptPubKey, int whichIn)",  # 11
+                "{",  # 12
+                "    return {};",  # 13
+                "}",  # 14
+                "FUZZ_TARGET(dbwrapper_threaded, .init = [] { static auto setup{MakeNoLogFileContext<>()}; })",  # 15
+                "{",  # 16
+                "    int x = 1;",  # 17
+                "}",  # 18
+                "class SCOPED_LOCKABLE UniqueLock : public MutexType::unique_lock",  # 19
+                "{",  # 20
+                "    int m_x = 1;",  # 21
+                "};",  # 22
+                "template <typename T>",  # 23
+                "void CheckInt(T x) requires std::integral<T> || std::floating_point<T>",  # 24
+                "{",  # 25
+                "    int y = 1;",  # 26
+                "}",  # 27
+                "MyCtor::MyCtor(int a, int b) :",  # 28
+                "    m_alpha{a},",  # 29
+                "    m_beta{b}",  # 30
+                "{}",  # 31
+                "int after_ctor = 1;",  # 32
+                "class MyGen {",  # 33
+                "    MyGen():",  # 34
+                "        m_prefix(GenerateUniquePrefix()) {",  # 35
+                "        int k = 1;",  # 36
+                "        int m = 2;",  # 37
+                "    }",  # 38
+                "};",  # 39
+                "void FuzzLoop() {",  # 40
+                "    LIMITED_WHILE(cond, 64) {",  # 41
+                "        int a = 1;",  # 42
+                "        int b = 2;",  # 43
+                "    }",  # 44
+                "}",  # 45
+                "void CommentPyDef() {",  # 46
+                "/*",  # 47
+                "def FakeHelper():",  # 48
+                "    doc",  # 49
+                "    */",  # 50
+                "    int v = 1;",  # 51
+                "}",  # 52
+            ]
+
+            setup = ["// setup"] * 280
+            setup[220] = "BasicTestingSetup::BasicTestingSetup("
+            setup[221] = "    const ChainType chain_type,"
+            setup[222] = "    const std::vector<const char*>& extra_args)"
+            setup[223] = "    : m_node{},"
+            setup[224] = "      m_args(extra_args)"
+            setup[225] = "{"
+            setup[229] = "    SetupEnvironment();"
+            setup[230] = "}"
+            setup[252] = "BasicTestingSetup::~BasicTestingSetup()"
+            setup[253] = "{"
+            setup[259] = "    g_insecure_rand_ctx.Reseed();"
+            setup[264] = "}"
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/node/txorphanage.cpp": "\n".join(txo) + "\n",
+                    "src/test/util/setup_common.cpp": "\n".join(setup) + "\n",
+                    "src/node/extra.cpp": "\n".join(extra_cpp) + "\n",
+                },
+            )
+
+            clean = (
+                "- `AddChildrenToWorkSet` (`src/node/txorphanage.cpp:560`) returns the workset.\n"
+                "- `src/node/txorphanage.cpp:553` iterates `m_outpoint_to_orphan_it`.\n"
+                "- `WrappedOpenParen` (`src/node/txorphanage.cpp:576`) returns empty.\n"
+                "- `WrappedComma` (`src/node/txorphanage.cpp:585`) initializes local state.\n"
+                "- `SplitReturnMethod` (`src/node/txorphanage.cpp:605`) returns empty.\n"
+                "- `BasicTestingSetup` (`src/test/util/setup_common.cpp:230`) calls setup.\n"
+                "- `BasicTestingSetup::~BasicTestingSetup()` (`src/test/util/setup_common.cpp:260`) reseeds.\n"
+                "- `MatchMultiA` (`src/node/extra.cpp:3`) returns nullopt.\n"
+                "- `MakeVec` (`src/node/extra.cpp:8`) returns empty.\n"
+                "- `sign_multisig` (`src/node/extra.cpp:13`) returns empty.\n"
+                "- `dbwrapper_threaded` (`src/node/extra.cpp:17`) initializes x.\n"
+                "- `UniqueLock` (`src/node/extra.cpp:21`) stores member.\n"
+                "- `CheckInt` (`src/node/extra.cpp:26`) initializes y.\n"
+                "- `MyCtor` (`src/node/extra.cpp:30`) initializes member.\n"
+                "- `src/node/extra.cpp:28` sets `m_beta`.\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            # Negative checks: prototypes, variable inits, lock annotations, parameter names, member-init
+            # continuations, loop macros, FUZZ_TARGET lambda init helpers, and C++ comment `def` must NOT exempt drifts
+            for review_line, expected_raw in (
+                ("- `ProtoOnly` (`src/node/txorphanage.cpp:83`) initializes field.\n", "src/node/txorphanage.cpp:83"),
+                ("- `LocalDirectInit` (`src/node/txorphanage.cpp:615`) sets variable.\n", "src/node/txorphanage.cpp:615"),
+                ("- Asserts `m_mutex` is held at `src/node/txorphanage.cpp:585`.\n", "src/node/txorphanage.cpp:585"),
+                ("- Checks `handover_reconsider` at `src/node/txorphanage.cpp:585`.\n", "src/node/txorphanage.cpp:585"),
+                ("- Off-by-1 bare brace `AddChildrenToWorkSet` (`src/node/txorphanage.cpp:554-560`).\n", "src/node/txorphanage.cpp:554-560"),
+                ("- Off-by-1 bare brace `WrappedOpenParen` (`src/node/txorphanage.cpp:573-576`).\n", "src/node/txorphanage.cpp:573-576"),
+                ("- Calls `MakeNoLogFileContext` at `src/node/extra.cpp:17`.\n", "src/node/extra.cpp:17"),
+                ("- Inside `MyCtor` (`src/node/extra.cpp:32`), sets variable.\n", "src/node/extra.cpp:32"),
+                ("- Off-by-1 bare empty body `MyCtor` (`src/node/extra.cpp:31`).\n", "src/node/extra.cpp:31"),
+                ("- Uses `m_prefix` at `src/node/extra.cpp:37`.\n", "src/node/extra.cpp:37"),
+                ("- Uses `LIMITED_WHILE` at `src/node/extra.cpp:43`.\n", "src/node/extra.cpp:43"),
+                ("- Calls `FakeHelper` at `src/node/extra.cpp:51`.\n", "src/node/extra.cpp:51"),
+            ):
+                issues = verify_review_citations(review_line, repo_root=repo, head_sha=head_sha)
+                self.assertEqual([i.raw_citation for i in issues], [expected_raw], msg=review_line)
+                self.assertEqual(issues[0].kind, "symbol_mismatch", msg=review_line)
+
+    def test_pr122_true_enclosing_declaration_and_scope_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            txo = ["// pad"] * 600
+            # Namespace with unindented functions (Bitcoin Core style)
+            txo[19] = "namespace orphan_ns {"
+            txo[20] = "void ShortFunc() {"
+            txo[21] = "    int a = 1;"
+            txo[22] = "}"
+            txo[23] = "void LaterInNamespace() {"
+            txo[24] = "    UniqueLaterSymbol();"
+            txo[25] = "}"
+            txo[26] = "} // namespace orphan_ns"
+            txo[28] = "void OutsideNamespace() {"
+            txo[29] = "    int z = 0;"
+            txo[30] = "}"
+
+            # Class with single-line inline method + member field
+            txo[49] = "class TxOrphanageImpl final : public TxOrphanage {"
+            txo[50] = "    void InlineOneLiner() { DoInline(); }"
+            txo[51] = "    int m_member_field{0};"
+            txo[52] = "};"
+            txo[54] = "void AfterClassFunc() { int k = 0; }"
+
+            # Function with #ifdef unbalanced braces followed by sibling at same indentation
+            txo[79] = "void IfdefLeaker() {"
+            txo[80] = "#ifdef WIN32"
+            txo[81] = "    if (cond_a) {"
+            txo[82] = "#else"
+            txo[83] = "    if (cond_b) {"
+            txo[84] = "#endif"
+            txo[85] = "        work();"
+            txo[86] = "    }"
+            txo[87] = "}"
+            txo[89] = "void SiblingAfterIfdef() {"
+            txo[90] = "    int sibling_line = 1;"
+            txo[91] = "}"
+
+            # Function with #ifdef unbalanced braces followed by a class at same indentation
+            txo[94] = "void IfdefBeforeClass() {"
+            txo[95] = "#ifdef WIN32"
+            txo[96] = "    if (cond_a) {"
+            txo[97] = "#else"
+            txo[98] = "    if (cond_b) {"
+            txo[99] = "#endif"
+            txo[100] = "        work();"
+            txo[101] = "    }"
+            txo[102] = "}"
+            txo[103] = "class ClassAfterIfdef {"
+            txo[104] = "    void InnerMethod() {"
+            txo[105] = "        int inner_line = 1;"
+            txo[106] = "    }"
+            txo[107] = "};"
+
+            # PR #122 EraseTxInternal: declared L407, cited 417-421 (with digit sep & raw string `}`), closer call L429
+            txo[406] = "void TxOrphanageImpl::EraseTxInternal(const Wtxid& wtxid) EXCLUSIVE_LOCKS_REQUIRED(m_mutex)"
+            txo[407] = "{"
+            txo[412] = "    constexpr int64_t limit = 100'000'000;"
+            txo[413] = '    const char* raw = R"DELIM( } )DELIM";'
+            txo[414] = "    char brace = '}'; /* } */ // }"
+            txo[416] = "    // sole-announcer path"
+            txo[417] = "    auto it = m_orphans.find(wtxid);"
+            txo[418] = "    if (it != m_orphans.end()) {"
+            txo[419] = "        m_orphans.erase(it);"
+            txo[420] = "    }"
+            txo[423] = "}"
+            txo[426] = "void TxOrphanageImpl::EraseTx(const Wtxid& wtxid)"
+            txo[427] = "{"
+            txo[428] = "    EraseTxInternal(wtxid);"
+            txo[429] = "    int after_call = 1;"
+            txo[430] = "}"
+
+            # PR #122 LimitOrphans: declared L464, closer mention L470, lambda inside body, cited L535
+            txo[463] = "size_t TxOrphanageImpl::LimitOrphans(unsigned int max_orphans, FastRandomContext& rng)"
+            txo[464] = "{"
+            txo[469] = "    // LimitOrphans evicts excess orphans"
+            txo[480] = "    auto pred = [&]() {"
+            txo[481] = "        return max_orphans > 0;"
+            txo[482] = "    };"
+            txo[534] = "    evicted += 1;"
+            txo[544] = "}"
+
+            boost_test = [
+                "BOOST_FIXTURE_TEST_SUITE(txorphan_tests, BasicTestingSetup)",  # 1
+                "BOOST_AUTO_TEST_CASE(test_eviction)",  # 2
+                "{",  # 3
+                "    int x = 1;",  # 4
+                "}",  # 5
+                "BOOST_AUTO_TEST_SUITE_END()",  # 6
+                "void OutsideSuiteHelper() {",  # 7
+                "    int y = 2;",  # 8
+                "}",  # 9
+            ]
+
+            py_file = [
+                "def multi_line_func(",  # 1
+                "    arg_one: int,",  # 2
+                "    arg_two: int,",  # 3
+                ") -> str:",  # 4
+                '    msg = """',  # 5
+                "col-zero line inside triple quote",  # 6
+                '"""',  # 7
+                "    return msg",  # 8
+                "",  # 9
+                "def next_py_func() -> int:",  # 10
+                "    return 42",  # 11
+            ]
+
+            head_sha = _init_repo(
+                repo,
+                {
+                    "src/node/txorphanage.cpp": "\n".join(txo) + "\n",
+                    "src/test/txorphan_tests.cpp": "\n".join(boost_test) + "\n",
+                    "test/functional/p2p_orphan.py": "\n".join(py_file) + "\n",
+                },
+            )
+
+            # True enclosing declarations must NOT be flagged
+            clean = (
+                "- `EraseTxInternal` (`src/node/txorphanage.cpp:417-421`) erases the entry.\n"
+                "- `LimitOrphans` (`src/node/txorphanage.cpp:535`) increments eviction count.\n"
+                "- `orphan_ns` (`src/node/txorphanage.cpp:25`) defines the helper.\n"
+                "- `TxOrphanageImpl` (`src/node/txorphanage.cpp:52`) stores the member.\n"
+                "- `txorphan_tests` (`src/test/txorphan_tests.cpp:4`) initializes `x`.\n"
+                "- `multi_line_func` (`test/functional/p2p_orphan.py:8`) returns message.\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            # Ended/non-enclosing declarations MUST STILL be caught (no false negatives!)
+            for review_line, expected_raw in (
+                # EraseTxInternal ended at L424; L430 is inside EraseTx
+                ("- Inside `EraseTxInternal` (`src/node/txorphanage.cpp:430`), work continues.\n", "src/node/txorphanage.cpp:430"),
+                # Bare closing brace of EraseTxInternal at L424
+                ("- `EraseTxInternal` (`src/node/txorphanage.cpp:424`) returns.\n", "src/node/txorphanage.cpp:424"),
+                # ShortFunc ended at L23; L25 is in LaterInNamespace
+                ("- Inside `ShortFunc` (`src/node/txorphanage.cpp:25`), something happens.\n", "src/node/txorphanage.cpp:25"),
+                # Single-line decl header scan on ShortFunc (L21) must NOT bleed into LaterInNamespace (L25)
+                ("- `src/node/txorphanage.cpp:21` calls `UniqueLaterSymbol`.\n", "src/node/txorphanage.cpp:21"),
+                # orphan_ns ended at L27; L30 is in OutsideNamespace
+                ("- Inside `orphan_ns` (`src/node/txorphanage.cpp:30`), sets value.\n", "src/node/txorphanage.cpp:30"),
+                # Single-line inline method InlineOneLiner does NOT enclose m_member_field at L52
+                ("- Inside `InlineOneLiner` (`src/node/txorphanage.cpp:52`), sets field.\n", "src/node/txorphanage.cpp:52"),
+                # TxOrphanageImpl class ended at L53; L55 is AfterClassFunc
+                ("- Inside `TxOrphanageImpl` (`src/node/txorphanage.cpp:55`), sets value.\n", "src/node/txorphanage.cpp:55"),
+                # IfdefLeaker ended before SiblingAfterIfdef at same indentation (even with unbalanced #ifdef braces)
+                ("- Inside `IfdefLeaker` (`src/node/txorphanage.cpp:91`), sets value.\n", "src/node/txorphanage.cpp:91"),
+                # IfdefBeforeClass ended before ClassAfterIfdef at same indentation (even with unbalanced #ifdef braces)
+                ("- Inside `IfdefBeforeClass` (`src/node/txorphanage.cpp:106`), sets value.\n", "src/node/txorphanage.cpp:106"),
+                # Boost test suite ended at BOOST_AUTO_TEST_SUITE_END (L6); L8 is OutsideSuiteHelper
+                ("- Inside `txorphan_tests` (`src/test/txorphan_tests.cpp:8`), sets value.\n", "src/test/txorphan_tests.cpp:8"),
+                # Python multi_line_func ended before next_py_func (L10); L11 is inside next_py_func
+                ("- Inside `multi_line_func` (`test/functional/p2p_orphan.py:11`), returns 42.\n", "test/functional/p2p_orphan.py:11"),
+            ):
+                issues = verify_review_citations(review_line, repo_root=repo, head_sha=head_sha)
+                self.assertEqual([i.raw_citation for i in issues], [expected_raw], msg=review_line)
+                self.assertEqual(issues[0].kind, "symbol_mismatch", msg=review_line)
+
+    def test_pr122_earlier_closed_parenthetical_anchor_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            txo = ["// pad"] * 780
+            txo[659] = "void TxOrphanageImpl::EraseForPeer(NodeId peer) {"
+            txo[660] = "    EraseTxInternal(wtxid);"
+            txo[661] = "}"
+            txo[739] = "void TxOrphanageImpl::SanityCheck() const"
+            txo[740] = "{"
+            txo[752] = "    Assert(m_peer_work_set_size == computed_size);"
+            txo[759] = "    Assert(m_reconsiderable_wtxids.size() <= m_orphans.size());"
+            txo[764] = "    Assert(m_orphans.size() >= 0);"
+            txo[769] = "}"
+
+            head_sha = _init_repo(
+                repo,
+                {"src/node/txorphanage.cpp": "\n".join(txo) + "\n"},
+            )
+
+            # 1. Exact PR #122 sentence (both backticked and unbackticked citation), nested parens,
+            #    and >140-char earlier closed parenthetical must NOT steal `EraseTxInternal()`
+            clean = (
+                "- Something happened, whereas Mutant #12 deletes `m_reconsiderable_wtxids.erase(wtxid)` "
+                "in the `handover_reconsider=true` sole-announcer path "
+                "(newly unexercised by unit tests once `EraseTxInternal()` stopped taking that branch) "
+                "and violates `SanityCheck()` (`src/node/txorphanage.cpp:753`).\n"
+                "- Something happened, whereas Mutant #12 deletes `m_reconsiderable_wtxids.erase(wtxid)` "
+                "in the `handover_reconsider=true` sole-announcer path "
+                "(newly unexercised by unit tests once `EraseTxInternal()` stopped taking that branch) "
+                "and violates `SanityCheck()` (src/node/txorphanage.cpp:753).\n"
+                "- (Outer note (inner aside once `EraseTxInternal()` changed) violates `SanityCheck()` "
+                "at `src/node/txorphanage.cpp:753`).\n"
+                "- Context (" + ("word " * 30) + "once `EraseTxInternal()` stopped taking that branch) "
+                "and violates `SanityCheck()` (`src/node/txorphanage.cpp:753`).\n"
+            )
+            self.assertEqual(verify_review_citations(clean, repo_root=repo, head_sha=head_sha), [])
+
+            # 2. Genuine intra-function symbol drifts MUST STILL be caught!
+            for drift_line in (
+                "- `SanityCheck()` checks `m_reconsiderable_wtxids` (`src/node/txorphanage.cpp:765`).\n",
+                "- `m_reconsiderable_wtxids` in `SanityCheck()` (`src/node/txorphanage.cpp:765`).\n",
+                "- `m_reconsiderable_wtxids` (the reconsiderable set) is checked in `SanityCheck()` (`src/node/txorphanage.cpp:765`).\n",
+                "- (See `SanityCheck()` checking `m_reconsiderable_wtxids` at `src/node/txorphanage.cpp:765`).\n",
+                "- 1) `SanityCheck()` checks `m_reconsiderable_wtxids` (`src/node/txorphanage.cpp:765`).\n",
+                "| Note (unclosed | `SanityCheck()` checks `m_reconsiderable_wtxids` (aside)) (`src/node/txorphanage.cpp:765`) |\n",
+                "- Check ``foo(`)`` and `m_reconsiderable_wtxids` (`src/node/txorphanage.cpp:765`).\n",
+            ):
+                issues = verify_review_citations(drift_line, repo_root=repo, head_sha=head_sha)
+                self.assertEqual(
+                    [i.raw_citation for i in issues],
+                    ["src/node/txorphanage.cpp:765"],
+                    msg=drift_line,
+                )
+                self.assertEqual(issues[0].kind, "symbol_mismatch", msg=drift_line)
+                self.assertIn(760, issues[0].suggested_lines, msg=drift_line)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,6 @@ _CITATION_RE = re.compile(
     r")(?![0-9A-Za-z_])"
 )
 _BLOCKQUOTE_FENCE_RE = re.compile(r"^([ \t]*(?:>[ \t]?)*)[ \t]*(`{3,}|~{3,})")
-_INLINE_CODE_RE = re.compile(r"`([^`\r\n]+)`")
 _QUOTED_LITERAL_RE = re.compile(r'(["\'])([^"\'\r\n]{4,80})\1')
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _CLAUSE_SPLIT_RE = re.compile(r"(?:\.[ \t]+|;[ \t]+|[ \t]+—[ \t]+|[ \t]+\|[ \t]+)")
@@ -76,14 +75,160 @@ _FILE_LIKE_CODE_RE = re.compile(
     r"(?:^|/)[A-Za-z0-9_.-]+\.(?:cpp|cc|cxx|c|h|hpp|hh|py|md|mk|cmake|sh|yml|yaml|json|toml|patch|in|txt|ts|js)\b",
     re.IGNORECASE,
 )
+_CPP_T_ATOM = r"[A-Za-z0-9_:, \t*&+./\[\]-]*"
+_CPP_T_INNER = rf"{_CPP_T_ATOM}(?:\({_CPP_T_ATOM}\){_CPP_T_ATOM})*"
+_CPP_T1 = rf"<{_CPP_T_INNER}>"
+_CPP_T2 = rf"<{_CPP_T_INNER}(?:{_CPP_T1}{_CPP_T_INNER})*>"
+_CPP_T3 = rf"<{_CPP_T_INNER}(?:{_CPP_T2}{_CPP_T_INNER})*>"
+_CPP_T4 = rf"<{_CPP_T_INNER}(?:{_CPP_T3}{_CPP_T_INNER})*>"
+_CPP_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+_CPP_P1 = r"\([^();]*\)"
+_CPP_P2 = rf"\([^();]*(?:{_CPP_P1}[^();]*)*\)"
+_CPP_BALANCED_PARENS = rf"\([^();]*(?:{_CPP_P2}[^();]*)*\)"
+_CPP_MACRO_P1 = r"\([^()]*\)"
+_CPP_MACRO_PARENS = rf"\([^()]*(?:{_CPP_MACRO_P1}[^()]*)*\)"
+_CPP_B1 = r"\{[^{}]*\}"
+_CPP_B2 = rf"\{{[^{{}}]*(?:{_CPP_B1}[^{{}}]*)*\}}"
+_CPP_TYPE_UNIT = (
+    rf"(?:decltype\([^();]*\)|(?:::)?{_CPP_IDENT}(?:{_CPP_T4})?(?:::{_CPP_IDENT}(?:{_CPP_T4})?)*)"
+)
+_CPP_RET_TYPE = (
+    rf"(?:{_CPP_TYPE_UNIT}(?:[ \t]*[*&]+)?[ \t]+)*"
+    rf"{_CPP_TYPE_UNIT}(?:[*&]+[ \t]+|[ \t]+[*&]+|[ \t]+)"
+)
+_CPP_OPERATOR_NAME = (
+    r"operator[ \t]*(?:"
+    r'\(\)|\[\]|->\*?|<<=?|>>=?|&&|\|\||\+\+|--|[+\-*/%^&|~!=<>]=?|,|""[ \t]*'
+    rf"{_CPP_IDENT}"
+    rf"|(?:new|delete)(?:[ \t]*\[\])?|[ \t]+{_CPP_TYPE_UNIT}"
+    r")"
+)
+_CPP_SCOPE_PREFIX = rf"(?:{_CPP_IDENT}(?:{_CPP_T4})?::)*"
+_CPP_CAST_GUARD = r"(?!(?:static|dynamic|reinterpret|const)_cast\b)"
+_CPP_FUNC_NAME = (
+    rf"{_CPP_SCOPE_PREFIX}{_CPP_CAST_GUARD}"
+    rf"(?:{_CPP_OPERATOR_NAME}|{_CPP_IDENT}(?:{_CPP_T4})?)"
+)
+_CPP_DTOR_NAME = rf"{_CPP_SCOPE_PREFIX}~{_CPP_IDENT}"
+_CPP_QUAL_CTOR_NAME = (
+    rf"{_CPP_SCOPE_PREFIX}(?P<ctor>{_CPP_IDENT})(?:{_CPP_T4})?::(?P=ctor)"
+)
+_CPP_CONV_OP_NAME = rf"{_CPP_SCOPE_PREFIX}{_CPP_OPERATOR_NAME}"
+_CPP_DECL_PREFIX = (
+    rf"(?:template[ \t]*{_CPP_T4}[ \t]*)?"
+    r"(?:\[\[[^\]]*\]\][ \t]*)*"
+    r'(?:(?:inline|static|virtual|constexpr|consteval|explicit|friend|constinit|extern(?:[ \t]+"C(?:\+\+)?")?)[ \t]+)*'
+)
+_CPP_NON_DECL_KW = (
+    r"(?:if|else|while|for|switch|catch|return|co_return|co_await|co_yield|"
+    r"throw|case|default|do|goto|delete|new|using|typedef|sizeof|alignof|"
+    r"static_assert|assert|Assume|Assert|requires)\b"
+)
+_CPP_NON_DECL_START_RE = re.compile(rf"^[ \t]*{_CPP_NON_DECL_KW}")
+_CPP_QUAL_ITEMS = (
+    r"(?:[ \t]*(?:"
+    r"(?:const|volatile|override|final|try)\b"
+    rf"|noexcept\b(?:[ \t]*{_CPP_BALANCED_PARENS})?"
+    rf"|[A-Z][A-Z0-9_]{{2,}}\b(?:[ \t]*{_CPP_BALANCED_PARENS})?"
+    r"|(?<!&)&&?(?!&)"
+    r"|\[\[[^\]]*\]\]"
+    r"))*"
+)
+_CPP_TRAILING_TAIL = (
+    rf"{_CPP_QUAL_ITEMS}"
+    r"(?:"
+    rf"[ \t]*(?:->|requires\b)[^{{;]*(?:{_CPP_B2}[ \t]*|\{{[ \t]*)?$"
+    rf"|[ \t]*:(?!:)[^;{{}}]*(?:{_CPP_B2}[^;{{}}]*)*(?:\{{[ \t]*)?$"
+    rf"|[ \t]*(?:{_CPP_B2}[ \t]*|\{{[ \t]*)?$"
+    r")"
+)
+_CPP_WRAPPED_PARAMS_TAIL = r"\((?:[ \t]*|(?:[^(),;]*(?:\([^();]*\)[^(),;]*)*,)+[ \t]*)$"
+_CPP_COMPLETE_PARAMS_TAIL = rf"{_CPP_BALANCED_PARENS}{_CPP_TRAILING_TAIL}"
+_CPP_INLINE_CTOR_TAIL = (
+    rf"{_CPP_BALANCED_PARENS}"
+    rf"(?:[ \t]*(?:(?:const|volatile)\b|noexcept\b(?:[ \t]*{_CPP_BALANCED_PARENS})?|[A-Z][A-Z0-9_]{{2,}}\b(?:[ \t]*{_CPP_BALANCED_PARENS})?))*"
+    r"(?:"
+    rf"[ \t]*:(?!:)[^;{{}}]*(?:{_CPP_B2}[^;{{}}]*)*(?:\{{[ \t]*)?$"
+    rf"|[ \t]*(?:{_CPP_B2}[ \t]*|\{{[ \t]*)$"
+    r")"
+)
+_CPP_ALLCAPS_MACRO_GUARD = r"(?![A-Z][A-Z0-9_]{2,}\b)"
+_BOOST_TEST_SUITE_RE = re.compile(
+    rf"^[ \t]*(?P<name>BOOST_(?:AUTO|FIXTURE)_TEST_SUITE\b[ \t]*{_CPP_MACRO_PARENS})"
+)
+_BOOST_TEST_SUITE_END_RE = re.compile(r"^[ \t]*BOOST_AUTO_TEST_SUITE_END\b")
+_BOOST_OR_FUZZ_CASE_RE = re.compile(
+    rf"^[ \t]*(?P<macro>BOOST_(?:AUTO|FIXTURE)_TEST_CASE|FUZZ_TARGET(?:_INIT)?)\b[ \t]*(?P<params>{_CPP_MACRO_PARENS})"
+)
+_PY_DEF_RE = re.compile(rf"^[ \t]*(?:async[ \t]+)?def[ \t]+(?P<name>{_CPP_IDENT})\b")
+_PY_CLASS_RE = re.compile(rf"^[ \t]*class[ \t]+(?P<name>{_CPP_IDENT})\b")
+_CPP_CONTAINER_TAIL = (
+    rf"(?:[ \t]*:(?!:)[^{{;]*(?:{_CPP_B2}[ \t]*;?|\{{[ \t]*)?$"
+    rf"|[ \t]*(?:{_CPP_B2}[ \t]*;?|\{{[ \t]*)?$)"
+)
+_CPP_CONTAINER_RE = re.compile(
+    rf"^[ \t]*(?:template[ \t]*{_CPP_T4}[ \t]*)?"
+    r"(?:class|struct|(?:inline[ \t]+)?namespace|enum(?:[ \t]+(?:class|struct))?)[ \t]+"
+    r"(?:\[\[[^\]]*\]\][ \t]*)*"
+    r"(?:[A-Z][A-Z0-9_]{2,}[ \t]+(?=(?!final\b)(?:::)?[A-Za-z_]))*"
+    rf"(?P<name>(?:::)?{_CPP_IDENT}(?:::{_CPP_IDENT})*)(?:{_CPP_T4})?"
+    r"(?:[ \t]+final\b)?"
+    rf"{_CPP_CONTAINER_TAIL}"
+)
+_CPP_FUNC_DECL_RE = re.compile(
+    rf"^[ \t]*(?!{_CPP_NON_DECL_KW}){_CPP_DECL_PREFIX}"
+    rf"(?:{_CPP_RET_TYPE}(?P<fname>{_CPP_FUNC_NAME})"
+    rf"|(?P<dtor>{_CPP_DTOR_NAME})"
+    rf"|(?P<qctor>{_CPP_QUAL_CTOR_NAME})"
+    rf"|(?P<convop>{_CPP_CONV_OP_NAME})"
+    r")"
+    rf"[ \t]*(?P<params>{_CPP_COMPLETE_PARAMS_TAIL}|{_CPP_WRAPPED_PARAMS_TAIL})"
+)
+_CPP_EXPLICIT_CTOR_RE = re.compile(
+    rf"^[ \t]*(?!{_CPP_NON_DECL_KW})(?:template[ \t]*{_CPP_T4}[ \t]*)?"
+    r"(?:\[\[[^\]]*\]\][ \t]*)*"
+    r"(?:(?:inline|constexpr|consteval)[ \t]+)*"
+    r"explicit[ \t]+"
+    rf"(?P<name>{_CPP_IDENT})[ \t]*(?P<params>{_CPP_COMPLETE_PARAMS_TAIL}|{_CPP_WRAPPED_PARAMS_TAIL})"
+)
+_CPP_UNQUAL_CTOR_RE = re.compile(
+    rf"^[ \t]*(?!{_CPP_NON_DECL_KW})(?:template[ \t]*{_CPP_T4}[ \t]*)?"
+    r"(?:\[\[[^\]]*\]\][ \t]*)*"
+    r"(?:(?:inline|constexpr|consteval|explicit)[ \t]+)*"
+    rf"{_CPP_ALLCAPS_MACRO_GUARD}(?P<name>{_CPP_IDENT})[ \t]*(?P<params>{_CPP_INLINE_CTOR_TAIL})"
+)
+_CPP_SPLIT_METHOD_RE = re.compile(
+    rf"^[ \t]*(?!{_CPP_NON_DECL_KW})"
+    rf"(?P<name>(?:{_CPP_IDENT}(?:{_CPP_T4})?::)+(?:{_CPP_OPERATOR_NAME}|{_CPP_IDENT}(?:{_CPP_T4})?)"
+    rf"|{_CPP_CAST_GUARD}{_CPP_ALLCAPS_MACRO_GUARD}(?:{_CPP_OPERATOR_NAME}|{_CPP_IDENT}(?:{_CPP_T4})?))"
+    rf"[ \t]*(?P<params>{_CPP_COMPLETE_PARAMS_TAIL}|{_CPP_WRAPPED_PARAMS_TAIL})"
+)
+_CPP_STANDALONE_RET_TYPE_RE = re.compile(
+    rf"^[ \t]*(?!{_CPP_NON_DECL_KW}){_CPP_DECL_PREFIX}"
+    rf"(?:{_CPP_TYPE_UNIT}(?:[ \t]*[*&]+)?[ \t]+)*"
+    rf"{_CPP_TYPE_UNIT}(?:[ \t]*[*&]+)?[ \t]*$"
+)
+_CPP_EXTS: tuple[str, ...] = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx")
 _DECL_HEADER_RE = re.compile(
     r"^[ \t]*(?:"
     r"BOOST_(?:AUTO|FIXTURE)_TEST_(?:CASE|SUITE)\b"
     r"|FUZZ_TARGET(?:_INIT)?\b"
     r"|(?:async[ \t]+)?def[ \t]+[A-Za-z_]"
-    r"|(?:class|struct|namespace|enum(?:\s+class)?)[ \t]+[A-Za-z_]"
-    r"|(?:template\s*<[^>]*>\s*)?(?:(?:inline|static|virtual|constexpr|explicit|friend|extern)\s+)*"
-    r"[A-Za-z_~][A-Za-z0-9_:<>*&\s]+\([^;]*\)\s*(?:const\b|noexcept\b|override\b|final\b|->\s*[^{;]+)*\s*\{?[ \t]*$"
+    rf"|class[ \t]+{_CPP_IDENT}[ \t]*(?:\([^)]*\))?[ \t]*:"
+    rf"|(?:template[ \t]*{_CPP_T4}[ \t]*)?"
+    r"(?:class|struct|(?:inline[ \t]+)?namespace|enum(?:[ \t]+(?:class|struct))?)[ \t]+"
+    r"(?:\[\[[^\]]*\]\][ \t]*)*"
+    r"(?:[A-Z][A-Z0-9_]{2,}[ \t]+(?=(?!final\b)(?:::)?[A-Za-z_]))*"
+    rf"(?:::)?{_CPP_IDENT}(?:::{_CPP_IDENT})*(?:{_CPP_T4})?"
+    rf"(?:[ \t]+final\b)?{_CPP_CONTAINER_TAIL}"
+    rf"|(?!{_CPP_NON_DECL_KW}){_CPP_DECL_PREFIX}"
+    rf"(?:{_CPP_RET_TYPE}{_CPP_FUNC_NAME}|{_CPP_DTOR_NAME}|{_CPP_QUAL_CTOR_NAME}|{_CPP_CONV_OP_NAME})"
+    rf"[ \t]*(?:{_CPP_COMPLETE_PARAMS_TAIL}|{_CPP_WRAPPED_PARAMS_TAIL})"
+    rf"|(?!{_CPP_NON_DECL_KW})(?:template[ \t]*{_CPP_T4}[ \t]*)?(?:\[\[[^\]]*\]\][ \t]*)*"
+    rf"(?:(?:inline|constexpr|consteval)[ \t]+)*explicit[ \t]+{_CPP_IDENT}[ \t]*"
+    rf"(?:{_CPP_COMPLETE_PARAMS_TAIL}|{_CPP_WRAPPED_PARAMS_TAIL})"
+    rf"|(?!{_CPP_NON_DECL_KW})(?:template[ \t]*{_CPP_T4}[ \t]*)?(?:\[\[[^\]]*\]\][ \t]*)*"
+    rf"(?:(?:inline|constexpr|consteval|explicit)[ \t]+)*{_CPP_ALLCAPS_MACRO_GUARD}{_CPP_IDENT}[ \t]*{_CPP_INLINE_CTOR_TAIL}"
     r")"
 )
 _DIFF_FILE_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
@@ -250,6 +395,16 @@ class CitationIssue:
 class _Anchor:
     text: str
     is_literal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _DeclHeaderInfo:
+    kind: Literal["cpp_func", "cpp_container", "boost_suite", "py_block"]
+    decl_name: str
+    header_line: int
+    body_open_line: int
+    body_open_col: int
+    is_closed_inline: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,6 +587,97 @@ def _is_distinctive_identifier(token: str) -> bool:
     return False
 
 
+def _find_inline_code_spans(text: str) -> list[tuple[int, int, str]]:
+    """Extract CommonMark single- or multi-backtick inline code spans in O(N) time."""
+    if "`" not in text:
+        return []
+    runs: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "`":
+            j = i + 1
+            while j < n and text[j] == "`":
+                j += 1
+            runs.append((i, j - i))
+            i = j
+        else:
+            i += 1
+    by_len: dict[int, list[int]] = {}
+    for r_idx, (_, r_len) in enumerate(runs):
+        by_len.setdefault(r_len, []).append(r_idx)
+    pos_ptr: dict[int, int] = {r_len: 0 for r_len in by_len}
+    spans: list[tuple[int, int, str]] = []
+    r_idx = 0
+    num_runs = len(runs)
+    while r_idx < num_runs:
+        start, k = runs[r_idx]
+        idx_list = by_len[k]
+        ptr = pos_ptr[k]
+        while ptr < len(idx_list) and idx_list[ptr] <= r_idx:
+            ptr += 1
+        pos_ptr[k] = ptr
+        if ptr < len(idx_list):
+            close_r_idx = idx_list[ptr]
+            close_start, _ = runs[close_r_idx]
+            inner = text[start + k : close_start]
+            if "\r" not in inner and "\n" not in inner:
+                spans.append((start, close_start + k, inner))
+                pos_ptr[k] = ptr + 1
+                r_idx = close_r_idx + 1
+                continue
+        r_idx += 1
+    return spans
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Replace CommonMark inline code spans with spaces while preserving surrounding prose."""
+    spans = _find_inline_code_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    last = 0
+    for sp_start, sp_end, _ in spans:
+        parts.append(text[last:sp_start])
+        parts.append(" ")
+        last = sp_end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _find_prose_paren_spans(
+    line: str,
+    code_spans: list[tuple[int, int, str]],
+) -> list[tuple[int, int]]:
+    """Return [(open_idx, close_idx_exclusive), ...] for balanced prose (...) outside inline code spans."""
+    if "(" not in line or ")" not in line:
+        return []
+    spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    cs_idx = 0
+    num_cs = len(code_spans)
+    i = 0
+    n = len(line)
+    while i < n:
+        while cs_idx < num_cs and code_spans[cs_idx][1] <= i:
+            cs_idx += 1
+        if cs_idx < num_cs and code_spans[cs_idx][0] <= i < code_spans[cs_idx][1]:
+            i = code_spans[cs_idx][1]
+            continue
+        ch = line[i]
+        if ch == "|":
+            # Never pair parentheses across Markdown table column boundaries.
+            stack.clear()
+        elif ch == "(":
+            stack.append(i)
+        elif ch == ")":
+            if stack:
+                open_idx = stack.pop()
+                spans.append((open_idx, i + 1))
+        i += 1
+    return spans
+
+
 def _extract_anchors_from_code_spans(
     code_spans: list[tuple[int, int, str]],
     clause_start: int,
@@ -442,6 +688,7 @@ def _extract_anchors_from_code_spans(
     prev_grp_end: int = -1,
     next_grp_start: int = -1,
     line: str = "",
+    prose_paren_spans: list[tuple[int, int]] | None = None,
 ) -> tuple[_Anchor, ...]:
     """Extract verifiable code symbol and quoted string anchors from pre-parsed full-line code spans."""
     anchors: list[_Anchor] = []
@@ -451,6 +698,18 @@ def _extract_anchors_from_code_spans(
         if sp_start < clause_start or sp_end > clause_end:
             continue
         if exclude_start >= 0 and sp_start < exclude_end and sp_end > exclude_start:
+            continue
+        # Skip anchors inside an earlier closed prose parenthetical `(...)` that ended before
+        # this citation group (so asides like "(once `EraseTxInternal()` stopped...)" do not
+        # leak into a subsequent citation outside that parenthetical).
+        if (
+            exclude_start >= 0
+            and prose_paren_spans
+            and any(
+                p_open <= sp_start and sp_end <= p_close and p_close <= exclude_start
+                for p_open, p_close in prose_paren_spans
+            )
+        ):
             continue
         # Between two adjacent citation groups, avoid stealing anchors that belong to the neighbor.
         if (
@@ -464,8 +723,8 @@ def _extract_anchors_from_code_spans(
             if dist_to_next < dist_to_cur:
                 continue
             if line:
-                left_prose = _INLINE_CODE_RE.sub(" ", line[exclude_end:sp_start])
-                right_prose = _INLINE_CODE_RE.sub(" ", line[sp_end:next_grp_start])
+                left_prose = _strip_inline_code_spans(line[exclude_end:sp_start])
+                right_prose = _strip_inline_code_spans(line[sp_end:next_grp_start])
                 if re.search(r"[A-Za-z0-9_)\]]+[^,]*,", left_prose) and "," not in right_prose:
                     continue
         if (
@@ -483,8 +742,8 @@ def _extract_anchors_from_code_spans(
             ):
                 continue
             if line:
-                left_prose = _INLINE_CODE_RE.sub(" ", line[prev_grp_end:sp_start])
-                right_prose = _INLINE_CODE_RE.sub(" ", line[sp_end:exclude_start])
+                left_prose = _strip_inline_code_spans(line[prev_grp_end:sp_start])
+                right_prose = _strip_inline_code_spans(line[sp_end:exclude_start])
                 if "," not in left_prose and re.search(r",\s*[A-Za-z]", right_prose):
                     continue
         code = raw_code.strip()
@@ -527,7 +786,7 @@ def _extract_anchors_from_code_spans(
 
 def _extract_anchors_from_clause(clause: str) -> tuple[_Anchor, ...]:
     """Extract verifiable code symbol and quoted string anchors from inline code spans."""
-    spans = [(m.start(), m.end(), m.group(1)) for m in _INLINE_CODE_RE.finditer(clause)]
+    spans = _find_inline_code_spans(clause)
     return _extract_anchors_from_code_spans(spans, 0, len(clause))
 
 
@@ -571,9 +830,9 @@ def _citation_group_bounds(line: str, grp_matches: list[re.Match[str]]) -> tuple
     """Return [start, end) of a citation group on `line`, including immediately enclosing backticks."""
     g_s = grp_matches[0].start()
     g_e = grp_matches[-1].end()
-    if g_s > 0 and line[g_s - 1] == "`":
+    while g_s > 0 and line[g_s - 1] == "`":
         g_s -= 1
-    if g_e < len(line) and line[g_e] == "`":
+    while g_e < len(line) and line[g_e] == "`":
         g_e += 1
     return g_s, g_e
 
@@ -639,9 +898,10 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
         if not matches:
             continue
 
-        # Parse inline code spans once on the full line so clause slicing can never
-        # split a backtick pair and invert subsequent inline code spans.
-        line_code_spans = [(m.start(), m.end(), m.group(1)) for m in _INLINE_CODE_RE.finditer(line)]
+        # Parse inline code spans and prose parentheticals once on the full line so clause
+        # slicing can never split a backtick pair or truncate an enclosing `(...)` aside.
+        line_code_spans = _find_inline_code_spans(line)
+        line_paren_spans = _find_prose_paren_spans(line, line_code_spans)
 
         # Group contiguous same-file citations separated only by conjunctions ("and", ",", "/")
         # so e.g. "`src/init.cpp:801-813` and `src/init.cpp:809` for `SoftSetBoolArg`" share anchors.
@@ -733,6 +993,7 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                 prev_grp_end=prev_competitor_end,
                 next_grp_start=next_competitor_start,
                 line=line,
+                prose_paren_spans=line_paren_spans,
             )
 
             rel_path_grp = grp[0].group("path")
@@ -788,6 +1049,747 @@ def _extract_citations_with_context(review_markdown: str) -> list[_ParsedCitatio
                 )
 
     return parsed
+
+
+def _line_indent(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def _is_raw_string_start(text: str, idx: int) -> str | None:
+    """If `text[idx:]` starts a C++11 raw string literal (`R"delim(`), return `delim`, else None."""
+    n = len(text)
+    if text[idx] != "R" or idx + 1 >= n or text[idx + 1] != '"':
+        return None
+    if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] == "_"):
+        # Allow standard string literal prefixes: u8R", uR", UR", LR"
+        if idx >= 2 and text[idx - 2 : idx] == "u8":
+            if idx > 2 and (text[idx - 3].isalnum() or text[idx - 3] == "_"):
+                return None
+        elif text[idx - 1] in ("u", "U", "L"):
+            if idx > 1 and (text[idx - 2].isalnum() or text[idx - 2] == "_"):
+                return None
+        else:
+            return None
+    paren_idx = text.find("(", idx + 2, min(n, idx + 19))
+    if paren_idx == -1:
+        return None
+    delim = text[idx + 2 : paren_idx]
+    if any(ch.isspace() or ch in ("\\", "(", ")", '"') for ch in delim):
+        return None
+    return delim
+
+
+def _strip_cpp_line_comment(line: str) -> str:
+    """Strip C++ `//...` comments and same-line `/* ... */` comments outside literals."""
+    if "//" not in line and "/*" not in line:
+        return line
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "/" and i + 1 < n:
+            nxt = line[i + 1]
+            if nxt == "/":
+                break
+            if nxt == "*":
+                end = line.find("*/", i + 2)
+                if end == -1:
+                    break
+                out.append(" " * (end + 2 - i))
+                i = end + 2
+                continue
+        delim = _is_raw_string_start(line, i)
+        if delim is not None:
+            marker = f"){delim}\""
+            start_body = i + 2 + len(delim) + 1
+            end = line.find(marker, start_body)
+            if end == -1:
+                out.append(line[i:])
+                break
+            end_tok = end + len(marker)
+            out.append(line[i:end_tok])
+            i = end_tok
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if line[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif line[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(line[i:j])
+            i = j
+            continue
+        if ch.isdigit() and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            j = i + 1
+            while j < n and (line[j].isalnum() or line[j] in ("'", "_", ".")):
+                j += 1
+            out.append(line[i:j])
+            i = j
+            continue
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if line[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif line[j] == "'":
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(line[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _iter_cpp_code_chars(
+    text: str,
+    start_col: int,
+    in_block_comment: bool,
+    raw_string_delim: str | None,
+) -> tuple[list[tuple[int, str]], bool, str | None]:
+    """Extract (col, char) code tokens on a C++ line, skipping comments, strings, chars, and digit separators."""
+    tokens: list[tuple[int, str]] = []
+    i = start_col
+    n = len(text)
+    while i < n:
+        if in_block_comment:
+            end = text.find("*/", i)
+            if end == -1:
+                break
+            in_block_comment = False
+            i = end + 2
+            continue
+        if raw_string_delim is not None:
+            marker = f"){raw_string_delim}\""
+            end = text.find(marker, i)
+            if end == -1:
+                break
+            raw_string_delim = None
+            i = end + len(marker)
+            continue
+        ch = text[i]
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                break
+            if nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+        delim = _is_raw_string_start(text, i)
+        if delim is not None:
+            raw_string_delim = delim
+            i = i + 2 + len(delim) + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch.isdigit() and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            tokens.append((i, ch))
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in ("'", "_", ".")):
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == "'":
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        tokens.append((i, ch))
+        i += 1
+    return tokens, in_block_comment, raw_string_delim
+
+
+def _find_cpp_body_brace(
+    file_lines: list[str],
+    start_idx: int,
+    start_col: int,
+    *,
+    is_container: bool,
+    max_lookahead: int = 40,
+) -> tuple[int, int, bool] | None:
+    """Find the body-opening `{` for a C++ declaration starting at `(start_idx, start_col)`.
+
+    Returns `(body_open_line_1based, body_open_col_0based, is_closed_inline)` or `None` if the
+    declaration is a prototype/statement ending in `;` or fails to open a `{` block.
+    """
+    end_idx = min(len(file_lines), start_idx + max_lookahead)
+    in_block_comment = False
+    raw_string_delim: str | None = None
+    in_params = not is_container
+    params_paren_depth = 0
+    params_brace_depth = 0
+    in_init_list = False
+    in_requires = False
+    paren_depth = 0
+    bracket_depth = 0
+    skip_brace_depth = 0
+    last_sig_char = ")" if not is_container else ""
+
+    for line_idx in range(start_idx, end_idx):
+        raw_line = file_lines[line_idx]
+        if line_idx > start_idx and not in_block_comment and raw_string_delim is None:
+            if raw_line.lstrip().startswith("#"):
+                continue
+        col0 = start_col if line_idx == start_idx else 0
+        tokens, in_block_comment, raw_string_delim = _iter_cpp_code_chars(
+            raw_line,
+            col0,
+            in_block_comment,
+            raw_string_delim,
+        )
+        t_idx = 0
+        num_tokens = len(tokens)
+        while t_idx < num_tokens:
+            col, ch = tokens[t_idx]
+            if in_params:
+                if ch == "(":
+                    params_paren_depth += 1
+                elif ch == ")":
+                    params_paren_depth -= 1
+                    if params_paren_depth == 0:
+                        in_params = False
+                        last_sig_char = ")"
+                    elif params_paren_depth < 0:
+                        return None
+                elif ch == "{":
+                    params_brace_depth += 1
+                elif ch == "}":
+                    params_brace_depth = max(0, params_brace_depth - 1)
+                elif ch == ";" and params_brace_depth == 0:
+                    return None
+                t_idx += 1
+                continue
+
+            if skip_brace_depth > 0:
+                if ch == "{":
+                    skip_brace_depth += 1
+                elif ch == "}":
+                    skip_brace_depth -= 1
+                    if skip_brace_depth == 0:
+                        last_sig_char = "}"
+                t_idx += 1
+                continue
+
+            if ch == "(":
+                paren_depth += 1
+                last_sig_char = "("
+                t_idx += 1
+                continue
+            if ch == ")":
+                if paren_depth == 0:
+                    return None
+                paren_depth -= 1
+                last_sig_char = ")"
+                t_idx += 1
+                continue
+            if ch == "[":
+                if in_init_list and paren_depth == 0 and bracket_depth == 0:
+                    return None
+                bracket_depth += 1
+                last_sig_char = "["
+                t_idx += 1
+                continue
+            if ch == "]":
+                if bracket_depth == 0:
+                    return None
+                bracket_depth -= 1
+                last_sig_char = "]"
+                t_idx += 1
+                continue
+            if paren_depth > 0 or bracket_depth > 0:
+                t_idx += 1
+                continue
+
+            if ch == ";":
+                return None
+            if (
+                not is_container
+                and not in_init_list
+                and ch == "r"
+                and raw_line[col : col + 8] == "requires"
+                and (col == 0 or not (raw_line[col - 1].isalnum() or raw_line[col - 1] == "_"))
+                and (
+                    col + 8 >= len(raw_line)
+                    or not (raw_line[col + 8].isalnum() or raw_line[col + 8] == "_")
+                )
+            ):
+                in_requires = True
+            if (
+                not is_container
+                and ch == ":"
+                and t_idx + 1 < num_tokens
+                and tokens[t_idx + 1][1] == ":"
+                and tokens[t_idx + 1][0] == col + 1
+            ):
+                last_sig_char = ":"
+                t_idx += 2
+                continue
+            if not is_container and not in_requires and ch == ":":
+                in_init_list = True
+                last_sig_char = ":"
+                t_idx += 1
+                continue
+            if ch == "{":
+                if in_init_list and (last_sig_char.isalnum() or last_sig_char in ("_", ">")):
+                    skip_brace_depth = 1
+                    t_idx += 1
+                    continue
+                # Found body-opening `{`; check if it closes on this exact same line.
+                depth = 1
+                is_closed_inline = False
+                for _, rem_ch in tokens[t_idx + 1 :]:
+                    if rem_ch == "{":
+                        depth += 1
+                    elif rem_ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            is_closed_inline = True
+                            break
+                return (line_idx + 1, col, is_closed_inline)
+            if ch == "}":
+                return None
+            if not is_container and not in_init_list and not in_requires and ch in ("=", "?", "|"):
+                return None
+            if not ch.isspace():
+                last_sig_char = ch
+            t_idx += 1
+
+    return None
+
+
+def _find_python_header_end(
+    file_lines: list[str],
+    start_idx: int,
+    max_lookahead: int = 25,
+) -> tuple[int, bool] | None:
+    """Find the `:` ending a Python `def`/`class` header. Returns `(open_line_1based, is_closed_inline)`."""
+    end_idx = min(len(file_lines), start_idx + max_lookahead)
+    depth = 0
+    for line_idx in range(start_idx, end_idx):
+        text = file_lines[line_idx]
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "#":
+                break
+            if ch in ("'", '"'):
+                quote = ch
+                if text[i : i + 3] == quote * 3:
+                    end_q = text.find(quote * 3, i + 3)
+                    if end_q == -1:
+                        break
+                    i = end_q + 3
+                    continue
+                i += 1
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        i += 2
+                    elif text[i] == quote:
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                continue
+            if ch in ("(", "[", "{"):
+                depth += 1
+            elif ch in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                rest = text[i + 1 :]
+                hash_idx = rest.find("#")
+                if hash_idx != -1:
+                    rest = rest[:hash_idx]
+                return (line_idx + 1, bool(rest.strip()))
+            i += 1
+    return None
+
+
+def _inspect_decl_header(
+    file_lines: list[str],
+    line_idx: int,
+    rel_path: str,
+) -> _DeclHeaderInfo | None:
+    """Inspect whether `file_lines[line_idx]` starts a body-opening declaration header."""
+    if line_idx < 0 or line_idx >= len(file_lines):
+        return None
+    raw_line = file_lines[line_idx]
+    is_python_file = rel_path.endswith(".py")
+    is_cpp_file = rel_path.endswith(_CPP_EXTS)
+
+    if not is_cpp_file:
+        m_py_def = _PY_DEF_RE.match(raw_line)
+        if m_py_def is not None:
+            py_end = _find_python_header_end(file_lines, line_idx)
+            if py_end is None:
+                return None
+            return _DeclHeaderInfo(
+                kind="py_block",
+                decl_name=m_py_def.group("name"),
+                header_line=line_idx + 1,
+                body_open_line=py_end[0],
+                body_open_col=-1,
+                is_closed_inline=py_end[1],
+            )
+
+    if is_python_file:
+        m_py_cls = _PY_CLASS_RE.match(raw_line)
+        if m_py_cls is None:
+            return None
+        py_end = _find_python_header_end(file_lines, line_idx)
+        if py_end is None:
+            return None
+        return _DeclHeaderInfo(
+            kind="py_block",
+            decl_name=m_py_cls.group("name"),
+            header_line=line_idx + 1,
+            body_open_line=py_end[0],
+            body_open_col=-1,
+            is_closed_inline=py_end[1],
+        )
+
+    cleaned = _strip_cpp_line_comment(raw_line)
+    if not cleaned.strip():
+        return None
+
+    m_suite = _BOOST_TEST_SUITE_RE.match(cleaned)
+    if m_suite is not None:
+        return _DeclHeaderInfo(
+            kind="boost_suite",
+            decl_name=m_suite.group("name"),
+            header_line=line_idx + 1,
+            body_open_line=line_idx + 1,
+            body_open_col=-1,
+            is_closed_inline=False,
+        )
+
+    m_case = _BOOST_OR_FUZZ_CASE_RE.match(cleaned)
+    if m_case is not None:
+        brace_info = _find_cpp_body_brace(
+            file_lines,
+            line_idx,
+            m_case.start("params"),
+            is_container=False,
+        )
+        if brace_info is None:
+            return None
+        macro = m_case.group("macro")
+        params_txt = m_case.group("params")
+        first_arg = params_txt[1:-1].split(",", 1)[0].strip()
+        case_decl_name = f"{macro}({first_arg})" if macro.startswith("FUZZ_TARGET") else f"{macro}{params_txt}"
+        return _DeclHeaderInfo(
+            kind="cpp_func",
+            decl_name=case_decl_name,
+            header_line=line_idx + 1,
+            body_open_line=brace_info[0],
+            body_open_col=brace_info[1],
+            is_closed_inline=brace_info[2],
+        )
+
+    m_cont = _CPP_CONTAINER_RE.match(cleaned)
+    if m_cont is not None:
+        brace_info = _find_cpp_body_brace(
+            file_lines,
+            line_idx,
+            m_cont.end("name"),
+            is_container=True,
+        )
+        if brace_info is None:
+            return None
+        return _DeclHeaderInfo(
+            kind="cpp_container",
+            decl_name=m_cont.group("name"),
+            header_line=line_idx + 1,
+            body_open_line=brace_info[0],
+            body_open_col=brace_info[1],
+            is_closed_inline=brace_info[2],
+        )
+
+    if _CPP_NON_DECL_START_RE.match(cleaned):
+        return None
+
+    def _prev_nonblank_code_line() -> tuple[int, str]:
+        p_idx = line_idx - 1
+        while p_idx >= 0:
+            p_clean = _strip_cpp_line_comment(file_lines[p_idx]).strip()
+            if p_clean:
+                return p_idx, p_clean
+            p_idx -= 1
+        return -1, ""
+
+    decl_name = ""
+    params_col = -1
+    m_func = _CPP_FUNC_DECL_RE.match(cleaned)
+    if m_func is not None:
+        decl_name = (
+            m_func.group("fname")
+            or m_func.group("dtor")
+            or m_func.group("qctor")
+            or m_func.group("convop")
+            or ""
+        )
+        params_col = m_func.start("params")
+    else:
+        m_exp = _CPP_EXPLICIT_CTOR_RE.match(cleaned)
+        if m_exp is not None:
+            decl_name = m_exp.group("name")
+            params_col = m_exp.start("params")
+        else:
+            m_ctor = _CPP_UNQUAL_CTOR_RE.match(cleaned)
+            if m_ctor is not None:
+                _, prev_clean = _prev_nonblank_code_line()
+                if not prev_clean.endswith((":", ",", "?")):
+                    decl_name = m_ctor.group("name")
+                    params_col = m_ctor.start("params")
+            if not decl_name:
+                m_split = _CPP_SPLIT_METHOD_RE.match(cleaned)
+                if m_split is not None and line_idx > 0:
+                    prev_idx, prev_clean = _prev_nonblank_code_line()
+                    if (
+                        prev_idx >= 0
+                        and _line_indent(file_lines[prev_idx]) <= _line_indent(raw_line)
+                        and _CPP_STANDALONE_RET_TYPE_RE.match(prev_clean)
+                    ):
+                        decl_name = m_split.group("name")
+                        params_col = m_split.start("params")
+
+    if not decl_name or params_col < 0:
+        return None
+
+    brace_info = _find_cpp_body_brace(
+        file_lines,
+        line_idx,
+        params_col,
+        is_container=False,
+    )
+    if brace_info is None:
+        return None
+    return _DeclHeaderInfo(
+        kind="cpp_func",
+        decl_name=decl_name,
+        header_line=line_idx + 1,
+        body_open_line=brace_info[0],
+        body_open_col=brace_info[1],
+        is_closed_inline=brace_info[2],
+    )
+
+
+def _advance_python_triple_quote_state(line: str, active_delim: str | None) -> str | None:
+    """Update triple-quoted string state across a Python source line."""
+    i = 0
+    n = len(line)
+    while i < n:
+        if active_delim is not None:
+            end = line.find(active_delim, i)
+            if end == -1:
+                return active_delim
+            # Ensure closing delimiter is not escaped by an odd run of backslashes
+            bs = 0
+            k = end - 1
+            while k >= i and line[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 1:
+                i = end + 1
+                continue
+            active_delim = None
+            i = end + 3
+            continue
+        ch = line[i]
+        if ch == "#":
+            break
+        if ch in ("'", '"'):
+            if line[i : i + 3] == ch * 3:
+                active_delim = ch * 3
+                i += 3
+                continue
+            i += 1
+            while i < n:
+                if line[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif line[i] == ch:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        i += 1
+    return active_delim
+
+
+def _find_decl_block_end(
+    file_lines: list[str],
+    decl: _DeclHeaderInfo,
+    rel_path: str,
+    max_line: int,
+) -> int:
+    """Return the 1-based closing line of `decl` (capped at `max_line`)."""
+    cap = min(len(file_lines), max_line)
+    if decl.is_closed_inline or decl.body_open_line >= cap:
+        return min(cap, decl.body_open_line)
+
+    if decl.kind == "boost_suite":
+        decl_indent = _line_indent(file_lines[decl.header_line - 1])
+        for ln in range(decl.header_line + 1, cap + 1):
+            cleaned = _strip_cpp_line_comment(file_lines[ln - 1])
+            if _BOOST_TEST_SUITE_END_RE.match(cleaned):
+                return ln
+            if _BOOST_TEST_SUITE_RE.match(cleaned) and _line_indent(file_lines[ln - 1]) <= decl_indent:
+                return ln - 1
+        return cap
+
+    if decl.kind == "py_block":
+        decl_indent = _line_indent(file_lines[decl.header_line - 1])
+        triple_delim: str | None = None
+        for ln in range(decl.body_open_line + 1, cap + 1):
+            raw = file_lines[ln - 1]
+            if triple_delim is None:
+                stripped = raw.lstrip()
+                if stripped and not stripped.startswith("#"):
+                    if _line_indent(raw) <= decl_indent:
+                        return ln - 1
+            triple_delim = _advance_python_triple_quote_state(raw, triple_delim)
+        return cap
+
+    # Brace-delimited C++ function or container
+    decl_indent = _line_indent(file_lines[decl.header_line - 1])
+    depth = 0
+    in_block_comment = False
+    raw_string_delim: str | None = None
+    for ln in range(decl.body_open_line, cap + 1):
+        raw = file_lines[ln - 1]
+        if (
+            decl.kind == "cpp_func"
+            and ln > decl.body_open_line
+            and not in_block_comment
+            and raw_string_delim is None
+        ):
+            stripped = raw.lstrip()
+            if (
+                stripped
+                and not stripped.startswith(("#", "//", "/*", "{", "}"))
+                and _line_indent(raw) <= decl_indent
+            ):
+                if _BOOST_TEST_SUITE_END_RE.match(_strip_cpp_line_comment(raw)):
+                    return ln - 1
+                other = _inspect_decl_header(file_lines, ln - 1, rel_path)
+                if other is not None and other.kind in ("cpp_func", "cpp_container", "boost_suite"):
+                    return ln - 1
+
+        col0 = decl.body_open_col if ln == decl.body_open_line else 0
+        tokens, in_block_comment, raw_string_delim = _iter_cpp_code_chars(
+            raw,
+            col0,
+            in_block_comment,
+            raw_string_delim,
+        )
+        for _, ch in tokens:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return ln
+    return cap
+
+
+def _decl_encloses_line(
+    file_lines: list[str],
+    decl: _DeclHeaderInfo,
+    target_line: int,
+    rel_path: str,
+) -> Literal["enclosed", "off_by_one", "not_enclosed"]:
+    """Check whether `decl` truly encloses `target_line` (1-based)."""
+    if target_line <= decl.header_line:
+        return "not_enclosed"
+
+    if decl.kind in ("cpp_func", "cpp_container"):
+        if target_line <= decl.body_open_line:
+            first_cited_stripped = _strip_cpp_line_comment(file_lines[target_line - 1]).strip()
+            if first_cited_stripped in ("{", "{}", "{ }", "const", "noexcept", "override", "final"):
+                return "off_by_one"
+            return "enclosed"
+        if decl.is_closed_inline:
+            return "not_enclosed"
+
+        block_end = _find_decl_block_end(file_lines, decl, rel_path, target_line)
+        if block_end < target_line:
+            return "not_enclosed"
+        # Check if the block closed on `target_line` itself and `target_line` is just a bare `}` / `};`
+        if block_end == target_line:
+            first_cited_stripped = _strip_cpp_line_comment(file_lines[target_line - 1]).strip()
+            if first_cited_stripped in ("}", "};"):
+                return "not_enclosed"
+        return "enclosed"
+
+    if decl.kind == "boost_suite":
+        block_end = _find_decl_block_end(file_lines, decl, rel_path, target_line)
+        if block_end < target_line:
+            return "not_enclosed"
+        if block_end == target_line and _BOOST_TEST_SUITE_END_RE.match(
+            _strip_cpp_line_comment(file_lines[target_line - 1])
+        ):
+            return "not_enclosed"
+        return "enclosed"
+
+    # Python `def` / `class`
+    if target_line <= decl.body_open_line:
+        return "enclosed"
+    if decl.is_closed_inline:
+        return "not_enclosed"
+    block_end = _find_decl_block_end(file_lines, decl, rel_path, target_line)
+    return "enclosed" if block_end >= target_line else "not_enclosed"
+
+
+def _has_enclosing_declaration(
+    file_lines: list[str],
+    anchor: _Anchor,
+    match_lines: list[int],
+    spans: tuple[tuple[int, int], ...],
+    rel_path: str,
+) -> bool:
+    """Return True if any occurrence in `match_lines` is a declaration header naming `anchor` that encloses a cited span."""
+    if anchor.is_literal:
+        return False
+    for s_ln, _e_ln in spans:
+        for cand_ln in reversed(match_lines):
+            if cand_ln >= s_ln:
+                continue
+            decl_info = _inspect_decl_header(file_lines, cand_ln - 1, rel_path)
+            if decl_info is None:
+                continue
+            if not _anchor_matches_line(anchor, decl_info.decl_name):
+                continue
+            status = _decl_encloses_line(file_lines, decl_info, s_ln, rel_path)
+            if status == "off_by_one":
+                break
+            if status == "enclosed":
+                return True
+    return False
 
 
 def _anchor_matches_line(anchor: _Anchor, line_text: str) -> bool:
@@ -975,16 +1977,24 @@ def verify_review_citations(
         # Single-line declaration header citing a symbol used inside that block/test body
         matched_decl_body = False
         for s_ln, e_ln in cit.spans:
-            if s_ln == e_ln and _DECL_HEADER_RE.match(file_lines[s_ln - 1]):
-                body_end = min(total_lines, s_ln + 60)
-                body_slice = file_lines[s_ln:body_end]
-                if any(
-                    _anchor_matches_line(anchor, ln_text)
-                    for anchor in cit.anchors
-                    for ln_text in body_slice
-                ):
-                    matched_decl_body = True
-                    break
+            if s_ln == e_ln:
+                decl_info = _inspect_decl_header(file_lines, s_ln - 1, cit.rel_path)
+                if decl_info is not None:
+                    body_end = _find_decl_block_end(
+                        file_lines,
+                        decl_info,
+                        cit.rel_path,
+                        min(total_lines, s_ln + 60),
+                    )
+                    if body_end > s_ln:
+                        body_slice = file_lines[s_ln:body_end]
+                        if any(
+                            _anchor_matches_line(anchor, ln_text)
+                            for anchor in cit.anchors
+                            for ln_text in body_slice
+                        ):
+                            matched_decl_body = True
+                            break
         if matched_decl_body:
             continue
 
@@ -1029,14 +2039,8 @@ def verify_review_citations(
 
             # Exempt enclosing function/class/namespace declaration headers above the cited body line,
             # EXCEPT an off-by-1 citation that starts on a bare opening brace directly under the signature.
-            if nearest < cit.start_line and _DECL_HEADER_RE.match(file_lines[nearest - 1]):
-                first_cited_stripped = file_lines[cit.start_line - 1].strip()
-                is_off_by_one_brace = (
-                    cit.start_line == nearest + 1
-                    and first_cited_stripped in ("{", "const", "noexcept", "override", "final")
-                )
-                if not is_off_by_one_brace:
-                    continue
+            if _has_enclosing_declaration(file_lines, anchor, match_lines, cit.spans, cit.rel_path):
+                continue
 
             mismatched_anchors.append((dist, len(match_lines), nearest, anchor))
 
