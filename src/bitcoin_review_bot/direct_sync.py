@@ -9172,9 +9172,12 @@ def rebase_direct_sync_pr(
     if pr_state != "open":
         raise RuntimeError(f"PR #{pr_number} is not open (state={pr_state!r}); refusing rebase-pr.")
 
-    base_info = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
-    head_info = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
-    head_repo = head_info.get("repo") if isinstance(head_info.get("repo"), Mapping) else {}
+    raw_base_info = pr_obj.get("base")
+    base_info: Mapping[str, Any] = raw_base_info if isinstance(raw_base_info, Mapping) else {}
+    raw_head_info = pr_obj.get("head")
+    head_info: Mapping[str, Any] = raw_head_info if isinstance(raw_head_info, Mapping) else {}
+    raw_head_repo = head_info.get("repo")
+    head_repo: Mapping[str, Any] = raw_head_repo if isinstance(raw_head_repo, Mapping) else {}
 
     base_ref = str(base_info.get("ref") or "").strip()
     if base_ref != ds.target_base:
