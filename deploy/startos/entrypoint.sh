@@ -88,4 +88,4 @@ fi
 exec python3 -u -m bitcoin_review_bot \
     --config /data/config.toml \
     sync-upstream \
-    --interval "${POLL_INTERVAL:-300}"
+    --interval "${POLL_INTERVAL:-120}"

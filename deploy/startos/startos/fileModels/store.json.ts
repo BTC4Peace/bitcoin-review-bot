@@ -101,7 +101,7 @@ export const storeSchema = z.looseObject({
   conflictProtectedPaths: z
     .string()
     .catch('src/consensus/,src/script/,src/validation.cpp'),
-  pollIntervalSeconds: z.number().catch(300),
+  pollIntervalSeconds: z.number().catch(120),
 
   // Optional Discord-compatible HTTPS webhook notifications
   webhookUrl: z.string().catch(''),

@@ -570,7 +570,7 @@ const inputSpec = InputSpec.of({
   pollIntervalSeconds: Value.number({
     name: i18n('Poll Interval (seconds)'),
     required: true,
-    default: 300,
+    default: 120,
     integer: true,
     min: 60,
     max: 86400,

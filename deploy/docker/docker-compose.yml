@@ -126,7 +126,7 @@ services:
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       WEBHOOK_URL: "${WEBHOOK_URL:-}"
       POST_REVIEW_WEBHOOK_URL: "${POST_REVIEW_WEBHOOK_URL:-}"
-      POLL_INTERVAL: "${POLL_INTERVAL:-300}"
+      POLL_INTERVAL: "${POLL_INTERVAL:-120}"
     volumes:
       - bot_data:/data
       - ./config.toml:/data/config.toml:ro
