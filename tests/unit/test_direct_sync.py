@@ -8293,6 +8293,218 @@ class DirectSyncTests(unittest.TestCase):
             self.assertIn("[dry-run] AI credits/quotas (PAUSED):", dry_out)
             self.assertIn("checklists_dir=FAIL", dry_out)
 
+    def test_rebase_direct_sync_pr_and_cli_subcommand(self) -> None:
+        from bitcoin_review_bot.cli import main as cli_main
+        from bitcoin_review_bot.direct_sync import (
+            load_manual_rereview_queue,
+            rebase_direct_sync_pr,
+        )
+        from bitcoin_review_bot.lock import FileLock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int a = 0;\n", "src/b.cpp": "int b = 0;\n"}, "base")
+            c_up = _commit(clone_dir, {"src/a.cpp": "int a = 1;\n"}, "upstream fix a")
+            run_git(["checkout", "-b", "target_branch", c0], cwd=clone_dir)
+            c_target = _commit(clone_dir, {"src/b.cpp": "int b = 2;\n"}, "target diverged b")
+            c_target_conflict = _commit(clone_dir, {"src/a.cpp": "int a = 99;\n"}, "target conflict a")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+
+            old_sha = "1" * 40
+            stale_banner_body = (
+                "> ⚠️ **Draft PR (auto-resolved merge conflict):** 1 commit auto-resolved in `src/a.cpp` "
+                "against `example-org/example-repo:master` (`000000000000`).\n"
+                "> If prerequisite PRs merge into `master` first, this branch will drop.\n\n"
+                "<details>\n<summary>Conflict Resolution Delta (git range-diff vs upstream)</summary>\n\n"
+                "```diff\n-old\n+new\n```\n</details>\n\n"
+                f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up}\n\n"
+                "Original body text."
+            )
+            pr_store: dict[int, dict[str, Any]] = {
+                103: {
+                    "number": 103,
+                    "state": "open",
+                    "draft": False,
+                    "base": {"ref": "master", "sha": c0},
+                    "head": {
+                        "ref": f"mirror/pr-{c_up[:12]}",
+                        "sha": old_sha,
+                        "repo": {"full_name": "example-user/example-workflow"},
+                    },
+                    "body": stale_banner_body,
+                },
+                93: {
+                    "number": 93,
+                    "state": "open",
+                    "draft": False,
+                    "base": {"ref": "master", "sha": c0},
+                    "head": {
+                        "ref": f"mirror/pr-{c_up[:12]}",
+                        "sha": old_sha,
+                        "repo": {"full_name": "example-user/example-workflow"},
+                    },
+                    "body": stale_banner_body,
+                },
+                100: {
+                    "number": 100,
+                    "state": "open",
+                    "draft": True,
+                    "base": {"ref": "master", "sha": c0},
+                    "head": {
+                        "ref": f"mirror/pr-{c_up[:12]}",
+                        "sha": old_sha,
+                        "repo": {"full_name": "example-user/example-workflow"},
+                    },
+                    "body": stale_banner_body,
+                },
+                200: {
+                    "number": 200,
+                    "state": "open",
+                    "draft": False,
+                    "base": {"ref": "master", "sha": c0},
+                    "head": {
+                        "ref": "human-feature",
+                        "sha": old_sha,
+                        "repo": {"full_name": "jonatack/bitcoin"},
+                    },
+                    "body": "Human PR",
+                },
+            }
+            patched_bodies: dict[int, str] = {}
+            revoked_tokens: list[str] = []
+            push_calls: list[list[str]] = []
+
+            def _fake_rest(self_client, method, path, token, payload=None, retry=False, accept_statuses=frozenset()):  # noqa: ANN001
+                for num, obj in pr_store.items():
+                    if method == "GET" and path.endswith(f"/pulls/{num}"):
+                        return 200, json.dumps(obj)
+                    if method == "PATCH" and path.endswith(f"/pulls/{num}"):
+                        new_b = str((payload or {}).get("body") or "")
+                        patched_bodies[num] = new_b
+                        obj["body"] = new_b
+                        return 200, json.dumps(obj)
+                return 404, "{}"
+
+            real_run_git = run_git
+
+            def _patched_run_git(args, *, cwd, timeout_s=120.0, env=None, check=True):  # noqa: ANN001
+                if args and args[0] == "push":
+                    push_calls.append(list(args))
+                    return subprocess.CompletedProcess(["git", *args], 0, "", "")
+                return real_run_git(args, cwd=cwd, timeout_s=timeout_s, env=env, check=check)
+
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+
+            # 1. --strip-banner-only on PR #93 cleans body without pushing and is idempotent
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_strip", "")),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.revoke_installation_token",
+                    side_effect=lambda t: revoked_tokens.append(t),
+                ),
+            ):
+                res93 = rebase_direct_sync_pr(cfg, 93, strip_banner_only=True)
+                self.assertTrue(res93["ok"])
+                self.assertTrue(res93["body_updated"])
+                self.assertFalse(res93["pushed"])
+                self.assertNotIn("Draft PR (auto-resolved merge conflict)", patched_bodies[93])
+                self.assertTrue(patched_bodies[93].startswith("Upstream commit:"))
+                self.assertEqual(revoked_tokens, ["ghs_strip"])
+                # Second run is a clean no-op
+                res93_noop = rebase_direct_sync_pr(cfg, 93, strip_banner_only=True)
+                self.assertTrue(res93_noop["ok"])
+                self.assertFalse(res93_noop["body_updated"])
+
+            # 2. Full rebase on PR #103 force-pushes with lease, strips banner, and queues pinned re-review
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c_target)),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.mint_installation_token", return_value=("ghs_103", "")),
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.revoke_installation_token",
+                    side_effect=lambda t: revoked_tokens.append(t),
+                ),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+            ):
+                res103 = rebase_direct_sync_pr(cfg, 103, queue_rereview=True, allow_dynamic=False)
+                self.assertTrue(res103["ok"])
+                self.assertTrue(res103["pushed"])
+                self.assertTrue(res103["body_updated"])
+                self.assertTrue(res103["rereview_queued"])
+                self.assertEqual(len(push_calls), 1)
+                self.assertIn(f"--force-with-lease=refs/heads/mirror/pr-{c_up[:12]}:{old_sha}", push_calls[0])
+                self.assertNotIn("Draft PR (auto-resolved merge conflict)", patched_bodies[103])
+                self.assertIn("ghs_103", revoked_tokens)
+
+                q = load_manual_rereview_queue(cfg.repository.work_dir)
+                self.assertEqual(len(q), 1)
+                self.assertEqual(q[0]["pr_number"], 103)
+                self.assertEqual(q[0]["head_sha"], res103["new_head_sha"])
+                self.assertFalse(q[0]["allow_dynamic"])
+
+            # 3. Conflict against live target returns ok=False without pushing
+            push_calls.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c_up, c_target_conflict)),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+                mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_patched_run_git),
+            ):
+                res_conf = rebase_direct_sync_pr(cfg, 103)
+                self.assertFalse(res_conf["ok"])
+                self.assertEqual(res_conf["mode"], "conflict")
+                self.assertEqual(res_conf["conflict_files"], ["src/a.cpp"])
+                self.assertEqual(push_calls, [])
+
+            # 4. Safety rejections: Draft PR without --allow-draft, non-bot PR, and busy review.lock in CLI
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", _fake_rest),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "active Draft PR"):
+                    rebase_direct_sync_pr(cfg, 100)
+                with self.assertRaisesRegex(RuntimeError, "Draft PR"):
+                    rebase_direct_sync_pr(cfg, 100, strip_banner_only=True)
+                with self.assertRaisesRegex(RuntimeError, "non-bot PR"):
+                    rebase_direct_sync_pr(cfg, 200)
+
+                lock = FileLock(cfg.repository.work_dir / "review.lock", blocking=False)
+                lock.acquire()
+                try:
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc_locked = cli_main(["--config", str(cfg_path), "rebase-pr", "103"])
+                    self.assertEqual(rc_locked, 2)
+                    self.assertIn("review.lock", err_buf.getvalue())
+
+                    # --strip-banner-only works even while review.lock is held (no clone access)
+                    out_buf = io.StringIO()
+                    with mock.patch("sys.stdout", out_buf):
+                        rc_strip = cli_main(
+                            ["--config", str(cfg_path), "rebase-pr", "93", "--strip-banner-only"]
+                        )
+                    self.assertEqual(rc_strip, 0)
+                    self.assertIn("no stale Draft banner", out_buf.getvalue())
+                finally:
+                    lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()

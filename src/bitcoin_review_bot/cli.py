@@ -29,6 +29,7 @@ from bitcoin_review_bot.config import (
 from bitcoin_review_bot.direct_sync import (
     enqueue_manual_rereview,
     enqueue_publish_held,
+    rebase_direct_sync_pr,
     run_direct_sync_cycle,
 )
 from bitcoin_review_bot.fs_utils import atomic_write_json, is_symlink_or_reparse
@@ -1005,6 +1006,40 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Attach the verified PoC <details> snippet when publishing.",
     )
+    rebase_pr = subparsers.add_parser(
+        "rebase-pr",
+        help="Rebase a bot-owned direct-sync PR onto live target_base, strip any stale Draft banner, and optionally queue a fresh re-review.",
+    )
+    rebase_pr.add_argument(
+        "pr_number",
+        type=int,
+        help="Target-repo pull request number to rebase.",
+    )
+    rebase_pr.add_argument(
+        "--strip-banner-only",
+        action="store_true",
+        help="Only strip a stale Draft conflict banner from the PR description without force-pushing the branch.",
+    )
+    rebase_pr.add_argument(
+        "--rereview",
+        action="store_true",
+        help="After pushing the rebased branch, queue a Priority-0 re-review pinned to the new head SHA.",
+    )
+    rebase_pr.add_argument(
+        "--no-dynamic",
+        action="store_true",
+        help="With --rereview, skip Phase 2/3 dynamic verification.",
+    )
+    rebase_pr.add_argument(
+        "--allow-draft",
+        action="store_true",
+        help="Allow rebasing a Draft PR (by default Draft PRs are left for Auto-drop).",
+    )
+    rebase_pr.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simulate the rebase and report what would change without pushing or editing GitHub.",
+    )
     check_credits = subparsers.add_parser(
         "check-credits",
         help="Print live AI credit/quota status for configured LLM backends (zero tokens spent).",
@@ -1167,6 +1202,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             secrets=secrets,
             allow_security_publish=bool(args.allow_security_publish),
         )
+    if args.command == "rebase-pr":
+        strip_only = bool(args.strip_banner_only)
+        lock_obj: FileLock | None = None
+        if not strip_only:
+            lock_obj = FileLock(cfg.repository.work_dir / "review.lock", blocking=False)
+            try:
+                lock_obj.acquire()
+            except LockBusyError:
+                _log_stderr(
+                    "Another review cycle holds review.lock; wait for it to finish before running rebase-pr.",
+                    secrets,
+                )
+                return 2
+        try:
+            res = rebase_direct_sync_pr(
+                cfg,
+                int(args.pr_number),
+                strip_banner_only=strip_only,
+                queue_rereview=bool(args.rereview),
+                allow_dynamic=not bool(args.no_dynamic),
+                allow_draft=bool(args.allow_draft),
+                dry_run=bool(args.dry_run),
+                secrets=secrets,
+            )
+        except (ConfigError, ValueError, RuntimeError, GitHubClientError, OSError) as exc:
+            _log_stderr(f"rebase-pr failed: {exc}", secrets)
+            return 2
+        finally:
+            if lock_obj is not None:
+                lock_obj.release()
+        if res.get("ok"):
+            _log_info(str(res.get("message") or "rebase-pr completed."), secrets)
+            return 0
+        _log_stderr(str(res.get("message") or "rebase-pr did not complete."), secrets)
+        return 1
+
     if args.command == "sync-upstream":
         if args.publish_held:
             for hold_id_arg in args.publish_held:

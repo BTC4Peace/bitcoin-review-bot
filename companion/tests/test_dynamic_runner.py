@@ -395,6 +395,7 @@ class TestParsersAndHelpers(unittest.TestCase):
             self.assertIn("-DWITH_ZMQ=ON", primary_cmd)
             self.assertIn(f"-DSANITIZERS={cfg.sanitizers}", primary_cmd)
             self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", primary_cmd)
+            self.assertIn("-DCMAKE_COMPILE_WARNING_AS_ERROR=ON", primary_cmd)
             self.assertIn("-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
             self.assertIn("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer", primary_cmd)
             self.assertFalse(any("-g1" in arg or "-gline-tables-only" in arg for arg in primary_cmd))

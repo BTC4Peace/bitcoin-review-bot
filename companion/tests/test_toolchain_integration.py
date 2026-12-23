@@ -324,6 +324,7 @@ class TestWorkerDebugFlagContract(unittest.TestCase):
 
             # Verify _extract_cmake_defines preserves '=' inside flag values.
             primary_defines = _extract_cmake_defines(builders["primary"])
+            self.assertEqual(primary_defines["CMAKE_COMPILE_WARNING_AS_ERROR"], "ON")
             self.assertEqual(primary_defines["CMAKE_CXX_FLAGS"], "-ftrivial-auto-var-init=pattern")
             self.assertEqual(primary_defines["CMAKE_EXE_LINKER_FLAGS"], "-fuse-ld=lld")
             self.assertEqual(

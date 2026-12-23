@@ -973,6 +973,7 @@ def build_nowallet_cmake_configure_cmd(
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
         "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g0",
         "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g0",
+        "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
         "-DENABLE_WALLET=OFF",
         "-DENABLE_IPC=OFF",
         "-DBUILD_GUI=OFF",

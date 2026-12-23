@@ -137,9 +137,10 @@ python -c "from pathlib import Path; from bitcoin_review_bot.config import load_
 bitcoin-review-bot --config config.toml sync-upstream --dry-run
 bitcoin-review-bot --config config.toml sync-upstream --interval 300
 
-# Queue a Priority-0 manual re-review (full or LLM-only) and check AI credits/quotas
+# Queue a Priority-0 manual re-review (full or LLM-only), rebase a bot PR, and check AI credits/quotas
 bitcoin-review-bot --config config.toml queue-rereview 123
 bitcoin-review-bot --config config.toml queue-rereview 123 --no-dynamic
+bitcoin-review-bot --config config.toml rebase-pr 123 --rereview
 bitcoin-review-bot --config config.toml check-credits --all
 
 # Queue mode or single-PR review on demand

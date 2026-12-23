@@ -1502,6 +1502,7 @@ def build_primary_cmake_configure_cmd(
         # test/sanitizer_suppressions/ubsan ClassName::MethodName matching.
         "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
         "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         f"-DSANITIZERS={config.sanitizers}",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DDEBUG_LOCKCONTENTION -DRPC_DOC_CHECK -DABORT_ON_FAILED_ASSUME",

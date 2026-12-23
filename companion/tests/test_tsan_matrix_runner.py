@@ -59,6 +59,7 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertIn("/opt/tsan-libcxx/lib", cxx_flag)
 
             nw_cmd = build_nowallet_cmake_configure_cmd(cfg.worktree_dir, cfg.nowallet_build_dir, cfg)
+            self.assertIn("-DCMAKE_COMPILE_WARNING_AS_ERROR=ON", nw_cmd)
             self.assertIn("-DENABLE_WALLET=OFF", nw_cmd)
             self.assertIn("-DENABLE_IPC=OFF", nw_cmd)
             self.assertIn("-DBUILD_GUI=OFF", nw_cmd)

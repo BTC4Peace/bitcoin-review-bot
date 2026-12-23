@@ -9127,6 +9127,385 @@ def run_direct_sync_cycle(
     return all_ok
 
 
+_SAFE_MIRROR_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
+
+
+def rebase_direct_sync_pr(
+    cfg: BotConfig,
+    pr_number: int,
+    *,
+    strip_banner_only: bool = False,
+    queue_rereview: bool = False,
+    allow_dynamic: bool = True,
+    allow_draft: bool = False,
+    dry_run: bool = False,
+    secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Rebase a bot-owned direct-sync PR onto live target_base, strip stale Draft banners, and optionally queue re-review.
+
+    Intended as an explicit operator tool for refreshing stale/failed CI (without needing Actions: write
+    rerun permissions on target_repo) or cleaning legacy stale Draft banners without invalidating ACKs.
+    """
+    if cfg.direct_sync is None:
+        raise ConfigError("Missing [direct_sync] section in config.toml (required for rebase-pr).")
+    if isinstance(pr_number, bool) or pr_number <= 0:
+        raise ValueError(f"pr_number must be a positive integer (got {pr_number!r}).")
+
+    ds = cfg.direct_sync
+    fork_token = resolve_secret(cfg.repository.github_token_env, required=True)
+    all_secrets = list(secrets)
+    if fork_token and fork_token not in all_secrets:
+        all_secrets.append(fork_token)
+
+    rest_client = GitHubClient(ds.target_repo, token_env=cfg.repository.github_token_env)
+    _, pr_raw = rest_client._rest_request(
+        "GET",
+        f"/repos/{ds.target_repo}/pulls/{pr_number}",
+        fork_token,
+        retry=True,
+    )
+    pr_obj = json.loads(pr_raw)
+    if not isinstance(pr_obj, Mapping):
+        raise RuntimeError(f"Unexpected GitHub API response for {ds.target_repo}#{pr_number}.")
+
+    pr_state = str(pr_obj.get("state") or "").strip().lower()
+    if pr_state != "open":
+        raise RuntimeError(f"PR #{pr_number} is not open (state={pr_state!r}); refusing rebase-pr.")
+
+    base_info = pr_obj.get("base") if isinstance(pr_obj.get("base"), Mapping) else {}
+    head_info = pr_obj.get("head") if isinstance(pr_obj.get("head"), Mapping) else {}
+    head_repo = head_info.get("repo") if isinstance(head_info.get("repo"), Mapping) else {}
+
+    base_ref = str(base_info.get("ref") or "").strip()
+    if base_ref != ds.target_base:
+        raise RuntimeError(
+            f"PR #{pr_number} targets branch {base_ref!r}, expected {ds.target_base!r}; refusing rebase-pr."
+        )
+
+    head_repo_name = str(head_repo.get("full_name") or "").strip()
+    if head_repo_name.lower() != ds.fork_repo.lower():
+        raise RuntimeError(
+            f"PR #{pr_number} head repo is {head_repo_name!r}, not configured fork {ds.fork_repo!r}; "
+            "refusing to modify non-bot PR."
+        )
+
+    mirror_branch = str(head_info.get("ref") or "").strip()
+    if (
+        not mirror_branch.startswith(ds.branch_prefix)
+        or ".." in mirror_branch
+        or not _SAFE_MIRROR_BRANCH_RE.fullmatch(mirror_branch)
+    ):
+        raise RuntimeError(
+            f"PR #{pr_number} head branch {mirror_branch!r} does not match safe prefix {ds.branch_prefix!r}."
+        )
+
+    old_head_sha = str(head_info.get("sha") or "").strip()
+    if not _SHA40_RE.fullmatch(old_head_sha):
+        raise RuntimeError(f"PR #{pr_number} has invalid head SHA {old_head_sha!r}.")
+
+    is_draft = bool(pr_obj.get("draft") is True)
+    raw_body = str(pr_obj.get("body") or "")
+
+    if is_draft and strip_banner_only:
+        raise RuntimeError(
+            f"PR #{pr_number} is still a Draft PR; refusing --strip-banner-only while conflict resolution is active."
+        )
+    if is_draft and not allow_draft:
+        raise RuntimeError(
+            f"PR #{pr_number} is an active Draft PR; let sync-upstream Auto-drop audit and promote it "
+            "automatically, or pass --allow-draft to rebase anyway."
+        )
+
+    def _apply_body_patch(new_body: str) -> bool:
+        app_tok = ""
+        try:
+            app_tok, _ = mint_installation_token(
+                ds.app_client_id,
+                ds.app_private_key_path,
+                ds.target_repo,
+                permissions={"pull_requests": "write"},
+                openssl_path=ds.openssl_path,
+            )
+            if app_tok and app_tok not in all_secrets:
+                all_secrets.append(app_tok)
+            return _update_pr_body(
+                rest_client,
+                app_tok,
+                ds.target_repo,
+                pr_number,
+                new_body,
+                secrets=all_secrets,
+            )
+        finally:
+            if app_tok:
+                try:
+                    revoke_installation_token(app_tok)
+                except Exception:
+                    pass
+
+    if strip_banner_only:
+        clean_body = _strip_auto_resolved_draft_banner(raw_body)
+        if clean_body == raw_body:
+            return {
+                "ok": True,
+                "pr_number": pr_number,
+                "mode": "strip_banner_only",
+                "old_head_sha": old_head_sha,
+                "new_head_sha": old_head_sha,
+                "target_base_sha": "",
+                "upstream_head_sha": "",
+                "mirror_branch": mirror_branch,
+                "pushed": False,
+                "body_updated": False,
+                "rereview_queued": False,
+                "dry_run": dry_run,
+                "conflict_files": [],
+                "message": f"PR #{pr_number}: no stale Draft banner found; nothing to update.",
+            }
+        if dry_run:
+            return {
+                "ok": True,
+                "pr_number": pr_number,
+                "mode": "strip_banner_only",
+                "old_head_sha": old_head_sha,
+                "new_head_sha": old_head_sha,
+                "target_base_sha": "",
+                "upstream_head_sha": "",
+                "mirror_branch": mirror_branch,
+                "pushed": False,
+                "body_updated": False,
+                "rereview_queued": False,
+                "dry_run": True,
+                "conflict_files": [],
+                "message": f"[dry-run] PR #{pr_number}: would strip stale Draft banner from PR description.",
+            }
+        updated = _apply_body_patch(clean_body)
+        if not updated:
+            return {
+                "ok": False,
+                "pr_number": pr_number,
+                "mode": "strip_banner_only",
+                "old_head_sha": old_head_sha,
+                "new_head_sha": old_head_sha,
+                "target_base_sha": "",
+                "upstream_head_sha": "",
+                "mirror_branch": mirror_branch,
+                "pushed": False,
+                "body_updated": False,
+                "rereview_queued": False,
+                "dry_run": False,
+                "conflict_files": [],
+                "message": f"PR #{pr_number}: failed to PATCH PR description to strip stale Draft banner.",
+            }
+        rereview_q_strip = False
+        if queue_rereview:
+            enqueue_manual_rereview(
+                cfg.repository.work_dir,
+                pr_number,
+                allow_dynamic=allow_dynamic,
+                head_sha=old_head_sha,
+            )
+            rereview_q_strip = True
+        return {
+            "ok": True,
+            "pr_number": pr_number,
+            "mode": "strip_banner_only",
+            "old_head_sha": old_head_sha,
+            "new_head_sha": old_head_sha,
+            "target_base_sha": "",
+            "upstream_head_sha": "",
+            "mirror_branch": mirror_branch,
+            "pushed": False,
+            "body_updated": True,
+            "rereview_queued": rereview_q_strip,
+            "dry_run": False,
+            "conflict_files": [],
+            "message": f"PR #{pr_number}: stripped stale Draft banner from PR description"
+            + (" (re-review queued)." if rereview_q_strip else "."),
+        }
+
+    state_path = state_file_path(cfg.repository.work_dir)
+    state = load_direct_sync_state(state_path)
+    auto_map = _normalize_auto_resolved_prs(state.get("auto_resolved_prs"))
+
+    _, target_base_sha = _ensure_sync_clone(cfg, ds)
+    clone_dir = cfg.repository.clone_dir
+
+    upstream_head_sha = extract_upstream_sha_from_pr(pr_obj, clone_dir)
+    if not upstream_head_sha:
+        auto_entry = auto_map.get(str(pr_number))
+        if isinstance(auto_entry, Mapping):
+            upstream_head_sha = str(auto_entry.get("upstream_head_sha") or "").strip()
+    if not _SHA40_RE.fullmatch(upstream_head_sha):
+        raise RuntimeError(
+            f"PR #{pr_number}: could not determine 40-char upstream commit SHA from PR description or bot state."
+        )
+
+    has_up = (
+        run_git(["cat-file", "-e", f"{upstream_head_sha}^{{commit}}"], cwd=clone_dir, check=False).returncode == 0
+    )
+    if not has_up:
+        raise RuntimeError(
+            f"PR #{pr_number}: upstream commit {upstream_head_sha[:12]} not found in local clone {clone_dir}."
+        )
+    up_base_proc = run_git(["rev-parse", "--verify", f"{upstream_head_sha}^1"], cwd=clone_dir, check=False)
+    if up_base_proc.returncode != 0 or not _SHA40_RE.fullmatch(up_base_proc.stdout.strip()):
+        raise RuntimeError(
+            f"PR #{pr_number}: could not resolve first parent of upstream commit {upstream_head_sha[:12]}."
+        )
+    upstream_base_sha = up_base_proc.stdout.strip()
+
+    prep_mode, prep_sha, _prep_tree, prep_msg = _prepare_mirror_commit(
+        clone_dir,
+        base_sha=upstream_base_sha,
+        head_sha=upstream_head_sha,
+        target_base_sha=target_base_sha,
+    )
+    if prep_mode == "conflict":
+        cfiles = [ln.strip() for ln in prep_msg.splitlines() if ln.strip()]
+        return {
+            "ok": False,
+            "pr_number": pr_number,
+            "mode": "conflict",
+            "old_head_sha": old_head_sha,
+            "new_head_sha": "",
+            "target_base_sha": target_base_sha,
+            "upstream_head_sha": upstream_head_sha,
+            "mirror_branch": mirror_branch,
+            "pushed": False,
+            "body_updated": False,
+            "rereview_queued": False,
+            "dry_run": dry_run,
+            "conflict_files": cfiles,
+            "message": (
+                f"PR #{pr_number}: upstream {upstream_head_sha[:12]} conflicts against "
+                f"{ds.target_repo}:{ds.target_base} ({target_base_sha[:12]}) in: {', '.join(cfiles) or 'unknown files'}."
+            ),
+        }
+    if prep_mode == "empty":
+        return {
+            "ok": False,
+            "pr_number": pr_number,
+            "mode": "empty",
+            "old_head_sha": old_head_sha,
+            "new_head_sha": "",
+            "target_base_sha": target_base_sha,
+            "upstream_head_sha": upstream_head_sha,
+            "mirror_branch": mirror_branch,
+            "pushed": False,
+            "body_updated": False,
+            "rereview_queued": False,
+            "dry_run": dry_run,
+            "conflict_files": [],
+            "message": (
+                f"PR #{pr_number}: upstream changes from {upstream_head_sha[:12]} are already present on "
+                f"{ds.target_repo}:{ds.target_base} ({target_base_sha[:12]})."
+            ),
+        }
+
+    new_push_sha = upstream_head_sha if prep_mode == "fast_path" else prep_sha
+    if not _SHA40_RE.fullmatch(new_push_sha):
+        raise RuntimeError(f"PR #{pr_number}: unexpected rebased commit SHA {new_push_sha!r} (mode={prep_mode!r}).")
+
+    clean_body = _strip_auto_resolved_draft_banner(raw_body)
+    if is_subtree_merge_range(clone_dir, upstream_base_sha, upstream_head_sha):
+        subtree_note = _format_subtree_pr_body_note()
+        if subtree_note not in clean_body:
+            clean_body = f"{subtree_note}\n\n{clean_body}"
+    body_needs_update = clean_body != raw_body
+
+    if dry_run:
+        return {
+            "ok": True,
+            "pr_number": pr_number,
+            "mode": prep_mode,
+            "old_head_sha": old_head_sha,
+            "new_head_sha": new_push_sha,
+            "target_base_sha": target_base_sha,
+            "upstream_head_sha": upstream_head_sha,
+            "mirror_branch": mirror_branch,
+            "pushed": False,
+            "body_updated": body_needs_update,
+            "rereview_queued": False,
+            "dry_run": True,
+            "conflict_files": [],
+            "message": (
+                f"[dry-run] PR #{pr_number}: would force-push {old_head_sha[:12]} -> {new_push_sha[:12]} "
+                f"({prep_mode}) onto {ds.fork_repo}:{mirror_branch} (base {target_base_sha[:12]})"
+                + (" and update PR body." if body_needs_update else ".")
+            ),
+        }
+
+    fork_url = f"https://github.com/{ds.fork_repo}.git"
+    push_env = _git_auth_env_for_url(fork_url, fork_token)
+    try:
+        run_git(
+            [
+                "push",
+                f"--force-with-lease=refs/heads/{mirror_branch}:{old_head_sha}",
+                "--",
+                fork_url,
+                f"{new_push_sha}:refs/heads/{mirror_branch}",
+            ],
+            cwd=clone_dir,
+            env=push_env,
+            timeout_s=180.0,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"PR #{pr_number}: git push to {ds.fork_repo}:{mirror_branch} failed: {_format_exc(exc)}"
+        ) from exc
+
+    body_updated = False
+    if body_needs_update:
+        body_updated = _apply_body_patch(clean_body)
+
+    if str(pr_number) in auto_map:
+        updated_auto = dict(auto_map[str(pr_number)])
+        updated_auto["bot_pushed_sha"] = new_push_sha
+        auto_map[str(pr_number)] = updated_auto
+        state["auto_resolved_prs"] = auto_map
+        save_direct_sync_state(state_path, state)
+
+    rereview_queued = False
+    if queue_rereview:
+        enqueue_manual_rereview(
+            cfg.repository.work_dir,
+            pr_number,
+            allow_dynamic=allow_dynamic,
+            head_sha=new_push_sha,
+        )
+        rereview_queued = True
+
+    extras: list[str] = []
+    if body_updated:
+        extras.append("PR body updated")
+    elif body_needs_update:
+        extras.append("PR body PATCH failed")
+    if rereview_queued:
+        extras.append(f"re-review queued (dynamic={allow_dynamic})")
+    suffix = f" ({', '.join(extras)})" if extras else ""
+    return {
+        "ok": True,
+        "pr_number": pr_number,
+        "mode": prep_mode,
+        "old_head_sha": old_head_sha,
+        "new_head_sha": new_push_sha,
+        "target_base_sha": target_base_sha,
+        "upstream_head_sha": upstream_head_sha,
+        "mirror_branch": mirror_branch,
+        "pushed": True,
+        "body_updated": body_updated,
+        "rereview_queued": rereview_queued,
+        "dry_run": False,
+        "conflict_files": [],
+        "message": (
+            f"PR #{pr_number}: rebased {old_head_sha[:12]} -> {new_push_sha[:12]} ({prep_mode}) "
+            f"onto {ds.target_repo}:{ds.target_base} ({target_base_sha[:12]}){suffix}."
+        ),
+    }
+
+
 __all__ = [
     "enqueue_manual_rereview",
     "enqueue_publish_held",
@@ -9137,6 +9516,7 @@ __all__ = [
     "manual_rereview_queue_path",
     "pending_audits_dir",
     "publish_held_queue_path",
+    "rebase_direct_sync_pr",
     "run_direct_sync_cycle",
     "save_direct_sync_state",
     "save_manual_rereview_queue",
