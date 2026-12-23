@@ -5975,6 +5975,135 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             "fuzz_smoke failed; fuzz_smoke timed out",
         )
 
+    def test_whitespace_bounded_backslash_continuation_and_flake_stress_fee_estimation(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            _is_iwyu_or_comment_only_diff,
+            _is_pure_comment_only_cpp_pr,
+            _is_pure_iwyu_cpp_pr,
+            _tokenize_cpp_without_comments,
+        )
+        from bitcoin_audit_worker.git_sync import run_git
+
+        # 1. Default flake_timeout_s bumped to 1200s
+        self.assertEqual(DynamicConfig().flake_timeout_s, 1200.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            upstream.mkdir()
+            run_git(["init"], cwd=upstream)
+            run_git(["config", "user.name", "Test"], cwd=upstream)
+            run_git(["config", "user.email", "t@example.com"], cwd=upstream)
+
+            # File modeled directly on src/bitcoin-tx.cpp:387 (whitespace-bounded `\` continuation)
+            btctx = upstream / "src" / "bitcoin-tx.cpp"
+            btctx.parent.mkdir(parents=True)
+            base_src = (
+                "#include <script/sign.h>\n"
+                "#include <stdexcept>\n"
+                "#include <string>\n\n"
+                "void check_multisig(int required, int numkeys) {\n"
+                '    if (required < 1)\n'
+                '        throw std::runtime_error("multisig parameter mismatch. Required " \\\n'
+                '                            + std::to_string(required));\n'
+                "}\n"
+            )
+            btctx.write_text(base_src, encoding="utf-8", newline="\n")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "base"], cwd=upstream)
+            sha_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            self.assertIsNotNone(_tokenize_cpp_without_comments(base_src))
+
+            # Pure IWYU change on file with whitespace-bounded `\` -> MUST classify as pure-IWYU
+            btctx.write_text("#include <script/solver.h>\n" + base_src, encoding="utf-8", newline="\n")
+            run_git(["add", "src/bitcoin-tx.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "iwyu include"], cwd=upstream)
+            sha_iwyu = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            self.assertTrue(_is_pure_iwyu_cpp_pr(upstream, sha_base, sha_iwyu, ["src/bitcoin-tx.cpp"]))
+            self.assertFalse(_is_pure_comment_only_cpp_pr(upstream, sha_base, sha_iwyu, ["src/bitcoin-tx.cpp"]))
+
+            # Pure comment change on same file -> MUST classify as pure comment-only
+            btctx.write_text("// doc comment\n" + base_src, encoding="utf-8", newline="\n")
+            run_git(["add", "src/bitcoin-tx.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "comment only"], cwd=upstream)
+            sha_comment = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            self.assertTrue(_is_pure_comment_only_cpp_pr(upstream, sha_base, sha_comment, ["src/bitcoin-tx.cpp"]))
+
+            # Adversarial splice + benign #include MUST still fail closed (False)
+            adv_file = upstream / "src" / "splice.cpp"
+            adv_file.write_text("int foo\\\n/* comment */bar = 1;\n", encoding="utf-8", newline="\n")
+            run_git(["add", "src/splice.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "adv base"], cwd=upstream)
+            sha_adv_base = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            adv_file.write_text("#include <set>\nint foo\\\nbar = 1;\n", encoding="utf-8", newline="\n")
+            run_git(["add", "src/splice.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "adv splice with include"], cwd=upstream)
+            sha_adv_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            self.assertFalse(_is_iwyu_or_comment_only_diff(upstream, sha_adv_base, sha_adv_head, ["src/splice.cpp"]))
+            self.assertFalse(_is_pure_iwyu_cpp_pr(upstream, sha_adv_base, sha_adv_head, ["src/splice.cpp"]))
+
+            # 2. Candidate-selected flake_stress skips feature_fee_estimation.py, but direct PR edits still run it
+            wt = root / "wt"
+            func_dir = wt / "test" / "functional"
+            func_dir.mkdir(parents=True)
+            for script in ("mempool_accept.py", "feature_fee_estimation.py", "mempool_truc.py"):
+                (func_dir / script).write_text("print('ok')\n", encoding="utf-8")
+            build = root / "build"
+            (build / "test" / "functional").mkdir(parents=True)
+            (build / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                flake_runs=2,
+                flake_jobs=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+            seen_cmds: list[list[str]] = []
+            seen_timeouts: list[float] = []
+
+            def _fake_flake_ok(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                seen_timeouts.append(float(kwargs["timeout_s"]))
+                return 0, "ALL PASSED", False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=_fake_flake_ok),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                # Candidate selection skips feature_fee_estimation.py and picks mempool_truc.py instead
+                runner._run_flake_stress(
+                    wt,
+                    ["src/policy/feerate.h"],
+                    "cand_fee",
+                    time.monotonic() + 3000.0,
+                    candidate_functional_tests=[
+                        "test/functional/mempool_accept.py",
+                        "test/functional/feature_fee_estimation.py",
+                        "test/functional/mempool_truc.py",
+                    ],
+                )
+                self.assertIn("mempool_accept.py", seen_cmds[0])
+                self.assertIn("mempool_truc.py", seen_cmds[0])
+                self.assertNotIn("feature_fee_estimation.py", seen_cmds[0])
+                self.assertEqual(seen_timeouts[0], 1200.0)
+
+                # Direct PR modification of feature_fee_estimation.py STILL stress-tests it
+                runner._run_flake_stress(
+                    wt,
+                    ["test/functional/feature_fee_estimation.py"],
+                    "direct_fee",
+                    time.monotonic() + 3000.0,
+                )
+                self.assertIn("feature_fee_estimation.py", seen_cmds[1])
+                self.assertEqual(seen_timeouts[1], 1200.0)
+
 
 if __name__ == "__main__":
     unittest.main()

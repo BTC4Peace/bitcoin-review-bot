@@ -89,6 +89,7 @@ _SAFE_FUNC_SCRIPT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.py$")
 _CONFLICT_MARKER_RE = re.compile(r"leftover conflict marker", re.IGNORECASE)
 _SLOW_CANDIDATE_FUNC_SUBSTRINGS = (
     "feature_dbcrash",
+    "feature_fee_estimation",
     "migration",
     "backwards_compatibility",
     "feature_pruning",
@@ -210,7 +211,7 @@ class DynamicConfig:
     functional_timeout_s: float = 2700.0
     flake_runs: int = 10
     flake_jobs: int = 2
-    flake_timeout_s: float = 600.0
+    flake_timeout_s: float = 1200.0
     fuzz_enabled: bool = True
     fuzz_jobs: int = 2
     fuzz_seconds_per_target: int = 180
@@ -891,12 +892,23 @@ def _tokenize_cpp_without_comments(text: str) -> tuple[str, ...] | None:
             continue
 
         if ch == "\\" and fuzz_deep_runner._is_cpp_line_continuation(src, i):
-            if not in_preproc:
-                return None
             j = i + 1
             while j < n and src[j] in (" ", "\t"):
                 j += 1
             next_idx = j + 1  # first character after '\n'
+            if not in_preproc:
+                # Outside preprocessor directives, allow only strictly whitespace-bounded
+                # continuations (e.g. `throw std::runtime_error("..." \\\n    + x)`) which
+                # cannot splice identifiers, operators, literals, or comment delimiters.
+                if not (
+                    i > 0
+                    and src[i - 1] in (" ", "\t")
+                    and next_idx < n
+                    and src[next_idx] in (" ", "\t")
+                ):
+                    return None
+                i = next_idx  # preserve at_line_start per ISO C++ Phase 2
+                continue
             if (
                 i > 0
                 and fuzz_deep_runner._is_cpp_ident_char(src[i - 1])
@@ -3853,7 +3865,7 @@ class DynamicRunner:
         # of the heaviest multi-node ASan test onto every worker slot simultaneously.
         repeated_scripts = [s for _ in range(runs_per_file) for s in scripts]
         # Scale timeout proportionally when a PR modifies >3 scripts so full runs_per_file
-        # stress at conservative concurrency does not artificially hit the flat 600s cap.
+        # stress at conservative concurrency does not artificially hit the base flake_timeout_s cap.
         per_script_budget_s = min(180.0, float(self.config.flake_timeout_s) / 3.0)
         scaled_flake_timeout_s = (
             min(1800.0, max(float(self.config.flake_timeout_s), float(len(scripts)) * per_script_budget_s))
