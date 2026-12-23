@@ -39,7 +39,9 @@ from bitcoin_review_bot.conflict_resolver import (
     ConflictResolution,
     _cleanup_clone,
     cherry_pick_with_auto_resolve,
+    commit_subtree_merge,
     is_subtree_merge_range,
+    resolve_subtree_squash_for_replay,
     select_replay_commits,
 )
 from bitcoin_review_bot.fs_utils import (
@@ -1552,7 +1554,7 @@ def _prepare_mirror_commit(
                     run_git(["reset", "--hard", "HEAD"], cwd=clone_dir, check=False)
                     run_git(["clean", "-fdx"], cwd=clone_dir, check=False)
 
-    # Case 3: Replay upstream commit(s) onto target_base_sha (subtree merges replay head_sha via -m 1).
+    # Case 3: Replay upstream commit(s) onto target_base_sha, preserving 2-parent subtree merges.
     run_git(["checkout", "--detach", "--force", target_base_sha], cwd=clone_dir)
     run_git(["clean", "-fdx"], cwd=clone_dir)
 
@@ -1560,15 +1562,25 @@ def _prepare_mirror_commit(
 
     applied_count = 0
     for orig_sha in replay_shas:
+        squash_info = resolve_subtree_squash_for_replay(
+            clone_dir,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            orig_sha=orig_sha,
+            replay_count=len(replay_shas),
+        )
+        orig_parents = run_git(["rev-list", "--parents", "-n", "1", orig_sha], cwd=clone_dir).stdout.strip().split()[1:]
         cp_args = [
             "-c",
             "user.name=bitcoin-review-bot",
             "-c",
             "user.email=bitcoin-review-bot@users.noreply.github.com",
             "cherry-pick",
-            "-x",
         ]
-        orig_parents = run_git(["rev-list", "--parents", "-n", "1", orig_sha], cwd=clone_dir).stdout.strip().split()[1:]
+        if squash_info is not None:
+            cp_args.append("--no-commit")
+        else:
+            cp_args.append("-x")
         if len(orig_parents) >= 2:
             cp_args.extend(["-m", "1"])
         cp_args.append(orig_sha)
@@ -1581,10 +1593,26 @@ def _prepare_mirror_commit(
                 check=False,
             ).stdout.strip()
             if not unmerged:
-                run_git(["cherry-pick", "--skip"], cwd=clone_dir, check=False)
+                if squash_info is not None:
+                    _cleanup_clone(clone_dir)
+                else:
+                    run_git(["cherry-pick", "--skip"], cwd=clone_dir, check=False)
                 continue
-            run_git(["cherry-pick", "--abort"], cwd=clone_dir, check=False)
+            _cleanup_clone(clone_dir)
             return "conflict", "", "", unmerged
+
+        if squash_info is not None:
+            if run_git(["diff", "--cached", "--quiet"], cwd=clone_dir, check=False).returncode == 0:
+                _cleanup_clone(clone_dir)
+                continue
+            commit_subtree_merge(
+                clone_dir,
+                orig_sha=orig_sha,
+                squash_info=squash_info,
+                sanitize_msg_fn=_sanitize_commit_message_refs,
+            )
+            applied_count += 1
+            continue
 
         cur_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=clone_dir).stdout
         clean_msg = _sanitize_commit_message_refs(cur_msg)
@@ -3479,6 +3507,16 @@ def _fence_for_block(text: str) -> str:
     """Return a backtick fence strictly longer than any backtick run in text (min 3)."""
     longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
     return "`" * max(3, longest + 1)
+
+
+def _format_subtree_pr_body_note() -> str:
+    """Return a merge-method warning banner for PRs containing git-subtree merges."""
+    return (
+        '> ⚠️ **Subtree PR — Merge with "Create a merge commit" only:** '
+        "This PR contains a `git-subtree` merge commit. Merging via *Squash and merge* or "
+        "*Rebase and merge* drops the subtree squash parent and breaks "
+        "`test/lint/git-subtree-check.sh` on the target branch."
+    )
 
 
 def _format_conflict_pr_body_note(
@@ -6725,6 +6763,8 @@ def _reconcile_pending_conflicts(
             f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n"
             f"{neutralize_github_refs(raw_body, neutralize_bare_refs=True)}"
         )
+        if is_subtree_merge_range(cfg.repository.clone_dir, up_base, sha):
+            pr_body = f"{_format_subtree_pr_body_note()}\n\n{pr_body}"
         if conflict_pr_body_note:
             pr_body = f"{conflict_pr_body_note}\n\n{pr_body}"
         if len(pr_body) > 65000:
@@ -7821,6 +7861,8 @@ def run_direct_sync_cycle(
                 pr_title = pr_title[:253] + "..."
             safe_body = neutralize_github_refs(raw_body, neutralize_bare_refs=True)
             pr_body = f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{sha}\n\n{safe_body}"
+            if is_subtree_merge_range(cfg.repository.clone_dir, base_sha, sha):
+                pr_body = f"{_format_subtree_pr_body_note()}\n\n{pr_body}"
             if len(pr_body) > 65000:
                 cut = pr_body.rfind("\n", 0, 64950)
                 if cut <= 0:

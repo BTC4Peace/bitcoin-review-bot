@@ -922,7 +922,7 @@ class ConflictResolverUnitTests(unittest.TestCase):
             run_git(["checkout", "-b", "target_conflict", c_target_clean], cwd=repo)
             c_target_conflict = _git_commit(
                 repo,
-                {"src/ipc/libmultiprocess/proxy.cpp": "int mp_ver() {\n    return 99;\n}\n"},
+                {"src/ipc/libmultiprocess/proxy.cpp": b"int mp_ver() {\n    return 99;\n}\n"},
                 "fork tweak inside subtree",
             )
 
@@ -944,9 +944,11 @@ class ConflictResolverUnitTests(unittest.TestCase):
             # Upstream merge commit shifting the subtree files under src/ipc/libmultiprocess/
             run_git(["checkout", "-b", "upstream_main", c_base], cwd=repo)
             run_git(["merge", "--allow-unrelated-histories", "-s", "ours", "--no-commit", c_squash], cwd=repo)
-            (repo / "src/ipc/libmultiprocess/CMakeLists.txt").write_text("project(LibMP 2.0)\n", encoding="utf-8")
+            (repo / "src/ipc/libmultiprocess/CMakeLists.txt").write_text(
+                "project(LibMP 2.0)\n", encoding="utf-8", newline="\n"
+            )
             (repo / "src/ipc/libmultiprocess/proxy.cpp").write_text(
-                "int mp_ver() {\n    return 2;\n}\n", encoding="utf-8"
+                "int mp_ver() {\n    return 2;\n}\n", encoding="utf-8", newline="\n"
             )
             run_git(
                 ["add", "src/ipc/libmultiprocess/CMakeLists.txt", "src/ipc/libmultiprocess/proxy.cpp"],
@@ -1052,6 +1054,360 @@ class ConflictResolverUnitTests(unittest.TestCase):
                     {c_subtree_merge: {"upstream_base_sha": c_base, "subtree_checked": True}},
                 )
             )
+
+    def test_git_subtree_merge_preserves_two_parent_squash_chained_hybrid_and_conflict(self) -> None:
+        from bitcoin_review_bot.conflict_resolver import (
+            select_replay_commits,
+            verify_subtree_pure,
+        )
+        from bitcoin_review_bot.direct_sync import (
+            _format_conflict_pr_body_note,
+            _format_subtree_pr_body_note,
+            _prepare_mirror_commit,
+            _sanitize_commit_message_refs,
+            _strip_auto_resolved_draft_banner,
+        )
+
+        def _assert_commit_msg_lint_ok(repo_dir: Path, rev_range: str) -> None:
+            shas = [
+                ln.strip()
+                for ln in run_git(["log", rev_range, "--format=%H"], cwd=repo_dir).stdout.splitlines()
+                if ln.strip()
+            ]
+            self.assertTrue(shas, f"Expected commits in {rev_range}")
+            for sha in shas:
+                body = run_git(["log", "-1", "--format=%B", sha], cwd=repo_dir).stdout
+                lines = body.splitlines()
+                if len(lines) >= 2:
+                    self.assertEqual(
+                        lines[1],
+                        "",
+                        f"Commit {sha} subject line must be followed by blank line (got {lines[1]!r})",
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            work = root / "work"
+            work.mkdir()
+
+            # 0. Base repo with an initial pure git-subtree merge for src/ipc/libmultiprocess (S0)
+            c_root = _init_repo(
+                repo,
+                {
+                    "CMakeLists.txt": "project(BitcoinCore)\n",
+                    "src/init.cpp": "int init_ipc() { return 1; }\n",
+                },
+            )
+            run_git(["checkout", "--orphan", "subtree_s0"], cwd=repo)
+            run_git(["rm", "-rf", "."], cwd=repo)
+            s0 = _git_commit(
+                repo,
+                {
+                    "CMakeLists.txt": b"project(LibMP 1.0)\n",
+                    "proxy.cpp": b"int mp_ver() {\n    return 1;\n}\n",
+                },
+                "Squashed 'src/ipc/libmultiprocess/' changes from 000..aaa\n\n"
+                "git-subtree-dir: src/ipc/libmultiprocess\n"
+                "git-subtree-split: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            )
+            run_git(["checkout", "-b", "shared_base", c_root], cwd=repo)
+            run_git(["merge", "--allow-unrelated-histories", "-s", "ours", "--no-commit", s0], cwd=repo)
+            (repo / "src/ipc/libmultiprocess").mkdir(parents=True, exist_ok=True)
+            (repo / "src/ipc/libmultiprocess/CMakeLists.txt").write_text(
+                "project(LibMP 1.0)\n", encoding="utf-8", newline="\n"
+            )
+            (repo / "src/ipc/libmultiprocess/proxy.cpp").write_text(
+                "int mp_ver() {\n    return 1;\n}\n", encoding="utf-8", newline="\n"
+            )
+            run_git(["add", "src/ipc/libmultiprocess"], cwd=repo)
+            run_git(
+                [
+                    "-c",
+                    "user.name=Maintainer",
+                    "-c",
+                    "user.email=m@example.com",
+                    "commit",
+                    "-m",
+                    "Merge initial libmultiprocess subtree",
+                ],
+                cwd=repo,
+            )
+            c_shared = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            ok0, msg0 = verify_subtree_pure(repo, "src/ipc/libmultiprocess", c_shared)
+            self.assertTrue(ok0, msg0)
+
+            # Diverged target fork branch (plus a target branch with a conflict inside the subtree)
+            run_git(["checkout", "-b", "target_master", c_shared], cwd=repo)
+            c_target = _git_commit(repo, {"src/fork_only.cpp": "int fork_only = 1;\n"}, "fork feature")
+
+            run_git(["checkout", "-b", "target_conflict", c_target], cwd=repo)
+            c_target_conflict = _git_commit(
+                repo,
+                {"src/ipc/libmultiprocess/proxy.cpp": b"int mp_ver() {\n    return 99;\n}\n"},
+                "fork tweak inside subtree",
+            )
+
+            # Advance upstream master independently (so PR tip is based on older c_shared)
+            run_git(["checkout", "-b", "upstream_master", c_shared], cwd=repo)
+            c_up_base = _git_commit(repo, {"src/up_only.cpp": "int up_only = 1;\n"}, "upstream unrelated")
+
+            # 1. Upstream PR #1 (Shape 1: standard Bitcoin Core subtree update PR with refs to sanitize)
+            run_git(["checkout", "-b", "squash_s1", s0], cwd=repo)
+            s1 = _git_commit(
+                repo,
+                {
+                    "CMakeLists.txt": b"project(LibMP 2.0)\n",
+                    "proxy.cpp": b"int mp_ver() {\n    return 2;\n}\n",
+                },
+                "Squashed 'src/ipc/libmultiprocess/' changes from aaa..bbb\n\n"
+                "bbb1234 Merge bitcoin-core/libmultiprocess#405: fix disconnect race (after bitcoin/bitcoin#36747)\n\n"
+                "git-subtree-dir: src/ipc/libmultiprocess\n"
+                "git-subtree-split: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+            )
+            run_git(["checkout", "-b", "pr1_tip", c_shared], cwd=repo)
+            run_git(["merge", "-s", "ours", "--no-commit", s1], cwd=repo)
+            (repo / "src/ipc/libmultiprocess/CMakeLists.txt").write_text(
+                "project(LibMP 2.0)\n", encoding="utf-8", newline="\n"
+            )
+            (repo / "src/ipc/libmultiprocess/proxy.cpp").write_text(
+                "int mp_ver() {\n    return 2;\n}\n", encoding="utf-8", newline="\n"
+            )
+            run_git(["add", "src/ipc/libmultiprocess"], cwd=repo)
+            run_git(
+                [
+                    "-c",
+                    "user.name=Author",
+                    "-c",
+                    "user.email=author@example.com",
+                    "commit",
+                    "-m",
+                    f"Merge commit '{s1}' into pr/subtree-16",
+                ],
+                cwd=repo,
+            )
+            c_pr1_tip = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            run_git(["checkout", "upstream_master"], cwd=repo)
+            run_git(
+                [
+                    "-c",
+                    "user.name=Maintainer",
+                    "-c",
+                    "user.email=m@example.com",
+                    "merge",
+                    "--no-ff",
+                    c_pr1_tip,
+                    "-m",
+                    "Merge bitcoin/bitcoin#37168: Update libmultiprocess subtree",
+                ],
+                cwd=repo,
+            )
+            c_up_pr1_merge = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            self.assertEqual(select_replay_commits(repo, c_up_base, c_up_pr1_merge), [c_pr1_tip])
+
+            status1, new_pr1_sha, _tree1, _err1 = _prepare_mirror_commit(
+                repo,
+                base_sha=c_up_base,
+                head_sha=c_up_pr1_merge,
+                target_base_sha=c_target,
+            )
+            self.assertEqual(status1, "cherry_picked")
+            self.assertFalse((repo / ".git" / "CHERRY_PICK_HEAD").exists())
+
+            pr1_parents = (
+                run_git(["rev-list", "--parents", "-n", "1", new_pr1_sha], cwd=repo).stdout.strip().split()[1:]
+            )
+            self.assertEqual(len(pr1_parents), 2)
+            self.assertEqual(pr1_parents[0], c_target)
+            recreated_s1 = pr1_parents[1]
+            self.assertNotEqual(recreated_s1, s1)  # recreated with sanitized refs
+            recreated_s1_parents = (
+                run_git(["rev-list", "--parents", "-n", "1", recreated_s1], cwd=repo).stdout.strip().split()[1:]
+            )
+            self.assertEqual(recreated_s1_parents, [s0])
+            recreated_s1_msg = run_git(["log", "-1", "--format=%B", recreated_s1], cwd=repo).stdout
+            self.assertNotIn("bitcoin-core/libmultiprocess#405", recreated_s1_msg)
+            self.assertNotIn("bitcoin/bitcoin#36747", recreated_s1_msg)
+            self.assertIn("git-subtree-dir: src/ipc/libmultiprocess", recreated_s1_msg)
+            self.assertIn("git-subtree-split: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", recreated_s1_msg)
+            self.assertEqual(
+                run_git(["rev-parse", f"{recreated_s1}^{{tree}}"], cwd=repo).stdout.strip(),
+                run_git(["rev-parse", f"{s1}^{{tree}}"], cwd=repo).stdout.strip(),
+            )
+            ok1, msg1 = verify_subtree_pure(repo, "src/ipc/libmultiprocess", new_pr1_sha)
+            self.assertTrue(ok1, msg1)
+            _assert_commit_msg_lint_ok(repo, f"{c_target}..{new_pr1_sha}")
+
+            # 2. Chained follow-up subtree PR #2 after PR #1 merged via merge commit into target_master
+            run_git(["checkout", "target_master"], cwd=repo)
+            run_git(
+                [
+                    "-c",
+                    "user.name=Maintainer",
+                    "-c",
+                    "user.email=m@example.com",
+                    "merge",
+                    "--no-ff",
+                    new_pr1_sha,
+                    "-m",
+                    "Merge PR #84 (subtree update)",
+                ],
+                cwd=repo,
+            )
+            c_target_after_pr1 = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            ok_merged, msg_merged = verify_subtree_pure(repo, "src/ipc/libmultiprocess", c_target_after_pr1)
+            self.assertTrue(ok_merged, msg_merged)
+
+            # Upstream PR #2 is a hybrid PR: prep commit + subtree merge (S2 parented on original s1) + caller commit
+            run_git(["checkout", "-b", "squash_s2", s1], cwd=repo)
+            s2 = _git_commit(
+                repo,
+                {
+                    "CMakeLists.txt": b"project(LibMP 3.0)\n",
+                    "proxy.cpp": b"int mp_ver() {\n    return 3;\n}\n",
+                },
+                "Squashed 'src/ipc/libmultiprocess/' changes from bbb..ccc\n\n"
+                "ccc9999 Merge bitcoin-core/libmultiprocess#499: bump to 3.0\n\n"
+                "git-subtree-dir: src/ipc/libmultiprocess\n"
+                "git-subtree-split: cccccccccccccccccccccccccccccccccccccccc\n",
+            )
+            run_git(["checkout", "-b", "pr2_tip", c_up_pr1_merge], cwd=repo)
+            c_pr2_prep = _git_commit(repo, {"src/init.cpp": "int init_ipc() { return 2; }\n"}, "ipc: prep for 3.0")
+            run_git(["merge", "-s", "ours", "--no-commit", s2], cwd=repo)
+            (repo / "src/ipc/libmultiprocess/CMakeLists.txt").write_text(
+                "project(LibMP 3.0)\n", encoding="utf-8", newline="\n"
+            )
+            (repo / "src/ipc/libmultiprocess/proxy.cpp").write_text(
+                "int mp_ver() {\n    return 3;\n}\n", encoding="utf-8", newline="\n"
+            )
+            run_git(["add", "src/ipc/libmultiprocess"], cwd=repo)
+            run_git(
+                [
+                    "-c",
+                    "user.name=Author",
+                    "-c",
+                    "user.email=author@example.com",
+                    "commit",
+                    "-m",
+                    f"Merge commit '{s2}' into pr/subtree-17",
+                ],
+                cwd=repo,
+            )
+            c_pr2_sub = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            c_pr2_caller = _git_commit(
+                repo,
+                {"src/init.cpp": "int init_ipc() { return 3; }\n"},
+                "ipc: use libmultiprocess 3.0 API",
+            )
+
+            run_git(["checkout", "upstream_master"], cwd=repo)
+            run_git(
+                [
+                    "-c",
+                    "user.name=Maintainer",
+                    "-c",
+                    "user.email=m@example.com",
+                    "merge",
+                    "--no-ff",
+                    c_pr2_caller,
+                    "-m",
+                    "Merge bitcoin/bitcoin#38000: Update libmultiprocess to 3.0",
+                ],
+                cwd=repo,
+            )
+            c_up_pr2_merge = run_git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            self.assertEqual(
+                select_replay_commits(repo, c_up_pr1_merge, c_up_pr2_merge),
+                [c_pr2_prep, c_pr2_sub, c_pr2_caller],
+            )
+            status2, new_pr2_sha, _tree2, _err2 = _prepare_mirror_commit(
+                repo,
+                base_sha=c_up_pr1_merge,
+                head_sha=c_up_pr2_merge,
+                target_base_sha=c_target_after_pr1,
+            )
+            self.assertEqual(status2, "cherry_picked")
+            ok2, msg2 = verify_subtree_pure(repo, "src/ipc/libmultiprocess", new_pr2_sha)
+            self.assertTrue(ok2, msg2)
+            self.assertEqual(
+                run_git(["show", f"{new_pr2_sha}:src/init.cpp"], cwd=repo).stdout,
+                "int init_ipc() { return 3; }\n",
+            )
+            # Verify recreated S2 chained onto target's recreated_s1 and did NOT pull in unsanitized upstream s1
+            pr2_all_commits = [
+                ln.strip()
+                for ln in run_git(
+                    ["rev-list", f"{c_target_after_pr1}..{new_pr2_sha}"], cwd=repo
+                ).stdout.splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(pr2_all_commits), 4)  # prep, subtree_merge, recreated_s2, caller
+            self.assertNotIn(s1, pr2_all_commits)
+            _assert_commit_msg_lint_ok(repo, f"{c_target_after_pr1}..{new_pr2_sha}")
+
+            # 3. Auto-resolved conflict on subtree PR #1 still emits a pure 2-parent subtree merge commit
+            def _resolve_subtree_take_upstream(req: StageRequest) -> StageResult:
+                return StageResult(
+                    stage_name=req.stage_name,
+                    backend_name="agy_cli",
+                    model="fake",
+                    body=json.dumps(
+                        {
+                            "abort": False,
+                            "reason": "",
+                            "resolutions": [
+                                {"id": "hunk_0", "replacement": "    return 2;\n", "rationale": "Take subtree 2.0"}
+                            ],
+                        }
+                    ),
+                    usage=TokenUsage(),
+                    elapsed_s=0.1,
+                    rounds_used=1,
+                    help_wanted=False,
+                    ok=True,
+                )
+
+            res = cherry_pick_with_auto_resolve(
+                repo,
+                base_sha=c_up_base,
+                head_sha=c_up_pr1_merge,
+                target_base_sha=c_target_conflict,
+                backend=_FakeResolverBackend(_resolve_subtree_take_upstream),
+                work_dir=work,
+                sanitize_msg_fn=_sanitize_commit_message_refs,
+            )
+            self.assertTrue(res.ok, res.error)
+            res_parents = (
+                run_git(["rev-list", "--parents", "-n", "1", res.resolved_head_sha], cwd=repo)
+                .stdout.strip()
+                .split()[1:]
+            )
+            self.assertEqual(len(res_parents), 2)
+            self.assertEqual(res_parents[0], c_target_conflict)
+            ok_res, msg_res = verify_subtree_pure(repo, "src/ipc/libmultiprocess", res.resolved_head_sha)
+            self.assertTrue(ok_res, msg_res)
+            _assert_commit_msg_lint_ok(repo, f"{c_target_conflict}..{res.resolved_head_sha}")
+
+            # 4. Subtree PR body warning survives stripping the auto-resolved Draft PR banner
+            subtree_note = _format_subtree_pr_body_note()
+            self.assertIn("Create a merge commit", subtree_note)
+            conflict_note = _format_conflict_pr_body_note(
+                res,
+                target_repo="bitcoin-v/bitcoin",
+                target_base="master",
+                target_base_sha=c_target_conflict,
+            )
+            combined_body = (
+                f"{conflict_note}\n\n{subtree_note}\n\n"
+                f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up_pr1_merge}"
+            )
+            stripped = _strip_auto_resolved_draft_banner(combined_body)
+            self.assertNotIn("Draft PR (auto-resolved merge conflict)", stripped)
+            self.assertIn(subtree_note, stripped)
+            self.assertIn(f"Upstream commit: https://github.com/bitcoin/bitcoin/commit/{c_up_pr1_merge}", stripped)
 
 
 if __name__ == "__main__":
