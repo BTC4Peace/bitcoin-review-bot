@@ -68,7 +68,7 @@ Start with a standalone top line:
 
 Guidance on `Meta-Verdict`:
 - `GOOD`: Review claims and triage are sound, deterministic hygiene is clean (or only minor informational notes), and pipeline/worker health is normal.
-- `ATTENTION`: Review is broadly usable, but requires operator attention (e.g., degraded fallback, token/round spike, worker/dynamic warning or timeout, surviving mutants, `0/N` reachable fuzz targets, or borderline dropped finding).
+- `ATTENTION`: Review is broadly usable, but requires operator attention (e.g., degraded fallback, a per-stage token/round spike flagged in `<post_review_hygiene>`, worker/dynamic warning or timeout, surviving mutants, `0/N` reachable fuzz targets, or borderline dropped finding). Do NOT downgrade `GOOD` to `ATTENTION` solely because all configured multi-pass stages (`Audit A`/`B`, `Checklist Auditor`, `Test Auditor`, `Judge`, `Challenger`) ran unconditionally on a small or test-only PR when `<post_review_hygiene>` reports zero per-stage token/round spikes.
 - `FLAW`: Material defect in the published review or run (e.g., hallucinated/out-of-bounds citation, false `[Bug]` + `Triage: routine` mismatch, missed verified `[Bug]` from `<audit_a>`/`<audit_b>`/`<checklist_audit>`/`<test_audit>`/`<challenger_audit>`, leaked internal staged filename/path, broken formatting/detached callout, or unflagged dynamic verification failure).
 
 Follow `Meta-Verdict:` with these four concise sections:
