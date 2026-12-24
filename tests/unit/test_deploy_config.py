@@ -805,6 +805,21 @@ class DeployAndConfigTests(unittest.TestCase):
                 probe_idx = text.index("rev-parse --git-dir")
                 self.assertLess(chown_idx, probe_idx, msg=f"{rel} must chown before git rev-parse")
 
+    def test_worker_entrypoint_lf_and_nonroot_tmp_sweep(self) -> None:
+        ep_path = _PROJECT_ROOT / "deploy" / "startos-worker" / "entrypoint.sh"
+        raw = ep_path.read_bytes()
+        self.assertNotIn(b"\r\n", raw, "deploy/startos-worker/entrypoint.sh must use LF line endings")
+        text = raw.decode("utf-8")
+        # Sweep occurs in BOTH root->gosu worker branch (strictly inside gosu worker bash -c '...') and non-root branch
+        sweep_pat = 'find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" \\( -name "test_common*" -o -name "bitcoin_sock*" \\) -exec rm -rf {} +'
+        self.assertEqual(text.count(sweep_pat), 2)
+        gosu_block = text.split("gosu worker bash -euo pipefail -c '", 1)[1].split("' _ ", 1)[0]
+        self.assertIn(sweep_pat, gosu_block)
+        # Never runs /tmp sweep outside gosu while still root
+        root_block = text.split('if [ "$(id -u)" = "0" ]; then', 1)[1].split("exec gosu worker bitcoin-audit-worker", 1)[0]
+        root_outside_gosu = root_block.replace(gosu_block, "")
+        self.assertNotIn("find /tmp", root_outside_gosu)
+
 
 if __name__ == "__main__":
     unittest.main()

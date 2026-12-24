@@ -1688,6 +1688,280 @@ class TestMutationRunner(unittest.TestCase):
             m_s2m_wait.assert_called_once()
             self.assertEqual(res_s2m["killed_by_functional"], 1)
 
+    def test_mutation_kill_cmd_fsize_safety_timeout_tmpdir_and_b1_selection(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import (
+            _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS,
+            _select_mutation_functional_scripts,
+            prioritize_candidate_functional_scripts,
+        )
+
+        # B1: narrowed substrings + skipped_functional_tests + subsystem prioritization
+        self.assertIn("feature_txindex_compatibility", _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS)
+        self.assertIn("feature_fee_estimation", _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS)
+        self.assertNotIn("compatibility", _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS)
+
+        self.assertEqual(
+            prioritize_candidate_functional_scripts(
+                ["rpc_net.py", "rpc_psbt.py", "wallet_spend.py", "wallet_basic.py"],
+                ["src/wallet/spend.cpp"],
+            ),
+            ["wallet_spend.py", "wallet_basic.py", "rpc_net.py", "rpc_psbt.py"],
+        )
+        self.assertEqual(
+            prioritize_candidate_functional_scripts(
+                ["feature_a.py", "mempool_limit.py", "p2p_sendheaders.py"],
+                ["src/policy/rbf.cpp"],
+            ),
+            ["mempool_limit.py", "feature_a.py", "p2p_sendheaders.py"],
+        )
+        self.assertEqual(
+            prioritize_candidate_functional_scripts(
+                ["rpc_a.py", "tool_utils.py"],
+                ["src/bitcoin-tx.cpp"],
+            ),
+            ["tool_utils.py", "rpc_a.py"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            func_dir = upstream / "test" / "functional"
+            func_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "feature_txindex_compatibility.py",
+                "feature_fee_estimation.py",
+                "feature_some_compatibility.py",
+                "rpc_net.py",
+                "wallet_spend.py",
+                "wallet_skipped.py",
+                "wallet_gcc_skipped.py",
+                "wallet_variant.py",
+                "p2p_direct.py",
+            ):
+                (func_dir / fname).write_text("print('ok')\n", encoding="utf-8")
+
+            # Skipped scripts (including ' (gcc)') excluded, multi-variant skip preserved, wallet_* boosted over rpc_net.py
+            selected = _select_mutation_functional_scripts(
+                upstream,
+                changed_files=["src/wallet/spend.cpp"],
+                candidate_functional_tests=[
+                    "feature_txindex_compatibility.py",
+                    "feature_fee_estimation.py",
+                    "rpc_net.py",
+                    "wallet_skipped.py",
+                    "wallet_gcc_skipped.py",
+                    "wallet_spend.py",
+                    "wallet_variant.py",
+                ],
+                max_scripts=2,
+                skipped_functional_tests=[
+                    "wallet_skipped.py",
+                    "wallet_gcc_skipped.py (gcc)",
+                    "wallet_variant.py --legacy-wallet",
+                ],
+            )
+            self.assertEqual(selected, ["wallet_spend.py", "wallet_variant.py"])
+
+            # Non-txindex compatibility script is NOT excluded by narrowed substring
+            selected_compat = _select_mutation_functional_scripts(
+                upstream,
+                changed_files=["src/validation.cpp"],
+                candidate_functional_tests=["feature_txindex_compatibility.py", "feature_some_compatibility.py"],
+                max_scripts=2,
+            )
+            self.assertEqual(selected_compat, ["feature_some_compatibility.py"])
+
+            # Directly changed functional script stays ahead of subsystem-prioritized candidates
+            selected_direct = _select_mutation_functional_scripts(
+                upstream,
+                changed_files=["src/wallet/spend.cpp", "test/functional/p2p_direct.py"],
+                candidate_functional_tests=["rpc_net.py", "wallet_spend.py"],
+                max_scripts=2,
+            )
+            self.assertEqual(selected_direct, ["p2p_direct.py", "wallet_spend.py"])
+
+            # A2 + A3: kill_cmd subshell ulimit -f 524288 + timeout --kill-after=5 (T+10), Stage-2 512MB cap, short TMPDIR cleanup
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 1;\n}\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add validation + scripts"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 2;\n}\n",
+                encoding="utf-8",
+            )
+            real_diff = run_git(["diff", "--", "src/validation.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                mutation_dir=root / "mutation",
+                mutation_mutant_timeout_s=75.0,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            seen_calls: list[tuple[list[str], dict[str, str], int | None]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                cmd_list = list(cmd)
+                env_dict = dict(env or {})
+                seen_calls.append((cmd_list, env_dict, max_file_size_mb))
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=1)
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET diff = ?", (real_diff,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if any("test_runner.py" in part for part in cmd_list):
+                    return 1, "killed in stage 2", False, 0.1
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests", "txvalidation_tests"],
+                        candidate_functional_tests=["wallet_skipped.py", "wallet_spend.py"],
+                        skipped_functional_tests=["wallet_skipped.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="abcdef1234567890_long",
+                        deadline=time.monotonic() + 300.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertEqual(res["killed_by_functional"], 1)
+
+            analyze_call = next(c for c in seen_calls if c[0][:2] == ["bcore-mutation", "analyze"])
+            kill_cmd = analyze_call[0][analyze_call[0].index("-c") + 1]
+            # cmake --build is BEFORE && (uncapped); ulimit -f 524288 & timeout --kill-after=5 85 are strictly AFTER &&
+            build_part, test_part = kill_cmd.split(" && (", 1)
+            self.assertIn("cmake --build", build_part)
+            self.assertNotIn("ulimit", build_part)
+            self.assertTrue(test_part.startswith("ulimit -f 524288 2>/dev/null || true; "))
+            self.assertIn("timeout --kill-after=5 85 ", test_part)
+            self.assertIn("--catch_system_error=no --run_test=validation_tests &&", test_part)
+            self.assertIn("--catch_system_error=no --run_test=txvalidation_tests", test_part)
+            self.assertEqual(analyze_call[0][analyze_call[0].index("--timeout") + 1], "75")
+            self.assertIsNone(analyze_call[2])  # analyze itself stays uncapped because cmake --build runs inside it
+
+            # Short TMPDIR set under config.tmp_dir and cleaned in finally
+            mut_tmpdir = Path(analyze_call[1]["TMPDIR"])
+            self.assertEqual(mut_tmpdir.parent, cfg.tmp_dir)
+            self.assertEqual(mut_tmpdir.name, "abcdef123456_mut")
+            self.assertFalse(mut_tmpdir.exists())
+
+            # Stage-2 test_runner.py gets 512MB cap & skipped script excluded; Stage-2 cmake --build stays uncapped
+            s2_runner_calls = [c for c in seen_calls if any("test_runner.py" in a for a in c[0])]
+            self.assertEqual(len(s2_runner_calls), 1)
+            self.assertEqual(s2_runner_calls[0][2], 512)
+            self.assertIn("wallet_spend.py", s2_runner_calls[0][0])
+            self.assertNotIn("wallet_skipped.py", s2_runner_calls[0][0])
+            cmake_calls = [c for c in seen_calls if c[0][0] == "cmake"]
+            self.assertTrue(cmake_calls)
+            for _cmd, _env, fsize in cmake_calls:
+                self.assertIsNone(fsize)
+
+            # Functional-kill branch also wraps test_runner.py inside subshell ulimit -f 524288 + timeout --kill-after=5 (T+10)
+            seen_calls.clear()
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt2 = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    run_mutation_test(
+                        wt2,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=[],
+                        candidate_functional_tests=["wallet_spend.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="funcmut001",
+                        deadline=time.monotonic() + 300.0,
+                    )
+            func_analyze = next(c for c in seen_calls if c[0][:2] == ["bcore-mutation", "analyze"])
+            func_kill_cmd = func_analyze[0][func_analyze[0].index("-c") + 1]
+            f_build, f_test = func_kill_cmd.split(" && (", 1)
+            self.assertIn("--target bitcoind bitcoin-cli", f_build)
+            self.assertNotIn("ulimit", f_build)
+            self.assertIn("ulimit -f 524288", f_test)
+            self.assertIn("timeout --kill-after=5 85 ", f_test)
+            self.assertIn("wallet_spend.py", f_test)
+
+            # Stage-2 remains compatible when mutation_runner._exec_subproc is mocked without max_file_size_mb
+            legacy_calls: list[list[str]] = []
+
+            def legacy_exec_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                cmd_list = list(cmd)
+                legacy_calls.append(cmd_list)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=1)
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET diff = ?", (real_diff,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if any("test_runner.py" in part for part in cmd_list):
+                    return 1, "killed", False, 0.05
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt3 = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.mutation_runner._exec_subproc", side_effect=legacy_exec_subproc):
+                    res_leg, to_leg = run_mutation_test(
+                        wt3,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["wallet_spend.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="legmock001",
+                        deadline=time.monotonic() + 300.0,
+                    )
+            self.assertFalse(to_leg)
+            self.assertEqual(res_leg["killed_by_functional"], 1)
+            self.assertTrue(any(any("test_runner.py" in p for p in c) for c in legacy_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

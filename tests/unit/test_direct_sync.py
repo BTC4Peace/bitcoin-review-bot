@@ -8505,6 +8505,192 @@ class DirectSyncTests(unittest.TestCase):
                 finally:
                     lock.release()
 
+    def test_publish_held_reconstructs_dynamic_summary_for_post_review_qa_and_embed(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        from bitcoin_review_bot.direct_sync import (
+            _execute_publish_held_queue,
+            _handle_security_hold,
+        )
+        from bitcoin_review_bot.models import DynamicVerificationResult, ReproVerificationSummary
+        from bitcoin_review_bot.post_review import run_post_review_audit as real_run_post_review_audit
+        from bitcoin_review_bot.repro_verify import (
+            generate_hold_id,
+            load_private_repro_bundle,
+            persist_private_repro_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() { return 0; }\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int f() { return 1; }\n"}, "Head")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+
+            post_review_webhook = "https://discord.com/api/webhooks/888/publish-held-qa-secret"
+            cfg = dc_replace(
+                base_cfg,
+                pipeline=dc_replace(base_cfg.pipeline, post_review_auditor="agy_cli"),
+                webhook=WebhookConfig(
+                    url="",
+                    url_env="UNSET_PRIMARY_WEBHOOK",
+                    post_review_url=post_review_webhook,
+                ),
+            )
+            assert cfg.direct_sync is not None
+            st_path = cfg.repository.work_dir / "direct_sync_state.json"
+            state: dict[str, Any] = {}
+            embed_posts: list[tuple[str, dict[str, Any]]] = []
+
+            def _fake_http_post(url: str, body: bytes, *, headers: dict[str, str], timeout: float) -> int:
+                embed_posts.append((url, json.loads(body.decode("utf-8"))))
+                return 204
+
+            notifier = DiscordWebhookNotifier(
+                "",
+                http_post_fn=_fake_http_post,
+                sleep_fn=lambda _: None,
+            )
+
+            held_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                timed_out=False,
+                elapsed_s=91.2,
+                summary_line="build OK; ctest 15/15; mutation 2 survivors",
+                survivors_count=2,
+                mutation_stage2_untested=1,
+                mutation_stage2_timed_out=True,
+                uncovered_lines_count=5,
+                worker_log_summary="[OOM-GUARD] retried -j 2\n[WARNING] slow test",
+                telemetry_summary="ccache_hit=94.5%, min_mem_avail_mb=2150, peak_cpu_temp_c=79.0, max_load_1m=5.2",
+            )
+            held_pipe = PipelineResult(
+                pr_number=77,
+                final_markdown="> **Risk:** High | **Triage:** `help-wanted`\n\nHeld audit body.\n\nTriage: help-wanted\n",
+                help_wanted=True,
+                ok=True,
+                dynamic_result=held_dyn,
+                repro_result=ReproVerificationSummary(
+                    ran=True,
+                    verified_count=1,
+                    security_hold=True,
+                    security_hold_reasons=("Verified crash",),
+                ),
+                security_hold=True,
+                security_hold_reason="Verified crash",
+                security_hold_reasons=("Verified crash",),
+            )
+
+            # 1. _handle_security_hold persists dynamic_summary in private_repros/<hold_id>.json
+            _dc, _pn, hold_id, _md_path = _handle_security_hold(
+                cfg,
+                source_kind="p2_target_pr",
+                pr_number=77,
+                base_sha=c0,
+                head_sha=c1,
+                title="Held PR 77",
+                url="https://github.com/example-org/example-repo/pull/77",
+                ref_label="example-org/example-repo#77",
+                result=held_pipe,
+                publish_metadata={"pr_number": 77, "head_sha": c1, "base_sha": c0},
+                state=state,
+                state_path=st_path,
+                daily_count=0,
+                processed_new=0,
+                notifier=notifier,
+                secrets=("ghp_tok_secret",),
+            )
+            saved_bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
+            self.assertIn("dynamic_summary", saved_bundle)
+            self.assertEqual(saved_bundle["dynamic_summary"]["survivors_count"], 2)
+
+            # 2. Also persist a legacy bundle WITHOUT dynamic_summary to verify backward compatibility
+            legacy_hid = generate_hold_id(pr_number=78, head_sha=c1)
+            persist_private_repro_bundle(
+                cfg.repository.work_dir,
+                hold_id=legacy_hid,
+                target_repo=cfg.direct_sync.target_repo,
+                source_kind="p2_target_pr",
+                pr_number=78,
+                head_sha=c1,
+                base_sha=c0,
+                title="Legacy Held PR 78",
+                url="https://github.com/example-org/example-repo/pull/78",
+                audit_markdown="> **Risk:** Low | **Triage:** `routine`\n\nLegacy held.\n\nTriage: routine\n",
+                help_wanted=False,
+                degraded=False,
+                security_hold_reasons=("Legacy hold",),
+                repro_summary=None,
+                publish_metadata={"pr_number": 78, "head_sha": c1, "base_sha": c0},
+            )
+
+            embed_posts.clear()
+            captured_reports: list[PostReviewReport] = []
+            captured_dyn_args: list[DynamicVerificationResult | None] = []
+
+            def _spy_real_post_review(cfg_a: Any, **kw: Any) -> PostReviewReport:
+                captured_dyn_args.append(kw.get("dynamic_result"))
+                # Run the REAL run_post_review_audit with unconfigured backend so deterministic checks + summary execute!
+                cfg_det = dc_replace(cfg_a, pipeline=dc_replace(cfg_a.pipeline, post_review_auditor=""))
+                rep = real_run_post_review_audit(cfg_det, **kw)
+                captured_reports.append(rep)
+                return rep
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", return_value=501),
+                mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit", side_effect=_spy_real_post_review),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                all_ok, _ = _execute_publish_held_queue(
+                    cfg,
+                    cfg.direct_sync,
+                    publish_held_requests=[
+                        {"hold_id": hold_id, "include_repro": False},
+                        {"hold_id": legacy_hid, "include_repro": False},
+                    ],
+                    target_base_sha=c0,
+                    fork_token="ghp_fork",
+                    read_token="ghp_fork",
+                    get_app_token=lambda: "ghs_app",
+                    rest_client=mock.MagicMock(),
+                    state=state,
+                    state_path=st_path,
+                    dry_run=False,
+                    secrets=(),
+                    notifier=notifier,
+                )
+
+            self.assertTrue(all_ok)
+            self.assertEqual(len(captured_dyn_args), 2)
+            # First bundle had dynamic_summary -> reconstructed & audited
+            self.assertIsNotNone(captured_dyn_args[0])
+            hygiene_0 = "\n".join(captured_reports[0].hygiene_findings)
+            self.assertIn("2 surviving mutant(s)", hygiene_0)
+            self.assertIn("[OOM-GUARD]", hygiene_0)
+            self.assertIn("[WARNING]", hygiene_0)
+            self.assertIn("min_mem_avail_mb=2150", captured_reports[0].summary_markdown)
+            # Discord embed for PR #77 also includes reconstructed dynamic summary + worker health
+            self.assertGreaterEqual(len(embed_posts), 1)
+            embed0_json = json.dumps(embed_posts[0][1])
+            self.assertIn("build OK; ctest 15/15; mutation 2 survivors", embed0_json)
+            self.assertIn("min_mem_avail_mb=2150", embed0_json)
+            # Legacy bundle had no dynamic_summary -> dynamic_result is None, still succeeds cleanly
+            self.assertIsNone(captured_dyn_args[1])
+
 
 if __name__ == "__main__":
     unittest.main()

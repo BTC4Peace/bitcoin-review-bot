@@ -74,6 +74,7 @@ from bitcoin_review_bot.post_review import extract_worker_health_summary, run_po
 from bitcoin_review_bot.repro_verify import (
     HOLD_ID_RE,
     collect_security_hold_reasons,
+    deserialize_dynamic_summary,
     generate_hold_id,
     load_private_repro_bundle,
     persist_private_repro_bundle,
@@ -3770,6 +3771,8 @@ def _collect_post_review_secrets(
 def _extract_post_review_embed_meta(
     posted_review: str,
     pipeline_result: PipelineResult | None,
+    *,
+    dynamic_result: DynamicVerificationResult | None = None,
 ) -> tuple[str, str, str, str]:
     triage_matches = _TRIAGE_RE.findall(posted_review or "")
     triage = triage_matches[-1].lower() if triage_matches else ""
@@ -3777,15 +3780,19 @@ def _extract_post_review_embed_meta(
     dyn_summary = ""
     worker_health = ""
     tokens_summary = ""
-    if pipeline_result is not None:
-        dyn_res = pipeline_result.dynamic_result
-        if dyn_res is not None:
-            if dyn_res.summary_line:
-                dyn_summary = dyn_res.summary_line
-            elif not dyn_res.ok and not dyn_res.ran:
-                dyn_summary = "unavailable (fail-open)"
-            worker_health = extract_worker_health_summary(dyn_res)
+    dyn_res = (
+        dynamic_result
+        if dynamic_result is not None
+        else (pipeline_result.dynamic_result if pipeline_result is not None else None)
+    )
+    if dyn_res is not None:
+        if dyn_res.summary_line:
+            dyn_summary = dyn_res.summary_line
+        elif not dyn_res.ok and not dyn_res.ran:
+            dyn_summary = "unavailable (fail-open)"
+        worker_health = extract_worker_health_summary(dyn_res)
 
+    if pipeline_result is not None:
         usage_total = TokenUsage()
         for stage in (
             pipeline_result.audit_a,
@@ -3818,6 +3825,7 @@ def _run_post_review_after_publish(
     action: str = "",
     mode: str = "",
     pipeline_result: PipelineResult | None = None,
+    dynamic_result: DynamicVerificationResult | None = None,
     notifier: DiscordWebhookNotifier | None = None,
     dry_run: bool = False,
     secrets: Sequence[str] = (),
@@ -3838,6 +3846,7 @@ def _run_post_review_after_publish(
             action=action,
             mode=mode,
             pipeline_result=pipeline_result,
+            dynamic_result=dynamic_result,
             extra_secrets=effective_secrets,
             persist=True,
         )
@@ -3857,6 +3866,7 @@ def _run_post_review_after_publish(
             triage, dyn_summary, tok_summary, worker_health = _extract_post_review_embed_meta(
                 posted_review,
                 pipeline_result,
+                dynamic_result=dynamic_result,
             )
             target_notifier = notifier
             if target_notifier is None:
@@ -3997,6 +4007,7 @@ def _handle_security_hold(
         security_hold_reasons=reasons,
         repro_summary=result.repro_result,
         publish_metadata=publish_metadata,
+        dynamic_result=result.dynamic_result,
         repo_root=cfg.repository.clone_dir,
         extra_secrets=effective_secrets,
     )
@@ -4715,6 +4726,7 @@ def _execute_publish_held_queue(
             help_wanted=help_wanted,
             degraded=degraded,
         )
+        held_dynamic_result = deserialize_dynamic_summary(bundle.get("dynamic_summary"))
         _run_post_review_after_publish(
             cfg,
             posted_review=post_review_body,
@@ -4725,6 +4737,7 @@ def _execute_publish_held_queue(
             action=published_action,
             mode=published_mode,
             pipeline_result=None,
+            dynamic_result=held_dynamic_result,
             notifier=notifier,
             dry_run=dry_run,
             secrets=secrets,

@@ -1826,6 +1826,159 @@ class ReproVerifyTests(unittest.TestCase):
             self.assertFalse(summary_fix_fail.writer_ok)
             self.assertIn("Compile fix writer failed: fix timed out", summary_fix_fail.error)
 
+    def test_private_repro_bundle_persists_redacted_dynamic_summary_and_round_trips(self) -> None:
+        from bitcoin_review_bot.repro_verify import (
+            deserialize_dynamic_summary,
+            serialize_dynamic_summary,
+        )
+
+        secret_tok = "ghp_secret_dyn_summary_token_987"
+        dyn = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=False,
+            timed_out=False,
+            elapsed_s=142.4567,
+            summary_line=f"ctest failed token={secret_tok}",
+            survivors_count=3,
+            mutation_stage2_untested=1,
+            mutation_stage2_timed_out=True,
+            uncovered_lines_count=7,
+            worker_log_summary=f"line1\n[OOM-GUARD] tripped key={secret_tok}\n[WARNING] slow",
+            telemetry_summary=f"min_mem_avail_mb=1800, peak_cpu_temp_c=82.5, tok={secret_tok}",
+        )
+        expected_keys = {
+            "ran",
+            "ok",
+            "all_passed",
+            "timed_out",
+            "elapsed_s",
+            "summary_line",
+            "survivors_count",
+            "mutation_stage2_untested",
+            "mutation_stage2_timed_out",
+            "uncovered_lines_count",
+            "worker_log_summary",
+            "telemetry_summary",
+        }
+        serialized = serialize_dynamic_summary(dyn, extra_secrets=(secret_tok,))
+        self.assertIsNotNone(serialized)
+        assert serialized is not None
+        self.assertEqual(set(serialized.keys()), expected_keys)
+        for field in ("summary_line", "worker_log_summary", "telemetry_summary"):
+            self.assertNotIn(secret_tok, serialized[field])
+            self.assertIn("[REDACTED]", serialized[field])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
+            hold_id = generate_hold_id(pr_number=212, head_sha="d" * 40)
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_id,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=212,
+                head_sha="d" * 40,
+                base_sha="e" * 40,
+                title="Held with dynamic summary",
+                url="https://github.com/owner/repo/pull/212",
+                audit_markdown="Audit body",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=("Verified crash",),
+                repro_summary=None,
+                publish_metadata={},
+                dynamic_result=dyn,
+                extra_secrets=(secret_tok,),
+            )
+            bundle = load_private_repro_bundle(work_dir, hold_id)
+            self.assertIn("dynamic_summary", bundle)
+            self.assertEqual(set(bundle["dynamic_summary"].keys()), expected_keys)
+            self.assertNotIn(secret_tok, json.dumps(bundle))
+
+            reconstructed = deserialize_dynamic_summary(bundle.get("dynamic_summary"))
+            self.assertIsNotNone(reconstructed)
+            assert reconstructed is not None
+            self.assertTrue(reconstructed.ran)
+            self.assertTrue(reconstructed.ok)
+            self.assertFalse(reconstructed.all_passed)
+            self.assertFalse(reconstructed.timed_out)
+            self.assertAlmostEqual(reconstructed.elapsed_s, 142.457)
+            self.assertEqual(reconstructed.survivors_count, 3)
+            self.assertEqual(reconstructed.mutation_stage2_untested, 1)
+            self.assertTrue(reconstructed.mutation_stage2_timed_out)
+            self.assertEqual(reconstructed.uncovered_lines_count, 7)
+            self.assertIn("[OOM-GUARD]", reconstructed.worker_log_summary)
+            self.assertIn("min_mem_avail_mb=1800", reconstructed.telemetry_summary)
+
+            # Without dynamic_result -> dynamic_summary omitted, deserialize(None) -> None
+            hold_id_plain = generate_hold_id(pr_number=213, head_sha="f" * 40)
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_id_plain,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=213,
+                head_sha="f" * 40,
+                base_sha="e" * 40,
+                title="Legacy without dynamic",
+                url="https://github.com/owner/repo/pull/213",
+                audit_markdown="Audit body",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=("Verified crash",),
+                repro_summary=None,
+                publish_metadata={},
+            )
+            plain_bundle = load_private_repro_bundle(work_dir, hold_id_plain)
+            self.assertNotIn("dynamic_summary", plain_bundle)
+            self.assertIsNone(deserialize_dynamic_summary(plain_bundle.get("dynamic_summary")))
+
+        # Secret straddling the 16 KiB worker_log_summary tail boundary is redacted BEFORE slicing (zero fragment leak)
+        boundary_secret = "ghp_BOUNDARY_SECRET_TOKEN_XYZ_9876543210"
+        tail_filler = "Z" * 16_370
+        straddling_log = ("A" * 200) + boundary_secret + tail_filler
+        dyn_boundary = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            worker_log_summary=straddling_log,
+        )
+        ser_boundary = serialize_dynamic_summary(dyn_boundary, extra_secrets=(boundary_secret,))
+        assert ser_boundary is not None
+        self.assertNotIn(boundary_secret, ser_boundary["worker_log_summary"])
+        self.assertNotIn("XYZ_9876543210", ser_boundary["worker_log_summary"])
+        self.assertLessEqual(len(ser_boundary["worker_log_summary"].encode("utf-8")), 16_384)
+
+        # Defensive deserialization on malformed values (bool-as-int, non-bool strings/None, NaN, empty, non-mapping)
+        self.assertIsNone(deserialize_dynamic_summary(None))
+        self.assertIsNone(deserialize_dynamic_summary({}))
+        self.assertIsNone(deserialize_dynamic_summary("invalid"))
+        malformed = deserialize_dynamic_summary(
+            {
+                "ran": "false",
+                "ok": None,
+                "all_passed": "false",
+                "timed_out": "false",
+                "mutation_stage2_timed_out": "false",
+                "elapsed_s": float("nan"),
+                "survivors_count": True,
+                "uncovered_lines_count": "not-an-int",
+                "summary_line": 123,
+            }
+        )
+        assert malformed is not None
+        self.assertFalse(malformed.ran)
+        self.assertTrue(malformed.ok)
+        self.assertTrue(malformed.all_passed)
+        self.assertFalse(malformed.timed_out)
+        self.assertFalse(malformed.mutation_stage2_timed_out)
+        self.assertEqual(malformed.elapsed_s, 0.0)
+        self.assertEqual(malformed.survivors_count, 0)
+        self.assertEqual(malformed.uncovered_lines_count, 0)
+        self.assertEqual(malformed.summary_line, "")
+
 
 if __name__ == "__main__":
     unittest.main()

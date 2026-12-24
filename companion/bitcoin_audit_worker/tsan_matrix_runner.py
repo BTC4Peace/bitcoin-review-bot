@@ -20,11 +20,14 @@ from bitcoin_audit_worker.git_sync import _remove_tree, run_git
 from bitcoin_audit_worker.proc_utils import (
     DEFAULT_ACTIVE_OOM_WAIT_S,
     DEFAULT_CCACHE_SLOPPINESS,
+    DEFAULT_TEST_MAX_FILE_SIZE_MB,
     _effective_ram_limits_mb,
+    call_with_supported_kwargs,
     is_host_memory_oom_guarded,
     is_oom_guarded_result,
     read_host_memory_mb,
     scrub_subprocess_env,
+    short_job_tmp_dir,
     step_down_build_jobs,
     wait_for_host_memory,
 )
@@ -33,7 +36,7 @@ logger = logging.getLogger("bitcoin_audit_worker.tsan_matrix")
 
 MAX_TAIL_BYTES = 8_192
 MAX_TIDY_DIAGNOSTICS = 50
-_CLANG_TIDY_MEM_PER_WORKER_MB = 3456.0
+_CLANG_TIDY_MEM_PER_WORKER_MB = 4608.0
 _CLANG_TIDY_HOST_SAFETY_BUFFER_MB = 512.0
 _CLANG_TIDY_WORKER_OVERHEAD_MB = 1024.0
 _CLANG_TIDY_MIN_SECONDS_PER_TU = 15.0
@@ -73,6 +76,7 @@ _TSAN_EXCLUDED_FUNC_SUBSTRINGS = (
     "_ipc",
     "_zmq",
     "feature_dbcrash",
+    "feature_txindex_compatibility",
     "migration",
     "backwards_compatibility",
 )
@@ -108,16 +112,42 @@ def _exec_subproc(
     timeout_s: float = 600.0,
     low_priority: bool = True,
     on_line: Callable[[str], None] | None = None,
+    max_file_size_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
-    return dynamic_runner._call_subprocess(
+    return dynamic_runner._invoke_call_subprocess(
         cmd,
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
         low_priority=low_priority,
         on_line=on_line,
+        max_file_size_mb=max_file_size_mb,
+    )
+
+
+def _invoke_exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = True,
+    on_line: Callable[[str], None] | None = None,
+    max_file_size_mb: int | None = None,
+) -> tuple[int, str, bool, float]:
+    return call_with_supported_kwargs(
+        _exec_subproc,
+        cmd,
+        optional_kwargs={
+            "on_line": on_line,
+            "max_file_size_mb": max_file_size_mb,
+        },
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
     )
 
 
@@ -556,57 +586,66 @@ def run_tsan_verify(
                     in_failed_section = False
         return a_total, a_passed, a_failed, a_failed_tests
 
-    c_rc, c_out, c_to, _ = _exec_subproc(
-        _build_tsan_ctest_cmd(tsan_ctest_jobs),
-        cwd=worktree_dir,
-        env=env,
-        timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
-        low_priority=True,
-        on_line=_on_ctest_line,
-    )
-    ctest_oom = is_oom_guarded_result(c_rc, c_out, timed_out=c_to)
-    ctest_total, ctest_passed, ctest_failed, failed_tests = _parse_tsan_ctest(
-        c_out,
-        incomplete=(c_to or c_rc != 0),
-    )
+    tsan_ctest_tmp_dir = short_job_tmp_dir(Path(config.tmp_dir), job_id, "tc")
+    ctest_env = dict(env)
+    ctest_env["TMPDIR"] = str(tsan_ctest_tmp_dir)
+    try:
+        tsan_ctest_tmp_dir.mkdir(parents=True, exist_ok=True)
+        c_rc, c_out, c_to, _ = _invoke_exec_subproc(
+            _build_tsan_ctest_cmd(tsan_ctest_jobs),
+            cwd=worktree_dir,
+            env=ctest_env,
+            timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
+            low_priority=True,
+            on_line=_on_ctest_line,
+            max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+        )
+        ctest_oom = is_oom_guarded_result(c_rc, c_out, timed_out=c_to)
+        ctest_total, ctest_passed, ctest_failed, failed_tests = _parse_tsan_ctest(
+            c_out,
+            incomplete=(c_to or c_rc != 0),
+        )
 
-    ctest_retry_jobs = max(1, tsan_ctest_jobs // 2)
-    if (
-        ctest_oom
-        and ctest_failed == 0
-        and ctest_stream_stats["failed"] == 0
-        and not failed_tests
-        and (ctest_retry_jobs < tsan_ctest_jobs or is_host_memory_oom_guarded(c_rc, c_out, timed_out=c_to))
-        and (deadline - time.monotonic()) > 15.0
-    ):
-        logger.warning(
-            "[job %s] tsan_verify ctest hit OOM-GUARD at -j%d (0 test failures); retrying once with -j%d...",
-            tag,
-            tsan_ctest_jobs,
-            ctest_retry_jobs,
-        )
-        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
-        mem_ok, _mem_reason = wait_for_host_memory(
-            min_free_gb,
-            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
-            suite_name=f"tsan ctest (-j{ctest_retry_jobs} retry)",
-        )
-        rem_ctest_retry = deadline - time.monotonic()
-        if mem_ok and rem_ctest_retry > 5.0:
-            _reset_tsan_ctest_stream()
-            c_rc, c_out, c_to, _ = _exec_subproc(
-                _build_tsan_ctest_cmd(ctest_retry_jobs),
-                cwd=worktree_dir,
-                env=env,
-                timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem_ctest_retry)),
-                low_priority=True,
-                on_line=_on_ctest_line,
+        ctest_retry_jobs = max(1, tsan_ctest_jobs // 2)
+        if (
+            ctest_oom
+            and ctest_failed == 0
+            and ctest_stream_stats["failed"] == 0
+            and not failed_tests
+            and (ctest_retry_jobs < tsan_ctest_jobs or is_host_memory_oom_guarded(c_rc, c_out, timed_out=c_to))
+            and (deadline - time.monotonic()) > 15.0
+        ):
+            logger.warning(
+                "[job %s] tsan_verify ctest hit OOM-GUARD at -j%d (0 test failures); retrying once with -j%d...",
+                tag,
+                tsan_ctest_jobs,
+                ctest_retry_jobs,
             )
-            ctest_oom = is_oom_guarded_result(c_rc, c_out, timed_out=c_to)
-            ctest_total, ctest_passed, ctest_failed, failed_tests = _parse_tsan_ctest(
-                c_out,
-                incomplete=(c_to or c_rc != 0),
+            min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+            mem_ok, _mem_reason = wait_for_host_memory(
+                min_free_gb,
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+                suite_name=f"tsan ctest (-j{ctest_retry_jobs} retry)",
             )
+            rem_ctest_retry = deadline - time.monotonic()
+            if mem_ok and rem_ctest_retry > 5.0:
+                _reset_tsan_ctest_stream()
+                c_rc, c_out, c_to, _ = _invoke_exec_subproc(
+                    _build_tsan_ctest_cmd(ctest_retry_jobs),
+                    cwd=worktree_dir,
+                    env=ctest_env,
+                    timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem_ctest_retry)),
+                    low_priority=True,
+                    on_line=_on_ctest_line,
+                    max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+                )
+                ctest_oom = is_oom_guarded_result(c_rc, c_out, timed_out=c_to)
+                ctest_total, ctest_passed, ctest_failed, failed_tests = _parse_tsan_ctest(
+                    c_out,
+                    incomplete=(c_to or c_rc != 0),
+                )
+    finally:
+        _remove_tree(tsan_ctest_tmp_dir)
 
     ctest_ok = (not c_to) and (not ctest_oom) and (c_rc == 0) and (ctest_total > 0) and (ctest_failed == 0)
 
@@ -632,8 +671,7 @@ def run_tsan_verify(
             func_ok = False
             func_out = "overall timeout exceeded before TSan functional tests"
         else:
-            tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_tsan_func"
-            tmp_job_dir.mkdir(parents=True, exist_ok=True)
+            tmp_job_dir = short_job_tmp_dir(Path(config.tmp_dir), job_id, "tf")
             csv_path = tmp_job_dir / "tsan_func_results.csv"
             tsan_runner = tsan_build_dir / "test" / "functional" / "test_runner.py"
             func_cmd = [
@@ -648,6 +686,7 @@ def run_tsan_verify(
             ]
             func_env = dict(env)
             func_env["PYTHONUNBUFFERED"] = "1"
+            func_env["TMPDIR"] = str(tmp_job_dir)
             _emit_progress(f"functional starting ({len(conc_scripts)} scripts, jobs={tsan_func_jobs})")
             logger.info(
                 "[job %s] tsan_verify: functional starting (%d script(s), jobs=%d, timeout_factor=%d)...",
@@ -780,13 +819,15 @@ def run_tsan_verify(
                 return a_total, a_passed, a_skipped, a_failed, a_failed_names, a_completed
 
             try:
-                f_rc, func_out, func_to, _ = _exec_subproc(
+                tmp_job_dir.mkdir(parents=True, exist_ok=True)
+                f_rc, func_out, func_to, _ = _invoke_exec_subproc(
                     func_cmd,
                     cwd=worktree_dir,
                     env=func_env,
                     timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
                     low_priority=True,
                     on_line=_on_func_line,
+                    max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                 )
                 func_oom = is_oom_guarded_result(f_rc, func_out, timed_out=func_to)
                 (
@@ -855,9 +896,11 @@ def run_tsan_verify(
                     )
                     rem_func_retry = deadline - time.monotonic()
                     if mem_ok and rem_func_retry > 5.0:
-                        retry_tmp_dir = tmp_job_dir / "retry"
+                        retry_tmp_dir = tmp_job_dir / "r"
                         retry_tmp_dir.mkdir(parents=True, exist_ok=True)
                         retry_csv_path = retry_tmp_dir / "tsan_func_results.csv"
+                        retry_func_env = dict(func_env)
+                        retry_func_env["TMPDIR"] = str(retry_tmp_dir)
                         retry_func_cmd = [
                             sys.executable,
                             str(tsan_runner),
@@ -869,13 +912,14 @@ def run_tsan_verify(
                             *retry_scripts,
                         ]
                         _reset_func_stream()
-                        f_rc, func_out, func_to, _ = _exec_subproc(
+                        f_rc, func_out, func_to, _ = _invoke_exec_subproc(
                             retry_func_cmd,
                             cwd=worktree_dir,
-                            env=func_env,
+                            env=retry_func_env,
                             timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem_func_retry)),
                             low_priority=True,
                             on_line=_on_func_line,
+                            max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                         )
                         func_oom = is_oom_guarded_result(f_rc, func_out, timed_out=func_to)
                         (
@@ -1571,58 +1615,66 @@ def run_nowallet_compile(
         )
         return res, False
 
+    qt_tmp_dir = short_job_tmp_dir(Path(config.tmp_dir), "", "nw")
     qt_env = scrub_subprocess_env()
     qt_env["QT_QPA_PLATFORM"] = "minimal"
+    qt_env["TMPDIR"] = str(qt_tmp_dir)
     unit_timeout_s = float(getattr(config, "unit_timeout_s", 300.0) or 300.0)
     try:
-        qt_rc, qt_out, qt_to, _ = _exec_subproc(
-            [str(qt_bin)],
-            cwd=worktree_dir,
-            env=qt_env,
-            timeout_s=min(unit_timeout_s, max(1.0, rem)),
-            low_priority=True,
-        )
-    except OSError as exc:
-        res["ok"] = False
-        res["qt_test_ran"] = True
-        res["qt_test_ok"] = False
-        res["qt_test_elapsed_s"] = round(time.monotonic() - qt_started, 3)
-        res["elapsed_s"] = round(time.monotonic() - started, 3)
-        res["error_tail"] = qt_prefix + _tail_utf8(
-            f"failed to launch {qt_bin.name}: {exc.strerror or type(exc).__name__}",
-            qt_tail_budget,
-        )
-        return res, False
-    qt_oom = is_oom_guarded_result(qt_rc, qt_out, timed_out=qt_to)
-    if (
-        qt_oom
-        and is_host_memory_oom_guarded(qt_rc, qt_out, timed_out=qt_to)
-        and (deadline - time.monotonic()) > 15.0
-    ):
-        logger.warning(
-            "nowallet test_bitcoin-qt hit host-memory OOM-GUARD; waiting for host RAM and retrying once...",
-        )
-        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
-        mem_ok, _mem_reason = wait_for_host_memory(
-            min_free_gb,
-            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
-            suite_name="nowallet_compile:test_bitcoin-qt (host-mem retry)",
-        )
-        rem_retry = deadline - time.monotonic()
-        if mem_ok and rem_retry > 5.0:
-            try:
-                qt_rc, qt_out, qt_to, _ = _exec_subproc(
-                    [str(qt_bin)],
-                    cwd=worktree_dir,
-                    env=qt_env,
-                    timeout_s=min(unit_timeout_s, max(1.0, rem_retry)),
-                    low_priority=True,
-                )
-            except OSError as exc:
-                qt_rc = -1
-                qt_out = f"failed to launch {qt_bin.name}: {exc.strerror or type(exc).__name__}"
-                qt_to = False
-            qt_oom = is_oom_guarded_result(qt_rc, qt_out, timed_out=qt_to)
+        qt_tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            qt_rc, qt_out, qt_to, _ = _invoke_exec_subproc(
+                [str(qt_bin)],
+                cwd=worktree_dir,
+                env=qt_env,
+                timeout_s=min(unit_timeout_s, max(1.0, rem)),
+                low_priority=True,
+                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+            )
+        except OSError as exc:
+            res["ok"] = False
+            res["qt_test_ran"] = True
+            res["qt_test_ok"] = False
+            res["qt_test_elapsed_s"] = round(time.monotonic() - qt_started, 3)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            res["error_tail"] = qt_prefix + _tail_utf8(
+                f"failed to launch {qt_bin.name}: {exc.strerror or type(exc).__name__}",
+                qt_tail_budget,
+            )
+            return res, False
+        qt_oom = is_oom_guarded_result(qt_rc, qt_out, timed_out=qt_to)
+        if (
+            qt_oom
+            and is_host_memory_oom_guarded(qt_rc, qt_out, timed_out=qt_to)
+            and (deadline - time.monotonic()) > 15.0
+        ):
+            logger.warning(
+                "nowallet test_bitcoin-qt hit host-memory OOM-GUARD; waiting for host RAM and retrying once...",
+            )
+            min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+            mem_ok, _mem_reason = wait_for_host_memory(
+                min_free_gb,
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+                suite_name="nowallet_compile:test_bitcoin-qt (host-mem retry)",
+            )
+            rem_retry = deadline - time.monotonic()
+            if mem_ok and rem_retry > 5.0:
+                try:
+                    qt_rc, qt_out, qt_to, _ = _invoke_exec_subproc(
+                        [str(qt_bin)],
+                        cwd=worktree_dir,
+                        env=qt_env,
+                        timeout_s=min(unit_timeout_s, max(1.0, rem_retry)),
+                        low_priority=True,
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+                    )
+                except OSError as exc:
+                    qt_rc = -1
+                    qt_out = f"failed to launch {qt_bin.name}: {exc.strerror or type(exc).__name__}"
+                    qt_to = False
+                qt_oom = is_oom_guarded_result(qt_rc, qt_out, timed_out=qt_to)
+    finally:
+        _remove_tree(qt_tmp_dir)
 
     qt_ok = (not qt_to) and (qt_rc == 0)
     qt_elapsed = round(time.monotonic() - qt_started, 3)

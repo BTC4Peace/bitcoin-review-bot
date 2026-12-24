@@ -6999,6 +6999,331 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(res_direct["all_passed"])
             self.assertIn(("suite_start", "unit_stress", "runs=10"), direct_events)
 
+    def test_fsize_caps_short_tmpdir_cli_mapping_and_b1_prioritization(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            _SLOW_CANDIDATE_FUNC_SUBSTRINGS,
+            _collect_candidate_functional_scripts,
+        )
+
+        # B1: narrowed feature_txindex_compatibility (not broad "compatibility")
+        self.assertIn("feature_txindex_compatibility", _SLOW_CANDIDATE_FUNC_SUBSTRINGS)
+        self.assertNotIn("compatibility", _SLOW_CANDIDATE_FUNC_SUBSTRINGS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            func_dir = upstream / "test" / "functional"
+            func_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "tool_utils.py",
+                "tool_wallet.py",
+                "interface_bitcoin_cli.py",
+                "feature_txindex_compatibility.py",
+                "feature_other_compatibility.py",
+                "rpc_net.py",
+                "wallet_spend.py",
+                "wallet_basic.py",
+                "mempool_limit.py",
+            ):
+                (func_dir / fname).write_text("print('ok')\n", encoding="utf-8")
+            (func_dir / "test_runner.py").write_text(
+                "BASE_SCRIPTS = [\n"
+                '    "feature_txindex_compatibility.py",\n'
+                '    "feature_other_compatibility.py",\n'
+                '    "rpc_net.py",\n'
+                '    "wallet_spend.py",\n'
+                '    "wallet_basic.py",\n'
+                '    "mempool_limit.py",\n'
+                '    "tool_utils.py",\n'
+                "]\n"
+                "EXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "test").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "test" / "validation_tests.cpp").write_text(
+                "BOOST_AUTO_TEST_SUITE(validation_tests)\nBOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "wallet").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "wallet" / "spend.cpp").write_text("int spend() { return 1; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add scripts and wallet src"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            # B2: deterministic CLI utility / data-test mappings (only when script exists on disk)
+            self.assertEqual(
+                _collect_candidate_functional_scripts(
+                    upstream,
+                    ["test/functional/data/util/txcreatedata_seq0.json"],
+                    None,
+                ),
+                ["tool_utils.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/bitcoin-tx.cpp"], None),
+                ["tool_utils.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/bitcoin-util.cpp"], None),
+                ["tool_utils.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/bitcoin-wallet.cpp"], None),
+                ["tool_wallet.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/wallet/wallettool.cpp"], None),
+                ["tool_wallet.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/wallet/wallettool.h"], None),
+                ["tool_wallet.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/bitcoin-cli.cpp"], None),
+                ["interface_bitcoin_cli.py"],
+            )
+            self.assertEqual(
+                _collect_candidate_functional_scripts(upstream, ["src/bitcoin-cli-stdin.cpp"], None),
+                ["interface_bitcoin_cli.py"],
+            )
+            # Deduplicates when candidate_tests also suggests tool_utils.py
+            self.assertEqual(
+                _collect_candidate_functional_scripts(
+                    upstream,
+                    ["src/bitcoin-tx.cpp", "src/bitcoin-util.cpp"],
+                    {"functional": ["tool_utils.py", "rpc_net.py"]},
+                ),
+                ["tool_utils.py", "rpc_net.py"],
+            )
+            # Does not add script when absent on disk
+            empty_wt = root / "empty_wt"
+            (empty_wt / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            self.assertEqual(
+                _collect_candidate_functional_scripts(
+                    empty_wt,
+                    ["src/bitcoin-tx.cpp", "src/bitcoin-wallet.cpp", "src/bitcoin-cli.cpp"],
+                    None,
+                ),
+                [],
+            )
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                unit_runs=1,
+                flake_runs=2,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+
+                # A2 + A3: ctest_all, unit_stress, functional_all, flake_stress pass 512MB + cleaned short TMPDIR; primary build uncapped
+                seen_calls: list[tuple[list[str], dict[str, str], int | None]] = []
+
+                def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None, max_file_size_mb=None):
+                    cmd_list = list(cmd)
+                    env_dict = dict(env or {})
+                    seen_calls.append((cmd_list, env_dict, max_file_size_mb))
+                    if cmd_list[0] == "ctest":
+                        return 0, "100% tests passed, 0 tests failed out of 5\n", False, 0.1
+                    if any("test_runner.py" in a for a in cmd_list):
+                        res_arg = next((a for a in cmd_list if a.startswith("--resultsfile=")), "")
+                        if res_arg:
+                            Path(res_arg.split("=", 1)[1]).write_text(
+                                "Test,Status,Duration\nwallet_spend.py,Passed,1\n",
+                                encoding="utf-8",
+                            )
+                        return 0, "1/1 - wallet_spend.py passed, 1 s\n", False, 0.1
+                    return 0, "", False, 0.1
+
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                ):
+                    # Primary build stays uncapped
+                    b_res, _ = runner._run_primary_build(
+                        wt,
+                        ["src/wallet/spend.cpp"],
+                        targets=("test_bitcoin",),
+                        deadline=time.monotonic() + 120.0,
+                    )
+                    self.assertTrue(b_res["ok"])
+                    for _c, _e, fsize in seen_calls:
+                        self.assertIsNone(fsize)
+
+                    # ctest_all gets 512MB + short cleaned TMPDIR
+                    seen_calls.clear()
+                    ct_res, _ = runner._run_ctest_all(wt, time.monotonic() + 120.0, job_tag="job1234567890")
+                    self.assertTrue(ct_res["ok"])
+                    self.assertEqual(seen_calls[0][2], 512)
+                    ct_tmp = Path(seen_calls[0][1]["TMPDIR"])
+                    self.assertEqual(ct_tmp.parent, cfg.tmp_dir)
+                    self.assertEqual(ct_tmp.name, "job123456789_ct")
+                    self.assertFalse(ct_tmp.exists())
+
+                    # unit_stress gets 512MB + short cleaned TMPDIR
+                    seen_calls.clear()
+                    u_res, _ = runner._run_unit_stress(
+                        wt,
+                        ["src/test/validation_tests.cpp"],
+                        time.monotonic() + 120.0,
+                        job_tag="unit1234567890",
+                    )
+                    self.assertTrue(u_res["ok"])
+                    self.assertEqual(seen_calls[0][2], 512)
+                    u_tmp = Path(seen_calls[0][1]["TMPDIR"])
+                    self.assertEqual(u_tmp.parent, cfg.tmp_dir)
+                    self.assertEqual(u_tmp.name, "unit12345678_u")
+                    self.assertFalse(u_tmp.exists())
+
+                    # functional_all gets 512MB + short cleaned TMPDIR
+                    seen_calls.clear()
+                    f_res, _ = runner._run_functional_all(
+                        wt,
+                        "func1234567890_long",
+                        time.monotonic() + 120.0,
+                        changed_files=["src/wallet/spend.cpp"],
+                        candidate_scripts=["wallet_spend.py"],
+                        scope="candidate",
+                    )
+                    self.assertTrue(f_res["ok"])
+                    self.assertEqual(seen_calls[0][2], 512)
+                    f_tmp = Path(seen_calls[0][1]["TMPDIR"])
+                    self.assertEqual(f_tmp.parent, cfg.tmp_dir)
+                    self.assertEqual(f_tmp.name, "func12345678_f")
+                    self.assertFalse(f_tmp.exists())
+
+                    # flake_stress gets 512MB + short cleaned TMPDIR + B1 txindex exclusion & wallet_* priority over rpc_net.py
+                    seen_calls.clear()
+                    fl_res, _ = runner._run_flake_stress(
+                        wt,
+                        ["src/wallet/spend.cpp"],
+                        "flake1234567890_long",
+                        time.monotonic() + 120.0,
+                        candidate_functional_tests=[
+                            "feature_txindex_compatibility.py",
+                            "rpc_net.py",
+                            "wallet_spend.py",
+                            "wallet_basic.py",
+                        ],
+                    )
+                    self.assertTrue(fl_res["ok"])
+                    self.assertEqual(seen_calls[0][2], 512)
+                    fl_tmp = Path(seen_calls[0][1]["TMPDIR"])
+                    self.assertEqual(fl_tmp.parent, cfg.tmp_dir)
+                    self.assertEqual(fl_tmp.name, "flake1234567_fl")
+                    self.assertFalse(fl_tmp.exists())
+                    self.assertIn("wallet_spend.py", seen_calls[0][0])
+                    self.assertIn("wallet_basic.py", seen_calls[0][0])
+                    self.assertNotIn("rpc_net.py", seen_calls[0][0])
+                    self.assertNotIn("feature_txindex_compatibility.py", seen_calls[0][0])
+
+                # B1 end-to-end: run_job forwards functional_all skipped_tests (stripping ' (gcc)') to mutation_runner
+                captured_mut_kwargs: list[dict[str, Any]] = []
+
+                def fake_mut_runner(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+                    captured_mut_kwargs.append(dict(kwargs))
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "total_mutants": 0, "killed": 0, "survived": 0, "timeout": 0, "unviable": 0, "survivors": []}, False
+
+                with (
+                    mock.patch.object(runner, "_run_primary_build", return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False)),
+                    mock.patch.object(
+                        runner,
+                        "_run_functional_all",
+                        return_value=(
+                            {
+                                "ran": True,
+                                "ok": True,
+                                "timed_out": False,
+                                "elapsed_s": 0.1,
+                                "total": 2,
+                                "passed": 0,
+                                "skipped": 2,
+                                "failed": 0,
+                                "skipped_tests": ["wallet_bdb.py", "feature_dbcrash.py (gcc)"],
+                                "failed_results": [],
+                                "failure_tail": "",
+                            },
+                            False,
+                        ),
+                    ),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test", side_effect=fake_mut_runner),
+                ):
+                    runner.run_job(
+                        job_id="job_b1_skip_fwd",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        suites=("functional_all", "mutation_test"),
+                        changed_files=["src/wallet/spend.cpp"],
+                        candidate_tests={"functional": ["wallet_bdb.py", "wallet_spend.py"]},
+                        has_prod_cpp_changes=True,
+                    )
+                self.assertEqual(len(captured_mut_kwargs), 1)
+                self.assertEqual(
+                    captured_mut_kwargs[0].get("skipped_functional_tests"),
+                    ["wallet_bdb.py", "feature_dbcrash.py"],
+                )
+
+                # B2 + B1 end-to-end: src/wallet/wallettool.cpp feeds tool_wallet.py to flake_stress AND mutation_test
+                captured_mut_kwargs.clear()
+                captured_flake_cands: list[list[str]] = []
+
+                def fake_flake_stress(
+                    _wt: Path,
+                    _cf: Any,
+                    _jid: str,
+                    _dl: float,
+                    *,
+                    candidate_functional_tests: Any = (),
+                ) -> tuple[dict[str, Any], bool]:
+                    captured_flake_cands.append(list(candidate_functional_tests))
+                    return {"ran": True, "ok": True, "oom_guarded": False, "runs_per_file": 2, "elapsed_s": 0.1, "timed_out": False, "failure_tail": "", "results": []}, False
+
+                with (
+                    mock.patch.object(runner, "_run_primary_build", return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False)),
+                    mock.patch.object(runner, "_run_flake_stress", side_effect=fake_flake_stress),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test", side_effect=fake_mut_runner),
+                ):
+                    runner.run_job(
+                        job_id="job_b2_cli_flow",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        suites=("flake_stress", "mutation_test"),
+                        changed_files=["src/wallet/wallettool.cpp"],
+                        candidate_tests={"functional": ["rpc_net.py"]},
+                        has_prod_cpp_changes=True,
+                    )
+                self.assertEqual(captured_flake_cands, [["tool_wallet.py", "rpc_net.py"]])
+                self.assertEqual(len(captured_mut_kwargs), 1)
+                self.assertEqual(
+                    captured_mut_kwargs[0].get("candidate_functional_tests"),
+                    ["tool_wallet.py", "rpc_net.py"],
+                )
+
+                # A3: if probe_lsan_supported raises before unit_stress runs, no unit temp dir is leaked
+                before_tmp = set(cfg.tmp_dir.iterdir()) if cfg.tmp_dir.exists() else set()
+                with mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", side_effect=RuntimeError("probe boom")):
+                    with self.assertRaises(RuntimeError):
+                        runner._run_unit_stress(
+                            wt,
+                            ["src/test/validation_tests.cpp"],
+                            time.monotonic() + 120.0,
+                            job_tag="unit_leak_chk",
+                        )
+                after_tmp = set(cfg.tmp_dir.iterdir()) if cfg.tmp_dir.exists() else set()
+                self.assertEqual(before_tmp, after_tmp)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -411,6 +411,7 @@ def _process_pr(
                 "remove_queue_label": cfg.repository.queue_label in pr.labels,
                 "update_labels": True,
             },
+            dynamic_result=result.dynamic_result,
             repo_root=cfg.repository.clone_dir,
             extra_secrets=effective_secrets,
         )

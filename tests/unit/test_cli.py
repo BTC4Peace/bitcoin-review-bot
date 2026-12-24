@@ -1263,6 +1263,77 @@ app_private_key_path = "{pem.as_posix()}"
             sec_section = md_text.split("## Security Hold Reasons\n", 1)[1].split("\n\n## ", 1)[0]
             self.assertEqual(sec_section.splitlines(), [f"- {combined_reason}"])
 
+    def test_cli_security_hold_persists_redacted_dynamic_summary(self) -> None:
+        from bitcoin_review_bot.models import DynamicVerificationResult, ReproVerificationSummary
+        from bitcoin_review_bot.repro_verify import load_private_repro_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = _write_test_config(root)
+            cfg = load_config(cfg_path)
+            pr_held = _make_pr(122, labels=("needs-audit",), base_sha="1" * 40, head_sha="3" * 40)
+            held_dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                elapsed_s=55.5,
+                summary_line="ctest OK; token=ghp_tok",
+                survivors_count=2,
+                mutation_stage2_untested=1,
+                mutation_stage2_timed_out=False,
+                uncovered_lines_count=4,
+                worker_log_summary="[WARNING] slow test ghp_tok",
+                telemetry_summary="min_mem_avail_mb=3200, peak_cpu_temp_c=68.0",
+            )
+            held_res = PipelineResult(
+                pr_number=122,
+                final_markdown="## Summary\nHold body\nTriage: help-wanted\n",
+                help_wanted=True,
+                ok=True,
+                dynamic_result=held_dyn,
+                repro_result=ReproVerificationSummary(
+                    ran=True,
+                    verified_count=1,
+                    security_hold=True,
+                    security_hold_reasons=("Verified crash",),
+                ),
+                security_hold=True,
+                security_hold_reason="Verified crash",
+                security_hold_reasons=("Verified crash",),
+            )
+            hold_alerts: list[dict[str, object]] = []
+
+            def _capture_hold_alert(self_notifier: object, **kwargs: object) -> bool:
+                hold_alerts.append(kwargs)
+                return True
+
+            env = {"GH_TOKEN": "ghp_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=pr_held),
+                mock.patch("bitcoin_review_bot.cli.run_review_pipeline", return_value=held_res),
+                mock.patch("bitcoin_review_bot.cli.post_pr_comment"),
+                mock.patch(
+                    "bitcoin_review_bot.cli.DiscordWebhookNotifier.notify_security_hold",
+                    autospec=True,
+                    side_effect=_capture_hold_alert,
+                ),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                rc = main(["--config", str(cfg_path), "review-pr", "122"])
+
+            self.assertEqual(rc, 0)
+            hold_id = str(hold_alerts[0]["hold_id"])
+            bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
+            dyn_sum = bundle.get("dynamic_summary")
+            self.assertIsInstance(dyn_sum, dict)
+            self.assertEqual(dyn_sum["survivors_count"], 2)
+            self.assertEqual(dyn_sum["mutation_stage2_untested"], 1)
+            self.assertEqual(dyn_sum["uncovered_lines_count"], 4)
+            self.assertNotIn("ghp_tok", dyn_sum["summary_line"])
+            self.assertNotIn("ghp_tok", dyn_sum["worker_log_summary"])
+            self.assertIn("[REDACTED]", dyn_sum["worker_log_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

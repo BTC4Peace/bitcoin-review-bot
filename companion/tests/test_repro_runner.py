@@ -2358,6 +2358,56 @@ class TestFuzzInputReproMode(unittest.TestCase):
         self.assertIsNone(_match_raw_string_end('_R"(hi)"', 1))
         self.assertEqual(_match_raw_string_end(' R"(hi)"', 1), 8)
 
+    def test_repro_passes_fsize_cap_and_cleaned_short_tmpdir_to_head_and_base_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            seen: list[tuple[list[str], dict[str, str], int | None]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                cmd_list = list(cmd)
+                env_dict = dict(env or {})
+                seen.append((cmd_list, env_dict, max_file_size_mb))
+                if cmd_list[0] == "cmake":
+                    return 0, "", False, 0.05
+                # Head fails (1), base passes (0) -> VERIFIED_NEW_BUG
+                test_calls = [c for c in seen if c[0][0] != "cmake"]
+                if len(test_calls) == 1:
+                    return 1, "Assertion failed on head", False, 0.05
+                return 0, "ok on base", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res = run_repro_verification(
+                        job_id="repro_abcdef1234567890",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        mode="boost_unit",
+                        target_file="src/test/validation_tests.cpp",
+                        test_case_name="audit_repro_fsize",
+                        test_code="BOOST_CHECK(false);",
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                    )
+
+            self.assertEqual(res["repro_result"]["outcome"], "REPRODUCED_REGRESSION")
+            cmake_calls = [c for c in seen if c[0][0] == "cmake"]
+            test_calls = [c for c in seen if c[0][0] != "cmake"]
+            self.assertTrue(cmake_calls)
+            for _cmd, _env, fsize in cmake_calls:
+                self.assertIsNone(fsize)
+            self.assertEqual(len(test_calls), 2)
+            for _cmd, env_dict, fsize in test_calls:
+                self.assertEqual(fsize, 512)
+                tdir = Path(env_dict["TMPDIR"])
+                self.assertEqual(tdir.parent, cfg.tmp_dir)
+                self.assertEqual(tdir.name, "repro_abcdef_r")
+                self.assertFalse(tdir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

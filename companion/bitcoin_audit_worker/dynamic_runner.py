@@ -36,17 +36,20 @@ from bitcoin_audit_worker.proc_utils import (
     DEFAULT_CCACHE_SLOPPINESS,
     DEFAULT_CHILD_OOM_SCORE_ADJ,
     DEFAULT_MAX_CAPTURE_BYTES,
+    DEFAULT_TEST_MAX_FILE_SIZE_MB,
     OOM_GUARD_RETURN_CODE,  # noqa: F401
     RAM_WATCHDOG_POLL_S,
     _effective_ram_limits_mb,  # noqa: F401
     _kill_process_group,
     _tail_utf8,
+    call_with_supported_kwargs,
     configure_ram_guard,
     is_host_memory_oom_guarded,
     is_oom_guarded_result,
     read_host_memory_mb,
     read_process_group_rss_mb,
     scrub_subprocess_env,
+    short_job_tmp_dir,
     step_down_build_jobs,
     strip_boost_disabled_lines,
 )
@@ -92,6 +95,7 @@ _CONFLICT_MARKER_RE = re.compile(r"leftover conflict marker", re.IGNORECASE)
 _SLOW_CANDIDATE_FUNC_SUBSTRINGS = (
     "feature_dbcrash",
     "feature_fee_estimation",
+    "feature_txindex_compatibility",
     "migration",
     "backwards_compatibility",
     "feature_pruning",
@@ -559,6 +563,7 @@ def _run_subprocess(
     max_ram_gb: float | None = None,
     min_host_free_ram_gb: float | None = None,
     oom_score_adj: int | None = DEFAULT_CHILD_OOM_SCORE_ADJ,
+    max_file_size_mb: int | None = None,
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
 ) -> tuple[int, str, bool, float]:
     """Run a subprocess with scrubbed env, pre-wrap binary check, bounded capture, and RAM guard."""
@@ -572,6 +577,7 @@ def _run_subprocess(
         max_ram_gb=max_ram_gb,
         min_host_free_ram_gb=min_host_free_ram_gb,
         oom_score_adj=oom_score_adj,
+        max_file_size_mb=max_file_size_mb,
         max_capture_bytes=max_capture_bytes,
         poll_interval_s=RAM_WATCHDOG_POLL_S,
         read_host_memory_fn=read_host_memory_mb,
@@ -590,29 +596,41 @@ def _call_subprocess(
     timeout_s: float = 600.0,
     low_priority: bool = True,
     on_line: Callable[[str], None] | None = None,
+    max_file_size_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
-    """Invoke _run_subprocess, forwarding on_line only when the target callable accepts it."""
-    if on_line is not None:
-        try:
-            se = getattr(_run_subprocess, "side_effect", None)
-            target_fn = se if callable(se) else _run_subprocess
-            params = inspect.signature(target_fn).parameters
-            accepts_on_line = "on_line" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-        except (TypeError, ValueError):
-            accepts_on_line = False
-        if accepts_on_line:
-            return _run_subprocess(
-                cmd,
-                cwd=cwd,
-                env=env,
-                timeout_s=timeout_s,
-                low_priority=low_priority,
-                on_line=on_line,
-            )
-    return _run_subprocess(
+    """Invoke _run_subprocess, forwarding optional kwargs only when the target callable accepts them."""
+    return call_with_supported_kwargs(
+        _run_subprocess,
         cmd,
+        optional_kwargs={
+            "on_line": on_line,
+            "max_file_size_mb": max_file_size_mb,
+        },
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _invoke_call_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = True,
+    on_line: Callable[[str], None] | None = None,
+    max_file_size_mb: int | None = None,
+) -> tuple[int, str, bool, float]:
+    """Invoke _call_subprocess, forwarding optional kwargs only when _call_subprocess accepts them."""
+    return call_with_supported_kwargs(
+        _call_subprocess,
+        cmd,
+        optional_kwargs={
+            "on_line": on_line,
+            "max_file_size_mb": max_file_size_mb,
+        },
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
@@ -1691,6 +1709,47 @@ def _normalize_candidate_list(items: Any) -> list[str]:
     return out
 
 
+def _collect_deterministic_cli_functional_scripts(
+    worktree_dir: Path,
+    changed_files: Sequence[str] | None,
+) -> list[str]:
+    """Deterministically map CLI utility / util-data changes to functional scripts existing on disk."""
+    scripts: list[str] = []
+    seen: set[str] = set()
+    func_root = (worktree_dir / "test" / "functional").resolve()
+
+    def _try_add(short_name: str) -> None:
+        if short_name in seen:
+            return
+        cand_path = worktree_dir / "test" / "functional" / short_name
+        try:
+            if not cand_path.is_file() or not cand_path.resolve().is_relative_to(func_root):
+                return
+        except OSError:
+            return
+        seen.add(short_name)
+        scripts.append(short_name)
+
+    for raw in changed_files or ():
+        low = _normalize_rel_path(str(raw or "")).lower()
+        if not low:
+            continue
+        if low.startswith("test/functional/data/util/") or low in (
+            "src/bitcoin-tx.cpp",
+            "src/bitcoin-util.cpp",
+        ):
+            _try_add("tool_utils.py")
+        if low in (
+            "src/bitcoin-wallet.cpp",
+            "src/wallet/wallettool.cpp",
+            "src/wallet/wallettool.h",
+        ):
+            _try_add("tool_wallet.py")
+        if low in ("src/bitcoin-cli.cpp", "src/bitcoin-cli-stdin.cpp"):
+            _try_add("interface_bitcoin_cli.py")
+    return scripts
+
+
 def _collect_candidate_functional_scripts(
     worktree_dir: Path,
     changed_files: Sequence[str] | None,
@@ -1701,26 +1760,35 @@ def _collect_candidate_functional_scripts(
     seen: set[str] = set()
 
     func_root = (worktree_dir / "test" / "functional").resolve()
-    for raw in changed_files or ():
-        rel = _normalize_rel_path(str(raw or ""))
-        if not _is_standalone_functional_py(rel):
-            continue
-        short_name = rel[len("test/functional/"):]
+
+    def _try_add_script(short_name: str) -> None:
         if (
             not _SAFE_FUNC_SCRIPT_RE.fullmatch(short_name)
             or ".." in short_name
             or short_name == "test_runner.py"
         ):
-            continue
+            return
         cand_path = worktree_dir / "test" / "functional" / short_name
         try:
             if not cand_path.is_file() or not cand_path.resolve().is_relative_to(func_root):
-                continue
+                return
         except OSError:
-            continue
+            return
         if short_name not in seen:
             seen.add(short_name)
             scripts.append(short_name)
+
+    norm_changed: list[str] = []
+    for raw in changed_files or ():
+        rel = _normalize_rel_path(str(raw or ""))
+        if not rel:
+            continue
+        norm_changed.append(rel)
+        if _is_standalone_functional_py(rel):
+            _try_add_script(rel[len("test/functional/"):])
+
+    for cli_script in _collect_deterministic_cli_functional_scripts(worktree_dir, norm_changed):
+        _try_add_script(cli_script)
 
     if isinstance(candidate_tests, Mapping):
         for cand in _normalize_candidate_list(candidate_tests.get("functional")):
@@ -1728,21 +1796,7 @@ def _collect_candidate_functional_scripts(
             short_name = norm_c[len("test/functional/"):] if norm_c.startswith("test/functional/") else norm_c
             parts = short_name.split()
             short_name = parts[0] if parts else ""
-            if (
-                not _SAFE_FUNC_SCRIPT_RE.fullmatch(short_name)
-                or ".." in short_name
-                or short_name == "test_runner.py"
-            ):
-                continue
-            cand_path = worktree_dir / "test" / "functional" / short_name
-            try:
-                if not cand_path.is_file() or not cand_path.resolve().is_relative_to(func_root):
-                    continue
-            except OSError:
-                continue
-            if short_name not in seen:
-                seen.add(short_name)
-                scripts.append(short_name)
+            _try_add_script(short_name)
 
     return scripts
 
@@ -2623,7 +2677,9 @@ class DynamicRunner:
                 },
                 True,
             )
+        ctest_tmp_dir = short_job_tmp_dir(self.config.tmp_dir, job_tag, "ct")
         env = build_sanitizer_env(worktree_dir, self.config)
+        env["TMPDIR"] = str(ctest_tmp_dir)
         initial_jobs = max(1, int(self.config.ctest_jobs))
         retry_jobs = min(2, max(1, initial_jobs // 2))
         exclude_secp = should_exclude_secp256k1_ctest(changed_files)
@@ -2752,67 +2808,73 @@ class DynamicRunner:
                         in_failed_section = False
             return a_total, a_passed, a_failed, a_failed_tests
 
-        rc, out, timed_out, elapsed = _call_subprocess(
-            _build_ctest_cmd(initial_jobs),
-            cwd=worktree_dir,
-            env=env,
-            timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem)),
-            on_line=_on_ctest_line,
-        )
-        total, passed, failed, failed_tests = _parse_ctest_attempt(out, incomplete=(timed_out or rc != 0))
-        is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
-        if (
-            is_oom
-            and (retry_jobs < initial_jobs or is_host_memory_oom_guarded(rc, out, timed_out=timed_out))
-            and failed == 0
-            and stream_stats["failed"] == 0
-            and not failed_tests
-            and self._remaining_s(deadline) > 15.0
-        ):
-            logger.warning(
-                "%sctest_all hit OOM-GUARD at -j%d (0 test failures); retrying once with -j%d...",
-                prefix,
-                initial_jobs,
-                retry_jobs,
+        try:
+            ctest_tmp_dir.mkdir(parents=True, exist_ok=True)
+            rc, out, timed_out, elapsed = _invoke_call_subprocess(
+                _build_ctest_cmd(initial_jobs),
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem)),
+                on_line=_on_ctest_line,
+                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
             )
-            mem_ok, _mem_reason = wait_for_host_memory(
-                self.config.min_host_free_ram_gb,
-                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
-                suite_name=f"ctest_all (-j{retry_jobs} retry)",
-            )
-            rem_retry = self._remaining_s(deadline)
-            if mem_ok and rem_retry > 5.0:
-                _reset_stream()
-                rc, out, timed_out, retry_elapsed = _call_subprocess(
-                    _build_ctest_cmd(retry_jobs),
-                    cwd=worktree_dir,
-                    env=env,
-                    timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem_retry)),
-                    on_line=_on_ctest_line,
+            total, passed, failed, failed_tests = _parse_ctest_attempt(out, incomplete=(timed_out or rc != 0))
+            is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+            if (
+                is_oom
+                and (retry_jobs < initial_jobs or is_host_memory_oom_guarded(rc, out, timed_out=timed_out))
+                and failed == 0
+                and stream_stats["failed"] == 0
+                and not failed_tests
+                and self._remaining_s(deadline) > 15.0
+            ):
+                logger.warning(
+                    "%sctest_all hit OOM-GUARD at -j%d (0 test failures); retrying once with -j%d...",
+                    prefix,
+                    initial_jobs,
+                    retry_jobs,
                 )
-                elapsed = round(elapsed + retry_elapsed, 3)
-                total, passed, failed, failed_tests = _parse_ctest_attempt(
-                    out,
-                    incomplete=(timed_out or rc != 0),
+                mem_ok, _mem_reason = wait_for_host_memory(
+                    self.config.min_host_free_ram_gb,
+                    max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
+                    suite_name=f"ctest_all (-j{retry_jobs} retry)",
                 )
-                is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+                rem_retry = self._remaining_s(deadline)
+                if mem_ok and rem_retry > 5.0:
+                    _reset_stream()
+                    rc, out, timed_out, retry_elapsed = _invoke_call_subprocess(
+                        _build_ctest_cmd(retry_jobs),
+                        cwd=worktree_dir,
+                        env=env,
+                        timeout_s=min(self.config.ctest_timeout_s, max(1.0, rem_retry)),
+                        on_line=_on_ctest_line,
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+                    )
+                    elapsed = round(elapsed + retry_elapsed, 3)
+                    total, passed, failed, failed_tests = _parse_ctest_attempt(
+                        out,
+                        incomplete=(timed_out or rc != 0),
+                    )
+                    is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
 
-        ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0)
-        return (
-            {
-                "ran": True,
-                "ok": ok,
-                "oom_guarded": bool(is_oom and not ok),
-                "total": total,
-                "passed": passed,
-                "failed": failed,
-                "elapsed_s": elapsed,
-                "timed_out": timed_out,
-                "failed_tests": failed_tests,
-                "failure_tail": "" if ok else _tail_utf8(out, MAX_TAIL_BYTES),
-            },
-            timed_out,
-        )
+            ok = (not timed_out) and (rc == 0) and (total > 0) and (failed == 0)
+            return (
+                {
+                    "ran": True,
+                    "ok": ok,
+                    "oom_guarded": bool(is_oom and not ok),
+                    "total": total,
+                    "passed": passed,
+                    "failed": failed,
+                    "elapsed_s": elapsed,
+                    "timed_out": timed_out,
+                    "failed_tests": failed_tests,
+                    "failure_tail": "" if ok else _tail_utf8(out, MAX_TAIL_BYTES),
+                },
+                timed_out,
+            )
+        finally:
+            _remove_tree(ctest_tmp_dir)
 
     def _run_bench_sanity(
         self,
@@ -3018,6 +3080,7 @@ class DynamicRunner:
         deadline: float,
         *,
         candidate_unit_tests: Sequence[str] = (),
+        job_tag: str = "",
     ) -> tuple[dict[str, Any], bool]:
         boost_suites: list[str] = []
         seen_suites: set[str] = set()
@@ -3085,10 +3148,13 @@ class DynamicRunner:
             )
 
         started = time.monotonic()
+        unit_tmp_dir = short_job_tmp_dir(self.config.tmp_dir, job_tag, "u")
         test_bitcoin_bin = _resolve_binary(self.config.build_dir / "bin" / "test_bitcoin")
         lsan_ok = probe_lsan_supported(test_bitcoin_bin, worktree_dir, self.config) if boost_suites else False
         env_unit = build_sanitizer_env(worktree_dir, self.config, detect_leaks=lsan_ok)
+        env_unit["TMPDIR"] = str(unit_tmp_dir)
         env_qt = build_sanitizer_env(worktree_dir, self.config, detect_leaks=False)
+        env_qt["TMPDIR"] = str(unit_tmp_dir)
         boost_runs_target = min(self.config.unit_runs, 5) if used_candidates else self.config.unit_runs
         qt_runs_target = (
             max(self.config.unit_runs, self.config.qt_direct_unit_runs)
@@ -3099,204 +3165,212 @@ class DynamicRunner:
         any_timeout = False
         any_oom = False
 
-        for suite in boost_suites:
-            s_started = time.monotonic()
-            runs_done = 0
-            passed_cnt = 0
-            failed_cnt = 0
-            non_oom_failures = 0
-            tail = ""
-            suite_to = False
-            suite_oom = False
-            oom_retries_used = 0
-            while runs_done < boost_runs_target:
-                rem = self._remaining_s(deadline)
-                if rem <= 0:
-                    any_timeout = True
-                    suite_to = True
-                    failed_cnt += 1
+        try:
+            unit_tmp_dir.mkdir(parents=True, exist_ok=True)
+            for suite in boost_suites:
+                s_started = time.monotonic()
+                runs_done = 0
+                passed_cnt = 0
+                failed_cnt = 0
+                non_oom_failures = 0
+                tail = ""
+                suite_to = False
+                suite_oom = False
+                oom_retries_used = 0
+                while runs_done < boost_runs_target:
+                    rem = self._remaining_s(deadline)
+                    if rem <= 0:
+                        any_timeout = True
+                        suite_to = True
+                        failed_cnt += 1
+                        runs_done += 1
+                        tail = _tail_utf8("overall timeout exceeded during unit_stress", MAX_TAIL_BYTES)
+                        break
+                    cmd = [
+                        str(test_bitcoin_bin),
+                        f"--run_test={suite}",
+                        "--catch_system_error=no",
+                        "--log_level=test_suite",
+                        "--",
+                        "-printtoconsole=1",
+                    ]
+                    try:
+                        rc, out, timed_out, _ = call_with_supported_kwargs(
+                            _run_subprocess,
+                            cmd,
+                            optional_kwargs={"max_file_size_mb": DEFAULT_TEST_MAX_FILE_SIZE_MB},
+                            cwd=worktree_dir,
+                            env=env_unit,
+                            timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
+                        )
+                    except OSError as exc:
+                        runs_done += 1
+                        failed_cnt += 1
+                        non_oom_failures += 1
+                        tail = _tail_utf8(
+                            f"failed to launch {test_bitcoin_bin.name}: {exc.strerror or type(exc).__name__}",
+                            MAX_TAIL_BYTES,
+                        )
+                        break
+                    if timed_out:
+                        runs_done += 1
+                        any_timeout = True
+                        suite_to = True
+                        failed_cnt += 1
+                        cleaned_out = strip_boost_disabled_lines(out)
+                        tail = _tail_utf8(
+                            cleaned_out if cleaned_out.strip() else "unit_stress run timed out",
+                            MAX_TAIL_BYTES,
+                        )
+                        break
+                    run_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+                    if (
+                        run_oom
+                        and is_host_memory_oom_guarded(rc, out, timed_out=timed_out)
+                        and non_oom_failures == 0
+                        and oom_retries_used == 0
+                        and self._remaining_s(deadline) > 15.0
+                    ):
+                        logger.warning(
+                            "unit_stress:%s hit host-memory OOM-GUARD; waiting for host RAM and retrying iteration once...",
+                            suite,
+                        )
+                        oom_retries_used += 1
+                        mem_ok, _mem_reason = wait_for_host_memory(
+                            self.config.min_host_free_ram_gb,
+                            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
+                            suite_name=f"unit_stress:{suite} (host-mem retry)",
+                        )
+                        if mem_ok and self._remaining_s(deadline) > 5.0:
+                            continue
                     runs_done += 1
-                    tail = _tail_utf8("overall timeout exceeded during unit_stress", MAX_TAIL_BYTES)
-                    break
-                cmd = [
-                    str(test_bitcoin_bin),
-                    f"--run_test={suite}",
-                    "--catch_system_error=no",
-                    "--log_level=test_suite",
-                    "--",
-                    "-printtoconsole=1",
-                ]
-                try:
-                    rc, out, timed_out, _ = _run_subprocess(
-                        cmd,
-                        cwd=worktree_dir,
-                        env=env_unit,
-                        timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
-                    )
-                except OSError as exc:
-                    runs_done += 1
-                    failed_cnt += 1
-                    non_oom_failures += 1
-                    tail = _tail_utf8(
-                        f"failed to launch {test_bitcoin_bin.name}: {exc.strerror or type(exc).__name__}",
-                        MAX_TAIL_BYTES,
-                    )
-                    break
-                if timed_out:
-                    runs_done += 1
-                    any_timeout = True
-                    suite_to = True
-                    failed_cnt += 1
-                    cleaned_out = strip_boost_disabled_lines(out)
-                    tail = _tail_utf8(
-                        cleaned_out if cleaned_out.strip() else "unit_stress run timed out",
-                        MAX_TAIL_BYTES,
-                    )
-                    break
-                run_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
-                if (
-                    run_oom
-                    and is_host_memory_oom_guarded(rc, out, timed_out=timed_out)
-                    and non_oom_failures == 0
-                    and oom_retries_used == 0
-                    and self._remaining_s(deadline) > 15.0
-                ):
-                    logger.warning(
-                        "unit_stress:%s hit host-memory OOM-GUARD; waiting for host RAM and retrying iteration once...",
-                        suite,
-                    )
-                    oom_retries_used += 1
-                    mem_ok, _mem_reason = wait_for_host_memory(
-                        self.config.min_host_free_ram_gb,
-                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
-                        suite_name=f"unit_stress:{suite} (host-mem retry)",
-                    )
-                    if mem_ok and self._remaining_s(deadline) > 5.0:
-                        continue
-                runs_done += 1
-                if rc == 0:
-                    passed_cnt += 1
-                elif run_oom:
-                    suite_oom = True
-                    any_oom = True
-                    failed_cnt += 1
-                    if non_oom_failures == 0:
+                    if rc == 0:
+                        passed_cnt += 1
+                    elif run_oom:
+                        suite_oom = True
+                        any_oom = True
+                        failed_cnt += 1
+                        if non_oom_failures == 0:
+                            tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
+                        break
+                    else:
+                        failed_cnt += 1
+                        non_oom_failures += 1
                         tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
+                suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == boost_runs_target)
+                results.append(
+                    {
+                        "suite": suite,
+                        "ok": suite_ok,
+                        "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
+                        "timed_out": bool(suite_to),
+                        "target_runs": boost_runs_target,
+                        "runs": runs_done,
+                        "passed": passed_cnt,
+                        "failed": failed_cnt,
+                        "elapsed_s": round(time.monotonic() - s_started, 3),
+                        "failure_tail": tail,
+                    }
+                )
+                if any_timeout:
                     break
-                else:
-                    failed_cnt += 1
-                    non_oom_failures += 1
-                    tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
-            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == boost_runs_target)
-            results.append(
-                {
-                    "suite": suite,
-                    "ok": suite_ok,
-                    "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
-                    "timed_out": bool(suite_to),
-                    "target_runs": boost_runs_target,
-                    "runs": runs_done,
-                    "passed": passed_cnt,
-                    "failed": failed_cnt,
-                    "elapsed_s": round(time.monotonic() - s_started, 3),
-                    "failure_tail": tail,
-                }
-            )
-            if any_timeout:
-                break
 
-        if run_qt_tests and not any_timeout:
-            qt_started = time.monotonic()
-            test_qt_bin = _resolve_binary(self.config.build_dir / "bin" / "test_bitcoin-qt")
-            runs_done = 0
-            passed_cnt = 0
-            failed_cnt = 0
-            non_oom_failures = 0
-            tail = ""
-            suite_to = False
-            suite_oom = False
-            oom_retries_used = 0
-            while runs_done < qt_runs_target:
-                rem = self._remaining_s(deadline)
-                if rem <= 0:
-                    any_timeout = True
-                    suite_to = True
-                    failed_cnt += 1
+            if run_qt_tests and not any_timeout:
+                qt_started = time.monotonic()
+                test_qt_bin = _resolve_binary(self.config.build_dir / "bin" / "test_bitcoin-qt")
+                runs_done = 0
+                passed_cnt = 0
+                failed_cnt = 0
+                non_oom_failures = 0
+                tail = ""
+                suite_to = False
+                suite_oom = False
+                oom_retries_used = 0
+                while runs_done < qt_runs_target:
+                    rem = self._remaining_s(deadline)
+                    if rem <= 0:
+                        any_timeout = True
+                        suite_to = True
+                        failed_cnt += 1
+                        runs_done += 1
+                        tail = _tail_utf8("overall timeout exceeded during test_bitcoin-qt", MAX_TAIL_BYTES)
+                        break
+                    try:
+                        rc, out, timed_out, _ = call_with_supported_kwargs(
+                            _run_subprocess,
+                            [str(test_qt_bin)],
+                            optional_kwargs={"max_file_size_mb": DEFAULT_TEST_MAX_FILE_SIZE_MB},
+                            cwd=worktree_dir,
+                            env=env_qt,
+                            timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
+                        )
+                    except OSError as exc:
+                        runs_done += 1
+                        failed_cnt += 1
+                        non_oom_failures += 1
+                        tail = _tail_utf8(
+                            f"failed to launch {test_qt_bin.name}: {exc.strerror or type(exc).__name__}",
+                            MAX_TAIL_BYTES,
+                        )
+                        break
+                    if timed_out:
+                        runs_done += 1
+                        any_timeout = True
+                        suite_to = True
+                        failed_cnt += 1
+                        tail = _tail_utf8(out or "test_bitcoin-qt run timed out", MAX_TAIL_BYTES)
+                        break
+                    run_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+                    if (
+                        run_oom
+                        and is_host_memory_oom_guarded(rc, out, timed_out=timed_out)
+                        and non_oom_failures == 0
+                        and oom_retries_used == 0
+                        and self._remaining_s(deadline) > 15.0
+                    ):
+                        logger.warning(
+                            "unit_stress:test_bitcoin-qt hit host-memory OOM-GUARD; "
+                            "waiting for host RAM and retrying iteration once...",
+                        )
+                        oom_retries_used += 1
+                        mem_ok, _mem_reason = wait_for_host_memory(
+                            self.config.min_host_free_ram_gb,
+                            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
+                            suite_name="unit_stress:test_bitcoin-qt (host-mem retry)",
+                        )
+                        if mem_ok and self._remaining_s(deadline) > 5.0:
+                            continue
                     runs_done += 1
-                    tail = _tail_utf8("overall timeout exceeded during test_bitcoin-qt", MAX_TAIL_BYTES)
-                    break
-                try:
-                    rc, out, timed_out, _ = _run_subprocess(
-                        [str(test_qt_bin)],
-                        cwd=worktree_dir,
-                        env=env_qt,
-                        timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
-                    )
-                except OSError as exc:
-                    runs_done += 1
-                    failed_cnt += 1
-                    non_oom_failures += 1
-                    tail = _tail_utf8(
-                        f"failed to launch {test_qt_bin.name}: {exc.strerror or type(exc).__name__}",
-                        MAX_TAIL_BYTES,
-                    )
-                    break
-                if timed_out:
-                    runs_done += 1
-                    any_timeout = True
-                    suite_to = True
-                    failed_cnt += 1
-                    tail = _tail_utf8(out or "test_bitcoin-qt run timed out", MAX_TAIL_BYTES)
-                    break
-                run_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
-                if (
-                    run_oom
-                    and is_host_memory_oom_guarded(rc, out, timed_out=timed_out)
-                    and non_oom_failures == 0
-                    and oom_retries_used == 0
-                    and self._remaining_s(deadline) > 15.0
-                ):
-                    logger.warning(
-                        "unit_stress:test_bitcoin-qt hit host-memory OOM-GUARD; "
-                        "waiting for host RAM and retrying iteration once...",
-                    )
-                    oom_retries_used += 1
-                    mem_ok, _mem_reason = wait_for_host_memory(
-                        self.config.min_host_free_ram_gb,
-                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
-                        suite_name="unit_stress:test_bitcoin-qt (host-mem retry)",
-                    )
-                    if mem_ok and self._remaining_s(deadline) > 5.0:
-                        continue
-                runs_done += 1
-                if rc == 0:
-                    passed_cnt += 1
-                elif run_oom:
-                    suite_oom = True
-                    any_oom = True
-                    failed_cnt += 1
-                    if non_oom_failures == 0:
+                    if rc == 0:
+                        passed_cnt += 1
+                    elif run_oom:
+                        suite_oom = True
+                        any_oom = True
+                        failed_cnt += 1
+                        if non_oom_failures == 0:
+                            tail = _tail_utf8(out, MAX_TAIL_BYTES)
+                        break
+                    else:
+                        failed_cnt += 1
+                        non_oom_failures += 1
                         tail = _tail_utf8(out, MAX_TAIL_BYTES)
-                    break
-                else:
-                    failed_cnt += 1
-                    non_oom_failures += 1
-                    tail = _tail_utf8(out, MAX_TAIL_BYTES)
-            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == qt_runs_target)
-            results.append(
-                {
-                    "suite": "test_bitcoin-qt",
-                    "ok": suite_ok,
-                    "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
-                    "timed_out": bool(suite_to),
-                    "target_runs": qt_runs_target,
-                    "runs": runs_done,
-                    "passed": passed_cnt,
-                    "failed": failed_cnt,
-                    "elapsed_s": round(time.monotonic() - qt_started, 3),
-                    "failure_tail": tail,
-                }
-            )
+                suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == qt_runs_target)
+                results.append(
+                    {
+                        "suite": "test_bitcoin-qt",
+                        "ok": suite_ok,
+                        "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
+                        "timed_out": bool(suite_to),
+                        "target_runs": qt_runs_target,
+                        "runs": runs_done,
+                        "passed": passed_cnt,
+                        "failed": failed_cnt,
+                        "elapsed_s": round(time.monotonic() - qt_started, 3),
+                        "failure_tail": tail,
+                    }
+                )
+        finally:
+            _remove_tree(unit_tmp_dir)
 
         ok = (
             (not any_timeout)
@@ -3401,12 +3475,12 @@ class DynamicRunner:
                 )
 
         run_asan_runner = (eff_scope == "full") or bool(scripts)
-        tmp_job_dir = self.config.tmp_dir / f"{job_id}_func"
-        tmp_job_dir.mkdir(parents=True, exist_ok=True)
+        tmp_job_dir = short_job_tmp_dir(self.config.tmp_dir, job_id, "f")
         csv_path = tmp_job_dir / "results.csv"
         runner_path = self.config.build_dir / "test" / "functional" / "test_runner.py"
         env = build_sanitizer_env(worktree_dir, self.config)
         env["PYTHONUNBUFFERED"] = "1"
+        env["TMPDIR"] = str(tmp_job_dir)
         asan_func_jobs = (
             max(1, int(self.config.functional_jobs) - 1)
             if launch_gcc_dbcrash
@@ -3613,12 +3687,13 @@ class DynamicRunner:
             return a_total, a_passed, a_skipped, a_failed, a_skipped_tests, a_failed_results, a_completed
 
         try:
+            tmp_job_dir.mkdir(parents=True, exist_ok=True)
             db_holder: dict[str, Any] = {}
             db_thread: threading.Thread | None = None
             db_env: dict[str, str] = {}
-            db_csv = tmp_job_dir / "dbcrash_gcc" / "results.csv"
+            db_csv = tmp_job_dir / "db" / "results.csv"
             if launch_gcc_dbcrash:
-                db_tmp_dir = tmp_job_dir / "dbcrash_gcc"
+                db_tmp_dir = tmp_job_dir / "db"
                 db_tmp_dir.mkdir(parents=True, exist_ok=True)
                 db_env = scrub_subprocess_env()
                 for san_var in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS", "TSAN_OPTIONS"):
@@ -3638,11 +3713,12 @@ class DynamicRunner:
                 ]
 
                 def _run_dbcrash_bg() -> None:
-                    db_rc, db_out, db_to, db_elapsed = _call_subprocess(
+                    db_rc, db_out, db_to, db_elapsed = _invoke_call_subprocess(
                         db_cmd,
                         cwd=worktree_dir,
                         env=db_env,
                         timeout_s=db_rem,
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                     )
                     db_holder["result"] = (db_rc, db_out, db_to, db_elapsed)
                     logger.info(
@@ -3672,12 +3748,13 @@ class DynamicRunner:
 
             if run_asan_runner:
                 try:
-                    rc, out, timed_out, elapsed = _call_subprocess(
+                    rc, out, timed_out, elapsed = _invoke_call_subprocess(
                         cmd,
                         cwd=worktree_dir,
                         env=env,
                         timeout_s=min(self.config.functional_timeout_s, max(1.0, rem)),
                         on_line=_on_func_line,
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                     )
                     (
                         total,
@@ -3748,9 +3825,11 @@ class DynamicRunner:
                         )
                         rem_retry = self._remaining_s(deadline)
                         if mem_ok and rem_retry > 5.0:
-                            retry_tmp_dir = tmp_job_dir / "retry"
+                            retry_tmp_dir = tmp_job_dir / "r"
                             retry_tmp_dir.mkdir(parents=True, exist_ok=True)
                             retry_csv_path = retry_tmp_dir / "results.csv"
+                            retry_env = dict(env)
+                            retry_env["TMPDIR"] = str(retry_tmp_dir)
                             retry_cmd = [
                                 sys.executable,
                                 str(runner_path),
@@ -3769,12 +3848,13 @@ class DynamicRunner:
                             if exclude_dbcrash and eff_scope == "full":
                                 retry_cmd.append("--exclude=feature_dbcrash.py")
                             _reset_stream_stats()
-                            rc, out, timed_out, retry_elapsed = _call_subprocess(
+                            rc, out, timed_out, retry_elapsed = _invoke_call_subprocess(
                                 retry_cmd,
                                 cwd=worktree_dir,
-                                env=env,
+                                env=retry_env,
                                 timeout_s=min(self.config.functional_timeout_s, max(1.0, rem_retry)),
                                 on_line=_on_func_line,
+                                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                             )
                             elapsed = round(elapsed + retry_elapsed, 3)
                             (
@@ -3877,7 +3957,7 @@ class DynamicRunner:
                     )
                     rem_db_retry = self._remaining_s(deadline)
                     if mem_ok and rem_db_retry > 5.0:
-                        db_retry_tmp_dir = tmp_job_dir / "dbcrash_gcc_retry"
+                        db_retry_tmp_dir = tmp_job_dir / "dbr"
                         db_retry_tmp_dir.mkdir(parents=True, exist_ok=True)
                         db_retry_csv = db_retry_tmp_dir / "results.csv"
                         db_retry_env = dict(db_env)
@@ -3892,11 +3972,12 @@ class DynamicRunner:
                             "--combinedlogslen=25",
                             f"--resultsfile={db_retry_csv}",
                         ]
-                        db_rc, db_out, db_to, db_retry_elapsed = _call_subprocess(
+                        db_rc, db_out, db_to, db_retry_elapsed = _invoke_call_subprocess(
                             db_retry_cmd,
                             cwd=worktree_dir,
                             env=db_retry_env,
                             timeout_s=min(2400.0, max(1.0, rem_db_retry)),
+                            max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                         )
                         db_elapsed = round(db_elapsed + db_retry_elapsed, 3)
                         db_oom = is_oom_guarded_result(db_rc, db_out, timed_out=db_to)
@@ -4007,7 +4088,11 @@ class DynamicRunner:
                 scripts.append(short_name)
 
         if not scripts and candidate_functional_tests:
-            for cand in candidate_functional_tests:
+            prioritized_cands = mutation_runner.prioritize_candidate_functional_scripts(
+                candidate_functional_tests,
+                changed_files,
+            )
+            for cand in prioritized_cands:
                 norm_c = _normalize_rel_path(str(cand or ""))
                 short_name = norm_c[len("test/functional/"):] if norm_c.startswith("test/functional/") else norm_c
                 if (
@@ -4078,9 +4163,10 @@ class DynamicRunner:
                 True,
             )
 
-        tmp_job_dir = self.config.tmp_dir / f"{job_id}_flake"
+        tmp_job_dir = short_job_tmp_dir(self.config.tmp_dir, job_id, "fl")
         csv_path = tmp_job_dir / "flake_results.csv"
         env = build_sanitizer_env(worktree_dir, self.config)
+        env["TMPDIR"] = str(tmp_job_dir)
         # Round-robin across scripts so multi-script PRs don't stack identical copies
         # of the heaviest multi-node ASan test onto every worker slot simultaneously.
         repeated_scripts = [s for _ in range(runs_per_file) for s in scripts]
@@ -4204,8 +4290,10 @@ class DynamicRunner:
                     *repeated_scripts,
                 ]
                 rem_now = self._remaining_s(deadline)
-                rc, out, timed_out, elapsed = _run_subprocess(
+                rc, out, timed_out, elapsed = call_with_supported_kwargs(
+                    _run_subprocess,
                     cmd,
+                    optional_kwargs={"max_file_size_mb": DEFAULT_TEST_MAX_FILE_SIZE_MB},
                     cwd=worktree_dir,
                     env=env,
                     timeout_s=min(scaled_flake_timeout_s, max(1.0, rem_now)),
@@ -5162,6 +5250,7 @@ class DynamicRunner:
                     norm_changed,
                     deadline,
                     candidate_unit_tests=cand_units,
+                    job_tag=job_tag,
                 )
                 bench_res, bench_to = bench_fut.result()
                 unit_res, unit_to = unit_fut.result()
@@ -5212,6 +5301,7 @@ class DynamicRunner:
                     norm_changed,
                     deadline,
                     candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
+                    job_tag=job_tag,
                 )
                 suite_results["unit_stress"] = unit_res
                 if unit_res.get("ran"):
@@ -5220,7 +5310,15 @@ class DynamicRunner:
                     any_timeout = True
 
         if want_flake and self._remaining_s(deadline) > 0:
-            cand_func_list = _normalize_candidate_list(effective_candidates.get("functional"))
+            cli_func_cands = _collect_deterministic_cli_functional_scripts(wt, norm_changed)
+            cand_func_list = list(
+                dict.fromkeys(
+                    [
+                        *cli_func_cands,
+                        *_normalize_candidate_list(effective_candidates.get("functional")),
+                    ]
+                )
+            )
             has_standalone_func = any(_is_standalone_functional_py(p) for p in norm_changed)
             will_maybe_flake = has_standalone_func or bool(cand_func_list)
             if will_maybe_flake:
@@ -5865,8 +5963,21 @@ class DynamicRunner:
         if want_mutation and self._remaining_s(deadline) > 0:
             _notify("suite_start", "mutation_test", "running diff-scoped mutants")
             logger.info("[job %s] mutation_test -> starting...", job_tag)
-            mut_res, _mut_to = mutation_runner.run_mutation_test(
+            raw_skipped_func = suite_results["functional_all"].get("skipped_tests")
+            observed_skipped_func: list[str] = []
+            if isinstance(raw_skipped_func, Sequence) and not isinstance(raw_skipped_func, (str, bytes)):
+                for raw_skip in raw_skipped_func:
+                    s_txt = str(raw_skip or "").strip()
+                    if s_txt.lower().endswith(" (gcc)"):
+                        s_txt = s_txt[:-6].strip()
+                    if s_txt and s_txt not in observed_skipped_func:
+                        observed_skipped_func.append(s_txt)
+            mut_res, _mut_to = call_with_supported_kwargs(
+                mutation_runner.run_mutation_test,
                 wt,
+                optional_kwargs={
+                    "skipped_functional_tests": observed_skipped_func if observed_skipped_func else None,
+                },
                 repo_url=repo_url,
                 base_sha=base_sha,
                 head_sha=head_sha,
@@ -5874,7 +5985,14 @@ class DynamicRunner:
                 patch_text=patch_text,
                 effective_head_sha=effective_head,
                 candidate_unit_tests=_normalize_candidate_list(effective_candidates.get("unit")),
-                candidate_functional_tests=_normalize_candidate_list(effective_candidates.get("functional")),
+                candidate_functional_tests=list(
+                    dict.fromkeys(
+                        [
+                            *_collect_deterministic_cli_functional_scripts(wt, norm_changed),
+                            *_normalize_candidate_list(effective_candidates.get("functional")),
+                        ]
+                    )
+                ),
                 changed_files=norm_changed,
                 cov_covered_lines=cov_covered_lines or None,
                 config=self.config,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import logging
 import os
@@ -290,6 +291,242 @@ class TestProcUtilsHardening(unittest.TestCase):
             proc_utils._kill_process_group(fake_proc)
         killed_pids = {p for p, _ in killed}
         self.assertTrue({4242, 4243, 4244}.issubset(killed_pids))
+
+    def test_run_subprocess_reaps_orphans_only_when_present_on_posix(self) -> None:
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode = 0
+                self.stdout = io.StringIO("ok\n")
+
+            def wait(self, timeout: float | None = None) -> int:
+                _ = timeout
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Normal exit with no live orphans (only proc.pid returned): no killpg, no os.kill, no kill_fn, no warning
+            fake_clean = _FakeProc(50010)
+            mock_kill_fn = mock.MagicMock()
+            with (
+                mock.patch.object(os, "name", "posix"),
+                mock.patch.object(proc_utils, "_resolve_executable", return_value="echo"),
+                mock.patch("subprocess.Popen", return_value=fake_clean),
+                mock.patch.object(proc_utils, "_collect_descendant_pids", return_value={50010}),
+                mock.patch.object(os, "killpg", create=True) as m_killpg,
+                mock.patch.object(os, "kill") as m_kill,
+                self.assertNoLogs("bitcoin_audit_worker.proc_utils", level="WARNING"),
+            ):
+                rc, out, to, _ = proc_utils._run_subprocess(
+                    ["echo", "ok"],
+                    cwd=Path(tmp),
+                    low_priority=False,
+                    oom_score_adj=None,
+                    max_ram_gb=0.0,
+                    min_host_free_ram_gb=0.0,
+                    kill_fn=mock_kill_fn,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "ok\n")
+            self.assertFalse(to)
+            m_killpg.assert_not_called()
+            m_kill.assert_not_called()
+            mock_kill_fn.assert_not_called()
+
+            # 2. Normal exit with live orphans remaining: SIGKILLs process group + orphan PIDs, logs warning, never calls kill_fn or kills proc.pid
+            fake_orphan = _FakeProc(50020)
+            mock_kill_fn2 = mock.MagicMock()
+            sigkill = getattr(proc_utils.signal, "SIGKILL", proc_utils.signal.SIGTERM)
+            with (
+                mock.patch.object(os, "name", "posix"),
+                mock.patch.object(proc_utils, "_resolve_executable", return_value="echo"),
+                mock.patch("subprocess.Popen", return_value=fake_orphan),
+                mock.patch.object(proc_utils, "_collect_descendant_pids", return_value={50020, 50021, 50022}),
+                mock.patch.object(os, "killpg", create=True) as m_killpg2,
+                mock.patch.object(os, "kill") as m_kill2,
+                self.assertLogs("bitcoin_audit_worker.proc_utils", level="WARNING") as cm_log,
+            ):
+                rc2, _, to2, _ = proc_utils._run_subprocess(
+                    ["echo", "ok"],
+                    cwd=Path(tmp),
+                    low_priority=False,
+                    oom_score_adj=None,
+                    max_ram_gb=0.0,
+                    min_host_free_ram_gb=0.0,
+                    kill_fn=mock_kill_fn2,
+                )
+            self.assertEqual(rc2, 0)
+            self.assertFalse(to2)
+            m_killpg2.assert_called_once_with(50020, sigkill)
+            killed_calls = [c.args for c in m_kill2.call_args_list]
+            self.assertEqual(killed_calls, [(50021, sigkill), (50022, sigkill)])
+            mock_kill_fn2.assert_not_called()
+            self.assertTrue(any("orphaned" in msg.lower() for msg in cm_log.output))
+
+            # 3. Normal exit where orphan holds proc.stdout open: reaps promptly instead of stalling 5s, drains cleanly, logs once
+            pipe_released = threading.Event()
+
+            class _BlockingPipe:
+                def __init__(self) -> None:
+                    self._emitted = False
+
+                def read(self, _n: int = -1) -> str:
+                    if not self._emitted:
+                        self._emitted = True
+                        return "before-orphan\n"
+                    pipe_released.wait(timeout=5.0)
+                    return ""
+
+                def close(self) -> None:
+                    pass
+
+            class _PipeHoldProc(_FakeProc):
+                def __init__(self, pid: int) -> None:
+                    super().__init__(pid)
+                    self.stdout = _BlockingPipe()  # type: ignore[assignment]
+
+            fake_pipe_hold = _PipeHoldProc(50030)
+
+            def _release_on_killpg(pgid: int, sig: int) -> None:
+                _ = (pgid, sig)
+                pipe_released.set()
+
+            t0 = time.monotonic()
+            with (
+                mock.patch.object(os, "name", "posix"),
+                mock.patch.object(proc_utils, "_resolve_executable", return_value="echo"),
+                mock.patch("subprocess.Popen", return_value=fake_pipe_hold),
+                mock.patch.object(proc_utils, "_collect_descendant_pids", return_value={50030, 50031}),
+                mock.patch.object(os, "killpg", side_effect=_release_on_killpg, create=True) as m_killpg3,
+                mock.patch.object(os, "kill") as m_kill3,
+                self.assertLogs("bitcoin_audit_worker.proc_utils", level="WARNING") as cm_log3,
+            ):
+                rc3, out3, to3, _ = proc_utils._run_subprocess(
+                    ["echo", "ok"],
+                    cwd=Path(tmp),
+                    low_priority=False,
+                    oom_score_adj=None,
+                    max_ram_gb=0.0,
+                    min_host_free_ram_gb=0.0,
+                )
+            wall_s = time.monotonic() - t0
+            self.assertEqual(rc3, 0)
+            self.assertEqual(out3, "before-orphan\n")
+            self.assertFalse(to3)
+            self.assertLess(wall_s, 3.0)
+            m_killpg3.assert_called_once_with(50030, sigkill)
+            m_kill3.assert_called_once_with(50031, sigkill)
+            self.assertEqual(len(cm_log3.output), 1)
+
+            # 4. _collect_descendant_pids skips zombie ('Z') and dead ('X'/'x') processes in /proc
+            fake_proc_root = Path(tmp) / "fake_proc"
+            (fake_proc_root / "60001").mkdir(parents=True)
+            (fake_proc_root / "60001" / "stat").write_text("60001 (child) S 1 60000 60000 0\n", encoding="ascii")
+            (fake_proc_root / "60002").mkdir(parents=True)
+            (fake_proc_root / "60002" / "stat").write_text("60002 (zombie) Z 1 60000 60000 0\n", encoding="ascii")
+            (fake_proc_root / "60003").mkdir(parents=True)
+            (fake_proc_root / "60003" / "stat").write_text("60003 (dead) X 1 60000 60000 0\n", encoding="ascii")
+            (fake_proc_root / "60005").mkdir(parents=True)
+            (fake_proc_root / "60005" / "stat").write_text("60005 (dead2) x 1 60000 60000 0\n", encoding="ascii")
+            (fake_proc_root / "60004").mkdir(parents=True)
+            (fake_proc_root / "60004" / "stat").write_text("60004 (other) S 1 99999 99999 0\n", encoding="ascii")
+            orig_path_cls = proc_utils.Path
+
+            def _fake_path(arg: object, *rest: object) -> Path:
+                if str(arg) == "/proc" and not rest:
+                    return fake_proc_root
+                return orig_path_cls(arg, *rest)  # type: ignore[arg-type]
+
+            with mock.patch.object(proc_utils, "Path", side_effect=_fake_path):
+                found = proc_utils._collect_descendant_pids((60000,))
+            self.assertEqual(found, {60000, 60001})
+
+    def test_wrap_max_file_size_and_short_job_tmp_dir(self) -> None:
+        # 1. POSIX wrapping emits 512-byte blocks via sh -c ulimit -f; 0/negative/Windows are no-ops
+        with (
+            mock.patch.object(os, "name", "posix"),
+            mock.patch("shutil.which", return_value="/bin/sh"),
+        ):
+            wrapped_512 = proc_utils._wrap_max_file_size(["ctest", "-j2"], 512)
+            self.assertEqual(wrapped_512[:2], ["/bin/sh", "-c"])
+            self.assertIn("ulimit -f 1048576", wrapped_512[2])
+            self.assertIn('exec "$@"', wrapped_512[2])
+            self.assertEqual(wrapped_512[4:], ["ctest", "-j2"])
+
+            wrapped_256 = proc_utils._wrap_max_file_size(["test_bitcoin"], 256)
+            self.assertIn("ulimit -f 524288", wrapped_256[2])
+
+            self.assertEqual(proc_utils._wrap_max_file_size(["ctest"], 0), ["ctest"])
+            self.assertEqual(proc_utils._wrap_max_file_size(["ctest"], -5), ["ctest"])
+
+        with mock.patch.object(os, "name", "nt"):
+            self.assertEqual(proc_utils._wrap_max_file_size(["ctest"], 512), ["ctest"])
+
+        # 2. _run_subprocess invokes wrap_max_file_size_fn ONLY when max_file_size_mb > 0 and AFTER binary check
+        seen_fsize_calls: list[tuple[list[str], int]] = []
+
+        def fake_fsize_wrap(cmd: list[str], mb: int) -> list[str]:
+            seen_fsize_calls.append((list(cmd), mb))
+            return list(cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out, to, _ = proc_utils._run_subprocess(
+                [sys.executable, "-c", "print('capped')"],
+                cwd=Path(tmp),
+                low_priority=False,
+                oom_score_adj=None,
+                max_ram_gb=0.0,
+                min_host_free_ram_gb=0.0,
+                max_file_size_mb=512,
+                wrap_max_file_size_fn=fake_fsize_wrap,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(to)
+            self.assertEqual(out.strip(), "capped")
+            self.assertEqual(len(seen_fsize_calls), 1)
+            self.assertEqual(seen_fsize_calls[0][1], 512)
+
+            # Uncapped (None) does not invoke wrapper
+            seen_fsize_calls.clear()
+            rc_u, _, _, _ = proc_utils._run_subprocess(
+                [sys.executable, "-c", "print('uncapped')"],
+                cwd=Path(tmp),
+                low_priority=False,
+                oom_score_adj=None,
+                max_ram_gb=0.0,
+                min_host_free_ram_gb=0.0,
+                max_file_size_mb=None,
+                wrap_max_file_size_fn=fake_fsize_wrap,
+            )
+            self.assertEqual(rc_u, 0)
+            self.assertEqual(seen_fsize_calls, [])
+
+            # Missing binary raises FileNotFoundError BEFORE wrapper runs
+            with self.assertRaises(FileNotFoundError):
+                proc_utils._run_subprocess(
+                    ["missing_binary_for_fsize_test_xyz"],
+                    cwd=Path(tmp),
+                    low_priority=False,
+                    oom_score_adj=None,
+                    max_file_size_mb=512,
+                    wrap_max_file_size_fn=fake_fsize_wrap,
+                )
+            self.assertEqual(seen_fsize_calls, [])
+
+        # 3. short_job_tmp_dir truncates long/dirty job IDs well under Linux SUN_LEN (107 bytes)
+        long_path = proc_utils.short_job_tmp_dir(
+            Path("/data/tmp"),
+            "abcdef0123456789_very_long_job_id/../bad",
+            "mut",
+        )
+        self.assertEqual(long_path.parent, Path("/data/tmp"))
+        self.assertEqual(long_path.name, "abcdef012345_mut")
+        self.assertLess(len(str(long_path)), 32)
+        empty_path = proc_utils.short_job_tmp_dir(Path("/data/tmp"), "", "ct")
+        self.assertTrue(empty_path.name.endswith("_ct"))
+        self.assertLess(len(empty_path.name), 16)
 
 
 class TestGitSyncHardening(unittest.TestCase):

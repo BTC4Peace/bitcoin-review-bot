@@ -115,6 +115,31 @@ _ZERO_REACHABLE_FUZZ_RE = re.compile(
     r"\b0/\d+\s+(?:candidate\s+)?(?:fuzz\s+)?target",
     re.IGNORECASE,
 )
+_STANDALONE_CLI_CPP_FILES: frozenset[str] = frozenset(
+    {
+        "src/bitcoin-tx.cpp",
+        "src/bitcoin-cli.cpp",
+        "src/bitcoin-cli-stdin.cpp",
+        "src/bitcoin-util.cpp",
+        "src/bitcoin-wallet.cpp",
+        "src/bitcoin.cpp",
+    }
+)
+_PROD_CPP_EXTENSIONS: tuple[str, ...] = (
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".c",
+    ".h",
+    ".hpp",
+    ".hh",
+    ".hxx",
+    ".ipp",
+    ".inl",
+    ".tcc",
+    ".mm",
+    ".m",
+)
 _WORKER_LOG_ANOMALY_RE = re.compile(r"\[(OOM-GUARD|WARNING|ERROR)\]")
 
 _META_VERDICT_RE = re.compile(
@@ -136,6 +161,29 @@ _LOCAL_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])#\d+\b")
 _TOKEN_SPIKE_ROUNDS = 20
 _TOKEN_SPIKE_PROMPT = 2_500_000
 _MAX_CITED_FILE_BYTES = 5 * 1024 * 1024
+
+
+def _is_standalone_cli_only_cpp_change(changed_files: Sequence[str] | None) -> bool:
+    """Return True iff changed_files has >=1 production C++ file and ALL are standalone CLI binaries."""
+    if not changed_files:
+        return False
+    prod_cpp_files: list[str] = []
+    for raw in changed_files:
+        norm = str(raw or "").replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/").lower()
+        if not norm or not norm.endswith(_PROD_CPP_EXTENSIONS):
+            continue
+        if norm.startswith(("doc/", "contrib/", "ci/", "cmake/", "build_msvc/")):
+            continue
+        wrapped = f"/{norm}"
+        if any(seg in wrapped for seg in ("/test/", "/tests/", "/fuzz/", "/bench/")):
+            continue
+        if norm.endswith(("_test.cpp", "_tests.cpp", "_test.h", "_tests.h")):
+            continue
+        prod_cpp_files.append(norm)
+    return bool(prod_cpp_files) and all(p in _STANDALONE_CLI_CPP_FILES for p in prod_cpp_files)
 
 
 def _strip_details_blocks(text: str) -> str:
@@ -569,22 +617,27 @@ def run_deterministic_review_checks(
                 )
 
     # Check 0/N reachable fuzz targets across dynamic and payload coverage fields
-    fuzz_sources = [
-        eff_dynamic.coverage_markdown if eff_dynamic is not None else "",
-        eff_dynamic.markdown if eff_dynamic is not None else "",
-        eff_dynamic.summary_line if eff_dynamic is not None else "",
-        eff_dynamic.worker_log_summary if eff_dynamic is not None else "",
-        eff_payload.fuzz_coverage if eff_payload is not None else "",
-    ]
-    for src in fuzz_sources:
-        if not src:
-            continue
-        fuzz_match = _ZERO_REACHABLE_FUZZ_RE.search(src)
-        if fuzz_match:
-            findings.append(
-                f"Zero reachable fuzz targets reported ({fuzz_match.group(0)})."
-            )
-            break
+    suppress_zero_fuzz = (
+        eff_payload is not None
+        and _is_standalone_cli_only_cpp_change(eff_payload.changed_files)
+    )
+    if not suppress_zero_fuzz:
+        fuzz_sources = [
+            eff_dynamic.coverage_markdown if eff_dynamic is not None else "",
+            eff_dynamic.markdown if eff_dynamic is not None else "",
+            eff_dynamic.summary_line if eff_dynamic is not None else "",
+            eff_dynamic.worker_log_summary if eff_dynamic is not None else "",
+            eff_payload.fuzz_coverage if eff_payload is not None else "",
+        ]
+        for src in fuzz_sources:
+            if not src:
+                continue
+            fuzz_match = _ZERO_REACHABLE_FUZZ_RE.search(src)
+            if fuzz_match:
+                findings.append(
+                    f"Zero reachable fuzz targets reported ({fuzz_match.group(0)})."
+                )
+                break
 
     # Suppress unused-variable warning if worker_result has error without dynamic_result
     if eff_worker is not None and not eff_worker.ok and eff_worker.error:
@@ -1062,6 +1115,18 @@ def build_post_review_user_content(
             log_parts.append(f"Telemetry: {eff_dynamic.telemetry_summary}")
         if eff_dynamic.summary_line:
             log_parts.append(f"Dynamic summary: {eff_dynamic.summary_line}")
+        if eff_dynamic.ran and not eff_dynamic.markdown:
+            dyn_bits = [
+                f"ok={eff_dynamic.ok}",
+                f"all_passed={eff_dynamic.all_passed}",
+                f"timed_out={eff_dynamic.timed_out}",
+                f"elapsed={eff_dynamic.elapsed_s:.1f}s",
+                f"survivors={eff_dynamic.survivors_count}",
+                f"stage2_untested={eff_dynamic.mutation_stage2_untested}",
+                f"stage2_timed_out={eff_dynamic.mutation_stage2_timed_out}",
+                f"uncovered_lines={eff_dynamic.uncovered_lines_count}",
+            ]
+            log_parts.append("Dynamic counters: " + ", ".join(dyn_bits))
         if eff_dynamic.failure_summary:
             log_parts.append(f"Failure summary: {eff_dynamic.failure_summary}")
         if eff_dynamic.error:
@@ -1464,6 +1529,7 @@ def run_post_review_audit(
     action: str = "",
     mode: str = "",
     pipeline_result: PipelineResult | None = None,
+    dynamic_result: DynamicVerificationResult | None = None,
     backend_override: ReviewerBackend | None = None,
     extra_secrets: Sequence[str] = (),
     persist: bool = True,
@@ -1471,7 +1537,11 @@ def run_post_review_audit(
     """Run deterministic hygiene checks and optional LLM post-review QA audit (fail-open, read-only)."""
     payload = pipeline_result.payload if pipeline_result is not None else None
     worker_result = pipeline_result.worker_result if pipeline_result is not None else None
-    dynamic_result = pipeline_result.dynamic_result if pipeline_result is not None else None
+    eff_dynamic = (
+        dynamic_result
+        if dynamic_result is not None
+        else (pipeline_result.dynamic_result if pipeline_result is not None else None)
+    )
 
     try:
         raw_findings = run_deterministic_review_checks(
@@ -1481,7 +1551,7 @@ def run_post_review_audit(
             head_sha=head_sha,
             payload=payload,
             worker_result=worker_result,
-            dynamic_result=dynamic_result,
+            dynamic_result=eff_dynamic,
             pipeline_result=pipeline_result,
         )
         hygiene_findings = tuple(redact_secrets(f, extra_secrets) for f in raw_findings)
@@ -1515,7 +1585,7 @@ def run_post_review_audit(
                 verdict=verdict,
                 hygiene_findings=hygiene_findings,
                 reason=redacted_reason,
-                dynamic_result=dynamic_result,
+                dynamic_result=eff_dynamic,
             ),
             extra_secrets,
         )
@@ -1588,7 +1658,7 @@ def run_post_review_audit(
             pipeline_result=pipeline_result,
             payload=payload,
             worker_result=worker_result,
-            dynamic_result=dynamic_result,
+            dynamic_result=eff_dynamic,
         )
         user_content = redact_secrets(user_content, extra_secrets)
 

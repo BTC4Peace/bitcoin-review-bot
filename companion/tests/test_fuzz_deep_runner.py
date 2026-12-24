@@ -3116,6 +3116,144 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertEqual(cov_rss_calls, 1)
             m_covr.assert_not_called()
 
+    def test_fsize_caps_fuzz_smoke_and_valgrind_while_keeping_builds_and_fuzz_coverage_uncapped(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                valgrind_build_dir=root / "build-valgrind",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.valgrind_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (cfg.cov_build_dir / "bin").mkdir(parents=True, exist_ok=True)
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / ("fuzz.exe" if os.name == "nt" else "fuzz")
+            primary_bin = cfg.build_dir / "bin" / ("fuzz.exe" if os.name == "nt" else "fuzz")
+            vg_bin = cfg.valgrind_build_dir / "bin" / ("fuzz.exe" if os.name == "nt" else "fuzz")
+            cov_bin = cfg.cov_build_dir / "bin" / ("fuzz.exe" if os.name == "nt" else "fuzz")
+            for b in (fuzz_bin, primary_bin, vg_bin, cov_bin):
+                b.write_text("", encoding="utf-8")
+
+            disc_dir = cfg.fuzz_discovered_dir / "tx_pool"
+            disc_dir.mkdir(parents=True, exist_ok=True)
+            (disc_dir / "seed_a").write_bytes(b"abc")
+
+            seen: list[tuple[list[str], int | None]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_capture_bytes=None, max_file_size_mb=None):
+                cmd_list = list(cmd)
+                seen.append((cmd_list, max_file_size_mb))
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False, 0.01
+                if cmd_list[0] == "llvm-profdata" and "-o" in cmd_list:
+                    out_p = Path(cmd_list[cmd_list.index("-o") + 1])
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_bytes(b"merged")
+                    return 0, "", False, 0.01
+                if cmd_list[0] == "llvm-cov":
+                    payload = {"data": [{"files": [{"filename": str(cfg.worktree_dir / "src" / "txmempool.cpp"), "segments": [[10, 1, 1, True, True, False]]}]}]}
+                    return 0, json.dumps(payload), False, 0.01
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    prof_p = Path(env["LLVM_PROFILE_FILE"])
+                    prof_p.parent.mkdir(parents=True, exist_ok=True)
+                    prof_p.write_bytes(b"prof")
+                return 0, "Done 100 runs in 1 second(s)\n", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.ensure_fuzz_corpus_and_dicts", return_value=(None, None)),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner._probe_lsan_supported", return_value=False),
+            ):
+                # 1. fuzz_smoke: libFuzzer + standalone primary replay get 512MB cap
+                fs_res, fs_to = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    seconds_per_target=15,
+                    head_sha="a" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="fsize_smoke",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+                self.assertFalse(fs_to)
+                self.assertTrue(fs_res["ok"])
+                smoke_fuzz_calls = [c for c in seen if Path(c[0][0]).name.startswith("fuzz")]
+                self.assertGreaterEqual(len(smoke_fuzz_calls), 2)
+                for _cmd, fsize in smoke_fuzz_calls:
+                    self.assertEqual(fsize, 512)
+
+                # 1b. _compact_discovered_corpus (called inside fuzz_smoke) also caps libFuzzer -merge=1 at 512MB
+                from bitcoin_audit_worker.fuzz_deep_runner import _compact_discovered_corpus
+
+                seen.clear()
+                compact_dir = root / "compact_disc"
+                compact_dir.mkdir(parents=True, exist_ok=True)
+                for idx in range(5):
+                    (compact_dir / f"seed_{idx}").write_bytes(b"payload")
+                _compact_discovered_corpus(
+                    fuzz_bin,
+                    compact_dir,
+                    cfg.worktree_dir,
+                    {"FUZZ": "tx_pool"},
+                    target="tx_pool",
+                    tmp_parent=cfg.tmp_dir,
+                    timeout_s=30.0,
+                    max_files=2,
+                )
+                self.assertEqual(len(seen), 1)
+                self.assertIn("-merge=1", seen[0][0])
+                self.assertEqual(seen[0][1], 512)
+
+                # 2. valgrind_fuzz: cmake configure/build + list uncapped; valgrind execution capped at 512MB
+                seen.clear()
+                vg_res, vg_to = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="fsize_vg",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+                self.assertFalse(vg_to)
+                self.assertTrue(vg_res["ok"])
+                vg_cmake = [c for c in seen if c[0][0] == "cmake"]
+                vg_exec = [c for c in seen if c[0][0] == "valgrind"]
+                self.assertTrue(vg_cmake)
+                for _cmd, fsize in vg_cmake:
+                    self.assertIsNone(fsize)
+                self.assertEqual(len(vg_exec), 1)
+                self.assertEqual(vg_exec[0][1], 512)
+
+                # 3. fuzz_coverage: ALL calls (cmake, cov target run, llvm-profdata, llvm-cov) remain UNCAPPED
+                seen.clear()
+                cov_res, _cov_lines, cov_to = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="fsize_cov",
+                    deadline=time.monotonic() + 300.0,
+                    corpora_lock=threading.Lock(),
+                )
+                self.assertFalse(cov_to)
+                self.assertTrue(cov_res["ran"])
+                self.assertTrue(any(c[0][0] == "llvm-profdata" for c in seen))
+                self.assertTrue(any(c[0][0] == "llvm-cov" for c in seen))
+                for _cmd, fsize in seen:
+                    self.assertIsNone(fsize)
+
 
 if __name__ == "__main__":
     unittest.main()

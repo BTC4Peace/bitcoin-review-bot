@@ -22,9 +22,12 @@ from bitcoin_audit_worker.git_sync import (
 from bitcoin_audit_worker.proc_utils import (
     DEFAULT_ACTIVE_OOM_WAIT_S,
     DEFAULT_CCACHE_SLOPPINESS,
+    DEFAULT_TEST_MAX_FILE_SIZE_MB,
+    call_with_supported_kwargs,
     is_host_memory_oom_guarded,
     is_oom_guarded_result,
     scrub_subprocess_env,
+    short_job_tmp_dir,
     step_down_build_jobs,
     wait_for_host_memory,
 )
@@ -40,8 +43,12 @@ MAX_STAGE2_FUNC_SCRIPTS = 2
 MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER = 0.25
 _OOM_GUARD_RETURN_CODE = -9
 _MAX_TAIL_BYTES = 8_192
+_MUTATION_KILL_FSIZE_BLOCKS_512 = 524_288  # 256 MiB in 512-byte POSIX ulimit -f blocks
+_MUTATION_SAFETY_TIMEOUT_PAD_S = 10
 _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS = (
     "feature_dbcrash",
+    "feature_fee_estimation",
+    "feature_txindex_compatibility",
     "migration",
     "backwards_compatibility",
     "feature_pruning",
@@ -334,16 +341,91 @@ def _filter_cov_for_mutation(
     return filtered
 
 
+def _preferred_functional_prefixes(changed_files: Sequence[str] | None) -> tuple[str, ...]:
+    """Return functional-test filename prefixes corresponding to changed production subsystems."""
+    prefixes: list[str] = []
+    seen: set[str] = set()
+
+    def _add(pref: str) -> None:
+        if pref not in seen:
+            seen.add(pref)
+            prefixes.append(pref)
+
+    for raw in changed_files or ():
+        rel = _normalize_rel_path(str(raw or "")).lower()
+        if not rel:
+            continue
+        if rel.startswith("src/wallet/"):
+            _add("wallet_")
+            if rel in ("src/wallet/wallettool.cpp", "src/wallet/wallettool.h"):
+                _add("tool_")
+        if rel.startswith(("src/txmempool", "src/policy/", "src/cluster_linearize", "src/txgraph")):
+            _add("mempool_")
+        if rel.startswith(("src/net", "src/addrman")):
+            _add("p2p_")
+        if rel.startswith(("src/rpc/", "src/httprpc")):
+            _add("rpc_")
+        if rel in ("src/bitcoin-tx.cpp", "src/bitcoin-util.cpp", "src/bitcoin-wallet.cpp") or rel.startswith(
+            "test/functional/data/util/"
+        ):
+            _add("tool_")
+        if rel in ("src/bitcoin-cli.cpp", "src/bitcoin-cli-stdin.cpp"):
+            _add("interface_bitcoin_cli")
+        if rel.startswith(("src/node/miner", "src/mining/")):
+            _add("mining_")
+    return tuple(prefixes)
+
+
+def prioritize_candidate_functional_scripts(
+    candidates: Sequence[str],
+    changed_files: Sequence[str] | None,
+) -> list[str]:
+    """Stably boost candidate functional scripts whose prefix matches changed subsystems."""
+    items = [c for c in candidates if isinstance(c, str)]
+    if len(items) <= 1:
+        return items
+    preferred = _preferred_functional_prefixes(changed_files)
+    if not preferred:
+        return items
+
+    def _sort_key(raw: str) -> int:
+        norm = _normalize_rel_path(raw)
+        short = norm[len("test/functional/"):] if norm.startswith("test/functional/") else norm
+        low = short.split()[0].lower() if short.strip() else ""
+        return 0 if any(low.startswith(pref) for pref in preferred) else 1
+
+    return sorted(items, key=_sort_key)
+
+
+def _normalize_skipped_func_scripts(skipped_functional_tests: Sequence[str] | None) -> set[str]:
+    """Normalize observed whole-script skips from functional_all (stripping trailing ' (gcc)')."""
+    skipped: set[str] = set()
+    for raw in skipped_functional_tests or ():
+        text = str(raw or "").strip()
+        if text.lower().endswith(" (gcc)"):
+            text = text[:-6].strip()
+        if not text or " " in text:
+            continue
+        norm = _normalize_rel_path(text)
+        if norm.startswith("test/functional/"):
+            norm = norm[len("test/functional/"):]
+        if norm:
+            skipped.add(norm.lower())
+    return skipped
+
+
 def _select_mutation_functional_scripts(
     mutation_wt: Path,
     changed_files: Sequence[str],
     candidate_functional_tests: Sequence[str],
     *,
     max_scripts: int = MAX_FUNCTIONAL_MUTATION_SCRIPTS,
+    skipped_functional_tests: Sequence[str] = (),
 ) -> list[str]:
     """Pick up to max_scripts fast functional tests for killing mutants when no unit suites map."""
     selected: list[str] = []
     seen: set[str] = set()
+    skipped_set = _normalize_skipped_func_scripts(skipped_functional_tests)
 
     def _try_add(raw: str) -> None:
         if len(selected) >= max_scripts:
@@ -360,6 +442,8 @@ def _select_mutation_functional_scripts(
         ):
             return
         low = short.lower()
+        if low in skipped_set:
+            return
         if any(bad in low for bad in _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS):
             return
         if not (mutation_wt / "test" / "functional" / short).is_file():
@@ -372,9 +456,8 @@ def _select_mutation_functional_scripts(
         norm = _normalize_rel_path(rel)
         if norm.startswith("test/functional/"):
             _try_add(norm)
-    for cand in candidate_functional_tests:
-        if isinstance(cand, str):
-            _try_add(cand)
+    for cand in prioritize_candidate_functional_scripts(candidate_functional_tests, changed_files):
+        _try_add(cand)
     return selected
 
 
@@ -575,11 +658,34 @@ def _exec_subproc(
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
     low_priority: bool = True,
+    max_file_size_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
-    return dynamic_runner._run_subprocess(
+    return call_with_supported_kwargs(
+        dynamic_runner._run_subprocess,
         cmd,
+        optional_kwargs={"max_file_size_mb": max_file_size_mb},
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _invoke_exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = True,
+    max_file_size_mb: int | None = None,
+) -> tuple[int, str, bool, float]:
+    return call_with_supported_kwargs(
+        _exec_subproc,
+        cmd,
+        optional_kwargs={"max_file_size_mb": max_file_size_mb},
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
@@ -607,6 +713,7 @@ def run_mutation_test(
     effective_head_sha: str = "",
     candidate_unit_tests: Sequence[str] = (),
     candidate_functional_tests: Sequence[str] = (),
+    skipped_functional_tests: Sequence[str] = (),
     changed_files: Sequence[str] = (),
     cov_covered_lines: Mapping[str, set[int]] | None = None,
     config: Any,
@@ -634,11 +741,13 @@ def run_mutation_test(
     mutation_wt = mutation_dir / "worktree"
     mutation_build_dir = mutation_dir / "build"
     tmp_job_dir = Path(config.tmp_dir) / f"{job_id}_mutation"
-    tmp_job_dir.mkdir(parents=True, exist_ok=True)
+    mut_tmpdir = short_job_tmp_dir(Path(config.tmp_dir), job_id, "mut")
     tmp_db = tmp_job_dir / "mutants.sqlite"
     lcov_path = tmp_job_dir / "diff_cov.info"
 
     try:
+        tmp_job_dir.mkdir(parents=True, exist_ok=True)
+        mut_tmpdir.mkdir(parents=True, exist_ok=True)
         rem = deadline - time.monotonic()
         if rem <= 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
@@ -736,11 +845,13 @@ def run_mutation_test(
             changed_files,
             candidate_functional_tests,
             max_scripts=MAX_STAGE2_FUNC_SCRIPTS,
+            skipped_functional_tests=skipped_functional_tests,
         )
         use_functional_kill = (not mapped_suites) and bool(func_scripts)
         unmapped = not bool(mapped_suites)
 
         env = _mutation_env(config)
+        env["TMPDIR"] = str(mut_tmpdir)
         mutation_build_dir.mkdir(parents=True, exist_ok=True)
         Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
 
@@ -818,7 +929,7 @@ def run_mutation_test(
 
         if use_functional_kill:
             runner_path = mutation_build_dir / "test" / "functional" / "test_runner.py"
-            func_tmp_prefix = tmp_job_dir / "func_mut"
+            func_tmp_prefix = tmp_job_dir / "fm"
             func_cmd_parts = [
                 sys.executable,
                 str(runner_path),
@@ -827,11 +938,15 @@ def run_mutation_test(
                 f"--tmpdirprefix={func_tmp_prefix}",
                 *func_scripts,
             ]
+            mutant_timeout_s = max(60.0, float(config.mutation_mutant_timeout_s))
+            mutant_timeout_int = max(1, int(round(mutant_timeout_s)))
+            safety_timeout_s = mutant_timeout_int + _MUTATION_SAFETY_TIMEOUT_PAD_S
+            func_cmd_str = " ".join(shlex.quote(part) for part in func_cmd_parts)
             kill_cmd = (
                 f"cmake --build {shlex.quote(str(mutation_build_dir))} --target bitcoind bitcoin-cli -j{config.build_jobs} "
-                f"&& {' '.join(shlex.quote(part) for part in func_cmd_parts)}"
+                f"&& (ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; "
+                f"timeout --kill-after=5 {safety_timeout_s} {func_cmd_str})"
             )
-            mutant_timeout_s = max(60.0, float(config.mutation_mutant_timeout_s))
             logger.info(
                 "mutation_test: no mapped unit suites; using functional kill scripts=%s (timeout=%.0fs/mutant)",
                 func_scripts,
@@ -873,22 +988,27 @@ def run_mutation_test(
                     res["elapsed_s"] = round(time.monotonic() - started, 3)
                     return res, False
 
+            mutant_timeout_s = float(config.mutation_mutant_timeout_s)
+            mutant_timeout_int = max(1, int(round(mutant_timeout_s)))
+            safety_timeout_s = mutant_timeout_int + _MUTATION_SAFETY_TIMEOUT_PAD_S
             if filtered_suites:
                 suite_cmds = " && ".join(
+                    f"timeout --kill-after=5 {safety_timeout_s} "
                     f"{shlex.quote(str(test_bitcoin_bin))} --catch_system_error=no --run_test={shlex.quote(suite)}"
                     for suite in filtered_suites
                 )
                 kill_cmd = (
                     f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
-                    f"&& {suite_cmds}"
+                    f"&& (ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; {suite_cmds})"
                 )
             else:
                 test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
+                test_cmd_str = " ".join(shlex.quote(part) for part in test_cmd_parts)
                 kill_cmd = (
                     f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
-                    f"&& {' '.join(shlex.quote(part) for part in test_cmd_parts)}"
+                    f"&& (ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; "
+                    f"timeout --kill-after=5 {safety_timeout_s} {test_cmd_str})"
                 )
-            mutant_timeout_s = float(config.mutation_mutant_timeout_s)
 
         # Step 1: Mutate changed files
         any_timeout = False
@@ -1216,7 +1336,7 @@ def run_mutation_test(
                             stage2_timed_out = True
                             break
                         try:
-                            t_rc, t_out, t_to, _ = _exec_subproc(
+                            t_rc, t_out, t_to, _ = _invoke_exec_subproc(
                                 [
                                     sys.executable,
                                     str(test_runner_path),
@@ -1232,6 +1352,7 @@ def run_mutation_test(
                                     max(1.0, rem2),
                                 ),
                                 low_priority=True,
+                                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                             )
                         except OSError as exc:
                             logger.warning("mutation_test Stage-2 functional run error for mutant %s: %s", mut_id, exc)
@@ -1334,3 +1455,4 @@ def run_mutation_test(
             except Exception:
                 pass
         _remove_tree_safe(tmp_job_dir)
+        _remove_tree_safe(mut_tmpdir)

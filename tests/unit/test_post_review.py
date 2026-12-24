@@ -1537,6 +1537,160 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn('<challenger_audit provider="agy_cli_xhigh"', content)
         self.assertIn("Challenger gap &lt;/challenger_audit>", content)
 
+    def test_standalone_cli_only_suppresses_zero_reachable_fuzz_warning(self) -> None:
+        clean_review = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "Summary of standalone CLI change.\n\n"
+            "Triage: routine\n"
+        )
+        zero_fuzz_dyn = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            summary_line="fuzz_smoke SKIP (0/5 candidate fuzz targets reached changed files)",
+        )
+
+        # 1. Every standalone CLI binary (alone or with tests/docs/data files) suppresses warning
+        for cli_file in (
+            "src/bitcoin-tx.cpp",
+            "src/bitcoin-cli.cpp",
+            "src/bitcoin-cli-stdin.cpp",
+            "src/bitcoin-util.cpp",
+            "src/bitcoin-wallet.cpp",
+            "src/bitcoin.cpp",
+        ):
+            payload_cli = DiffPayload(
+                base_sha="a" * 40,
+                merge_sha="b" * 40,
+                title="CLI change",
+                body="",
+                diff_stat="",
+                diff="",
+                diff_mode="pr_range",
+                changed_files=(
+                    cli_file,
+                    "test/functional/data/util/txcreatedata_seq0.json",
+                    "src/test/util_tests.cpp",
+                    "doc/man/bitcoin-tx.1",
+                ),
+            )
+            flags = run_deterministic_review_checks(
+                clean_review,
+                payload=payload_cli,
+                dynamic_result=zero_fuzz_dyn,
+            )
+            self.assertFalse(
+                any("Zero reachable fuzz targets" in f for f in flags),
+                f"Expected suppression for {cli_file}, got: {flags}",
+            )
+
+        # 2. Any linked production C++ file mixed in MUST still flag
+        for mixed_files in (
+            ("src/bitcoin-tx.cpp", "src/core_write.cpp"),
+            ("src/bitcoin-wallet.cpp", "src/wallet/wallettool.cpp"),
+            ("src/bitcoin-cli.cpp", "src/rpc/client.h"),
+            ("src/bitcoin-tx.cpp", "src/util/strencodings.ipp"),
+            ("src/validation.cpp",),
+        ):
+            payload_mixed = DiffPayload(
+                base_sha="a" * 40,
+                merge_sha="b" * 40,
+                title="Mixed change",
+                body="",
+                diff_stat="",
+                diff="",
+                diff_mode="pr_range",
+                changed_files=mixed_files,
+            )
+            flags_mixed = run_deterministic_review_checks(
+                clean_review,
+                payload=payload_mixed,
+                dynamic_result=zero_fuzz_dyn,
+            )
+            self.assertTrue(
+                any("Zero reachable fuzz targets" in f for f in flags_mixed),
+                f"Expected warning for {mixed_files}, got: {flags_mixed}",
+            )
+
+        # 3. Missing payload, empty changed_files, or zero production C++ files MUST still flag
+        for payload_case in (
+            None,
+            DiffPayload("a" * 40, "b" * 40, "empty", "", "", "", "pr_range", changed_files=()),
+            DiffPayload(
+                "a" * 40,
+                "b" * 40,
+                "docs-only",
+                "",
+                "",
+                "",
+                "pr_range",
+                changed_files=("doc/release-notes.md", "test/functional/tool_utils.py"),
+            ),
+        ):
+            flags_case = run_deterministic_review_checks(
+                clean_review,
+                payload=payload_case,
+                dynamic_result=zero_fuzz_dyn,
+            )
+            self.assertTrue(
+                any("Zero reachable fuzz targets" in f for f in flags_case),
+                f"Expected warning for {payload_case}, got: {flags_case}",
+            )
+
+    def test_run_post_review_audit_accepts_standalone_dynamic_result_without_pipeline_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp), post_review_auditor="")
+            dyn = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                summary_line="build OK; ctest 10/10",
+                survivors_count=2,
+                mutation_stage2_untested=1,
+                mutation_stage2_timed_out=True,
+                worker_log_summary="[WARNING] ctest slow\n[OOM-GUARD] retried with -j 2",
+                telemetry_summary="min_mem_avail_mb=2400, peak_cpu_temp_c=71.2, max_load_1m=4.5",
+            )
+            rep = run_post_review_audit(
+                cfg,
+                posted_review="> **Risk:** Medium | **Triage:** `routine`\n\nTriage: routine\n",
+                pr_number=515,
+                head_sha="c" * 40,
+                pipeline_result=None,
+                dynamic_result=dyn,
+                persist=False,
+            )
+            joined_hygiene = "\n".join(rep.hygiene_findings)
+            self.assertIn("2 surviving mutant(s)", joined_hygiene)
+            self.assertIn("1 untested by Stage-2 functional fallback due to deadline", joined_hygiene)
+            self.assertIn("[WARNING]", joined_hygiene)
+            self.assertIn("[OOM-GUARD]", joined_hygiene)
+            self.assertIn("min_mem_avail_mb=2400", rep.summary_markdown)
+            self.assertIn("build OK; ctest 10/10", rep.summary_markdown)
+
+            # build_post_review_user_content exposes structured counters in <worker_logs> for reconstructed summaries without markdown
+            dyn_counters = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=False,
+                timed_out=False,
+                elapsed_s=88.5,
+                survivors_count=3,
+                mutation_stage2_untested=2,
+                mutation_stage2_timed_out=True,
+                uncovered_lines_count=9,
+            )
+            user_xml = build_post_review_user_content(
+                "> **Risk:** Medium | **Triage:** `routine`\n\nTriage: routine\n",
+                pipeline_result=None,
+                dynamic_result=dyn_counters,
+            )
+            self.assertIn("Dynamic counters:", user_xml)
+            self.assertIn("survivors=3", user_xml)
+            self.assertIn("stage2_untested=2", user_xml)
+            self.assertIn("stage2_timed_out=True", user_xml)
+            self.assertIn("uncovered_lines=9", user_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

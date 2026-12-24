@@ -433,19 +433,19 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
     def test_clang_tidy_workers_scaled_by_host_memory(self) -> None:
         from bitcoin_audit_worker.tsan_matrix_runner import _compute_clang_tidy_workers
 
+        # 12 GB host (9 GB worker cap, 2 GB reserve) stays at workers=1 to avoid [OOM-GUARD] spikes
         cfg_12g = DynamicConfig(build_jobs=4, max_worker_ram_gb=9, min_host_free_ram_gb=2)
         with mock.patch(
             "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
             return_value=(11964.0, 9500.0),
         ):
-            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 67), 2)
+            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 67), 1)
 
-        # Even with 10.2GB free on a 12GB/9GB-cap host, never launch 3 parallel clang-tidy workers
         with mock.patch(
             "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
             return_value=(11964.0, 10444.0),
         ):
-            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 22), 2)
+            self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 22), 1)
 
         with mock.patch(
             "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
@@ -453,6 +453,15 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
         ):
             self.assertEqual(_compute_clang_tidy_workers(cfg_12g, 67), 1)
 
+        # 16 GB host (12 GB cap, 3 GB reserve, 13 GB avail) scales to workers=2
+        cfg_16g = DynamicConfig(build_jobs=4, max_worker_ram_gb=12, min_host_free_ram_gb=3)
+        with mock.patch(
+            "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
+            return_value=(16384.0, 13000.0),
+        ):
+            self.assertEqual(_compute_clang_tidy_workers(cfg_16g, 67), 2)
+
+        # 32 GB host (20 GB cap, 4 GB reserve, 24 GB avail) scales to workers=4
         cfg_32g = DynamicConfig(build_jobs=6, max_worker_ram_gb=20, min_host_free_ram_gb=4)
         with mock.patch(
             "bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb",
@@ -476,8 +485,8 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
                 build_dir=root / "build",
                 tmp_dir=root / "tmp",
                 build_jobs=4,
-                max_worker_ram_gb=9,
-                min_host_free_ram_gb=2,
+                max_worker_ram_gb=12,
+                min_host_free_ram_gb=3,
             )
             gm = GitCloneManager(root / "clone", allow_local_repos=True)
             with _sandbox_safe_file_transport(upstream, pr_sha):
@@ -493,20 +502,20 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                # Case 1: b.cpp hits OOM-GUARD during parallel run -> retried sequentially and succeeds
+                # Case 1: b.cpp hits OOM-GUARD during parallel run (workers=2 on 16 GB host) -> retried sequentially and succeeds
                 attempts: dict[str, int] = {"a.cpp": 0, "b.cpp": 0}
 
                 def fake_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
                     name = Path(cmd[-1]).name
                     attempts[name] += 1
                     if name == "b.cpp" and attempts[name] == 1:
-                        return -9, "[OOM-GUARD] Terminated subprocess group: child_rss=9228MB\n", False, 1.0
+                        return -9, "[OOM-GUARD] Terminated subprocess group: child_rss=12288MB\n", False, 1.0
                     if name == "b.cpp":
                         return 0, f"{wt}/src/b.cpp:1:10: warning: recovered warning [bugprone-test]\n", False, 0.2
                     return 0, "", False, 0.1
 
                 with (
-                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(11964.0, 10444.0)),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(16384.0, 13000.0)),
                     mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as wait_mock,
                     mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
                 ):
@@ -536,7 +545,7 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
                     return 0, "", False, 0.1
 
                 with (
-                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(11964.0, 10444.0)),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(16384.0, 13000.0)),
                     mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")),
                     mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_always_oom),
                 ):
@@ -1243,6 +1252,126 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertFalse(res_perm["qt_test_ok"])
             self.assertIn("Permission denied", res_perm["error_tail"])
             self.assertNotIn("/secret/path/", res_perm["error_tail"])
+
+    def test_tsan_and_nowallet_fsize_caps_short_tmpdir_and_txindex_exclusion(self) -> None:
+        import os
+
+        from bitcoin_audit_worker.tsan_matrix_runner import (
+            _TSAN_EXCLUDED_FUNC_SUBSTRINGS,
+            _collect_concurrency_functional_scripts,
+        )
+
+        # B1: narrowed feature_txindex_compatibility exclusion (not broad "compatibility")
+        self.assertIn("feature_txindex_compatibility", _TSAN_EXCLUDED_FUNC_SUBSTRINGS)
+        self.assertNotIn("compatibility", _TSAN_EXCLUDED_FUNC_SUBSTRINGS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                tsan_build_dir=root / "build-tsan",
+                nowallet_build_dir=root / "build-nowallet",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.tsan_build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (cfg.tsan_build_dir / "test" / "functional" / "test_runner.py").write_text(
+                'BASE_SCRIPTS = ["feature_txindex_compatibility.py", "p2p_compatibility_check.py", "p2p_compactblocks.py"]\n'
+                "EXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            scripts = _collect_concurrency_functional_scripts(
+                cfg.worktree_dir,
+                cfg.tsan_build_dir,
+                changed_files=[],
+                candidate_tests={
+                    "functional": [
+                        "feature_txindex_compatibility.py",
+                        "p2p_compatibility_check.py",
+                        "p2p_compactblocks.py",
+                    ]
+                },
+            )
+            self.assertNotIn("feature_txindex_compatibility.py", scripts)
+            self.assertIn("p2p_compatibility_check.py", scripts)
+            self.assertIn("p2p_compactblocks.py", scripts)
+
+            # A2 + A3: tsan_verify caps ctest & functional at 512MB with short TMPDIR cleaned in finally; builds stay uncapped
+            observed: list[tuple[list[str], dict[str, str], int | None]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None, max_file_size_mb=None):
+                cmd_list = list(cmd)
+                env_dict = dict(env or {})
+                observed.append((cmd_list, env_dict, max_file_size_mb))
+                if cmd_list[0] == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 10\n", False, 0.2
+                if any("test_runner.py" in a for a in cmd_list):
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text("Test,Status,Duration\np2p_compactblocks.py,Passed,1\n", encoding="utf-8")
+                    return 0, "1/1 - p2p_compactblocks.py passed, 1 s\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                tsan_res, tsan_to = run_tsan_verify(
+                    cfg.worktree_dir,
+                    changed_files=["src/net.cpp"],
+                    candidate_tests={"functional": ["p2p_compactblocks.py"]},
+                    config=cfg,
+                    job_id="0123456789abcdef_extra_long",
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(tsan_to)
+            self.assertTrue(tsan_res["ok"])
+
+            cmake_calls = [item for item in observed if item[0][0] == "cmake"]
+            ctest_calls = [item for item in observed if item[0][0] == "ctest"]
+            func_calls = [item for item in observed if any("test_runner.py" in a for a in item[0])]
+            self.assertTrue(cmake_calls)
+            for _cmd, _env, fsize in cmake_calls:
+                self.assertIsNone(fsize)
+            self.assertEqual(len(ctest_calls), 1)
+            self.assertEqual(ctest_calls[0][2], 512)
+            ctest_tmpdir = Path(ctest_calls[0][1]["TMPDIR"])
+            self.assertEqual(ctest_tmpdir.parent, cfg.tmp_dir)
+            self.assertEqual(ctest_tmpdir.name, "0123456789ab_tc")
+            self.assertFalse(ctest_tmpdir.exists())
+
+            self.assertEqual(len(func_calls), 1)
+            self.assertEqual(func_calls[0][2], 512)
+            func_tmpdir = Path(func_calls[0][1]["TMPDIR"])
+            self.assertEqual(func_tmpdir.parent, cfg.tmp_dir)
+            self.assertEqual(func_tmpdir.name, "0123456789ab_tf")
+            self.assertFalse(func_tmpdir.exists())
+
+            # A2 + A3: nowallet test_bitcoin-qt gets 512MB cap & cleaned TMPDIR; cmake build stays uncapped
+            observed.clear()
+            qt_bin = cfg.nowallet_build_dir / "bin" / ("test_bitcoin-qt.exe" if os.name == "nt" else "test_bitcoin-qt")
+            qt_bin.parent.mkdir(parents=True, exist_ok=True)
+            qt_bin.write_text("", encoding="utf-8")
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="99.0%"),
+            ):
+                nw_res, nw_to = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(nw_to)
+            self.assertTrue(nw_res["ok"])
+            nw_cmake = [item for item in observed if item[0][0] == "cmake"]
+            nw_qt = [item for item in observed if Path(item[0][0]).name.startswith("test_bitcoin-qt")]
+            self.assertTrue(nw_cmake)
+            for _cmd, _env, fsize in nw_cmake:
+                self.assertIsNone(fsize)
+            self.assertEqual(len(nw_qt), 1)
+            self.assertEqual(nw_qt[0][2], 512)
+            qt_tmpdir = Path(nw_qt[0][1]["TMPDIR"])
+            self.assertEqual(qt_tmpdir.parent, cfg.tmp_dir)
+            self.assertTrue(qt_tmpdir.name.endswith("_nw"))
+            self.assertFalse(qt_tmpdir.exists())
 
 
 if __name__ == "__main__":

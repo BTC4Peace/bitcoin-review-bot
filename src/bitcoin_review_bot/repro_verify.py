@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import os
 import re
 import secrets
@@ -51,6 +52,7 @@ _MAX_REPRO_INCLUDES = 16
 _MAX_FUZZ_INPUT_BYTES = 65_536
 _MAX_FUZZ_BUILDER_BYTES = 8_192
 _MAX_VERIFIED_SNIPPET_BYTES = 4096
+_MAX_BUNDLE_WORKER_LOG_BYTES = 16_384
 
 _DETAILS_TAG_RE = re.compile(r"<(/?)details(?=[ \t\r\n>])[^>]*>", re.IGNORECASE)
 _NEUTRALIZE_DETAILS_SUMMARY_RE = re.compile(
@@ -1844,6 +1846,90 @@ def _atomic_write_private_file(path: Path, content: str) -> None:
     atomic_write_text(path, content, mode=0o600)
 
 
+def serialize_dynamic_summary(
+    dynamic_result: DynamicVerificationResult | None,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Build a compact, secret-redacted dynamic_summary dict for private hold bundles."""
+    if dynamic_result is None:
+        return None
+    raw_log = str(dynamic_result.worker_log_summary or "")
+    redacted_log = redact_secrets(raw_log, extra_secrets) if raw_log else ""
+    bounded_log = (
+        truncate_utf8_tail(redacted_log, _MAX_BUNDLE_WORKER_LOG_BYTES)
+        if redacted_log
+        else ""
+    )
+    try:
+        elapsed_val = float(dynamic_result.elapsed_s)
+    except (TypeError, ValueError):
+        elapsed_val = 0.0
+    if not math.isfinite(elapsed_val) or elapsed_val < 0.0:
+        elapsed_val = 0.0
+    return {
+        "ran": bool(dynamic_result.ran),
+        "ok": bool(dynamic_result.ok),
+        "all_passed": bool(dynamic_result.all_passed),
+        "timed_out": bool(dynamic_result.timed_out),
+        "elapsed_s": round(elapsed_val, 3),
+        "summary_line": redact_secrets(str(dynamic_result.summary_line or ""), extra_secrets),
+        "survivors_count": max(0, int(dynamic_result.survivors_count)),
+        "mutation_stage2_untested": max(0, int(dynamic_result.mutation_stage2_untested)),
+        "mutation_stage2_timed_out": bool(dynamic_result.mutation_stage2_timed_out),
+        "uncovered_lines_count": max(0, int(dynamic_result.uncovered_lines_count)),
+        "worker_log_summary": redact_secrets(bounded_log, extra_secrets),
+        "telemetry_summary": redact_secrets(
+            str(dynamic_result.telemetry_summary or ""),
+            extra_secrets,
+        ),
+    }
+
+
+def deserialize_dynamic_summary(raw: Any) -> DynamicVerificationResult | None:
+    """Reconstruct a DynamicVerificationResult from a persisted bundle dynamic_summary dict."""
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+
+    def _safe_bool(val: Any, default: bool) -> bool:
+        return val if isinstance(val, bool) else default
+
+    def _safe_int(val: Any, default: int = 0) -> int:
+        if isinstance(val, bool):
+            return default
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            return default
+
+    def _safe_float(val: Any, default: float = 0.0) -> float:
+        if isinstance(val, bool):
+            return default
+        try:
+            parsed = float(val)
+        except (TypeError, ValueError):
+            return default
+        return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
+
+    def _safe_str(val: Any) -> str:
+        return val if isinstance(val, str) else ""
+
+    return DynamicVerificationResult(
+        ok=_safe_bool(raw.get("ok"), True),
+        ran=_safe_bool(raw.get("ran"), False),
+        all_passed=_safe_bool(raw.get("all_passed"), True),
+        timed_out=_safe_bool(raw.get("timed_out"), False),
+        elapsed_s=_safe_float(raw.get("elapsed_s"), 0.0),
+        summary_line=_safe_str(raw.get("summary_line")),
+        survivors_count=_safe_int(raw.get("survivors_count"), 0),
+        mutation_stage2_untested=_safe_int(raw.get("mutation_stage2_untested"), 0),
+        mutation_stage2_timed_out=_safe_bool(raw.get("mutation_stage2_timed_out"), False),
+        uncovered_lines_count=_safe_int(raw.get("uncovered_lines_count"), 0),
+        worker_log_summary=_safe_str(raw.get("worker_log_summary")),
+        telemetry_summary=_safe_str(raw.get("telemetry_summary")),
+    )
+
+
 def persist_private_repro_bundle(
     work_dir: Path,
     *,
@@ -1861,6 +1947,7 @@ def persist_private_repro_bundle(
     security_hold_reasons: Sequence[str],
     repro_summary: ReproVerificationSummary | None,
     publish_metadata: Mapping[str, Any],
+    dynamic_result: DynamicVerificationResult | None = None,
     repo_root: Path | str | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> Path:
@@ -1927,6 +2014,7 @@ def persist_private_repro_bundle(
                 }
             )
 
+    dyn_summary = serialize_dynamic_summary(dynamic_result, extra_secrets=extra_secrets)
     bundle: dict[str, Any] = {
         "hold_id": hold_id,
         "created_at_utc": now_utc,
@@ -1947,6 +2035,8 @@ def persist_private_repro_bundle(
         "published": False,
         "published_at_utc": "",
     }
+    if dyn_summary is not None:
+        bundle["dynamic_summary"] = dyn_summary
     json_text = redact_secrets(
         json.dumps(bundle, indent=2, ensure_ascii=False) + "\n",
         extra_secrets,

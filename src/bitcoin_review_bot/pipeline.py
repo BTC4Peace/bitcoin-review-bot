@@ -2468,6 +2468,7 @@ def run_review_pipeline(
                 "base_sha": pr.base_sha,
                 "owner_repo": cfg.repository.owner_repo,
             },
+            dynamic_result=dyn_res,
             repo_root=cfg.repository.clone_dir,
             extra_secrets=extra_secrets,
         )

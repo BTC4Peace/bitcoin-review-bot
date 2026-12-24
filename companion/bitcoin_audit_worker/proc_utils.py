@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -21,6 +23,7 @@ logger = logging.getLogger("bitcoin_audit_worker.proc_utils")
 MAX_TAIL_BYTES = 8_192
 DEFAULT_MAX_CAPTURE_BYTES = 512 * 1024
 DEFAULT_CHILD_OOM_SCORE_ADJ = 900
+DEFAULT_TEST_MAX_FILE_SIZE_MB = 512
 DEFAULT_CCACHE_SLOPPINESS = "include_file_mtime,include_file_ctime,time_macros"
 DEFAULT_ACTIVE_OOM_WAIT_S = 300.0
 OOM_GUARD_RETURN_CODE = -9
@@ -274,6 +277,8 @@ def _collect_descendant_pids(root_pids: Sequence[int]) -> set[int]:
         fields = stat_text[rparen + 2 :].split()
         if len(fields) < 3:
             continue
+        if fields[0] in ("Z", "X", "x"):
+            continue
         try:
             ppid = int(fields[1])
             pgrp = int(fields[2])
@@ -503,6 +508,68 @@ def _wrap_low_priority(cmd: Sequence[str]) -> list[str]:
     return [*prefix, *cmd]
 
 
+def short_job_tmp_dir(tmp_root: Path, job_id: str, suffix: str) -> Path:
+    """Return a short per-job temp path under tmp_root so AF_UNIX sockets stay under SUN_LEN."""
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(job_id or ""))[:12]
+    if not clean:
+        clean = uuid.uuid4().hex[:10]
+    clean_suffix = re.sub(r"[^A-Za-z0-9_-]", "", str(suffix or ""))[:8]
+    name = f"{clean}_{clean_suffix}" if clean_suffix else clean
+    return Path(tmp_root) / name
+
+
+def call_with_supported_kwargs(
+    fn: Callable[..., Any],
+    *args: Any,
+    optional_kwargs: Mapping[str, Any] | None = None,
+    **required_kwargs: Any,
+) -> Any:
+    """Call fn forwarding non-None optional_kwargs only when fn (or its mock side_effect) accepts them."""
+    call_kwargs = dict(required_kwargs)
+    if optional_kwargs:
+        non_none = {k: v for k, v in optional_kwargs.items() if v is not None}
+        if non_none:
+            params: Mapping[str, inspect.Parameter] = {}
+            has_varkw = False
+            try:
+                se = getattr(fn, "side_effect", None)
+                target_fn = se if callable(se) else fn
+                params = inspect.signature(target_fn).parameters
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                params = {}
+                has_varkw = False
+            for k, v in non_none.items():
+                if has_varkw or k in params:
+                    call_kwargs[k] = v
+    return fn(*args, **call_kwargs)
+
+
+def _wrap_max_file_size(
+    cmd: Sequence[str],
+    max_file_size_mb: int,
+) -> list[str]:
+    """Cap per-file write size via POSIX sh `ulimit -f` (512-byte blocks) without preexec_fn."""
+    if os.name == "nt":
+        return list(cmd)
+    mb = int(max_file_size_mb)
+    if mb <= 0:
+        return list(cmd)
+    sh_bin = shutil.which("sh")
+    if not sh_bin:
+        return list(cmd)
+    blocks_512 = mb * 2048
+    return [
+        sh_bin,
+        "-c",
+        f'ulimit -f {blocks_512} 2>/dev/null || true; exec "$@"',
+        "fsize-guard",
+        *cmd,
+    ]
+
+
 def _wrap_oom_score_adj(
     cmd: Sequence[str],
     score: int = DEFAULT_CHILD_OOM_SCORE_ADJ,
@@ -526,7 +593,7 @@ def _wrap_oom_score_adj(
 def _kill_process_group(proc: subprocess.Popen[str], *, force: bool = False) -> None:
     """Terminate or force-kill a subprocess, its POSIX process group, and all /proc BFS descendants."""
     if os.name != "nt":
-        sig = signal.SIGKILL if force else signal.SIGTERM
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
         descendants = _collect_descendant_pids((proc.pid,))
         try:
             os.killpg(proc.pid, sig)
@@ -557,6 +624,7 @@ def _run_subprocess(
     max_ram_gb: float | None = None,
     min_host_free_ram_gb: float | None = None,
     oom_score_adj: int | None = DEFAULT_CHILD_OOM_SCORE_ADJ,
+    max_file_size_mb: int | None = None,
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
     poll_interval_s: float | None = None,
     read_host_memory_fn: Callable[[], tuple[float, float] | None] | None = None,
@@ -564,6 +632,7 @@ def _run_subprocess(
     kill_fn: Callable[..., None] | None = None,
     wrap_low_priority_fn: Callable[[Sequence[str]], list[str]] | None = None,
     wrap_oom_score_adj_fn: Callable[[Sequence[str], int], list[str]] | None = None,
+    wrap_max_file_size_fn: Callable[[Sequence[str], int], list[str]] | None = None,
 ) -> tuple[int, str, bool, float]:
     """Run a subprocess with scrubbed env, pre-wrap binary check, bounded stdout, and RAM watchdog."""
     if not cmd:
@@ -574,12 +643,15 @@ def _run_subprocess(
 
     low_prio = wrap_low_priority_fn or _wrap_low_priority
     oom_wrap = wrap_oom_score_adj_fn or _wrap_oom_score_adj
+    fsize_wrap = wrap_max_file_size_fn or _wrap_max_file_size
     killer = kill_fn or _kill_process_group
     host_mem_fn = read_host_memory_fn or read_host_memory_mb
     ram_guard_fn = check_ram_guard_fn or check_ram_guard
     eff_poll_s = RAM_WATCHDOG_POLL_S if poll_interval_s is None else max(0.01, float(poll_interval_s))
 
     actual_cmd = low_prio(cmd) if low_priority else list(cmd)
+    if max_file_size_mb is not None and int(max_file_size_mb) > 0:
+        actual_cmd = fsize_wrap(actual_cmd, int(max_file_size_mb))
     if oom_score_adj is not None:
         actual_cmd = oom_wrap(actual_cmd, oom_score_adj)
 
@@ -677,11 +749,46 @@ def _run_subprocess(
 
     reader = threading.Thread(target=_drain_stdout, name="subproc-stdout-drain", daemon=True)
     reader.start()
+    reaped_orphans = False
+
+    def _reap_orphaned_children() -> bool:
+        nonlocal reaped_orphans
+        if os.name == "nt" or proc.poll() is None:
+            return False
+        orphans = sorted(
+            pid
+            for pid in _collect_descendant_pids((proc.pid,))
+            if pid != proc.pid and pid > 1 and pid != os.getpid()
+        )
+        if not orphans:
+            return False
+        reaped_orphans = True
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        logger.warning(
+            "Reaping %d orphaned child process(es) left in pgid=%d after exit: %s",
+            len(orphans),
+            proc.pid,
+            orphans[:16],
+        )
+        try:
+            os.killpg(proc.pid, sigkill)
+        except OSError:
+            pass
+        for pid in orphans:
+            try:
+                os.kill(pid, sigkill)
+            except OSError:
+                pass
+        return True
+
     try:
         try:
             proc.wait(timeout=max(0.1, timeout_s))
             oom_reason = _finish_watchdog()
-            reader.join(timeout=5.0)
+            reader.join(timeout=0.5)
+            if reader.is_alive():
+                _reap_orphaned_children()
+                reader.join(timeout=4.5)
             elapsed = round(time.monotonic() - started, 3)
             if oom_reason:
                 tail_buf.append(f"\n{oom_reason}\n")
@@ -712,6 +819,8 @@ def _run_subprocess(
             return -1, tail_buf.getvalue(), True, elapsed
     finally:
         _finish_watchdog()
+        if not reaped_orphans:
+            _reap_orphaned_children()
         unregister_active_child_pid(proc.pid)
 
 
@@ -739,6 +848,7 @@ __all__ = [
     "DEFAULT_ACTIVE_OOM_WAIT_S",
     "DEFAULT_CHILD_OOM_SCORE_ADJ",
     "DEFAULT_MAX_CAPTURE_BYTES",
+    "DEFAULT_TEST_MAX_FILE_SIZE_MB",
     "MAX_TAIL_BYTES",
     "OOM_GUARD_RETURN_CODE",
     "RAM_WATCHDOG_POLL_S",
@@ -750,7 +860,9 @@ __all__ = [
     "_run_subprocess",
     "_tail_utf8",
     "_wrap_low_priority",
+    "_wrap_max_file_size",
     "_wrap_oom_score_adj",
+    "call_with_supported_kwargs",
     "check_ram_guard",
     "configure_ram_guard",
     "get_active_child_pids",
@@ -762,6 +874,7 @@ __all__ = [
     "read_process_groups_rss_mb",
     "register_active_child_pid",
     "scrub_subprocess_env",
+    "short_job_tmp_dir",
     "step_down_build_jobs",
     "strip_boost_disabled_lines",
     "unregister_active_child_pid",

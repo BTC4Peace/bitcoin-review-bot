@@ -61,6 +61,7 @@ if [ "$(id -u)" = "0" ]; then
     gosu worker bash -euo pipefail -c '
         mkdir -p "$@"
         find /data/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+        find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" \( -name "test_common*" -o -name "bitcoin_sock*" \) -exec rm -rf {} + 2>/dev/null || true
     ' _ "${WORKER_SUBDIRS[@]}"
 
     # Recover cleanly if a previous initial git clone was interrupted before .git finished initializing
@@ -78,6 +79,7 @@ fi
 
 mkdir -p "${WORKER_SUBDIRS[@]}"
 find /data/tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" \( -name "test_common*" -o -name "bitcoin_sock*" \) -exec rm -rf {} + 2>/dev/null || true
 
 if [ -d /data/clone ] && [ ! -L /data/clone ] && [ -n "$(ls -A /data/clone 2>/dev/null || true)" ] \
     && ! git -c safe.directory=/data/clone -C /data/clone rev-parse --git-dir >/dev/null 2>&1; then

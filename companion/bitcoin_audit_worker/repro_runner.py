@@ -31,7 +31,12 @@ from bitcoin_audit_worker.mutation_runner import (
     is_high_risk_cpp_path,
     is_production_cpp_path,
 )
-from bitcoin_audit_worker.proc_utils import strip_boost_disabled_lines
+from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_TEST_MAX_FILE_SIZE_MB,
+    call_with_supported_kwargs,
+    short_job_tmp_dir,
+    strip_boost_disabled_lines,
+)
 
 logger = logging.getLogger("bitcoin_audit_worker.repro")
 
@@ -326,11 +331,34 @@ def _exec_subproc(
     env: Mapping[str, str] | None = None,
     timeout_s: float = 600.0,
     low_priority: bool = True,
+    max_file_size_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
-    return dynamic_runner._run_subprocess(
+    return call_with_supported_kwargs(
+        dynamic_runner._run_subprocess,
         cmd,
+        optional_kwargs={"max_file_size_mb": max_file_size_mb},
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _invoke_exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = True,
+    max_file_size_mb: int | None = None,
+) -> tuple[int, str, bool, float]:
+    return call_with_supported_kwargs(
+        _exec_subproc,
+        cmd,
+        optional_kwargs={"max_file_size_mb": max_file_size_mb},
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
@@ -1814,7 +1842,7 @@ def run_repro_verification(
     build_dir = Path(config.build_dir)
     tmp_root = Path(config.tmp_dir)
     repro_cache_dir = tmp_root / "repro_cache"
-    job_tmp_dir = tmp_root / f"{job_id}_repro"
+    job_tmp_dir = short_job_tmp_dir(tmp_root, job_id, "r")
     repro_cache_dir.mkdir(parents=True, exist_ok=True)
     job_tmp_dir.mkdir(parents=True, exist_ok=True)
     Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
@@ -1968,6 +1996,7 @@ def run_repro_verification(
             ]
 
         env = _build_sanitizer_env(wt, config)
+        env["TMPDIR"] = str(job_tmp_dir)
         if validated["mode"] != "fuzz_input":
             _invalidate_built_tree_marker(build_dir)
 
@@ -2256,12 +2285,13 @@ def run_repro_verification(
                 top_error="overall repro job deadline exceeded before head test run",
             )
 
-        rc, head_out, timed_out, _ = _exec_subproc(
+        rc, head_out, timed_out, _ = _invoke_exec_subproc(
             head_cmd,
             cwd=wt,
             env=head_env,
             timeout_s=min(single_timeout_s, max(1.0, rem)),
             low_priority=True,
+            max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
         )
         head_out_scan = (
             strip_boost_disabled_lines(head_out)
@@ -2345,6 +2375,7 @@ def run_repro_verification(
         base_checked_out = True
 
         base_env = _build_sanitizer_env(wt, config)
+        base_env["TMPDIR"] = str(job_tmp_dir)
         base_tmp: Path | None = None
         if validated["mode"] == "fuzz_input":
             ftarget = validated["fuzz_target"]
@@ -2633,12 +2664,13 @@ def run_repro_verification(
                 top_error="overall repro job deadline exceeded before base test run",
             )
 
-        b_rc, base_out, b_timed_out, _ = _exec_subproc(
+        b_rc, base_out, b_timed_out, _ = _invoke_exec_subproc(
             base_cmd,
             cwd=wt,
             env=base_run_env,
             timeout_s=min(single_timeout_s, max(1.0, rem)),
             low_priority=True,
+            max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
         )
         base_out_scan = (
             strip_boost_disabled_lines(base_out)

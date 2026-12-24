@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import datetime
-import inspect
 import json
 import logging
 import os
@@ -24,9 +23,11 @@ from bitcoin_audit_worker.git_sync import GitCloneManager, _remove_tree, run_git
 from bitcoin_audit_worker.proc_utils import (
     DEFAULT_ACTIVE_OOM_WAIT_S,
     DEFAULT_MAX_CAPTURE_BYTES,
+    DEFAULT_TEST_MAX_FILE_SIZE_MB,
     OOM_GUARD_RETURN_CODE,
     _BoundedTailBuffer,
     _kill_process_group,
+    call_with_supported_kwargs,
     is_host_memory_oom_guarded,
     is_oom_guarded_result,
     register_active_child_pid,
@@ -481,29 +482,41 @@ def _exec_subproc(
     timeout_s: float = 600.0,
     low_priority: bool = True,
     max_capture_bytes: int | None = None,
+    max_file_size_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
-    fn = dynamic_runner._run_subprocess
-    if max_capture_bytes is not None:
-        try:
-            sig = inspect.signature(fn)
-            if "max_capture_bytes" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return fn(
-                    cmd,
-                    cwd=cwd,
-                    env=env,
-                    timeout_s=timeout_s,
-                    low_priority=low_priority,
-                    max_capture_bytes=max_capture_bytes,
-                )
-        except (TypeError, ValueError):
-            pass
-
-    return fn(
+    return call_with_supported_kwargs(
+        dynamic_runner._run_subprocess,
         cmd,
+        optional_kwargs={
+            "max_capture_bytes": max_capture_bytes,
+            "max_file_size_mb": max_file_size_mb,
+        },
+        cwd=cwd,
+        env=env,
+        timeout_s=timeout_s,
+        low_priority=low_priority,
+    )
+
+
+def _invoke_exec_subproc(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 600.0,
+    low_priority: bool = True,
+    max_capture_bytes: int | None = None,
+    max_file_size_mb: int | None = None,
+) -> tuple[int, str, bool, float]:
+    return call_with_supported_kwargs(
+        _exec_subproc,
+        cmd,
+        optional_kwargs={
+            "max_capture_bytes": max_capture_bytes,
+            "max_file_size_mb": max_file_size_mb,
+        },
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
@@ -1021,11 +1034,12 @@ def _compact_discovered_corpus(
         if run_fn is not None:
             rc, _out, aborted = run_fn(compact_cmd, worktree_dir, env, timeout_s)
         else:
-            rc, _out, aborted, _elapsed = _exec_subproc(
+            rc, _out, aborted, _elapsed = _invoke_exec_subproc(
                 compact_cmd,
                 cwd=worktree_dir,
                 env=env,
                 timeout_s=timeout_s,
+                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
             )
         if aborted or rc != 0:
             return before_count, before_count
@@ -1471,11 +1485,12 @@ def run_deep_fuzz(
             fuzz_cmd.extend(replay_dirs)
             fuzz_cmd.extend(extra_target_args)
 
-            b_rc, b_out, b_to, b_elapsed = _exec_subproc(
+            b_rc, b_out, b_to, b_elapsed = _invoke_exec_subproc(
                 fuzz_cmd,
                 cwd=worktree_dir,
                 env=t_env,
                 timeout_s=min(float(config.fuzz_timeout_s), max(1.0, t_rem)),
+                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
             )
             live_runs = _parse_libfuzzer_runs(b_out)
             parsed_seeds = _parse_libfuzzer_seed_count(b_out)
@@ -1511,11 +1526,12 @@ def run_deep_fuzz(
                 ]
                 m_rem = deadline - time.monotonic()
                 if m_rem > 1.0:
-                    _exec_subproc(
+                    _invoke_exec_subproc(
                         merge_cmd,
                         cwd=worktree_dir,
                         env=t_env,
                         timeout_s=min(60.0, m_rem),
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                     )
                 after_names = {p.name for p in discovered_dir.iterdir() if p.is_file()}
                 new_seed_files = sorted(after_names - before_names)
@@ -1571,11 +1587,12 @@ def run_deep_fuzz(
                     limit=nd_limit,
                 )
                 nd_cmd = [str(primary_fuzz_bin), *(str(p) for p in nd_seeds)]
-                nd_rc, nd_out, nd_to, _ = _exec_subproc(
+                nd_rc, nd_out, nd_to, _ = _invoke_exec_subproc(
                     nd_cmd,
                     cwd=worktree_dir,
                     env=nd_env,
                     timeout_s=min(NONDET_REPLAY_TIMEOUT_S, n_rem),
+                    max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                 )
                 nd_oom = is_oom_guarded_result(nd_rc, nd_out, timed_out=nd_to)
                 if nd_oom:
@@ -1613,11 +1630,12 @@ def run_deep_fuzz(
                 r_rem = deadline - time.monotonic()
                 reproduced = False
                 if r_rem > 1.0:
-                    r_rc, r_out, r_to, _ = _exec_subproc(
+                    r_rc, r_out, r_to, _ = _invoke_exec_subproc(
                         [str(fuzz_bin), str(raw_art)],
                         cwd=worktree_dir,
                         env=t_env,
                         timeout_s=min(30.0, r_rem),
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                     )
                     r_oom = r_rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (r_out or "")
                     reproduced = (not r_to) and (not r_oom) and (r_rc != 0)
@@ -1625,7 +1643,7 @@ def run_deep_fuzz(
                 min_art = art_dir / f"min_{raw_art.name}"
                 m_rem = deadline - time.monotonic()
                 if reproduced and m_rem > 1.0:
-                    _exec_subproc(
+                    _invoke_exec_subproc(
                         [
                             str(fuzz_bin),
                             "-minimize_crash=1",
@@ -1636,6 +1654,7 @@ def run_deep_fuzz(
                         cwd=worktree_dir,
                         env=t_env,
                         timeout_s=min(35.0, m_rem),
+                        max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
                     )
                 final_art = min_art if (min_art.is_file() and min_art.stat().st_size > 0) else raw_art
                 saved_in_discovered = discovered_dir / f"crash_{final_art.name}"
@@ -2114,11 +2133,12 @@ def run_valgrind_fuzz(
             str(subset_dir),
         ]
         try:
-            v_rc, v_out, v_to, v_elapsed = _exec_subproc(
+            v_rc, v_out, v_to, v_elapsed = _invoke_exec_subproc(
                 vg_cmd,
                 cwd=worktree_dir,
                 env=t_env,
                 timeout_s=max(1.0, rem),
+                max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
             )
         except OSError as exc:
             return (
