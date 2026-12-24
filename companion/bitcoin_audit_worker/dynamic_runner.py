@@ -242,7 +242,7 @@ class DynamicConfig:
     clang_tidy_timeout_s: float = 120.0
     compile_matrix_timeout_s: float = 600.0
     valgrind_timeout_s: float = 900.0
-    mutation_timeout_s: float = 900.0
+    mutation_timeout_s: float = 1200.0
     mutation_mutant_timeout_s: float = 90.0
     mutation_max_high_risk: int = 100
     mutation_max_normal: int = 50

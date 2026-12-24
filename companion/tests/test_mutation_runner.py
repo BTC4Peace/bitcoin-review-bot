@@ -634,7 +634,11 @@ class TestMutationRunner(unittest.TestCase):
                             )
                             """
                         )
-                        for d in real_diffs + [real_diffs[0]]:
+                        seed_diffs = [
+                            real_diffs[i % len(real_diffs)]
+                            for i in range(MAX_STAGE2_FUNC_SURVIVORS + 3)
+                        ]
+                        for d in seed_diffs:
                             conn.execute(
                                 "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
                                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -649,9 +653,9 @@ class TestMutationRunner(unittest.TestCase):
                     conn = sqlite3.connect(str(db_path))
                     try:
                         rows = conn.execute("SELECT id FROM mutants ORDER BY id").fetchall()
-                        # First 5 survive Stage 1, 6th killed by unit
+                        # First (MAX_STAGE2_FUNC_SURVIVORS + 2) survive Stage 1, final mutant killed by unit
                         for idx, (mid,) in enumerate(rows):
-                            st = "survived" if idx < 5 else "killed"
+                            st = "survived" if idx < (MAX_STAGE2_FUNC_SURVIVORS + 2) else "killed"
                             conn.execute("UPDATE mutants SET status = ? WHERE id = ?", (st, mid))
                         conn.commit()
                     finally:
@@ -694,13 +698,13 @@ class TestMutationRunner(unittest.TestCase):
             self.assertTrue(res["ran"])
             self.assertTrue(res["ok"])
             self.assertEqual(set(res.keys()), set(_default_mutation_result().keys()))
-            self.assertEqual(res["total_mutants"], 6)
+            self.assertEqual(res["total_mutants"], MAX_STAGE2_FUNC_SURVIVORS + 3)
             self.assertEqual(res["killed_by_unit"], 1)
             self.assertEqual(res["killed_by_functional"], 2)
             self.assertEqual(res["killed"], 3)
-            self.assertEqual(res["survived"], 3)
-            self.assertEqual(res["mutation_score"], 0.5)
-            self.assertEqual(len(res["survivors"]), 3)
+            self.assertEqual(res["survived"], MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(res["mutation_score"], round(3 / (MAX_STAGE2_FUNC_SURVIVORS + 3), 3))
+            self.assertEqual(len(res["survivors"]), MAX_STAGE2_FUNC_SURVIVORS)
             self.assertEqual(len(res["functional_only_kills"]), 2)
             for fk in res["functional_only_kills"]:
                 self.assertEqual(fk["killed_by_scripts"], ["feature_fast_a.py", "feature_fast_b.py"])
@@ -708,8 +712,10 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertIn("operator", fk)
                 self.assertIn("diff", fk)
 
-            # Exactly MAX_STAGE2_FUNC_SURVIVORS (3) functional runs occurred
+            # Exactly MAX_STAGE2_FUNC_SURVIVORS (20) functional runs occurred
             func_cmds = [(c, e) for c, e in seen_calls if "test_runner.py" in " ".join(c)]
+            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, 20)
+            self.assertEqual(DynamicConfig().mutation_timeout_s, 1200.0)
             self.assertEqual(len(func_cmds), MAX_STAGE2_FUNC_SURVIVORS)
             self.assertEqual(MAX_STAGE2_FUNC_SCRIPTS, 2)
             for fcmd, fenv in func_cmds:
@@ -725,8 +731,8 @@ class TestMutationRunner(unittest.TestCase):
             daemon_builds = [
                 c for c, _ in seen_calls if c[:2] == ["cmake", "--build"] and "bitcoind" in c and "bitcoin-cli" in c
             ]
-            # 1 initial build + 3 per-mutant incremental rebuilds
-            self.assertEqual(len(daemon_builds), 4)
+            # 1 initial build + MAX_STAGE2_FUNC_SURVIVORS per-mutant incremental rebuilds
+            self.assertEqual(len(daemon_builds), 1 + MAX_STAGE2_FUNC_SURVIVORS)
             # Mutation worktree restored cleanly
             self.assertEqual(run_git(["status", "--porcelain"], cwd=cfg.mutation_dir / "worktree").stdout.strip(), "")
 
@@ -1288,12 +1294,14 @@ class TestMutationRunner(unittest.TestCase):
 
             self.assertFalse(to_mix)
             self.assertEqual(MAX_STAGE2_RPC_SURVIVORS, 20)
+            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, 20)
             self.assertNotIn("src/bitcoin-tx.cpp", mutated_files)
             self.assertEqual(set(mutated_files), {"src/validation.cpp", "src/wallet/rpc/spend.cpp"})
-            # All 6 RPC survivors tested FIRST, followed by MAX_STAGE2_FUNC_SURVIVORS (3) non-RPC survivors
-            self.assertEqual(len(stage2_order), 6 + MAX_STAGE2_FUNC_SURVIVORS)
+            # All 6 RPC survivors tested FIRST, followed by non-RPC survivors up to MAX_MUTATION_SURVIVORS (25)
+            expected_non_rpc = min(MAX_STAGE2_FUNC_SURVIVORS, MAX_MUTATION_SURVIVORS - 6)
+            self.assertEqual(len(stage2_order), 6 + expected_non_rpc)
             self.assertEqual(stage2_order[:6], ["src/wallet/rpc/spend.cpp"] * 6)
-            self.assertEqual(stage2_order[6:], ["src/validation.cpp"] * MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(stage2_order[6:], ["src/validation.cpp"] * expected_non_rpc)
             self.assertEqual(res_mix["killed_by_functional"], 6)
             self.assertEqual(res_mix["survived"], 25)
             self.assertEqual(len(res_mix["survivors"]), MAX_MUTATION_SURVIVORS)
