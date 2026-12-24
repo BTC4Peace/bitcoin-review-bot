@@ -512,6 +512,58 @@ class PostReviewTests(unittest.TestCase):
             flags_s2_cap,
         )
 
+        # Addressed surviving mutants (in main body or Cross-Review Reconciliation) do NOT emit noise
+        # unless Stage-2 hit its deadline
+        addressed_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Dynamic:** ✅ ctest 164/164 in 100.0s | **Deep:** 5 surviving mutant(s)\n\n"
+            "- **`[Follow-up]`** *(mutation-survivor)* Missing edge test for `Foo()`.\n\n"
+            "Triage: routine\n"
+        )
+        self.assertEqual(
+            run_deterministic_review_checks(addressed_body, dynamic_result=dyn_s2_cap),
+            [],
+        )
+        reconciled_equiv_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Dynamic:** ✅ ctest 164/164 in 100.0s | **Deep:** 2 surviving mutant(s)\n\n"
+            "## Summary\nClean.\n\n"
+            "<details>\n<summary>Cross-Review Reconciliation</summary>\n"
+            "- Verified both surviving mutants are equivalent mutants.\n"
+            "</details>\n\n"
+            "Triage: routine\n"
+        )
+        self.assertEqual(
+            run_deterministic_review_checks(
+                reconciled_equiv_body,
+                dynamic_result=DynamicVerificationResult(ok=True, ran=True, all_passed=True, survivors_count=2),
+            ),
+            [],
+        )
+        # Stage-2 deadline hit STILL raises a hygiene warning even when review mentions survivors
+        flags_addressed_dl = run_deterministic_review_checks(addressed_body, dynamic_result=dyn_s2_deadline)
+        self.assertEqual(len(flags_addressed_dl), 1, flags_addressed_dl)
+        self.assertIn("due to deadline", flags_addressed_dl[0])
+        self.assertNotIn("unaddressed", flags_addressed_dl[0])
+
+        # Injected Dynamic callout + Stats footer alone (or unrelated word 'mutating') must NOT silence unaddressed alert
+        injected_only_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "> **Dynamic:** ✅ ctest 164/164 in 100.0s | **Deep:** 2 surviving mutant(s)\n\n"
+            "## Summary\nAvoids mutating the vector in `MutateTxAddInput`.\n\n"
+            "Triage: routine\n\n"
+            "---\n"
+            "<details>\n<summary>📊 Token Usage & Review Stats</summary>\n"
+            "*Deep assurance: 2 surviving mutant(s).*\n"
+            "</details>\n"
+        )
+        flags_injected_only = run_deterministic_review_checks(
+            injected_only_body,
+            dynamic_result=DynamicVerificationResult(ok=True, ran=True, all_passed=True, survivors_count=2),
+        )
+        self.assertEqual(len(flags_injected_only), 1, flags_injected_only)
+        self.assertIn("does not address them", flags_injected_only[0])
+
     def test_extract_worker_health_summary(self) -> None:
         self.assertEqual(extract_worker_health_summary(None), "")
         dyn = DynamicVerificationResult(

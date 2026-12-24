@@ -68,7 +68,7 @@ Start with a standalone top line:
 
 Guidance on `Meta-Verdict`:
 - `GOOD`: Review claims and triage are sound, deterministic hygiene is clean (or only minor informational notes), and pipeline/worker health is normal.
-- `ATTENTION`: Review is broadly usable, but requires operator attention (e.g., degraded fallback, a per-stage token/round spike flagged in `<post_review_hygiene>`, worker/dynamic warning or timeout, surviving mutants, `0/N` reachable fuzz targets, or borderline dropped finding). Do NOT downgrade `GOOD` to `ATTENTION` solely because all configured multi-pass stages (`Audit A`/`B`, `Checklist Auditor`, `Test Auditor`, `Judge`, `Challenger`) ran unconditionally on a small or test-only PR when `<post_review_hygiene>` reports zero per-stage token/round spikes.
+- `ATTENTION`: Review is broadly usable, but requires operator attention (e.g., degraded fallback, a per-stage token/round spike flagged in `<post_review_hygiene>`, worker/dynamic warning or timeout, Stage-2 mutation deadline exhaustion or unaddressed surviving mutants, `0/N` reachable fuzz targets, or borderline dropped finding). Do NOT downgrade `GOOD` to `ATTENTION` solely because all configured multi-pass stages (`Audit A`/`B`, `Checklist Auditor`, `Test Auditor`, `Judge`, `Challenger`) ran unconditionally on a small or test-only PR when `<post_review_hygiene>` reports zero per-stage token/round spikes, nor solely because mutation testing reported surviving mutants when Stage-2 did not hit its deadline and the published review already accurately surfaces or reconciles them.
 - `FLAW`: Material defect in the published review or run (e.g., hallucinated/out-of-bounds citation, false `[Bug]` + `Triage: routine` mismatch, missed verified `[Bug]` from `<audit_a>`/`<audit_b>`/`<checklist_audit>`/`<test_audit>`/`<challenger_audit>`, leaked internal staged filename/path, broken formatting/detached callout, or unflagged dynamic verification failure).
 
 Follow `Meta-Verdict:` with these four concise sections:
@@ -79,6 +79,14 @@ Follow `Meta-Verdict:` with these four concise sections:
 
 _DETAILS_TAG_RE = re.compile(r"<(/?)details(?=[ \t\r\n>])[^>]*>", re.IGNORECASE)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_STATS_DETAILS_BLOCK_RE = re.compile(
+    r"<details\b[^>]*>\s*<summary>\s*[^<]*Token Usage[^<]*</summary>(?:.*?</details>|.*\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_MUTATION_MENTION_RE = re.compile(
+    r"(?:mutation[- ]survivor|surviving\s+mutants?|equivalent\s+mutants?|mutation\s+test(?:ing|s)?|\bmutants?\b)",
+    re.IGNORECASE,
+)
 
 _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"00_full_context\.txt", re.IGNORECASE),
@@ -189,6 +197,18 @@ def _is_standalone_cli_only_cpp_change(changed_files: Sequence[str] | None) -> b
 def _strip_details_blocks(text: str) -> str:
     """Remove <details>...</details> blocks using a fence- and inline-code-aware scanner."""
     return strip_details_blocks(text)
+
+
+def _review_addresses_mutation_survivors(raw_review: str) -> bool:
+    """Return True if Judge-authored review text (excluding injected Dynamic/Stats blocks) addresses mutants."""
+    if not raw_review:
+        return False
+    cleaned = _HTML_COMMENT_RE.sub("", raw_review)
+    cleaned = _STATS_DETAILS_BLOCK_RE.sub("", cleaned)
+    non_dynamic_lines = [
+        ln for ln in cleaned.splitlines() if not _DYNAMIC_CALLOUT_LINE_RE.match(ln)
+    ]
+    return bool(_MUTATION_MENTION_RE.search("\n".join(non_dynamic_lines)))
 
 
 def _truncate_utf8(text: str, max_bytes: int, suffix: str = "\n... [truncated]") -> str:
@@ -591,17 +611,28 @@ def run_deterministic_review_checks(
 
         if eff_dynamic.survivors_count > 0:
             s2_untested = max(0, int(eff_dynamic.mutation_stage2_untested))
-            if s2_untested > 0:
+            s2_timed_out = bool(eff_dynamic.mutation_stage2_timed_out)
+            addressed = _review_addresses_mutation_survivors(raw_review)
+            if s2_untested > 0 and s2_timed_out:
                 confirmed = max(0, eff_dynamic.survivors_count - s2_untested)
-                reason = "deadline" if eff_dynamic.mutation_stage2_timed_out else "cap/skip"
+                tail_note = "" if addressed else "; unaddressed in published review"
                 findings.append(
                     f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s) "
-                    f"({confirmed} confirmed, {s2_untested} untested by Stage-2 functional fallback due to {reason})."
+                    f"({confirmed} confirmed, {s2_untested} untested by Stage-2 functional fallback due to deadline){tail_note}."
                 )
-            else:
-                findings.append(
-                    f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s)."
-                )
+            elif not addressed:
+                if s2_untested > 0:
+                    confirmed = max(0, eff_dynamic.survivors_count - s2_untested)
+                    findings.append(
+                        f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s) "
+                        f"({confirmed} confirmed, {s2_untested} untested by Stage-2 functional fallback due to cap/skip); "
+                        "unaddressed in published review."
+                    )
+                else:
+                    findings.append(
+                        f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s), "
+                        "but the published review does not address them."
+                    )
 
         if eff_dynamic.worker_log_summary:
             seen_markers: list[str] = []
