@@ -988,6 +988,9 @@ def format_mutation_testing(
     timed_out = bool(mut.get("timed_out", False))
     elapsed_s = _safe_float(mut.get("elapsed_s", 0.0))
     error = str(mut.get("error") or "").strip()
+    stage2_tested = _safe_int(mut.get("stage2_tested", 0))
+    stage2_untested = _safe_int(mut.get("stage2_untested", 0))
+    stage2_timed_out = bool(mut.get("stage2_timed_out", False))
 
     if "killed_by_unit" in mut or "killed_by_functional" in mut:
         killed_unit = _safe_int(mut.get("killed_by_unit", 0))
@@ -1006,6 +1009,12 @@ def format_mutation_testing(
         f"coverage_guided={str(coverage_guided).lower()}",
         f"elapsed={elapsed_s:.1f}s",
     ]
+    if stage2_tested > 0 or stage2_untested > 0:
+        summary_parts.append(f"stage2_tested={stage2_tested}")
+    if stage2_untested > 0:
+        summary_parts.append(f"stage2_untested={stage2_untested}")
+    if stage2_timed_out:
+        summary_parts.append("stage2_deadline_hit=true")
     if timed_out:
         summary_parts.append("timed_out=true")
     lines: list[str] = [f"Summary: {'; '.join(summary_parts)}"]
@@ -1024,7 +1033,13 @@ def format_mutation_testing(
             op = str(item.get("operator") or "unknown")
             cmd = str(item.get("command_to_test") or "").strip()
             diff_txt = str(item.get("diff") or "").strip()
-            lines.append(f"- **Mutant #{mid}** in `{fpath}` (operator: `{op}`)")
+            s2_status = str(item.get("stage2_status") or "").strip().lower()
+            s2_tag = ""
+            if s2_status == "untested":
+                s2_tag = " *(Stage-2 functional test not completed: cap/deadline/skip)*"
+            elif s2_status == "survived":
+                s2_tag = " *(confirmed: survived unit + Stage-2 functional)*"
+            lines.append(f"- **Mutant #{mid}** in `{fpath}` (operator: `{op}`){s2_tag}")
             if cmd:
                 lines.append(f"  - Kill command: `{cmd}`")
             if diff_txt:
@@ -2046,6 +2061,8 @@ class AuditWorkerClient:
 
         mut_suite = _as_mapping(suites_map.get("mutation_test"))
         survivors_count = 0
+        mutation_stage2_untested = 0
+        mutation_stage2_timed_out = False
         if bool(mut_suite.get("ran", False)):
             raw_surv_list = mut_suite.get("survivors")
             fallback_surv = (
@@ -2054,6 +2071,8 @@ class AuditWorkerClient:
                 else 0
             )
             survivors_count = _safe_int(mut_suite.get("survived", fallback_surv))
+            mutation_stage2_untested = max(0, _safe_int(mut_suite.get("stage2_untested", 0)))
+            mutation_stage2_timed_out = bool(mut_suite.get("stage2_timed_out", False))
 
         cov_suite = _as_mapping(suites_map.get("fuzz_coverage"))
         uncovered_lines_count = 0
@@ -2096,6 +2115,8 @@ class AuditWorkerClient:
             mutation_markdown=mutation_markdown,
             coverage_markdown=coverage_markdown,
             survivors_count=survivors_count,
+            mutation_stage2_untested=mutation_stage2_untested,
+            mutation_stage2_timed_out=mutation_stage2_timed_out,
             uncovered_lines_count=uncovered_lines_count,
             timed_out=(status == "timed_out"),
             worker_log_summary=worker_log_summary,

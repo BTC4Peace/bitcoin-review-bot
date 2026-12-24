@@ -703,8 +703,19 @@ class TestMutationRunner(unittest.TestCase):
             self.assertEqual(res["killed_by_functional"], 2)
             self.assertEqual(res["killed"], 3)
             self.assertEqual(res["survived"], MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(res["stage2_tested"], MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(res["stage2_untested"], 2)
+            self.assertFalse(res["stage2_timed_out"])
             self.assertEqual(res["mutation_score"], round(3 / (MAX_STAGE2_FUNC_SURVIVORS + 3), 3))
             self.assertEqual(len(res["survivors"]), MAX_STAGE2_FUNC_SURVIVORS)
+            self.assertEqual(
+                sum(1 for m in res["survivors"] if m.get("stage2_status") == "survived"),
+                MAX_STAGE2_FUNC_SURVIVORS - 2,
+            )
+            self.assertEqual(
+                sum(1 for m in res["survivors"] if m.get("stage2_status") == "untested"),
+                2,
+            )
             self.assertEqual(len(res["functional_only_kills"]), 2)
             for fk in res["functional_only_kills"]:
                 self.assertEqual(fk["killed_by_scripts"], ["feature_fast_a.py", "feature_fast_b.py"])
@@ -851,6 +862,10 @@ class TestMutationRunner(unittest.TestCase):
             self.assertFalse(res["timed_out"])
             self.assertEqual(res["killed_by_functional"], 0)
             self.assertEqual(res["survived"], 3)
+            self.assertEqual(res["stage2_tested"], 0)
+            self.assertEqual(res["stage2_untested"], 3)
+            self.assertFalse(res["stage2_timed_out"])
+            self.assertTrue(all(m.get("stage2_status") == "untested" for m in res["survivors"]))
             self.assertEqual(res["functional_only_kills"], [])
             # reset --hard HEAD ran at Stage-2 start + once per mutant in finally + outer finally
             self.assertGreaterEqual(len(reset_calls), 5)
@@ -886,6 +901,9 @@ class TestMutationRunner(unittest.TestCase):
             self.assertTrue(res_bf["ok"])
             self.assertEqual(res_bf["survived"], 3)
             self.assertEqual(res_bf["killed_by_functional"], 0)
+            self.assertEqual(res_bf["stage2_tested"], 0)
+            self.assertEqual(res_bf["stage2_untested"], 3)
+            self.assertFalse(res_bf["stage2_timed_out"])
 
             # Also verify timeout in Stage-2 test_runner does not promote kill
             def fake_subproc_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
@@ -913,6 +931,9 @@ class TestMutationRunner(unittest.TestCase):
             self.assertFalse(to_flag)
             self.assertEqual(res_to["killed_by_functional"], 0)
             self.assertEqual(res_to["survived"], 3)
+            self.assertEqual(res_to["stage2_tested"], 0)
+            self.assertEqual(res_to["stage2_untested"], 3)
+            self.assertFalse(res_to["stage2_timed_out"])
 
     def test_stage2_skip_conditions_and_stage1_functional_kill_split(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -979,6 +1000,10 @@ class TestMutationRunner(unittest.TestCase):
             self.assertEqual(res_f["killed_by_functional"], 2)
             self.assertEqual(res_f["killed"], 2)
             self.assertEqual(res_f["survived"], 1)
+            self.assertEqual(res_f["stage2_tested"], 0)
+            self.assertEqual(res_f["stage2_untested"], 0)
+            self.assertFalse(res_f["stage2_timed_out"])
+            self.assertNotIn("stage2_status", res_f["survivors"][0])
             self.assertEqual(res_f["functional_only_kills"], [])
             # Only 1 cmake configure (Stage 1), no Stage 2
             self.assertEqual(len([c for c in seen_cmds if c[:2] == ["cmake", "-S"]]), 1)
@@ -1005,6 +1030,10 @@ class TestMutationRunner(unittest.TestCase):
             self.assertEqual(res_low_t["killed_by_unit"], 2)
             self.assertEqual(res_low_t["killed_by_functional"], 0)
             self.assertEqual(res_low_t["survived"], 1)
+            self.assertEqual(res_low_t["stage2_tested"], 0)
+            self.assertEqual(res_low_t["stage2_untested"], 1)
+            self.assertTrue(res_low_t["stage2_timed_out"])
+            self.assertEqual(res_low_t["survivors"][0].get("stage2_status"), "untested")
             self.assertEqual(len([c for c in seen_cmds if c[:2] == ["cmake", "-S"]]), 1)
 
     def test_is_safe_unit_suite_and_production_cpp_path_guards(self) -> None:
@@ -1304,7 +1333,18 @@ class TestMutationRunner(unittest.TestCase):
             self.assertEqual(stage2_order[6:], ["src/validation.cpp"] * expected_non_rpc)
             self.assertEqual(res_mix["killed_by_functional"], 6)
             self.assertEqual(res_mix["survived"], 25)
+            self.assertEqual(res_mix["stage2_tested"], 25)
+            self.assertEqual(res_mix["stage2_untested"], 6)
+            self.assertFalse(res_mix["stage2_timed_out"])
             self.assertEqual(len(res_mix["survivors"]), MAX_MUTATION_SURVIVORS)
+            self.assertEqual(
+                sum(1 for m in res_mix["survivors"] if m.get("stage2_status") == "survived"),
+                19,
+            )
+            self.assertEqual(
+                sum(1 for m in res_mix["survivors"] if m.get("stage2_status") == "untested"),
+                6,
+            )
 
             # 4. Stage-2 explicit wall-clock deadline respects config.mutation_timeout_s even with huge job deadline
             cfg_short = DynamicConfig(
@@ -1351,6 +1391,19 @@ class TestMutationRunner(unittest.TestCase):
             self.assertFalse(to_short)
             self.assertTrue(res_short["ran"])
             self.assertEqual(stage2_runs_short, 1)
+            self.assertEqual(res_short["stage2_tested"], 1)
+            self.assertEqual(res_short["stage2_untested"], 30)
+            self.assertTrue(res_short["stage2_timed_out"])
+            # Confirmed Stage-2 survivor is prioritized ahead of untested tail mutants
+            self.assertEqual(res_short["survivors"][0].get("stage2_status"), "survived")
+            self.assertEqual(
+                sum(1 for m in res_short["survivors"] if m.get("stage2_status") == "survived"),
+                1,
+            )
+            self.assertEqual(
+                sum(1 for m in res_short["survivors"] if m.get("stage2_status") == "untested"),
+                MAX_MUTATION_SURVIVORS - 1,
+            )
 
     def test_mutation_baseline_and_stage2_builds_oom_guard_retry(self) -> None:
         from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S, OOM_GUARD_RETURN_CODE

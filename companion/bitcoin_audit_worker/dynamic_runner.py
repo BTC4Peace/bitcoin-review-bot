@@ -1818,6 +1818,10 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "mutation_score": 1.0,
             "coverage_guided": False,
             "survivors": [],
+            "functional_only_kills": [],
+            "stage2_tested": 0,
+            "stage2_untested": 0,
+            "stage2_timed_out": False,
             "error": "",
         },
         "fuzz_coverage": {
@@ -5880,11 +5884,16 @@ class DynamicRunner:
             )
             suite_results["mutation_test"] = mut_res
             if mut_res.get("ran"):
+                s2_untested = int(mut_res.get("stage2_untested", 0) or 0)
+                s2_note = ""
+                if s2_untested > 0:
+                    s2_suffix = ", stage2_deadline_hit" if mut_res.get("stage2_timed_out") else ""
+                    s2_note = f" (stage2_untested={s2_untested}{s2_suffix})"
                 _log_suite_done(
                     "mutation_test",
                     mut_res,
                     f"killed={mut_res.get('killed', 0)}/{mut_res.get('total_mutants', 0)} "
-                    f"survived={mut_res.get('survived', 0)} "
+                    f"survived={mut_res.get('survived', 0)}{s2_note} "
                     f"timeout={mut_res.get('timeout', 0)} unviable={mut_res.get('unviable', 0)}",
                 )
             elif mut_res.get("error"):

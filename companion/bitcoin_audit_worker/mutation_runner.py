@@ -395,6 +395,9 @@ def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]
         "coverage_guided": coverage_guided,
         "survivors": [],
         "functional_only_kills": [],
+        "stage2_tested": 0,
+        "stage2_untested": 0,
+        "stage2_timed_out": False,
         "error": "",
     }
 
@@ -1083,13 +1086,17 @@ def run_mutation_test(
         # non-RPC survivors (capped at MAX_MUTATION_SURVIVORS) under an explicit wall-clock deadline.
         stage2_killed = 0
         functional_only_kills: list[dict[str, Any]] = []
-        if (
+        stage2_tested_ids: set[int] = set()
+        stage2_timed_out = False
+        stage2_applicable = (
             (not use_functional_kill)
             and bool(survivors)
             and bool(func_scripts)
             and (not any_timeout)
-            and (deadline - time.monotonic()) > 45.0
-        ):
+        )
+        if stage2_applicable and (deadline - time.monotonic()) <= 45.0:
+            stage2_timed_out = True
+        elif stage2_applicable:
             stage2_deadline = min(
                 deadline - 20.0,
                 time.monotonic() + float(config.mutation_timeout_s),
@@ -1127,6 +1134,8 @@ def run_mutation_test(
             except OSError as exc:
                 logger.warning("mutation_test Stage-2 configure unavailable: %s", exc)
                 c2_rc, c2_to = 1, False
+            if c2_to:
+                stage2_timed_out = True
 
             if not c2_to and c2_rc == 0:
                 rem2 = stage2_deadline - time.monotonic()
@@ -1141,9 +1150,13 @@ def run_mutation_test(
                             deadline=stage2_deadline,
                             label="mutation_test Stage-2 daemon build",
                         )
+                        if b2_to:
+                            stage2_timed_out = True
                         stage2_ready = (not b2_to) and (b2_rc == 0)
                     except OSError as exc:
                         logger.warning("mutation_test Stage-2 daemon build unavailable: %s", exc)
+                else:
+                    stage2_timed_out = True
 
             if stage2_ready:
                 run_git(["reset", "--hard", "HEAD"], cwd=mutation_wt, timeout_s=60.0, check=False)
@@ -1151,6 +1164,7 @@ def run_mutation_test(
                 for mutant in stage2_candidates:
                     rem2 = stage2_deadline - time.monotonic()
                     if rem2 <= 1.0:
+                        stage2_timed_out = True
                         break
                     diff_text = str(mutant.get("diff") or "")
                     if not diff_text:
@@ -1175,6 +1189,7 @@ def run_mutation_test(
                             continue
                         rem2 = stage2_deadline - time.monotonic()
                         if rem2 <= 1.0:
+                            stage2_timed_out = True
                             break
                         try:
                             rb_rc, _rb_out, rb_to = _build_mutation_targets_with_oom_retry(
@@ -1189,12 +1204,16 @@ def run_mutation_test(
                         except OSError as exc:
                             logger.warning("mutation_test Stage-2 rebuild error for mutant %s: %s", mut_id, exc)
                             continue
-                        if rb_to or rb_rc != 0:
+                        if rb_to:
+                            stage2_timed_out = True
+                            break
+                        if rb_rc != 0:
                             continue
 
                         mut_tmp.mkdir(parents=True, exist_ok=True)
                         rem2 = stage2_deadline - time.monotonic()
                         if rem2 <= 1.0:
+                            stage2_timed_out = True
                             break
                         try:
                             t_rc, t_out, t_to, _ = _exec_subproc(
@@ -1218,19 +1237,23 @@ def run_mutation_test(
                             logger.warning("mutation_test Stage-2 functional run error for mutant %s: %s", mut_id, exc)
                             continue
 
-                        if (not t_to) and (not _is_oom_guard(t_rc, t_out)) and t_rc != 0:
-                            functional_only_kills.append(
-                                {
-                                    "id": mutant["id"],
-                                    "file_path": mutant["file_path"],
-                                    "operator": mutant["operator"],
-                                    "diff": mutant["diff"],
-                                    "killed_by_scripts": list(func_scripts),
-                                }
-                            )
-                            survivors.remove(mutant)
-                            stage2_killed += 1
-                            survived = max(0, survived - 1)
+                        if (not t_to) and (not _is_oom_guard(t_rc, t_out)):
+                            stage2_tested_ids.add(mut_id)
+                            if t_rc != 0:
+                                functional_only_kills.append(
+                                    {
+                                        "id": mutant["id"],
+                                        "file_path": mutant["file_path"],
+                                        "operator": mutant["operator"],
+                                        "diff": mutant["diff"],
+                                        "killed_by_scripts": list(func_scripts),
+                                    }
+                                )
+                                survivors.remove(mutant)
+                                stage2_killed += 1
+                                survived = max(0, survived - 1)
+                        elif t_to and (stage2_deadline - time.monotonic()) <= 1.0:
+                            stage2_timed_out = True
                     finally:
                         run_git(["reset", "--hard", "HEAD"], cwd=mutation_wt, timeout_s=60.0, check=False)
                         _remove_tree_safe(mut_tmp)
@@ -1238,6 +1261,26 @@ def run_mutation_test(
                             patch_file.unlink(missing_ok=True)
                         except OSError:
                             pass
+
+        stage2_tested = len(stage2_tested_ids)
+        stage2_untested = 0
+        if stage2_applicable:
+            for m in survivors:
+                is_tested = m["id"] in stage2_tested_ids
+                m["stage2_status"] = "survived" if is_tested else "untested"
+                if not is_tested:
+                    stage2_untested += 1
+            if stage2_untested > 0:
+                # Prioritize Stage-2-confirmed survivors ahead of untested tail mutants
+                # before truncating to MAX_MUTATION_SURVIVORS so confirmed gaps are never dropped.
+                survivors.sort(key=lambda m: 0 if m.get("stage2_status") == "survived" else 1)
+                logger.info(
+                    "mutation_test Stage-2: evaluated=%d killed=%d untested=%d (deadline_hit=%s)",
+                    stage2_tested,
+                    stage2_killed,
+                    stage2_untested,
+                    stage2_timed_out,
+                )
 
         survivors = survivors[:MAX_MUTATION_SURVIVORS]
 
@@ -1276,6 +1319,9 @@ def run_mutation_test(
                 "coverage_guided": coverage_guided,
                 "survivors": survivors,
                 "functional_only_kills": functional_only_kills,
+                "stage2_tested": stage2_tested,
+                "stage2_untested": stage2_untested,
+                "stage2_timed_out": stage2_timed_out,
                 "error": error_msg,
             },
             any_timeout,

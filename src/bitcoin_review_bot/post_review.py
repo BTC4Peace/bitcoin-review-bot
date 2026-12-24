@@ -542,9 +542,18 @@ def run_deterministic_review_checks(
             findings.append(f"Dynamic verification worker unavailable: {err}")
 
         if eff_dynamic.survivors_count > 0:
-            findings.append(
-                f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s)."
-            )
+            s2_untested = max(0, int(eff_dynamic.mutation_stage2_untested))
+            if s2_untested > 0:
+                confirmed = max(0, eff_dynamic.survivors_count - s2_untested)
+                reason = "deadline" if eff_dynamic.mutation_stage2_timed_out else "cap/skip"
+                findings.append(
+                    f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s) "
+                    f"({confirmed} confirmed, {s2_untested} untested by Stage-2 functional fallback due to {reason})."
+                )
+            else:
+                findings.append(
+                    f"Mutation testing reported {eff_dynamic.survivors_count} surviving mutant(s)."
+                )
 
         if eff_dynamic.worker_log_summary:
             seen_markers: list[str] = []
@@ -886,6 +895,8 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
         "timed_out": bool(dyn.timed_out) if dyn is not None else False,
         "elapsed_s": round(float(dyn.elapsed_s), 3) if dyn is not None else 0.0,
         "survivors_count": int(dyn.survivors_count) if dyn is not None else 0,
+        "mutation_stage2_untested": int(dyn.mutation_stage2_untested) if dyn is not None else 0,
+        "mutation_stage2_timed_out": bool(dyn.mutation_stage2_timed_out) if dyn is not None else False,
         "uncovered_lines_count": int(dyn.uncovered_lines_count) if dyn is not None else 0,
         "ccache_hit_pct": ccache_hit_pct,
         "min_mem_avail_mb": min_mem_avail_mb,

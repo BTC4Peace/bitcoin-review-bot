@@ -106,6 +106,8 @@ class DynamicVerificationResult:
     mutation_markdown: str = ""
     coverage_markdown: str = ""
     survivors_count: int = 0
+    mutation_stage2_untested: int = 0
+    mutation_stage2_timed_out: bool = False
     uncovered_lines_count: int = 0
     timed_out: bool = False
     worker_log_summary: str = ""

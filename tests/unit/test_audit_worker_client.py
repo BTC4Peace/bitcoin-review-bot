@@ -1866,6 +1866,81 @@ class AuditWorkerClientTests(unittest.TestCase):
         capped_mut = format_mutation_testing(two_stage, max_bytes=220)
         self.assertLessEqual(len(capped_mut.encode("utf-8")), 220)
 
+        # Stage-2 untested / deadline metadata and per-survivor status annotations
+        self.assertNotIn("stage2_tested=", legacy_md)
+        self.assertNotIn("stage2_untested=", legacy_md)
+        self.assertNotIn("stage2_deadline_hit=", legacy_md)
+
+        partial_stage2 = {
+            "ran": True,
+            "total_mutants": 12,
+            "killed": 7,
+            "killed_by_unit": 5,
+            "killed_by_functional": 2,
+            "survived": 5,
+            "timeout": 0,
+            "unviable": 0,
+            "mutation_score": 0.583,
+            "coverage_guided": True,
+            "stage2_tested": 4,
+            "stage2_untested": 3,
+            "stage2_timed_out": True,
+            "survivors": [
+                {
+                    "id": 10,
+                    "file_path": "src/wallet/sqlite.cpp",
+                    "operator": "ReturnVal",
+                    "diff": "-return true;\n+return false;",
+                    "stage2_status": "survived",
+                },
+                {
+                    "id": 11,
+                    "file_path": "src/wallet/sqlite.cpp",
+                    "operator": "CondNeg",
+                    "diff": "-if (ok)\n+if (!ok)",
+                    "stage2_status": "untested",
+                },
+            ],
+        }
+        partial_md = format_mutation_testing(partial_stage2, max_bytes=12_000)
+        self.assertIn("stage2_tested=4", partial_md)
+        self.assertIn("stage2_untested=3", partial_md)
+        self.assertIn("stage2_deadline_hit=true", partial_md)
+        self.assertIn("**Mutant #10** in `src/wallet/sqlite.cpp` (operator: `ReturnVal`) *(confirmed: survived unit + Stage-2 functional)*", partial_md)
+        self.assertIn("**Mutant #11** in `src/wallet/sqlite.cpp` (operator: `CondNeg`) *(Stage-2 functional test not completed: cap/deadline/skip)*", partial_md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            tok_path.write_text(json.dumps({"apiKey": "tok"}), encoding="utf-8")
+            client = AuditWorkerClient(
+                AuditWorkerConfig(
+                    url="http://127.0.0.1:8787",
+                    token_file=tok_path,
+                    dynamic_enabled=True,
+                    dynamic_timeout_s=60.0,
+                    dynamic_poll_interval_s=0.01,
+                )
+            )
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j_s2", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j_s2",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 50.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {"mutation_test": partial_stage2},
+                    },
+                ),
+            ):
+                s2_res = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertEqual(s2_res.survivors_count, 5)
+            self.assertEqual(s2_res.mutation_stage2_untested, 3)
+            self.assertTrue(s2_res.mutation_stage2_timed_out)
+            self.assertIn("stage2_deadline_hit=true", s2_res.mutation_markdown)
+
     def test_format_static_analysis_in_tree_callers(self) -> None:
         static_with_callers = {
             "analysis_complete": True,

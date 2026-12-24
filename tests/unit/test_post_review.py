@@ -475,6 +475,43 @@ class PostReviewTests(unittest.TestCase):
         flags_unavail = run_deterministic_review_checks(clean_body, dynamic_result=dyn_unavail)
         self.assertTrue(any("unavailable" in f.lower() for f in flags_unavail), flags_unavail)
 
+        # Stage-2 untested breakdown distinguishes deadline vs cap/skip while preserving total survivor count
+        dyn_s2_deadline = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            survivors_count=5,
+            mutation_stage2_untested=3,
+            mutation_stage2_timed_out=True,
+        )
+        flags_s2_dl = run_deterministic_review_checks(clean_body, dynamic_result=dyn_s2_deadline)
+        self.assertTrue(
+            any(
+                "5 surviving mutant(s) (2 confirmed, 3 untested by Stage-2 functional fallback due to deadline)"
+                in f
+                for f in flags_s2_dl
+            ),
+            flags_s2_dl,
+        )
+
+        dyn_s2_cap = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            survivors_count=5,
+            mutation_stage2_untested=2,
+            mutation_stage2_timed_out=False,
+        )
+        flags_s2_cap = run_deterministic_review_checks(clean_body, dynamic_result=dyn_s2_cap)
+        self.assertTrue(
+            any(
+                "5 surviving mutant(s) (3 confirmed, 2 untested by Stage-2 functional fallback due to cap/skip)"
+                in f
+                for f in flags_s2_cap
+            ),
+            flags_s2_cap,
+        )
+
     def test_extract_worker_health_summary(self) -> None:
         self.assertEqual(extract_worker_health_summary(None), "")
         dyn = DynamicVerificationResult(
@@ -1061,6 +1098,8 @@ class PostReviewTests(unittest.TestCase):
             mutation_markdown="Summary: score=83.3%; total=6; killed=5 (3 unit + 2 func); survived=1; elapsed=10.0s",
             coverage_markdown="Summary: coverage=18/22 (81.8%); reachable=2/3; elapsed=5.0s",
             survivors_count=1,
+            mutation_stage2_untested=1,
+            mutation_stage2_timed_out=True,
             uncovered_lines_count=4,
             telemetry_summary="peak_cpu_temp_c=81.0C, max_load_1m=4.25, min_mem_avail_mb=6144.0MB, samples_above_85c=2",
         )
@@ -1163,6 +1202,8 @@ class PostReviewTests(unittest.TestCase):
         self.assertEqual(metrics["dynamic"]["mutation_killed_unit"], 3)
         self.assertEqual(metrics["dynamic"]["mutation_killed_func"], 2)
         self.assertEqual(metrics["dynamic"]["mutation_survived"], 1)
+        self.assertEqual(metrics["dynamic"]["mutation_stage2_untested"], 1)
+        self.assertTrue(metrics["dynamic"]["mutation_stage2_timed_out"])
         self.assertEqual(metrics["dynamic"]["fuzz_cov_pct"], 81.8)
         self.assertEqual(metrics["repro"]["verified_count"], 1)
         self.assertEqual(metrics["repro"]["outcomes"], {"REPRODUCED_REGRESSION": 1})
