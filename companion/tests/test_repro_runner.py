@@ -876,6 +876,44 @@ class TestReproCalibrationMatrix(unittest.TestCase):
         )
         self.assertEqual(res_both["repro_result"]["outcome"], "PRE_EXISTING")
 
+        # 4. functional_py strips BitcoinTestFramework boilerplate footer from output_tail while keeping traceback + node stderr
+        footer_heavy_out = (
+            "2026-12-24T07:42:45.200000Z TestFramework (ERROR): Assertion failed\n"
+            "Traceback (most recent call last):\n"
+            '  File "audit_repro_tmp.py", line 62, in run_test\n'
+            "    raise AssertionError('IPC stop(wait=3000) disconnected before sending reply')\n"
+            "AssertionError: IPC stop(wait=3000) disconnected before sending reply\n"
+            "2026-12-24T07:42:45.255000Z TestFramework (INFO): Not stopping nodes as test failed. The dangling processes will be cleaned up later.\n"
+            "2026-12-24T07:42:45.255131Z TestFramework (WARNING): Not cleaning up dir /data/tmp/job/head\n"
+            "2026-12-24T07:42:45.255162Z TestFramework (ERROR): Test failed. Test logging available at /data/tmp/job/head/test_framework.log\n"
+            "2026-12-24T07:42:45.255231Z TestFramework (ERROR): \n"
+            "2026-12-24T07:42:45.255311Z TestFramework (ERROR): Hint: Call /wt/test/functional/combine_logs.py '/data/tmp/job/head' to consolidate all logs\n"
+            "2026-12-24T07:42:45.255355Z TestFramework (ERROR): \n"
+            "2026-12-24T07:42:45.255389Z TestFramework (ERROR): If this failure happened unexpectedly or intermittently, please file a bug and provide a link or upload of the combined log.\n"
+            "2026-12-24T07:42:45.255437Z TestFramework (ERROR): https://github.com/bitcoin/bitcoin/issues\n"
+            "2026-12-24T07:42:45.255493Z TestFramework (ERROR): \n"
+        )
+        res_footer, _, _, _ = self._run_matrix_case(
+            mode="functional_py",
+            target_file="",
+            test_case_name="",
+            test_code="print('run repro')\n",
+            changed_files=("src/validation.cpp",),
+            build_side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+            exec_side_effect=[(1, footer_heavy_out, False, 0.1), (1, footer_heavy_out, False, 0.1)],
+        )
+        rr = res_footer["repro_result"]
+        self.assertEqual(rr["outcome"], "PRE_EXISTING")
+        self.assertIn("IPC stop(wait=3000) disconnected before sending reply", rr["head_result"]["output_tail"])
+        self.assertNotIn("combine_logs.py", rr["head_result"]["output_tail"])
+        self.assertNotIn("Not cleaning up dir", rr["head_result"]["output_tail"])
+        self.assertIn("IPC stop(wait=3000) disconnected before sending reply", rr["base_result"]["output_tail"])
+        self.assertNotIn("combine_logs.py", rr["base_result"]["output_tail"])
+        self.assertEqual(
+            rr["deterministic_security_reason"],
+            "Pre-existing failure reproduced in production source src/validation.cpp",
+        )
+
     def test_functional_py_skips_base_rebuild_for_python_only_pr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1045,14 +1083,83 @@ class TestReproCalibrationMatrix(unittest.TestCase):
 
 class TestSecurityFloorAndSanitizerEnv(unittest.TestCase):
     def test_classify_repro_security_floor_rules(self) -> None:
-        # 1. PRE_EXISTING in src/ -> True
+        # 1. PRE_EXISTING in src/ -> True (single file keeps exact phrasing; multi-file lists touched prod sources)
         sec, reason, _sig = classify_repro_security_floor(
             "PRE_EXISTING",
             head_output="error: check false failed",
             changed_files=["src/wallet/spend.cpp"],
         )
         self.assertTrue(sec)
-        self.assertIn("src/wallet/spend.cpp", reason)
+        self.assertEqual(reason, "Pre-existing failure reproduced in production source src/wallet/spend.cpp")
+
+        sec_multi, reason_multi, _ = classify_repro_security_floor(
+            "PRE_EXISTING",
+            head_output="AssertionError: ipc stop disconnected",
+            changed_files=["src/httprpc.cpp", "src/httprpc.h", "src/init.cpp", "test/functional/interface_ipc_cli.py"],
+            target_file=FUNCTIONAL_TMP_REL,
+        )
+        self.assertTrue(sec_multi)
+        self.assertEqual(
+            reason_multi,
+            "Pre-existing failure reproduced on PR touching production sources: src/httprpc.cpp, src/httprpc.h, src/init.cpp",
+        )
+
+        sec_many, reason_many, _ = classify_repro_security_floor(
+            "PRE_EXISTING",
+            head_output="AssertionError: failed",
+            changed_files=["src/a.cpp", "src/b.cpp", "src/c.cpp", "src/d.cpp", "src/e.cpp"],
+        )
+        self.assertTrue(sec_many)
+        self.assertEqual(
+            reason_many,
+            "Pre-existing failure reproduced on PR touching production sources: src/a.cpp, src/b.cpp, src/c.cpp (+2 more)",
+        )
+
+        # Direct prod target_file takes precedence over multi-file changed_files
+        sec_tgt, reason_tgt, _ = classify_repro_security_floor(
+            "PRE_EXISTING",
+            head_output="error: failed",
+            changed_files=["src/httprpc.cpp", "src/init.cpp"],
+            target_file="src/init.cpp",
+        )
+        self.assertTrue(sec_tgt)
+        self.assertEqual(reason_tgt, "Pre-existing failure reproduced in production source src/init.cpp")
+
+        # Multi-file high-risk crash: target-matched file takes precedence; unmatched lists all high-risk subsystems
+        sec_hr_match, reason_hr_match, _ = classify_repro_security_floor(
+            "REPRODUCED_REGRESSION",
+            head_output="AddressSanitizer: heap-use-after-free on address 0x01",
+            changed_files=["src/net.cpp", "src/validation.cpp"],
+            target_file="src/test/validation_tests.cpp",
+        )
+        self.assertTrue(sec_hr_match)
+        self.assertIn("high-risk subsystem src/validation.cpp:", reason_hr_match)
+
+        sec_hr_multi, reason_hr_multi, _ = classify_repro_security_floor(
+            "REPRODUCED_REGRESSION",
+            head_output="AddressSanitizer: heap-use-after-free on address 0x01",
+            changed_files=["src/net.cpp", "src/validation.cpp"],
+            target_file=FUNCTIONAL_TMP_REL,
+        )
+        self.assertTrue(sec_hr_multi)
+        self.assertIn("high-risk subsystems (src/net.cpp, src/validation.cpp):", reason_hr_multi)
+
+        from bitcoin_audit_worker.repro_runner import strip_functional_test_boilerplate
+
+        self.assertEqual(strip_functional_test_boilerplate(""), "")
+        mixed_out = (
+            "AssertionError: boom\n"
+            "2026-12-24T07:42:45Z TestFramework (ERROR): If this failure happened unexpectedly or intermittently, please file a bug and provide a link or upload of the combined log.\n"
+            "2026-12-24T07:42:45Z TestFramework (ERROR): https://example.org/custom-bug-url\n"
+            "[node0/stderr]\n"
+            "AddressSanitizer: heap-use-after-free\n"
+        )
+        cleaned = strip_functional_test_boilerplate(mixed_out)
+        self.assertIn("AssertionError: boom", cleaned)
+        self.assertIn("AddressSanitizer: heap-use-after-free", cleaned)
+        self.assertNotIn("custom-bug-url", cleaned)
+        only_footer = "2026-12-24T07:42:45Z TestFramework (WARNING): Not cleaning up dir /tmp/x\n"
+        self.assertIn("Not cleaning up dir", strip_functional_test_boilerplate(only_footer))
 
         # 2. ASan/UBSan crash in high-risk files -> True
         for high_risk_file, crash_line in (

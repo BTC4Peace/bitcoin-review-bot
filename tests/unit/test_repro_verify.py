@@ -1343,6 +1343,64 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertIn("REAL_ASSERTION: expected 1 got 2", head_trailing)
         self.assertLessEqual(len(head_trailing.encode("utf-8")), 1000)
 
+        # BitcoinTestFramework failure footer boilerplate must be stripped so traceback + node stderr fit in 1000 bytes
+        func_footer_out = (
+            "2026-12-24T07:42:40.000000Z TestFramework (INFO): Initializing test directory /data/tmp/head\n"
+            + ("2026-12-24T07:42:41.000000Z TestFramework (INFO): setup step\n" * 15)
+            + "2026-12-24T07:42:45.200000Z TestFramework (ERROR): Assertion failed\n"
+            + "Traceback (most recent call last):\n"
+            + '  File "/wt/test/functional/audit_repro_tmp.py", line 62, in run_test\n'
+            + "    raise AssertionError('IPC stop(wait=3000) disconnected before sending reply')\n"
+            + "AssertionError: IPC stop(wait=3000) disconnected before sending reply\n"
+            + "2026-12-24T07:42:45.255000Z TestFramework (INFO): Not stopping nodes as test failed. The dangling processes will be cleaned up later.\n"
+            + "2026-12-24T07:42:45.255131Z TestFramework (WARNING): Not cleaning up dir /data/tmp/e1ad_repro/head\n"
+            + "2026-12-24T07:42:45.255162Z TestFramework (ERROR): Test failed. Test logging available at /data/tmp/e1ad_repro/head/test_framework.log\n"
+            + "2026-12-24T07:42:45.255231Z TestFramework (ERROR): \n"
+            + "2026-12-24T07:42:45.255311Z TestFramework (ERROR): Hint: Call /data/worktrees/dynamic/test/functional/combine_logs.py '/data/tmp/e1ad_repro/head' to consolidate all logs\n"
+            + "2026-12-24T07:42:45.255355Z TestFramework (ERROR): \n"
+            + "2026-12-24T07:42:45.255389Z TestFramework (ERROR): If this failure happened unexpectedly or intermittently, please file a bug and provide a link or upload of the combined log.\n"
+            + "2026-12-24T07:42:45.255437Z TestFramework (ERROR): https://example.org/custom-tracker\n"
+            + "2026-12-24T07:42:45.255493Z TestFramework (ERROR): \n"
+            + "[node0/stderr]\n"
+            + "Error: Shutdown interrupted\n"
+        )
+        head_func_sum = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="PRE_EXISTING",
+                head_compile_ok=True,
+                head_passed=False,
+                head_output_tail=func_footer_out,
+            ),
+            extra_secrets=(),
+        )
+        self.assertIn("AssertionError: IPC stop(wait=3000) disconnected before sending reply", head_func_sum)
+        self.assertIn("[node0/stderr]", head_func_sum)
+        self.assertNotIn("combine_logs.py", head_func_sum)
+        self.assertNotIn("Not cleaning up dir", head_func_sum)
+        self.assertNotIn("custom-tracker", head_func_sum)
+        self.assertLessEqual(len(head_func_sum.encode("utf-8")), 1000)
+
+        # Pure-boilerplate fallback (e.g. legacy worker output containing only the footer) never collapses to empty
+        footer_only = (
+            "as test failed. The dangling processes will be cleaned up later.\n"
+            "2026-12-24T07:42:45.255131Z TestFramework (WARNING): Not cleaning up dir /data/tmp/head\n"
+            "2026-12-24T07:42:45.255162Z TestFramework (ERROR): Test failed. Test logging available at /data/tmp/head/test_framework.log\n"
+        )
+        head_footer_only = _summarize_head_result(
+            WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="PRE_EXISTING",
+                head_compile_ok=True,
+                head_passed=False,
+                head_output_tail=footer_only,
+            ),
+            extra_secrets=(),
+        )
+        self.assertIn("Not cleaning up dir", head_footer_only)
+
     def test_non_security_rationale_does_not_bleed_and_monotonicity_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

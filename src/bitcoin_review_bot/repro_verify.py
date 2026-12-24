@@ -915,6 +915,54 @@ def _first_nonblank(*candidates: str) -> str:
     return ""
 
 
+_FUNCTIONAL_FILE_BUG_RE = re.compile(
+    r"TestFramework\s+\(ERROR\):\s*If this failure happened unexpectedly or intermittently,\s*please file a bug\b",
+    re.IGNORECASE,
+)
+_FUNCTIONAL_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r".*TestFramework\s+\((?:INFO|WARNING|ERROR|DEBUG)\):\s*(?:"
+    r"Closing down network thread\b"
+    r"|Not stopping nodes as test failed\."
+    r"|Not cleaning up dir\b"
+    r"|Test failed\. Test logging available at\b"
+    r"|Hint:\s*Call\s+.*combine_logs\.py\b"
+    r"|If this failure happened unexpectedly or intermittently,\s*please file a bug\b"
+    r"|https?://\S+/issues\b"
+    r")|"
+    r".*TestFramework\s+\(ERROR\):\s*$|"
+    r"as test failed\. The dangling processes will be cleaned up later\.$"
+    r")",
+    re.IGNORECASE,
+)
+_FUNCTIONAL_BUG_URL_LINE_RE = re.compile(
+    r"^.*TestFramework\s+\(ERROR\):\s*https?://\S+\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_functional_test_boilerplate(text: str) -> str:
+    """Strip BitcoinTestFramework post-failure footer boilerplate so tracebacks survive tail truncation."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    kept: list[str] = []
+    prev_was_file_bug = False
+    for line in lines:
+        if _FUNCTIONAL_FILE_BUG_RE.search(line):
+            prev_was_file_bug = True
+            continue
+        if prev_was_file_bug and _FUNCTIONAL_BUG_URL_LINE_RE.match(line):
+            prev_was_file_bug = False
+            continue
+        prev_was_file_bug = False
+        if _FUNCTIONAL_BOILERPLATE_LINE_RE.match(line):
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    return cleaned if cleaned else text.rstrip()
+
+
 def _format_runtime_summary(label: str, detail: str, max_bytes: int = 1000) -> str:
     """Format '<label>: <detail>' keeping the tail of `detail` within `max_bytes` UTF-8 bytes."""
     header = f"{label}: "
@@ -923,7 +971,8 @@ def _format_runtime_summary(label: str, detail: str, max_bytes: int = 1000) -> s
     if detail_budget <= 0:
         return _truncate_utf8(header.rstrip(), max_bytes)
     trimmed = detail.rstrip() if detail.strip() else detail
-    return header + _truncate_utf8_tail(trimmed, detail_budget)
+    cleaned = _strip_functional_test_boilerplate(trimmed) if trimmed.strip() else trimmed
+    return header + _truncate_utf8_tail(cleaned, detail_budget)
 
 
 def _summarize_head_result(worker_res: WorkerReproResult, extra_secrets: Sequence[str]) -> str:

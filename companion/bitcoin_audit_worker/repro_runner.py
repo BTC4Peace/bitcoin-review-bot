@@ -1386,6 +1386,62 @@ def _signal_crash_note(rc: int) -> str:
     return f"Process terminated by signal {sig_name} ({sig}, exit {rc})"
 
 
+_FUNCTIONAL_FILE_BUG_RE = re.compile(
+    r"TestFramework\s+\(ERROR\):\s*If this failure happened unexpectedly or intermittently,\s*please file a bug\b",
+    re.IGNORECASE,
+)
+_FUNCTIONAL_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r".*TestFramework\s+\((?:INFO|WARNING|ERROR|DEBUG)\):\s*(?:"
+    r"Closing down network thread\b"
+    r"|Not stopping nodes as test failed\."
+    r"|Not cleaning up dir\b"
+    r"|Test failed\. Test logging available at\b"
+    r"|Hint:\s*Call\s+.*combine_logs\.py\b"
+    r"|If this failure happened unexpectedly or intermittently,\s*please file a bug\b"
+    r"|https?://\S+/issues\b"
+    r")|"
+    r".*TestFramework\s+\(ERROR\):\s*$|"
+    r"as test failed\. The dangling processes will be cleaned up later\.$"
+    r")",
+    re.IGNORECASE,
+)
+_FUNCTIONAL_BUG_URL_LINE_RE = re.compile(
+    r"^.*TestFramework\s+\(ERROR\):\s*https?://\S+\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_functional_test_boilerplate(text: str) -> str:
+    """Strip BitcoinTestFramework post-failure footer boilerplate while preserving tracebacks and node stderr."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    kept: list[str] = []
+    prev_was_file_bug = False
+    for line in lines:
+        if _FUNCTIONAL_FILE_BUG_RE.search(line):
+            prev_was_file_bug = True
+            continue
+        if prev_was_file_bug and _FUNCTIONAL_BUG_URL_LINE_RE.match(line):
+            prev_was_file_bug = False
+            continue
+        prev_was_file_bug = False
+        if _FUNCTIONAL_BOILERPLATE_LINE_RE.match(line):
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def _format_path_list(paths: Sequence[str], *, max_items: int = 3) -> str:
+    unique = list(dict.fromkeys(paths))
+    if len(unique) <= max_items:
+        return ", ".join(unique)
+    shown = ", ".join(unique[:max_items])
+    return f"{shown} (+{len(unique) - max_items} more)"
+
+
 def classify_repro_security_floor(
     outcome: str,
     head_output: str = "",
@@ -1397,14 +1453,6 @@ def classify_repro_security_floor(
     crash_sig = _extract_crash_signature(head_output) or _extract_crash_signature(base_output)
 
     if outcome == "PRE_EXISTING":
-        for raw_path in changed_files:
-            norm = _normalize_rel_path(raw_path)
-            if _is_prod_src_path(norm):
-                return (
-                    True,
-                    f"Pre-existing failure reproduced in production source {norm}",
-                    crash_sig,
-                )
         if _is_prod_src_path(target_file):
             norm_target = _normalize_rel_path(target_file)
             return (
@@ -1412,22 +1460,62 @@ def classify_repro_security_floor(
                 f"Pre-existing failure reproduced in production source {norm_target}",
                 crash_sig,
             )
+        prod_paths = list(
+            dict.fromkeys(
+                norm
+                for raw_path in changed_files
+                if (norm := _normalize_rel_path(raw_path)) and _is_prod_src_path(norm)
+            )
+        )
+        if len(prod_paths) == 1:
+            return (
+                True,
+                f"Pre-existing failure reproduced in production source {prod_paths[0]}",
+                crash_sig,
+            )
+        if prod_paths:
+            return (
+                True,
+                f"Pre-existing failure reproduced on PR touching production sources: {_format_path_list(prod_paths)}",
+                crash_sig,
+            )
         return False, "", crash_sig
 
     if outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API") and crash_sig:
-        for raw_path in changed_files:
-            norm = _normalize_rel_path(raw_path)
-            if is_high_risk_cpp_path(norm):
-                return (
-                    True,
-                    f"Crash/sanitizer signature in high-risk subsystem {norm}: {crash_sig[:120]}",
-                    crash_sig,
-                )
+        high_risk_paths = list(
+            dict.fromkeys(
+                norm
+                for raw_path in changed_files
+                if (norm := _normalize_rel_path(raw_path)) and is_high_risk_cpp_path(norm)
+            )
+        )
         mapped = _target_maps_to_high_risk(target_file)
         if mapped:
+            matched_hr = [
+                p for p in high_risk_paths if p == mapped or p.startswith(mapped)
+            ]
+            if len(matched_hr) == 1:
+                return (
+                    True,
+                    f"Crash/sanitizer signature in high-risk subsystem {matched_hr[0]}: {crash_sig[:120]}",
+                    crash_sig,
+                )
+            if not high_risk_paths:
+                return (
+                    True,
+                    f"Crash/sanitizer signature in high-risk subsystem {mapped}: {crash_sig[:120]}",
+                    crash_sig,
+                )
+        if len(high_risk_paths) == 1:
             return (
                 True,
-                f"Crash/sanitizer signature in high-risk subsystem {mapped}: {crash_sig[:120]}",
+                f"Crash/sanitizer signature in high-risk subsystem {high_risk_paths[0]}: {crash_sig[:120]}",
+                crash_sig,
+            )
+        if high_risk_paths:
+            return (
+                True,
+                f"Crash/sanitizer signature on PR touching high-risk subsystems ({_format_path_list(high_risk_paths)}): {crash_sig[:120]}",
                 crash_sig,
             )
 
@@ -2192,7 +2280,12 @@ def run_repro_verification(
         head_result["compile_ok"] = True
         head_result["timed_out"] = bool(timed_out)
         head_result["returncode"] = int(rc)
-        head_result["output_tail"] = _tail_utf8(head_out_scan)
+        head_tail_src = (
+            strip_functional_test_boilerplate(head_out_scan)
+            if validated["mode"] == "functional_py"
+            else head_out_scan
+        )
+        head_result["output_tail"] = _tail_utf8(head_tail_src)
         head_result["passed"] = (not timed_out) and (rc == 0) and (not head_crash)
         head_result["elapsed_s"] = round(time.monotonic() - head_started, 3)
 
@@ -2564,7 +2657,12 @@ def run_repro_verification(
         base_result["compile_ok"] = True
         base_result["timed_out"] = bool(b_timed_out)
         base_result["returncode"] = int(b_rc)
-        base_result["output_tail"] = _tail_utf8(base_out_scan)
+        base_tail_src = (
+            strip_functional_test_boilerplate(base_out_scan)
+            if validated["mode"] == "functional_py"
+            else base_out_scan
+        )
+        base_result["output_tail"] = _tail_utf8(base_tail_src)
         base_result["passed"] = (not b_timed_out) and (b_rc == 0) and (not base_crash)
         base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
 
