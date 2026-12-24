@@ -243,11 +243,70 @@ class TestParsersAndHelpers(unittest.TestCase):
         )
         self.assertEqual(
             classify_changed_files(["src/test/mempool_tests.cpp", "src/qt/test/wallettests.cpp"]),
-            "full",  # wallettests.cpp does not end with _tests.cpp
+            "unit_only",
         )
         self.assertEqual(
             classify_changed_files(["src/test/mempool_tests.cpp", "src/wallet/test/coinselector_tests.cpp", "src/qt/test/wallet_tests.cpp"]),
             "unit_only",
+        )
+        # Dedicated qt_only class: pure non-locale src/qt/ and src/init/bitcoin-qt.cpp
+        self.assertEqual(
+            classify_changed_files(["src/qt/test/wallettests.cpp"]),
+            "qt_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/test/apptests.h", "src/qt/test/test_main.cpp"]),
+            "qt_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/sendcoinsdialog.cpp"], has_prod_cpp_changes=True),
+            "qt_only",
+        )
+        self.assertEqual(
+            classify_changed_files(
+                ["src/qt/sendcoinsdialog.cpp", "src/qt/locale/bitcoin_en.ts", "doc/gui.md"],
+                has_prod_cpp_changes=True,
+            ),
+            "qt_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/init/bitcoin-qt.cpp"], has_prod_cpp_changes=True),
+            "qt_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/locale/bitcoin_en.ts"]),
+            "docs",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/README.md"]),
+            "docs",
+        )
+        self.assertEqual(
+            classify_changed_files(["doc/foo.md"], has_prod_cpp_changes=True),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/sendcoinsdialog.cpp", "src/validation.cpp"], has_prod_cpp_changes=True),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/init/bitcoin-gui.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/test/CMakeLists.txt"]),
+            "qt_only",
+        )
+        self.assertEqual(
+            classify_changed_files(["src/qt/test/CMakeLists.txt", "src/test/mempool_tests.cpp"]),
+            "full",
+        )
+        self.assertEqual(
+            classify_changed_files(
+                ["src/qt/bitcoingui.cpp", "share/qt/Info.plist.in"],
+                has_prod_cpp_changes=True,
+            ),
+            "qt_only",
         )
         # Phase 2 PR #65 nested subsystem test/fuzz paths
         self.assertEqual(
@@ -6509,7 +6568,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 )
             self.assertTrue(u_qt["ok"])
             self.assertFalse(u_qt["oom_guarded"])
-            self.assertEqual(qt_calls, 4)
+            self.assertEqual(qt_calls, 11)
             m_qt_wait.assert_called_once()
             self.assertEqual(m_qt_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
 
@@ -6535,6 +6594,410 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(u_qt_rss["oom_guarded"])
             self.assertEqual(qt_rss_calls, 1)
             m_qt_rss_wait.assert_not_called()
+
+    def test_qt_unit_stress_counts_and_qt_only_run_job_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            build = root / "build"
+            (wt / "src" / "test").mkdir(parents=True)
+            (wt / "src" / "test" / "mempool_tests.cpp").write_text(
+                "BOOST_FIXTURE_TEST_SUITE(mempool_tests, BasicTestingSetup)\nBOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "qt" / "test").mkdir(parents=True)
+            (wt / "src" / "qt" / "sendcoinsdialog.cpp").write_text("void f(){}\n", encoding="utf-8")
+            (wt / "src" / "qt" / "test" / "wallettests.cpp").write_text("void t(){}\n", encoding="utf-8")
+            (wt / "src" / "qt" / "test" / "apptests.h").write_text("struct A{};\n", encoding="utf-8")
+            (wt / "src" / "qt" / "test" / "test_main.cpp").write_text("int main(){}\n", encoding="utf-8")
+            (build / "bin").mkdir(parents=True)
+            (build / "bin" / "test_bitcoin").write_text("", encoding="utf-8")
+            (build / "bin" / "test_bitcoin-qt").write_text("", encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                unit_runs=5,
+                qt_direct_unit_runs=10,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            # 1. Production src/qt/ edit -> test_bitcoin-qt 5x with detect_leaks=0, QT_QPA_PLATFORM=minimal
+            seen_envs: list[dict[str, str]] = []
+            seen_cmds: list[list[str]] = []
+
+            def fake_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                seen_cmds.append(list(cmd))
+                seen_envs.append(dict(env) if env else {})
+                return 0, "PASS\n", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=True),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ok),
+            ):
+                u_prod, u_prod_to = runner._run_unit_stress(
+                    wt,
+                    ["src/qt/sendcoinsdialog.cpp"],
+                    time.monotonic() + 600.0,
+                )
+            self.assertFalse(u_prod_to)
+            self.assertTrue(u_prod["ran"])
+            self.assertTrue(u_prod["ok"])
+            self.assertEqual(u_prod["runs_per_suite"], 5)
+            self.assertEqual(len(u_prod["results"]), 1)
+            self.assertEqual(u_prod["results"][0]["suite"], "test_bitcoin-qt")
+            self.assertEqual(u_prod["results"][0]["runs"], 5)
+            self.assertEqual(u_prod["results"][0]["target_runs"], 5)
+            self.assertEqual(len(seen_cmds), 5)
+            self.assertEqual(seen_envs[0]["QT_QPA_PLATFORM"], "minimal")
+            self.assertIn("detect_leaks=0", seen_envs[0]["ASAN_OPTIONS"])
+
+            # 2. Direct src/qt/test/ edit (real filenames, CMakeLists.txt, and deleted test path) -> 10x
+            for qt_test_path in (
+                "src/qt/test/wallettests.cpp",
+                "src/qt/test/apptests.h",
+                "src/qt/test/test_main.cpp",
+                "src/qt/test/CMakeLists.txt",
+                "src/qt/test/deleted_removedtests.cpp",
+            ):
+                seen_cmds.clear()
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=True),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ok),
+                ):
+                    u_dir, _ = runner._run_unit_stress(
+                        wt,
+                        [qt_test_path],
+                        time.monotonic() + 600.0,
+                    )
+                self.assertTrue(u_dir["ok"], msg=qt_test_path)
+                self.assertEqual(u_dir["runs_per_suite"], 10, msg=qt_test_path)
+                self.assertEqual(u_dir["results"][0]["runs"], 10, msg=qt_test_path)
+                self.assertEqual(u_dir["results"][0]["target_runs"], 10, msg=qt_test_path)
+                self.assertEqual(len(seen_cmds), 10, msg=qt_test_path)
+
+            # 2b. Unmocked missing test_bitcoin-qt binary fails cleanly (no uncaught FileNotFoundError)
+            (build / "bin" / "test_bitcoin-qt").unlink()
+            u_missing, u_missing_to = runner._run_unit_stress(
+                wt,
+                ["src/qt/sendcoinsdialog.cpp"],
+                time.monotonic() + 600.0,
+            )
+            self.assertFalse(u_missing_to)
+            self.assertTrue(u_missing["ran"])
+            self.assertFalse(u_missing["ok"])
+            self.assertEqual(u_missing["results"][0]["suite"], "test_bitcoin-qt")
+            self.assertEqual(u_missing["results"][0]["runs"], 1)
+            self.assertIn("failed to launch test_bitcoin-qt", u_missing["results"][0]["failure_tail"])
+            (build / "bin" / "test_bitcoin-qt").write_text("", encoding="utf-8")
+
+            # 3. Mixed Boost (5x) + direct Qt test (10x) -> ok=True with distinct target_runs
+            seen_cmds.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ok),
+            ):
+                u_mixed, _ = runner._run_unit_stress(
+                    wt,
+                    ["src/test/mempool_tests.cpp", "src/qt/test/wallettests.cpp"],
+                    time.monotonic() + 600.0,
+                )
+            self.assertTrue(u_mixed["ok"])
+            self.assertEqual(u_mixed["runs_per_suite"], 5)
+            by_suite = {r["suite"]: r for r in u_mixed["results"]}
+            self.assertEqual(by_suite["mempool_tests"]["runs"], 5)
+            self.assertEqual(by_suite["mempool_tests"]["target_runs"], 5)
+            self.assertEqual(by_suite["test_bitcoin-qt"]["runs"], 10)
+            self.assertEqual(by_suite["test_bitcoin-qt"]["target_runs"], 10)
+            self.assertEqual(len(seen_cmds), 15)
+
+            # 4. Mixed src/qt/ + non-Qt prod file still runs candidate_unit_tests alongside test_bitcoin-qt
+            seen_cmds.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_ok),
+            ):
+                u_cand, _ = runner._run_unit_stress(
+                    wt,
+                    ["src/qt/sendcoinsdialog.cpp", "src/wallet/wallet.cpp"],
+                    time.monotonic() + 600.0,
+                    candidate_unit_tests=["wallet_tests"],
+                )
+            self.assertTrue(u_cand["ok"])
+            cand_by_suite = {r["suite"]: r for r in u_cand["results"]}
+            self.assertEqual(set(cand_by_suite), {"wallet_tests", "test_bitcoin-qt"})
+            self.assertEqual(cand_by_suite["wallet_tests"]["runs"], 5)
+            self.assertEqual(cand_by_suite["test_bitcoin-qt"]["runs"], 5)
+
+            # 5. Pure locale .ts does not run test_bitcoin-qt
+            u_loc, _ = runner._run_unit_stress(
+                wt,
+                ["src/qt/locale/bitcoin_en.ts"],
+                time.monotonic() + 600.0,
+            )
+            self.assertFalse(u_loc["ran"])
+
+        # 6. End-to-end run_job() for qt_only PR, draft GUI PR, and mixed Boost+Qt unit PR
+        with tempfile.TemporaryDirectory() as tmp:
+            root2 = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root2)
+            gm2 = GitCloneManager(root2 / "clone", allow_local_repos=True)
+            (upstream / "src" / "qt").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "qt" / "sendcoinsdialog.cpp").write_text("int qt_fn() { return 1; }\n", encoding="utf-8")
+            run_git(["add", "src/qt/sendcoinsdialog.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "qt prod edit"], cwd=upstream)
+            qt_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg_qt = DynamicConfig(
+                worktree_dir=root2 / "wt",
+                build_dir=root2 / "build",
+                fuzz_build_dir=root2 / "build-fuzz",
+                ccache_dir=root2 / "ccache",
+                fuzz_corpora_dir=root2 / "fuzz_corpora",
+                tmp_dir=root2 / "tmp",
+                unit_runs=5,
+                qt_direct_unit_runs=10,
+                compile_matrix_enabled=True,
+                tsan_enabled=True,
+                clang_tidy_enabled=True,
+                mutation_enabled=True,
+                fuzz_enabled=True,
+                valgrind_fuzz_enabled=True,
+                fuzz_coverage_enabled=True,
+                bench_sanity_enabled=True,
+                overall_timeout_s=300.0,
+            )
+            runner_qt = DynamicRunner(cfg_qt, gm2)
+
+            def fake_qt_job_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                exe = Path(cmd_list[0]).name
+                if exe == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 12\n", False, 0.2
+                if exe.startswith("test_bitcoin-qt"):
+                    return 0, "All tests passed.\n", False, 0.05
+                if exe.startswith("test_bitcoin"):
+                    return 0, "OK\n", False, 0.05
+                return 0, "", False, 0.05
+
+            non_draft_suites = [s for s in DYNAMIC_SUITES if s != "draft_compile_check"]
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_job_subproc),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_nowallet_compile",
+                        return_value=(
+                            {
+                                "ran": True,
+                                "ok": True,
+                                "timed_out": False,
+                                "elapsed_s": 0.2,
+                                "ccache_hit_rate": "95.0%",
+                                "qt_test_ran": True,
+                                "qt_test_ok": True,
+                                "qt_test_elapsed_s": 0.1,
+                                "error_tail": "",
+                            },
+                            False,
+                        ),
+                    ) as m_nw,
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_gcc_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.2, "error_tail": ""}, False),
+                    ) as m_gcc,
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "files_checked": 1, "warning_count": 0, "diagnostics": [], "error": ""}, False),
+                    ) as m_tidy,
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_tsan_verify") as m_tsan,
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test") as m_mut,
+                ):
+                    res_qt = runner_qt.run_job(
+                        job_id="job_qt_only",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=qt_head,
+                        suites=non_draft_suites,
+                        changed_files=["src/qt/sendcoinsdialog.cpp"],
+                        has_prod_cpp_changes=True,
+                    )
+
+            self.assertTrue(res_qt["all_passed"])
+            self.assertTrue(res_qt["build"]["ran"])
+            self.assertTrue(res_qt["suites"]["nowallet_compile"]["ran"])
+            self.assertTrue(res_qt["suites"]["gcc_compile"]["ran"])
+            self.assertTrue(res_qt["suites"]["clang_tidy"]["ran"])
+            self.assertTrue(res_qt["suites"]["ctest_all"]["ran"])
+            self.assertTrue(res_qt["suites"]["unit_stress"]["ran"])
+            self.assertEqual(res_qt["suites"]["unit_stress"]["results"][0]["suite"], "test_bitcoin-qt")
+            self.assertEqual(res_qt["suites"]["unit_stress"]["results"][0]["runs"], 5)
+            m_nw.assert_called_once()
+            self.assertTrue(m_nw.call_args.kwargs["run_qt_tests"])
+            m_gcc.assert_called_once()
+            m_tidy.assert_called_once()
+            # Non-GUI suites strictly skipped on qt_only
+            m_tsan.assert_not_called()
+            m_mut.assert_not_called()
+            for skipped_name in ("tsan_verify", "bench_sanity", "functional_all", "flake_stress", "fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "mutation_test"):
+                self.assertFalse(res_qt["suites"][skipped_name]["ran"], msg=skipped_name)
+
+            # Draft GUI PR must compile nowallet_compile with run_qt_tests=False
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_job_subproc),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_nowallet_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "error_tail": ""}, False),
+                    ) as m_nw_draft,
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_gcc_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "error_tail": ""}, False),
+                    ),
+                ):
+                    res_draft = runner_qt.run_job(
+                        job_id="job_qt_draft",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=qt_head,
+                        suites=["draft_compile_check"],
+                        changed_files=["src/qt/sendcoinsdialog.cpp"],
+                        has_prod_cpp_changes=True,
+                    )
+            self.assertTrue(res_draft["all_passed"])
+            m_nw_draft.assert_called_once()
+            self.assertFalse(m_nw_draft.call_args.kwargs["run_qt_tests"])
+
+            # Mixed Boost + Qt unit-test-only PR (unit_only + has_qt_code) runs nowallet (with qt test) + gcc + unit_stress 5x/10x
+            (upstream / "src" / "test").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "test" / "mempool_tests.cpp").write_text(
+                "BOOST_FIXTURE_TEST_SUITE(mempool_tests, BasicTestingSetup)\nBOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "qt" / "test").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "qt" / "test" / "wallettests.cpp").write_text("void qt_w(){}\n", encoding="utf-8")
+            run_git(["add", "src/test/mempool_tests.cpp", "src/qt/test/wallettests.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "mixed boost + qt unit tests"], cwd=upstream)
+            mixed_unit_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_job_subproc),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_nowallet_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "qt_test_ran": True, "qt_test_ok": True, "qt_test_elapsed_s": 0.05, "error_tail": ""}, False),
+                    ) as m_nw_mix,
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_gcc_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "error_tail": ""}, False),
+                    ) as m_gcc_mix,
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "files_checked": 2, "warning_count": 0, "diagnostics": [], "error": ""}, False),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_tsan_verify",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "build_ok": True, "ctest_total": 1, "ctest_passed": 1, "ctest_failed": 0, "functional_total": 0, "functional_passed": 0, "functional_failed": 0, "failed_tests": [], "failure_tail": ""}, False),
+                    ),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test") as m_mut_mix,
+                ):
+                    progress_events: list[tuple[str, str, str]] = []
+                    res_mix = runner_qt.run_job(
+                        job_id="job_mixed_unit_qt",
+                        repo_url=upstream.as_uri(),
+                        base_sha=qt_head,
+                        head_sha=mixed_unit_head,
+                        suites=non_draft_suites,
+                        changed_files=["src/test/mempool_tests.cpp", "src/qt/test/wallettests.cpp"],
+                        has_prod_cpp_changes=False,
+                        progress_cb=lambda ev, suite, detail, _extra=None: progress_events.append((ev, suite, detail)),
+                    )
+            self.assertTrue(res_mix["all_passed"])
+            m_nw_mix.assert_called_once()
+            self.assertTrue(m_nw_mix.call_args.kwargs["run_qt_tests"])
+            m_gcc_mix.assert_called_once()
+            m_mut_mix.assert_not_called()
+            self.assertFalse(res_mix["suites"]["functional_all"]["ran"])
+            mix_unit = {r["suite"]: r for r in res_mix["suites"]["unit_stress"]["results"]}
+            self.assertEqual(mix_unit["mempool_tests"]["runs"], 5)
+            self.assertEqual(mix_unit["test_bitcoin-qt"]["runs"], 10)
+            self.assertIn(("suite_start", "unit_stress", "runs=5-10"), progress_events)
+
+            # Pure-comment-only edit in src/qt/sendcoinsdialog.cpp skips nowallet/gcc/ctest/unit_stress
+            (upstream / "src" / "qt" / "sendcoinsdialog.cpp").write_text(
+                "// updated comment only\nint qt_fn() { return 1; }\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "src/qt/sendcoinsdialog.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "qt comment only"], cwd=upstream)
+            qt_comment_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_job_subproc),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_nowallet_compile") as m_nw_cmt,
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_gcc_compile") as m_gcc_cmt,
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "files_checked": 1, "warning_count": 0, "diagnostics": [], "error": ""}, False),
+                    ) as m_tidy_cmt,
+                ):
+                    res_cmt = runner_qt.run_job(
+                        job_id="job_qt_comment_only",
+                        repo_url=upstream.as_uri(),
+                        base_sha=mixed_unit_head,
+                        head_sha=qt_comment_head,
+                        suites=non_draft_suites,
+                        changed_files=["src/qt/sendcoinsdialog.cpp"],
+                        has_prod_cpp_changes=True,
+                    )
+            self.assertTrue(res_cmt["all_passed"])
+            self.assertTrue(res_cmt["build"]["ran"])
+            m_tidy_cmt.assert_called_once()
+            m_nw_cmt.assert_not_called()
+            m_gcc_cmt.assert_not_called()
+            self.assertFalse(res_cmt["suites"]["ctest_all"]["ran"])
+            self.assertFalse(res_cmt["suites"]["unit_stress"]["ran"])
+
+            # Pure direct src/qt/test/ PR reports suite_start runs=10 for unit_stress
+            (upstream / "src" / "qt" / "test" / "wallettests.cpp").write_text("void qt_w(){ int x = 1; (void)x; }\n", encoding="utf-8")
+            run_git(["add", "src/qt/test/wallettests.cpp"], cwd=upstream)
+            run_git(["commit", "-m", "qt direct test edit"], cwd=upstream)
+            qt_direct_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            direct_events: list[tuple[str, str, str]] = []
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_job_subproc),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_nowallet_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "qt_test_ran": True, "qt_test_ok": True, "qt_test_elapsed_s": 0.05, "error_tail": ""}, False),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_gcc_compile",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "error_tail": ""}, False),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy",
+                        return_value=({"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1, "files_checked": 1, "warning_count": 0, "diagnostics": [], "error": ""}, False),
+                    ),
+                ):
+                    res_direct = runner_qt.run_job(
+                        job_id="job_qt_direct_test",
+                        repo_url=upstream.as_uri(),
+                        base_sha=qt_comment_head,
+                        head_sha=qt_direct_head,
+                        suites=non_draft_suites,
+                        changed_files=["src/qt/test/wallettests.cpp"],
+                        has_prod_cpp_changes=False,
+                        progress_cb=lambda ev, suite, detail, _extra=None: direct_events.append((ev, suite, detail)),
+                    )
+            self.assertTrue(res_direct["all_passed"])
+            self.assertIn(("suite_start", "unit_stress", "runs=10"), direct_events)
 
 
 if __name__ == "__main__":

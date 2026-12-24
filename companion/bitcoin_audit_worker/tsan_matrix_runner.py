@@ -1343,7 +1343,9 @@ def build_nowallet_cmake_configure_cmd(
         "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
         "-DENABLE_WALLET=OFF",
         "-DENABLE_IPC=OFF",
-        "-DBUILD_GUI=OFF",
+        "-DBUILD_GUI=ON",
+        "-DBUILD_GUI_TESTS=ON",
+        "-DWITH_QRENCODE=ON",
         "-DBUILD_TESTS=ON",
         f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
         "-DCMAKE_JOB_POOL_COMPILE=compile",
@@ -1374,7 +1376,9 @@ def build_gcc_cmake_configure_cmd(
         "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g0",
         "-DENABLE_WALLET=ON",
         "-DENABLE_IPC=ON",
-        "-DBUILD_GUI=OFF",
+        "-DBUILD_GUI=ON",
+        "-DBUILD_GUI_TESTS=ON",
+        "-DWITH_QRENCODE=ON",
         "-DBUILD_TESTS=ON",
         f"-DCMAKE_JOB_POOLS=compile={config.build_jobs};link={config.link_jobs}",
         "-DCMAKE_JOB_POOL_COMPILE=compile",
@@ -1517,11 +1521,13 @@ def run_nowallet_compile(
     config: Any,
     *,
     deadline: float,
+    run_qt_tests: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Configure and build /data/build-nowallet (-DENABLE_WALLET=OFF)."""
+    """Configure and build /data/build-nowallet (-DENABLE_WALLET=OFF), optionally running test_bitcoin-qt."""
+    started = time.monotonic()
     nowallet_dir = Path(config.nowallet_build_dir)
     cmd = build_nowallet_cmake_configure_cmd(worktree_dir, nowallet_dir, config)
-    return _run_compile_matrix_tree(
+    res, timed_out = _run_compile_matrix_tree(
         worktree_dir,
         nowallet_dir,
         cmd,
@@ -1529,6 +1535,118 @@ def run_nowallet_compile(
         label="nowallet_compile",
         deadline=deadline,
     )
+    if not run_qt_tests or timed_out or not res.get("ok"):
+        return res, timed_out
+
+    qt_started = time.monotonic()
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        res["ok"] = False
+        res["timed_out"] = True
+        res["qt_test_ran"] = True
+        res["qt_test_ok"] = False
+        res["qt_test_elapsed_s"] = 0.0
+        res["elapsed_s"] = round(time.monotonic() - started, 3)
+        res["error_tail"] = _tail_utf8(
+            "[nowallet test_bitcoin-qt]\noverall timeout exceeded before nowallet test_bitcoin-qt",
+            MAX_TAIL_BYTES,
+        )
+        return res, True
+
+    from bitcoin_audit_worker import dynamic_runner
+
+    qt_prefix = "[nowallet test_bitcoin-qt]\n"
+    qt_tail_budget = max(1, MAX_TAIL_BYTES - len(qt_prefix.encode("utf-8")))
+
+    qt_bin = dynamic_runner._resolve_binary(nowallet_dir / "bin" / "test_bitcoin-qt")
+    if not qt_bin.is_file():
+        res["ok"] = False
+        res["qt_test_ran"] = True
+        res["qt_test_ok"] = False
+        res["qt_test_elapsed_s"] = round(time.monotonic() - qt_started, 3)
+        res["elapsed_s"] = round(time.monotonic() - started, 3)
+        res["error_tail"] = qt_prefix + _tail_utf8(
+            f"binary not found: {qt_bin.name}",
+            qt_tail_budget,
+        )
+        return res, False
+
+    qt_env = scrub_subprocess_env()
+    qt_env["QT_QPA_PLATFORM"] = "minimal"
+    unit_timeout_s = float(getattr(config, "unit_timeout_s", 300.0) or 300.0)
+    try:
+        qt_rc, qt_out, qt_to, _ = _exec_subproc(
+            [str(qt_bin)],
+            cwd=worktree_dir,
+            env=qt_env,
+            timeout_s=min(unit_timeout_s, max(1.0, rem)),
+            low_priority=True,
+        )
+    except OSError as exc:
+        res["ok"] = False
+        res["qt_test_ran"] = True
+        res["qt_test_ok"] = False
+        res["qt_test_elapsed_s"] = round(time.monotonic() - qt_started, 3)
+        res["elapsed_s"] = round(time.monotonic() - started, 3)
+        res["error_tail"] = qt_prefix + _tail_utf8(
+            f"failed to launch {qt_bin.name}: {exc.strerror or type(exc).__name__}",
+            qt_tail_budget,
+        )
+        return res, False
+    qt_oom = is_oom_guarded_result(qt_rc, qt_out, timed_out=qt_to)
+    if (
+        qt_oom
+        and is_host_memory_oom_guarded(qt_rc, qt_out, timed_out=qt_to)
+        and (deadline - time.monotonic()) > 15.0
+    ):
+        logger.warning(
+            "nowallet test_bitcoin-qt hit host-memory OOM-GUARD; waiting for host RAM and retrying once...",
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+            suite_name="nowallet_compile:test_bitcoin-qt (host-mem retry)",
+        )
+        rem_retry = deadline - time.monotonic()
+        if mem_ok and rem_retry > 5.0:
+            try:
+                qt_rc, qt_out, qt_to, _ = _exec_subproc(
+                    [str(qt_bin)],
+                    cwd=worktree_dir,
+                    env=qt_env,
+                    timeout_s=min(unit_timeout_s, max(1.0, rem_retry)),
+                    low_priority=True,
+                )
+            except OSError as exc:
+                qt_rc = -1
+                qt_out = f"failed to launch {qt_bin.name}: {exc.strerror or type(exc).__name__}"
+                qt_to = False
+            qt_oom = is_oom_guarded_result(qt_rc, qt_out, timed_out=qt_to)
+
+    qt_ok = (not qt_to) and (qt_rc == 0)
+    qt_elapsed = round(time.monotonic() - qt_started, 3)
+    res["qt_test_ran"] = True
+    res["qt_test_ok"] = qt_ok
+    res["qt_test_elapsed_s"] = qt_elapsed
+    res["elapsed_s"] = round(time.monotonic() - started, 3)
+    if not qt_ok:
+        res["ok"] = False
+        if qt_to:
+            res["timed_out"] = True
+        if qt_oom:
+            res["oom_guarded"] = True
+        detail = (
+            qt_out
+            if (qt_out and qt_out.strip())
+            else (
+                "nowallet test_bitcoin-qt timed out"
+                if qt_to
+                else f"nowallet test_bitcoin-qt failed (rc={qt_rc})"
+            )
+        )
+        res["error_tail"] = qt_prefix + _tail_utf8(detail, qt_tail_budget)
+    return res, bool(qt_to)
 
 
 def run_gcc_compile(

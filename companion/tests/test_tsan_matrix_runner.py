@@ -62,7 +62,9 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertIn("-DCMAKE_COMPILE_WARNING_AS_ERROR=ON", nw_cmd)
             self.assertIn("-DENABLE_WALLET=OFF", nw_cmd)
             self.assertIn("-DENABLE_IPC=OFF", nw_cmd)
-            self.assertIn("-DBUILD_GUI=OFF", nw_cmd)
+            self.assertIn("-DBUILD_GUI=ON", nw_cmd)
+            self.assertIn("-DBUILD_GUI_TESTS=ON", nw_cmd)
+            self.assertIn("-DWITH_QRENCODE=ON", nw_cmd)
             self.assertIn("-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld", nw_cmd)
 
             gcc_cmd = build_gcc_cmake_configure_cmd(cfg.worktree_dir, cfg.gcc_build_dir, cfg)
@@ -70,6 +72,9 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertIn("-DCMAKE_CXX_COMPILER=g++", gcc_cmd)
             self.assertIn("-DENABLE_WALLET=ON", gcc_cmd)
             self.assertIn("-DENABLE_IPC=ON", gcc_cmd)
+            self.assertIn("-DBUILD_GUI=ON", gcc_cmd)
+            self.assertIn("-DBUILD_GUI_TESTS=ON", gcc_cmd)
+            self.assertIn("-DWITH_QRENCODE=ON", gcc_cmd)
             self.assertFalse(any("fuse-ld=lld" in a for a in gcc_cmd))
 
     def test_run_tsan_verify_dispatch_and_race_failure(self) -> None:
@@ -985,6 +990,259 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertEqual(ct_rss["files_checked"], 0)
             self.assertEqual(tidy_rss_calls, 1)
             m_trss_wait.assert_not_called()
+
+    def test_nowallet_compile_run_qt_tests_pass_fail_missing_and_oom_retry(self) -> None:
+        from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S, OOM_GUARD_RETURN_CODE
+
+        host_oom_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=41): "
+            "host_avail=1600MB dropped below reserve=2048MB\n"
+        )
+        rss_oom_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=42): "
+            "child_rss=29500MB exceeded limit=28672MB\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                tmp_dir=root / "tmp",
+                min_host_free_ram_gb=2,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            qt_bin = cfg.nowallet_build_dir / "bin" / "test_bitcoin-qt"
+
+            # 1. Missing test_bitcoin-qt binary reports graceful failure
+            def fake_build_only(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_only),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="95.0%"),
+            ):
+                res_missing, to_missing = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_missing)
+            self.assertFalse(res_missing["ok"])
+            self.assertTrue(res_missing["qt_test_ran"])
+            self.assertFalse(res_missing["qt_test_ok"])
+            self.assertIn("[nowallet test_bitcoin-qt]", res_missing["error_tail"])
+            self.assertIn("binary not found", res_missing["error_tail"])
+
+            # Create fake binary for execution tests
+            qt_bin.parent.mkdir(parents=True, exist_ok=True)
+            qt_bin.write_text("", encoding="utf-8")
+
+            # 2. Pass path sets QT_QPA_PLATFORM=minimal and records qt_test_* fields
+            seen_qt_envs: list[dict[str, str]] = []
+            seen_qt_cmds: list[list[str]] = []
+
+            def fake_pass_with_qt(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if Path(cmd_list[0]).name.startswith("test_bitcoin-qt"):
+                    seen_qt_cmds.append(cmd_list)
+                    seen_qt_envs.append(dict(env) if env else {})
+                    return 0, "All tests passed.\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_pass_with_qt),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+            ):
+                res_ok, to_ok = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_ok)
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["qt_test_ran"])
+            self.assertTrue(res_ok["qt_test_ok"])
+            self.assertGreaterEqual(res_ok["qt_test_elapsed_s"], 0.0)
+            self.assertEqual(len(seen_qt_cmds), 1)
+            self.assertEqual(seen_qt_envs[0]["QT_QPA_PLATFORM"], "minimal")
+
+            # 3. Runtime failure hard-gates nowallet_compile ok=False
+            def fake_qt_crash(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    return 1, "FAIL! : AppTests::appTests() WalletModel was nullptr\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_crash),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+            ):
+                res_fail, to_fail = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_fail)
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(res_fail["qt_test_ran"])
+            self.assertFalse(res_fail["qt_test_ok"])
+            self.assertIn("[nowallet test_bitcoin-qt]", res_fail["error_tail"])
+            self.assertIn("WalletModel was nullptr", res_fail["error_tail"])
+
+            # 4. Timeout sets timed_out=True and returns timed_out=True
+            def fake_qt_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    return -1, "hang\n", True, 5.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_timeout),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+            ):
+                res_to, to_flag = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertTrue(to_flag)
+            self.assertTrue(res_to["timed_out"])
+            self.assertFalse(res_to["ok"])
+            self.assertTrue(res_to["qt_test_ran"])
+            self.assertFalse(res_to["qt_test_ok"])
+
+            # 5. Host-reserve OOM-GUARD retries once (300s wait cap) and recovers
+            qt_host_calls = 0
+
+            def fake_qt_host_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal qt_host_calls
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    qt_host_calls += 1
+                    if qt_host_calls == 1:
+                        return OOM_GUARD_RETURN_CODE, host_oom_msg, False, 0.2
+                    return 0, "All tests passed.\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_host_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+            ):
+                res_rec, to_rec = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_rec)
+            self.assertTrue(res_rec["ok"])
+            self.assertFalse(res_rec["oom_guarded"])
+            self.assertTrue(res_rec["qt_test_ran"])
+            self.assertTrue(res_rec["qt_test_ok"])
+            self.assertEqual(qt_host_calls, 2)
+            m_wait.assert_called_once()
+            self.assertEqual(m_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            # 6. Solo child_rss OOM-GUARD fails fast without retry
+            qt_rss_calls = 0
+
+            def fake_qt_rss_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal qt_rss_calls
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    qt_rss_calls += 1
+                    return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_rss_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory") as m_wait_rss,
+            ):
+                res_rss, to_rss = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_rss)
+            self.assertFalse(res_rss["ok"])
+            self.assertTrue(res_rss["oom_guarded"])
+            self.assertTrue(res_rss["qt_test_ran"])
+            self.assertFalse(res_rss["qt_test_ok"])
+            self.assertEqual(qt_rss_calls, 1)
+            m_wait_rss.assert_not_called()
+
+            # 7. Huge Qt failure output (> MAX_TAIL_BYTES) preserves [nowallet test_bitcoin-qt] prefix within budget
+            from bitcoin_audit_worker.tsan_matrix_runner import MAX_TAIL_BYTES
+
+            huge_out = "QDEBUG verbose line\n" * 800 + "FINAL_ASSERT_SENTINEL\n"
+
+            def fake_qt_huge_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    return 1, huge_out, False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_huge_fail),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+            ):
+                res_huge, to_huge = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_huge)
+            self.assertFalse(res_huge["ok"])
+            self.assertTrue(res_huge["error_tail"].startswith("[nowallet test_bitcoin-qt]\n"))
+            self.assertIn("FINAL_ASSERT_SENTINEL", res_huge["error_tail"])
+            self.assertLessEqual(len(res_huge["error_tail"].encode("utf-8")), MAX_TAIL_BYTES)
+
+            # 8. Whitespace-only Qt failure output falls back to rc diagnostic instead of blank detail
+            def fake_qt_ws_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    return -11, "   \n  \t\n", False, 0.2
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_ws_fail),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+            ):
+                res_ws, to_ws = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_ws)
+            self.assertFalse(res_ws["ok"])
+            self.assertIn("rc=-11", res_ws["error_tail"])
+
+            # 9. OSError launching test_bitcoin-qt fails gracefully with sanitized error
+            def fake_qt_oserror(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                if Path(cmd[0]).name.startswith("test_bitcoin-qt"):
+                    raise PermissionError(13, "Permission denied", "/secret/path/test_bitcoin-qt")
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_oserror),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="98.0%"),
+            ):
+                res_perm, to_perm = run_nowallet_compile(
+                    cfg.worktree_dir,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                    run_qt_tests=True,
+                )
+            self.assertFalse(to_perm)
+            self.assertFalse(res_perm["ok"])
+            self.assertTrue(res_perm["qt_test_ran"])
+            self.assertFalse(res_perm["qt_test_ok"])
+            self.assertIn("Permission denied", res_perm["error_tail"])
+            self.assertNotIn("/secret/path/", res_perm["error_tail"])
 
 
 if __name__ == "__main__":

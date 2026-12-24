@@ -524,8 +524,20 @@ def format_dynamic_verification(
         u_results = unit_s.get("results")
         u_list = [r for r in u_results if isinstance(r, Mapping)] if isinstance(u_results, Sequence) and not isinstance(u_results, (str, bytes, bytearray)) else []
         u_tag = "TIMED_OUT" if u_to else ("PASS" if u_ok else "FAIL")
+        explicit_targets = [
+            _safe_int(item.get("target_runs", 0))
+            for item in u_list
+            if _safe_int(item.get("target_runs", 0)) > 0
+        ]
+        mixed_targets = bool(explicit_targets) and min(explicit_targets) != max(explicit_targets)
+        if mixed_targets:
+            u_runs_label = f"{min(explicit_targets)}-{max(explicit_targets)}x"
+        elif explicit_targets and len(explicit_targets) == len(u_list):
+            u_runs_label = f"{explicit_targets[0]}x"
+        else:
+            u_runs_label = f"{u_runs}x"
         lines.append(
-            f"- **unit_stress**: `{u_tag}` ({u_runs}x across {len(u_list)} suite(s), {u_elapsed:.1f}s)"
+            f"- **unit_stress**: `{u_tag}` ({u_runs_label} across {len(u_list)} suite(s), {u_elapsed:.1f}s)"
         )
         for item in u_list:
             sname = str(item.get("suite") or "unknown")
@@ -535,8 +547,10 @@ def format_dynamic_verification(
             if ifail > 0 or not u_ok:
                 lines.append(f"  - `{sname}`: {ipass}/{iruns} passed, {ifail} failed")
                 _append_tail(f"`{sname}` failure tail", item.get("failure_tail"))
+            elif mixed_targets:
+                lines.append(f"  - `{sname}`: {ipass}/{iruns} passed")
         suite_word = "suite" if len(u_list) == 1 else "suites"
-        summary_bits.append(f"unit {u_runs}x ({len(u_list)} {suite_word})" + (" (TIMEOUT)" if u_to else ""))
+        summary_bits.append(f"unit {u_runs_label} ({len(u_list)} {suite_word})" + (" (TIMEOUT)" if u_to else ""))
 
     func_all = _as_opt_mapping(suites_map.get("functional_all"))
     if func_all and bool(func_all.get("ran", False)):
@@ -759,14 +773,36 @@ def format_dynamic_verification(
     if nw and bool(nw.get("ran", False)):
         nw_ok = bool(nw.get("ok", False))
         nw_to = bool(nw.get("timed_out", False))
+        nw_oom = bool(nw.get("oom_guarded", False)) or "[OOM-GUARD]" in str(
+            nw.get("error_tail") or ""
+        )
         nw_elapsed = _safe_float(nw.get("elapsed_s", 0.0))
         nw_ccache = str(nw.get("ccache_hit_rate") or "").strip()
-        nw_tag = "TIMED_OUT" if nw_to else ("PASS" if nw_ok else "FAIL")
+        nw_qt_ran = bool(nw.get("qt_test_ran", False))
+        nw_qt_ok = bool(nw.get("qt_test_ok", False))
+        nw_tag = "TIMED_OUT" if nw_to else ("PASS" if nw_ok else ("OOM-GUARD" if nw_oom else "FAIL"))
         ccache_note = f", ccache_hit={nw_ccache}" if nw_ccache else ""
-        lines.append(f"- **nowallet_compile**: `{nw_tag}` ({nw_elapsed:.1f}s{ccache_note})")
+        qt_note = ""
+        if nw_qt_ran:
+            qt_tag = (
+                "PASS"
+                if nw_qt_ok
+                else ("TIMED_OUT" if nw_to else ("OOM-GUARD" if nw_oom else "FAIL"))
+            )
+            qt_note = f", qt_test={qt_tag}"
+        lines.append(f"- **nowallet_compile**: `{nw_tag}` ({nw_elapsed:.1f}s{ccache_note}{qt_note})")
         if not nw_ok or nw_to:
             _append_tail("nowallet_compile error tail", nw.get("error_tail"))
-        summary_bits.append(f"nowallet {'TIMEOUT' if nw_to else ('ok' if nw_ok else 'FAIL')}")
+        nw_sum_status = "TIMEOUT" if nw_to else ("ok" if nw_ok else ("OOM-GUARD" if nw_oom else "FAIL"))
+        if nw_qt_ran:
+            qt_sum = (
+                "ok"
+                if nw_qt_ok
+                else ("TIMEOUT" if nw_to else ("OOM-GUARD" if nw_oom else "FAIL"))
+            )
+            summary_bits.append(f"nowallet {nw_sum_status} (qt test {qt_sum})")
+        else:
+            summary_bits.append(f"nowallet {nw_sum_status}")
 
     gc = _as_opt_mapping(suites_map.get("gcc_compile"))
     if gc and bool(gc.get("ran", False)):

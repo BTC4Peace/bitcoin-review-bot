@@ -746,6 +746,118 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("bugprone-use-after-move", dyn_md)
         self.assertIn("tsan ctest 99/100", dyn_sum)
 
+        # Qt-aware formatting: nowallet qt_test ok/fail/timeout + mixed 5-10x unit_stress
+        qt_ok_job = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 40.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 12.0, "ccache_hit_rate": "98.0%"},
+            "suites": {
+                "nowallet_compile": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 15.0,
+                    "ccache_hit_rate": "96.0%",
+                    "qt_test_ran": True,
+                    "qt_test_ok": True,
+                    "qt_test_elapsed_s": 0.5,
+                    "error_tail": "",
+                },
+                "unit_stress": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "runs_per_suite": 5,
+                    "elapsed_s": 8.0,
+                    "results": [
+                        {"suite": "mempool_tests", "ok": True, "target_runs": 5, "runs": 5, "passed": 5, "failed": 0},
+                        {"suite": "test_bitcoin-qt", "ok": True, "target_runs": 10, "runs": 10, "passed": 10, "failed": 0},
+                    ],
+                },
+            },
+        }
+        qt_ok_md, qt_ok_sum = format_dynamic_verification(qt_ok_job, max_bytes=12_000)
+        self.assertIn("**nowallet_compile**: `PASS` (15.0s, ccache_hit=96.0%, qt_test=PASS)", qt_ok_md)
+        self.assertIn("nowallet ok (qt test ok)", qt_ok_sum)
+        self.assertIn("**unit_stress**: `PASS` (5-10x across 2 suite(s), 8.0s)", qt_ok_md)
+        self.assertIn("`mempool_tests`: 5/5 passed", qt_ok_md)
+        self.assertIn("`test_bitcoin-qt`: 10/10 passed", qt_ok_md)
+        self.assertIn("unit 5-10x (2 suites)", qt_ok_sum)
+
+        qt_fail_job = {
+            "status": "completed",
+            "all_passed": False,
+            "elapsed_s": 30.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 10.0},
+            "suites": {
+                "nowallet_compile": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "elapsed_s": 14.0,
+                    "qt_test_ran": True,
+                    "qt_test_ok": False,
+                    "qt_test_elapsed_s": 0.6,
+                    "error_tail": "[nowallet test_bitcoin-qt]\nFAIL! : AppTests::appTests() nullptr",
+                },
+                "unit_stress": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": True,
+                    "runs_per_suite": 5,
+                    "elapsed_s": 6.0,
+                    "results": [
+                        {"suite": "mempool_tests", "ok": True, "runs": 5, "passed": 5, "failed": 0},
+                        {"suite": "wallet_tests", "ok": False, "runs": 1, "passed": 0, "failed": 1, "failure_tail": "timeout"},
+                    ],
+                },
+            },
+        }
+        qt_fail_md, qt_fail_sum = format_dynamic_verification(qt_fail_job, max_bytes=12_000)
+        self.assertIn("**nowallet_compile**: `FAIL` (14.0s, qt_test=FAIL)", qt_fail_md)
+        self.assertIn("[nowallet test_bitcoin-qt]", qt_fail_md)
+        self.assertIn("nowallet FAIL (qt test FAIL)", qt_fail_sum)
+        # Legacy unit_stress payload without target_runs keeps uniform runs_per_suite label (not 1-5x)
+        self.assertIn("**unit_stress**: `TIMED_OUT` (5x across 2 suite(s), 6.0s)", qt_fail_md)
+        self.assertIn("unit 5x (2 suites) (TIMEOUT)", qt_fail_sum)
+
+        # OOM-GUARD during nowallet test_bitcoin-qt renders OOM-GUARD (not FAIL), and uniform explicit target_runs wins
+        qt_oom_job = {
+            "status": "completed",
+            "all_passed": False,
+            "elapsed_s": 25.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 10.0},
+            "suites": {
+                "nowallet_compile": {
+                    "ran": True,
+                    "ok": False,
+                    "timed_out": False,
+                    "oom_guarded": True,
+                    "elapsed_s": 12.0,
+                    "qt_test_ran": True,
+                    "qt_test_ok": False,
+                    "qt_test_elapsed_s": 0.4,
+                    "error_tail": "[nowallet test_bitcoin-qt]\n[OOM-GUARD] host_avail=1200MB dropped below reserve=4096MB",
+                },
+                "unit_stress": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "runs_per_suite": 5,
+                    "elapsed_s": 3.0,
+                    "results": [
+                        {"suite": "test_bitcoin-qt", "ok": True, "target_runs": 10, "runs": 10, "passed": 10, "failed": 0},
+                    ],
+                },
+            },
+        }
+        qt_oom_md, qt_oom_sum = format_dynamic_verification(qt_oom_job, max_bytes=12_000)
+        self.assertIn("**nowallet_compile**: `OOM-GUARD` (12.0s, qt_test=OOM-GUARD)", qt_oom_md)
+        self.assertIn("nowallet OOM-GUARD (qt test OOM-GUARD)", qt_oom_sum)
+        self.assertIn("**unit_stress**: `PASS` (10x across 1 suite(s), 3.0s)", qt_oom_md)
+        self.assertIn("unit 10x (1 suite)", qt_oom_sum)
+
         mut_md = format_mutation_testing(phase3_job, max_bytes=12_000)
         self.assertIn("score=89.5%", mut_md)
         self.assertIn("Mutant #17", mut_md)

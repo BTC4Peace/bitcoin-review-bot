@@ -452,6 +452,8 @@ def format_credit_report(
 
 _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
 _PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
+_QT_UNIT_PATH_RE = re.compile(r"^src/qt/test/.+\.(?:cpp|h|hpp|hh|cc|cxx)$", re.IGNORECASE)
+_QT_LOCALE_TS_RE = re.compile(r"^src/qt/locale/.+\.ts$")
 
 
 _NON_BUILD_CONFIG_FILES = frozenset(
@@ -500,9 +502,14 @@ def _is_contrib_code_or_build(path: str) -> bool:
 def _is_non_code_doc(path: str) -> bool:
     lowered = path.lower()
     name = path.rsplit("/", 1)[-1]
-    if path.startswith(("doc/", ".github/", "test/lint/", "ci/")):
+    if path.startswith(("doc/", ".github/", "test/lint/", "ci/", "depends/")):
         return True
-    if path.startswith("src/qt/locale/") and path.endswith(".ts"):
+    if (
+        path.startswith(("share/examples/", "share/pixmaps/", "share/qt/"))
+        or path == "share/setup.nsi.in"
+    ):
+        return True
+    if _QT_LOCALE_TS_RE.fullmatch(path):
         return True
     if lowered.endswith(".md"):
         return True
@@ -517,6 +524,12 @@ def _is_non_code_doc(path: str) -> bool:
             return False
         return True
     return False
+
+
+def _is_qt_code_path(path: str) -> bool:
+    if _is_non_code_doc(path):
+        return False
+    return path.startswith("src/qt/") or path == "src/init/bitcoin-qt.cpp"
 
 
 def _is_standalone_functional_py(path: str) -> bool:
@@ -625,6 +638,17 @@ def select_dynamic_suites(
         )
         return tuple(s for s in selected if s in allowed)
 
+    # Dedicated qt_only path (checked BEFORE has_prod_cpp_changes so pure src/qt/
+    # production edits route cleanly without wasting non-GUI suites).
+    if all(_is_qt_code_path(p) for p in code_files):
+        selected = []
+        if has_py_files:
+            selected.append("lint_check")
+        selected.extend(
+            ("ctest_all", "unit_stress", "clang_tidy", "nowallet_compile", "gcc_compile")
+        )
+        return tuple(s for s in selected if s in allowed)
+
     if not has_prod_cpp_changes:
         if all(_is_standalone_functional_py(p) for p in code_files):
             selected = ["lint_check", "flake_stress"]
@@ -645,8 +669,10 @@ def select_dynamic_suites(
             selected = ["fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "clang_tidy"]
             return tuple(s for s in selected if s in allowed)
 
-        if all(_PURE_UNIT_CPP_RE.fullmatch(p) for p in code_files):
+        if all(_PURE_UNIT_CPP_RE.fullmatch(p) or _QT_UNIT_PATH_RE.fullmatch(p) for p in code_files):
             selected = ["ctest_all", "unit_stress", "tsan_verify", "clang_tidy"]
+            if any(_QT_UNIT_PATH_RE.fullmatch(p) for p in code_files):
+                selected.extend(("nowallet_compile", "gcc_compile"))
             return tuple(s for s in selected if s in allowed)
 
     # Row 6: Production C++ / headers / build files / fuzz util or headers / unknown / has_prod_cpp_changes
@@ -654,7 +680,8 @@ def select_dynamic_suites(
     if has_py_files:
         selected.append("lint_check")
     selected.extend(("ctest_all", "bench_sanity"))
-    if any(_PURE_UNIT_CPP_RE.fullmatch(p) for p in norm_files) or has_candidate_unit:
+    has_qt_code = any(_is_qt_code_path(p) for p in code_files)
+    if any(_PURE_UNIT_CPP_RE.fullmatch(p) for p in norm_files) or has_qt_code or has_candidate_unit:
         selected.append("unit_stress")
     selected.append("functional_all")
     if any(_is_standalone_functional_py(p) for p in norm_files) or has_candidate_func:

@@ -1204,18 +1204,104 @@ class PipelineTests(unittest.TestCase):
             ),
             ("ctest_all", "unit_stress", "tsan_verify", "clang_tidy"),
         )
-        # Fuzz util/headers & qt non-_tests.cpp still classify as Row 6
+        # Fuzz util/headers & non-Qt test/util still classify as Row 6
         for row6_file in (
             "src/test/fuzz/util/mempool.cpp",
             "src/test/fuzz/util/foo_tests.cpp",
             "src/test/util/tx_tests.cpp",
-            "src/qt/test/wallettests.cpp",
+            "src/init/bitcoin-gui.cpp",
         ):
             self.assertIn(
                 "mutation_test",
                 select_dynamic_suites([row6_file], has_prod_cpp_changes=False, configured_suites=all_p3),
                 msg=row6_file,
             )
+        # Dedicated qt_only path: pure non-locale src/qt/ & src/init/bitcoin-qt.cpp PRs
+        expected_qt_only = (
+            "ctest_all",
+            "unit_stress",
+            "clang_tidy",
+            "nowallet_compile",
+            "gcc_compile",
+        )
+        for qt_files, prod_flag in (
+            (["src/qt/test/wallettests.cpp"], False),
+            (["src/qt/test/apptests.h", "src/qt/test/test_main.cpp"], False),
+            (["src/qt/test/CMakeLists.txt"], False),
+            (["src/qt/sendcoinsdialog.cpp"], True),
+            (["src/qt/sendcoinsdialog.cpp", "src/qt/locale/bitcoin_en.ts", "doc/gui.md"], True),
+            (["src/qt/bitcoingui.cpp", "share/qt/Info.plist.in", "share/pixmaps/bitcoin.ico"], True),
+            (["src/qt/forms/sendcoinsdialog.ui"], False),
+            (["src/init/bitcoin-qt.cpp"], True),
+        ):
+            self.assertEqual(
+                select_dynamic_suites(
+                    qt_files,
+                    has_prod_cpp_changes=prod_flag,
+                    configured_suites=all_p3,
+                ),
+                expected_qt_only,
+                msg=f"{qt_files} prod={prod_flag}",
+            )
+        # Pure src/qt/ + .py doc/lint file includes lint_check alongside qt_only suites
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/qt/sendcoinsdialog.cpp", "test/lint/lint-qt.py"],
+                has_prod_cpp_changes=True,
+                configured_suites=(*all_p3, "lint_check", "bench_sanity"),
+            ),
+            ("lint_check", *expected_qt_only),
+        )
+        # Pure Qt locale .ts, src/qt/README.md, share/qt/*, share/pixmaps/*, depends/* remain docs (no C++ suites)
+        for qt_doc in (
+            "src/qt/locale/bitcoin_en.ts",
+            "src/qt/README.md",
+            "share/qt/Info.plist.in",
+            "share/pixmaps/bitcoin.ico",
+            "depends/README.md",
+        ):
+            self.assertEqual(
+                select_dynamic_suites([qt_doc], has_prod_cpp_changes=False, configured_suites=all_p3),
+                (),
+                msg=qt_doc,
+            )
+        # Mixed Boost + Qt unit tests stay unit_only AND add nowallet_compile + gcc_compile
+        self.assertEqual(
+            select_dynamic_suites(
+                ["src/test/mempool_tests.cpp", "src/qt/test/wallettests.cpp"],
+                has_prod_cpp_changes=False,
+                configured_suites=all_p3,
+            ),
+            ("ctest_all", "unit_stress", "tsan_verify", "clang_tidy", "nowallet_compile", "gcc_compile"),
+        )
+        # src/qt/test/CMakeLists.txt + Boost unit test must stay full (NOT unit_only)
+        cmake_mixed = select_dynamic_suites(
+            ["src/qt/test/CMakeLists.txt", "src/test/mempool_tests.cpp"],
+            has_prod_cpp_changes=False,
+            configured_suites=all_p3,
+        )
+        self.assertIn("mutation_test", cmake_mixed)
+        self.assertIn("unit_stress", cmake_mixed)
+        # Mixed src/qt/ + non-Qt prod file stays full AND requests unit_stress even without candidate_unit_tests
+        mixed_qt_full = select_dynamic_suites(
+            ["src/qt/sendcoinsdialog.cpp", "src/validation.cpp"],
+            has_prod_cpp_changes=True,
+            candidate_unit_tests=(),
+            configured_suites=all_p3,
+        )
+        self.assertIn("unit_stress", mixed_qt_full)
+        self.assertIn("mutation_test", mixed_qt_full)
+        self.assertIn("nowallet_compile", mixed_qt_full)
+        self.assertIn("gcc_compile", mixed_qt_full)
+        # Mixed src/qt/locale/*.ts + non-Qt prod file does NOT falsely trigger unit_stress
+        mixed_locale_full = select_dynamic_suites(
+            ["src/qt/locale/bitcoin_en.ts", "src/validation.cpp"],
+            has_prod_cpp_changes=True,
+            candidate_unit_tests=(),
+            configured_suites=all_p3,
+        )
+        self.assertNotIn("unit_stress", mixed_locale_full)
+        self.assertIn("mutation_test", mixed_locale_full)
         # Row 6 with prod C++ changes enables all Phase 3 suites
         self.assertEqual(
             select_dynamic_suites(

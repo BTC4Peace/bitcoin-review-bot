@@ -110,7 +110,7 @@ _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
 _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
 _PURE_UNIT_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/[^/]+_tests\.cpp$")
-_QT_UNIT_CPP_RE = re.compile(r"^src/qt/test/[^/]+_tests\.cpp$")
+_QT_UNIT_CPP_RE = re.compile(r"^src/qt/test/.+\.(?:cpp|h|hpp|hh|cc|cxx)$", re.IGNORECASE)
 _QT_LOCALE_TS_RE = re.compile(r"^src/qt/locale/.+\.ts$")
 _DBCRASH_RELEVANT_PREFIXES = (
     "src/dbwrapper",
@@ -207,6 +207,7 @@ class DynamicConfig:
     ctest_jobs: int = 8
     ctest_timeout_s: float = 1200.0
     unit_runs: int = 5
+    qt_direct_unit_runs: int = 10
     unit_timeout_s: float = 300.0
     functional_jobs: int = 6
     functional_timeout_factor: int = 2
@@ -1401,6 +1402,12 @@ def _is_doc_or_non_code_path(path: str) -> bool:
     return False
 
 
+def _is_qt_code_path(path: str) -> bool:
+    if _is_doc_or_non_code_path(path):
+        return False
+    return path.startswith("src/qt/") or path == "src/init/bitcoin-qt.cpp"
+
+
 def _is_standalone_functional_py(path: str) -> bool:
     if not path.startswith("test/functional/") or not path.endswith(".py"):
         return False
@@ -1455,7 +1462,7 @@ def classify_changed_files(
     """Classify PR changed files into one of the Strict Skip Matrix change classes.
 
     Returns one of:
-      "empty", "docs", "functional_only", "framework_or_util",
+      "empty", "docs", "qt_only", "functional_only", "framework_or_util",
       "fuzz_only", "unit_only", "full".
     """
     _ = has_patch  # Kept for signature compatibility; target-base patches classify by changed_files.
@@ -1466,17 +1473,20 @@ def classify_changed_files(
     if not norm_files:
         return "full" if has_prod_cpp_changes else "empty"
 
-    if has_prod_cpp_changes:
-        return "full"
-
     code_files = [p for p in norm_files if not _is_doc_or_non_code_path(p)]
     if not code_files:
-        return "docs"
+        return "full" if has_prod_cpp_changes else "docs"
+
+    if all(_is_qt_code_path(p) for p in code_files):
+        return "qt_only"
+
+    if has_prod_cpp_changes:
+        return "full"
 
     if all(_PURE_FUZZ_CPP_RE.fullmatch(p) for p in code_files):
         return "fuzz_only"
 
-    if all(_PURE_UNIT_CPP_RE.fullmatch(p) for p in code_files):
+    if all(_PURE_UNIT_CPP_RE.fullmatch(p) or _QT_UNIT_CPP_RE.fullmatch(p) for p in code_files):
         return "unit_only"
 
     if not any(_touches_build_or_prod(p) for p in code_files):
@@ -3008,12 +3018,23 @@ class DynamicRunner:
         boost_suites: list[str] = []
         seen_suites: set[str] = set()
         run_qt_tests = False
+        direct_qt_test_edit = False
         used_candidates = False
+        norm_changed = [
+            rel
+            for raw_rel in changed_files
+            if (rel := _normalize_rel_path(raw_rel))
+        ]
 
-        for rel in changed_files:
+        for rel in norm_changed:
             if _QT_UNIT_CPP_RE.fullmatch(rel):
-                if (worktree_dir / rel).exists():
-                    run_qt_tests = True
+                run_qt_tests = True
+                direct_qt_test_edit = True
+                continue
+            if _is_qt_code_path(rel):
+                run_qt_tests = True
+                if rel.startswith("src/qt/test/"):
+                    direct_qt_test_edit = True
                 continue
             if _PURE_UNIT_CPP_RE.fullmatch(rel):
                 cpp_path = worktree_dir / rel
@@ -3023,7 +3044,11 @@ class DynamicRunner:
                             seen_suites.add(suite_name)
                             boost_suites.append(suite_name)
 
-        if not boost_suites and not run_qt_tests and candidate_unit_tests:
+        has_non_qt_code = any(
+            not _is_doc_or_non_code_path(rel) and not _is_qt_code_path(rel)
+            for rel in norm_changed
+        )
+        if not boost_suites and (not run_qt_tests or has_non_qt_code) and candidate_unit_tests:
             for cand in candidate_unit_tests:
                 sname = str(cand or "").strip()
                 if (
@@ -3057,10 +3082,15 @@ class DynamicRunner:
 
         started = time.monotonic()
         test_bitcoin_bin = _resolve_binary(self.config.build_dir / "bin" / "test_bitcoin")
-        lsan_ok = probe_lsan_supported(test_bitcoin_bin, worktree_dir, self.config)
+        lsan_ok = probe_lsan_supported(test_bitcoin_bin, worktree_dir, self.config) if boost_suites else False
         env_unit = build_sanitizer_env(worktree_dir, self.config, detect_leaks=lsan_ok)
         env_qt = build_sanitizer_env(worktree_dir, self.config, detect_leaks=False)
-        runs_target = min(self.config.unit_runs, 5) if used_candidates else self.config.unit_runs
+        boost_runs_target = min(self.config.unit_runs, 5) if used_candidates else self.config.unit_runs
+        qt_runs_target = (
+            max(self.config.unit_runs, self.config.qt_direct_unit_runs)
+            if direct_qt_test_edit
+            else min(self.config.unit_runs, 5)
+        )
         results: list[dict[str, Any]] = []
         any_timeout = False
         any_oom = False
@@ -3075,7 +3105,7 @@ class DynamicRunner:
             suite_to = False
             suite_oom = False
             oom_retries_used = 0
-            while runs_done < runs_target:
+            while runs_done < boost_runs_target:
                 rem = self._remaining_s(deadline)
                 if rem <= 0:
                     any_timeout = True
@@ -3092,12 +3122,22 @@ class DynamicRunner:
                     "--",
                     "-printtoconsole=1",
                 ]
-                rc, out, timed_out, _ = _run_subprocess(
-                    cmd,
-                    cwd=worktree_dir,
-                    env=env_unit,
-                    timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
-                )
+                try:
+                    rc, out, timed_out, _ = _run_subprocess(
+                        cmd,
+                        cwd=worktree_dir,
+                        env=env_unit,
+                        timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
+                    )
+                except OSError as exc:
+                    runs_done += 1
+                    failed_cnt += 1
+                    non_oom_failures += 1
+                    tail = _tail_utf8(
+                        f"failed to launch {test_bitcoin_bin.name}: {exc.strerror or type(exc).__name__}",
+                        MAX_TAIL_BYTES,
+                    )
+                    break
                 if timed_out:
                     runs_done += 1
                     any_timeout = True
@@ -3143,13 +3183,14 @@ class DynamicRunner:
                     failed_cnt += 1
                     non_oom_failures += 1
                     tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
-            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == runs_target)
+            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == boost_runs_target)
             results.append(
                 {
                     "suite": suite,
                     "ok": suite_ok,
                     "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
                     "timed_out": bool(suite_to),
+                    "target_runs": boost_runs_target,
                     "runs": runs_done,
                     "passed": passed_cnt,
                     "failed": failed_cnt,
@@ -3171,7 +3212,7 @@ class DynamicRunner:
             suite_to = False
             suite_oom = False
             oom_retries_used = 0
-            while runs_done < runs_target:
+            while runs_done < qt_runs_target:
                 rem = self._remaining_s(deadline)
                 if rem <= 0:
                     any_timeout = True
@@ -3180,12 +3221,22 @@ class DynamicRunner:
                     runs_done += 1
                     tail = _tail_utf8("overall timeout exceeded during test_bitcoin-qt", MAX_TAIL_BYTES)
                     break
-                rc, out, timed_out, _ = _run_subprocess(
-                    [str(test_qt_bin)],
-                    cwd=worktree_dir,
-                    env=env_qt,
-                    timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
-                )
+                try:
+                    rc, out, timed_out, _ = _run_subprocess(
+                        [str(test_qt_bin)],
+                        cwd=worktree_dir,
+                        env=env_qt,
+                        timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
+                    )
+                except OSError as exc:
+                    runs_done += 1
+                    failed_cnt += 1
+                    non_oom_failures += 1
+                    tail = _tail_utf8(
+                        f"failed to launch {test_qt_bin.name}: {exc.strerror or type(exc).__name__}",
+                        MAX_TAIL_BYTES,
+                    )
+                    break
                 if timed_out:
                     runs_done += 1
                     any_timeout = True
@@ -3227,13 +3278,14 @@ class DynamicRunner:
                     failed_cnt += 1
                     non_oom_failures += 1
                     tail = _tail_utf8(out, MAX_TAIL_BYTES)
-            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == runs_target)
+            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == qt_runs_target)
             results.append(
                 {
                     "suite": "test_bitcoin-qt",
                     "ok": suite_ok,
                     "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
                     "timed_out": bool(suite_to),
+                    "target_runs": qt_runs_target,
                     "runs": runs_done,
                     "passed": passed_cnt,
                     "failed": failed_cnt,
@@ -3246,14 +3298,15 @@ class DynamicRunner:
             (not any_timeout)
             and (not any_oom)
             and bool(results)
-            and all(r["failed"] == 0 and r["runs"] == runs_target for r in results)
+            and all(r["failed"] == 0 and r["runs"] == r["target_runs"] for r in results)
         )
+        runs_per_suite = qt_runs_target if (run_qt_tests and not boost_suites) else boost_runs_target
         return (
             {
                 "ran": True,
                 "ok": ok,
                 "oom_guarded": bool(any_oom and not ok),
-                "runs_per_suite": runs_target,
+                "runs_per_suite": runs_per_suite,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "timed_out": any_timeout,
                 "results": results,
@@ -4766,9 +4819,10 @@ class DynamicRunner:
             draft_compile_check=False,
             has_patch=False,
         )
+        has_qt_code = any(_is_qt_code_path(p) for p in norm_changed)
         is_pure_comment_only_pr = (
             (not is_draft_compile)
-            and change_class in ("full", "fuzz_only", "unit_only")
+            and change_class in ("full", "fuzz_only", "unit_only", "qt_only")
             and _is_pure_comment_only_cpp_pr(
                 wt,
                 base_sha,
@@ -4920,13 +4974,21 @@ class DynamicRunner:
         want_nowallet = (
             "nowallet_compile" in requested_set
             and self.config.compile_matrix_enabled
-            and (is_draft_compile or change_class == "full")
+            and (
+                is_draft_compile
+                or change_class in ("full", "qt_only")
+                or (change_class == "unit_only" and has_qt_code)
+            )
             and not is_pure_comment_only_pr
         )
         want_gcc = (
             "gcc_compile" in requested_set
             and self.config.compile_matrix_enabled
-            and (is_draft_compile or change_class == "full")
+            and (
+                is_draft_compile
+                or change_class in ("full", "qt_only")
+                or (change_class == "unit_only" and has_qt_code)
+            )
             and not is_pure_comment_only_pr
         )
         any_timeout = bool(build_timed_out)
@@ -4937,10 +4999,35 @@ class DynamicRunner:
 
         nw_to = False
         if want_nowallet and not any_timeout:
-            _notify("suite_start", "nowallet_compile", "building ENABLE_WALLET=OFF")
-            nw_res, nw_to = tsan_matrix_runner.run_nowallet_compile(wt, self.config, deadline=deadline)
+            run_nw_qt = (not is_draft_compile) and (not is_pure_comment_only_pr) and has_qt_code
+            _notify(
+                "suite_start",
+                "nowallet_compile",
+                "building ENABLE_WALLET=OFF + test_bitcoin-qt" if run_nw_qt else "building ENABLE_WALLET=OFF",
+            )
+            nw_res, nw_to = tsan_matrix_runner.run_nowallet_compile(
+                wt,
+                self.config,
+                deadline=deadline,
+                run_qt_tests=run_nw_qt,
+            )
             suite_results["nowallet_compile"] = nw_res
-            _log_suite_done("nowallet_compile", nw_res)
+            nw_qt_status = (
+                "OK"
+                if nw_res.get("qt_test_ok")
+                else (
+                    "TIMEOUT"
+                    if nw_res.get("timed_out")
+                    else ("OOM-GUARD" if nw_res.get("oom_guarded") else "FAIL")
+                )
+            )
+            nw_qt_elapsed = float(nw_res.get("qt_test_elapsed_s", 0.0) or 0.0)
+            nw_detail = (
+                f"qt_test={nw_qt_status} ({nw_qt_elapsed:.1f}s)"
+                if nw_res.get("qt_test_ran")
+                else ""
+            )
+            _log_suite_done("nowallet_compile", nw_res, nw_detail)
             if nw_to:
                 any_timeout = True
 
@@ -4985,7 +5072,7 @@ class DynamicRunner:
         want_tidy = (
             "clang_tidy" in requested_set
             and self.config.clang_tidy_enabled
-            and change_class in ("fuzz_only", "unit_only", "full")
+            and change_class in ("fuzz_only", "unit_only", "qt_only", "full")
         )
         if want_tidy and self._remaining_s(deadline) > 0:
             _notify("suite_start", "clang_tidy", "scanning diff")
@@ -5023,13 +5110,13 @@ class DynamicRunner:
             "ctest_all" in requested_set
             and not is_pure_comment_only_pr
             and (
-                change_class in ("unit_only", "full")
+                change_class in ("unit_only", "qt_only", "full")
                 or (change_class == "framework_or_util" and any(p.startswith("test/util/") for p in norm_changed))
                 or (is_draft_compile and change_class in ("empty", "docs") and has_prod_cpp_changes)
             )
         )
         want_bench = "bench_sanity" in requested_set and change_class == "full" and not is_pure_comment_only_pr
-        want_unit = "unit_stress" in requested_set and change_class in ("unit_only", "full") and not is_pure_comment_only_pr
+        want_unit = "unit_stress" in requested_set and change_class in ("unit_only", "qt_only", "full") and not is_pure_comment_only_pr
         want_func = "functional_all" in requested_set and change_class in ("framework_or_util", "full") and not is_pure_comment_only_pr
         want_flake = (
             "flake_stress" in requested_set
@@ -5095,7 +5182,27 @@ class DynamicRunner:
                     any_timeout = True
 
             if want_unit and self._remaining_s(deadline) > 0:
-                _notify("suite_start", "unit_stress", f"runs={self.config.unit_runs}")
+                has_direct_qt_test = any(
+                    _QT_UNIT_CPP_RE.fullmatch(p)
+                    or (p.startswith("src/qt/test/") and _is_qt_code_path(p))
+                    for p in norm_changed
+                )
+                has_non_qt_unit_code = any(
+                    not _is_doc_or_non_code_path(p) and not _is_qt_code_path(p)
+                    for p in norm_changed
+                )
+                if has_direct_qt_test:
+                    qt_start_runs = max(self.config.unit_runs, self.config.qt_direct_unit_runs)
+                    if has_non_qt_unit_code and qt_start_runs != self.config.unit_runs:
+                        unit_start_detail = (
+                            f"runs={min(self.config.unit_runs, qt_start_runs)}"
+                            f"-{max(self.config.unit_runs, qt_start_runs)}"
+                        )
+                    else:
+                        unit_start_detail = f"runs={qt_start_runs}"
+                else:
+                    unit_start_detail = f"runs={self.config.unit_runs}"
+                _notify("suite_start", "unit_stress", unit_start_detail)
                 unit_res, unit_to = self._run_unit_stress(
                     wt,
                     norm_changed,
