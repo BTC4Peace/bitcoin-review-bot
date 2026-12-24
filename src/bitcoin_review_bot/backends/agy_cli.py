@@ -41,7 +41,317 @@ AGY_MAX_INLINE_PROMPT_BYTES = 24_000
 _AGY_EMPTY_RESPONSE_MAX_RETRIES = 1
 _AGY_EMPTY_RESPONSE_RETRY_DELAY_S = 1.5
 _AGY_EMPTY_RESPONSE_MIN_REMAINING_S = 5.0
+_AGY_TRANSIENT_RETRY_DELAYS_S: tuple[float, ...] = (15.0, 45.0, 120.0)
+_AGY_TRANSIENT_MIN_REMAINING_S: float = 30.0
 _AGY_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_AGY_PERMANENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "UNAUTHENTICATED",
+        "PERMISSION_DENIED",
+        "INVALID_ARGUMENT",
+        "FAILED_PRECONDITION",
+        "NOT_FOUND",
+        "OUT_OF_RANGE",
+        "UNIMPLEMENTED",
+    }
+)
+_AGY_PERMANENT_ERROR_CODES: frozenset[int] = frozenset({3, 5, 7, 9, 11, 12, 16})
+_AGY_PERMANENT_HTTP_CODES: frozenset[int] = frozenset({400, 401, 402, 403, 404})
+_AGY_TRANSIENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "UNAVAILABLE",
+        "DEADLINE_EXCEEDED",
+        "ABORTED",
+    }
+)
+_AGY_TRANSIENT_ERROR_CODES: frozenset[int] = frozenset({4, 10, 14})
+_AGY_TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({502, 503, 504})
+_AGY_PERMANENT_ERROR_RE = re.compile(
+    r"(?:"
+    r"unauthenticated|unauthorized|permission[\s_-]+denied|forbidden|"
+    r"invalid[\s_-]+api[\s_-]+key|login[\s_-]+required|not[\s_-]+logged[\s_-]+in|"
+    r"re-?authenticate|quota[\s_-]+exhausted|quota[\s_-]+exceeded|quota[\s_-]+limit|"
+    r"insufficient[\s_-]+quota|model[\s_-]+quota|out[\s_-]+of[\s_-]+credits|"
+    r"credit[\s_-]+balance|credits[\s_-]+exhausted|payment[\s_-]+required|"
+    r"resets[\s_-]+in|resets[\s_-]+at|"
+    r"model[\s_-]+not[\s_-]+found|unknown[\s_-]+model|unsupported[\s_-]+model|"
+    r"context[\s_-]+length[\s_-]+exceeded|maximum[\s_-]+context[\s_-]+length|"
+    r"invalid[\s_-]+argument|bad[\s_-]+request"
+    r")",
+    re.IGNORECASE,
+)
+_AGY_TRANSIENT_ERROR_RE = re.compile(
+    r"(?:"
+    r"dial\s+tcp|no\s+such\s+host|temporary\s+failure\s+in\s+name\s+resolution|"
+    r"name\s+or\s+service\s+not\s+known|i/o\s+timeout|connection\s+reset|"
+    r"connection\s+refused|connection\s+closed|broken\s+pipe|unexpected\s+eof|"
+    r"tls\s+handshake\s+timeout|network\s+issue\s+connecting\s+to\s+the\s+server|"
+    r"http2:\s*client\s+connection\s+lost|rst_stream|"
+    r"502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|"
+    r"upstream\s+connect\s+error|service\s+unavailable|temporarily\s+unavailable|"
+    r"overloaded"
+    r")",
+    re.IGNORECASE,
+)
+_AGY_ERROR_META_KEYS: tuple[str, ...] = (
+    "status",
+    "error_code",
+    "code",
+    "http_status",
+    "status_code",
+    "retryable",
+    "short_error",
+    "message",
+    "detail",
+    "details",
+    "reason",
+)
+
+
+def _extract_agy_error_payloads(text: str) -> list[dict[str, Any]]:
+    """Extract structured JSON objects following `AGY_ERROR:` markers in CLI output."""
+    if not text or "AGY_ERROR:" not in text:
+        return []
+    decoder = json.JSONDecoder()
+    payloads: list[dict[str, Any]] = []
+    marker = "AGY_ERROR:"
+    pos = 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            break
+        search_start = idx + len(marker)
+        line_end = text.find("\n", search_start)
+        if line_end == -1:
+            line_end = len(text)
+        brace_search = search_start
+        matched_end = -1
+        while brace_search < line_end:
+            brace_idx = text.find("{", brace_search, line_end)
+            if brace_idx == -1:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(text, brace_idx)
+            except json.JSONDecodeError:
+                brace_search = brace_idx + 1
+                continue
+            if isinstance(obj, dict):
+                payloads.append(obj)
+                matched_end = max(end_idx, brace_idx + 1)
+                break
+            brace_search = max(end_idx, brace_idx + 1)
+        pos = matched_end if matched_end > search_start else search_start
+    return payloads
+
+
+def _filter_error_meta(obj: dict[str, Any]) -> dict[str, Any]:
+    """Copy only error-metadata fields from a CLI JSON object (never response/code bodies)."""
+    meta: dict[str, Any] = {}
+    for key in _AGY_ERROR_META_KEYS:
+        if key in obj and obj[key] is not None:
+            meta[key] = obj[key]
+    err_val = obj.get("error")
+    if isinstance(err_val, str) and err_val.strip():
+        meta["error"] = err_val
+    return meta
+
+
+def _extract_structured_stdout_errors(text: str) -> tuple[bool, list[dict[str, Any]]]:
+    """Inspect stdout for structured NDJSON or single-JSON agy output.
+
+    Returns (is_structured, error_payloads). When is_structured is True, callers must NOT run
+    raw text regexes over full stdout (to avoid matching repo source snippets inside tool outputs
+    or responses), and should rely on the extracted error payloads instead.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return False, []
+    is_structured = False
+    extracted: list[dict[str, Any]] = []
+
+    def _collect_from_dict(ev: dict[str, Any]) -> None:
+        ev_type = str(ev.get("event") or "").strip().lower()
+        status_low = str(ev.get("status") or "").strip().lower()
+        err_val = ev.get("error")
+        is_err_ev = (
+            ev_type == "error"
+            or bool(err_val)
+            or (status_low not in ("", "success", "ok") and ev_type in ("", "result"))
+        )
+        if not is_err_ev:
+            return
+        meta = _filter_error_meta(ev)
+        if meta:
+            extracted.append(meta)
+        if isinstance(err_val, dict):
+            extracted.append(err_val)
+
+    # 1. Single JSON object envelope (possibly multi-line)
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            single = json.loads(stripped)
+        except json.JSONDecodeError:
+            single = None
+        if isinstance(single, dict) and (
+            isinstance(single.get("event"), str)
+            or any(k in single for k in ("status", "error", "response", "result", "usage"))
+        ):
+            _collect_from_dict(single)
+            return True, extracted
+
+    # 2. NDJSON event stream
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict) and isinstance(ev.get("event"), str):
+            is_structured = True
+            _collect_from_dict(ev)
+    return is_structured, extracted
+
+
+def _flatten_error_payloads(raw_payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expand nested error/detail/details dicts (bounded) so nested permanent codes are never missed."""
+    flattened: list[dict[str, Any]] = []
+    queue: list[dict[str, Any]] = list(raw_payloads)
+    max_nodes = 32
+    idx = 0
+    while idx < len(queue) and len(flattened) < max_nodes:
+        cur = queue[idx]
+        idx += 1
+        flattened.append(cur)
+        for nested_key in ("error", "detail", "details"):
+            nested_val = cur.get(nested_key)
+            if isinstance(nested_val, dict):
+                queue.append(nested_val)
+            elif isinstance(nested_val, list):
+                for elem in nested_val:
+                    if isinstance(elem, dict):
+                        queue.append(elem)
+    return flattened
+
+
+def _extract_payload_codes(payload: dict[str, Any]) -> tuple[list[int], list[str]]:
+    """Extract all integer and uppercase-string status/error codes from an error payload."""
+    int_codes: list[int] = []
+    str_codes: list[str] = []
+    for code_key in ("status", "error_code", "code", "http_status", "status_code"):
+        val = payload.get(code_key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            int_codes.append(val)
+        elif isinstance(val, str):
+            tok = val.strip()
+            if not tok:
+                continue
+            if tok.isdigit():
+                int_codes.append(int(tok))
+            else:
+                str_codes.append(tok.upper())
+    return int_codes, str_codes
+
+
+def _format_agy_payload_summary(payload: dict[str, Any]) -> str:
+    """Extract a concise redacted error summary from a structured AGY_ERROR payload."""
+    for key in ("short_error", "message", "error", "detail", "status"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(redact_secrets(val).split())[:200]
+    return "transient AGY_ERROR"
+
+
+def _is_transient_agy_error(
+    stderr_text: str,
+    stdout_text: str = "",
+    *,
+    json_error_text: str = "",
+    json_error_obj: dict[str, Any] | None = None,
+    json_error_objs: list[dict[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """Classify an agy CLI failure as transient/retryable with a fail-closed permanent denylist."""
+    raw_payloads: list[dict[str, Any]] = []
+    raw_payloads.extend(_extract_agy_error_payloads(stderr_text))
+    raw_payloads.extend(_extract_agy_error_payloads(stdout_text))
+    raw_payloads.extend(_extract_agy_error_payloads(json_error_text))
+    stdout_is_structured, stdout_err_payloads = _extract_structured_stdout_errors(stdout_text)
+    raw_payloads.extend(stdout_err_payloads)
+    if isinstance(json_error_obj, dict):
+        raw_payloads.append(json_error_obj)
+    if json_error_objs:
+        for obj in json_error_objs:
+            if isinstance(obj, dict):
+                raw_payloads.append(obj)
+    payloads = _flatten_error_payloads(raw_payloads)
+
+    text_parts: list[str] = []
+    if stderr_text:
+        text_parts.append(stderr_text)
+    if json_error_text:
+        text_parts.append(json_error_text)
+    for payload in payloads:
+        for field_key in ("short_error", "message", "error", "detail", "details", "reason", "status", "code"):
+            raw_val = payload.get(field_key)
+            if isinstance(raw_val, str) and raw_val.strip():
+                text_parts.append(raw_val)
+    # Scan plain-text (non-JSON/non-NDJSON) stdout as well so plain permanent or transient errors
+    # printed to stdout are never masked by a warning on stderr, while structured NDJSON/JSON
+    # responses (which may contain unrelated repo source snippets) only contribute error payloads.
+    if (
+        stdout_text
+        and not stdout_is_structured
+        and not json_error_text.strip()
+        and json_error_obj is None
+        and not json_error_objs
+    ):
+        text_parts.append(stdout_text)
+
+    combined_text = "\n".join(text_parts)
+
+    # 1. Fail-closed permanent denylist FIRST (overrides structured retryable:true).
+    for payload in payloads:
+        int_codes, str_codes = _extract_payload_codes(payload)
+        if any(sc in _AGY_PERMANENT_STATUSES for sc in str_codes):
+            return False, ""
+        if any(
+            ic in _AGY_PERMANENT_ERROR_CODES or ic in _AGY_PERMANENT_HTTP_CODES
+            for ic in int_codes
+        ):
+            return False, ""
+    if combined_text and _AGY_PERMANENT_ERROR_RE.search(combined_text):
+        return False, ""
+
+    # 2. Positive transient match: structured AGY_ERROR retryable/gRPC/HTTP status or transport/5xx regex.
+    for payload in payloads:
+        if payload.get("retryable") is True:
+            return True, _format_agy_payload_summary(payload)
+        int_codes, str_codes = _extract_payload_codes(payload)
+        if any(sc in _AGY_TRANSIENT_STATUSES for sc in str_codes):
+            return True, _format_agy_payload_summary(payload)
+        if any(
+            ic in _AGY_TRANSIENT_ERROR_CODES or ic in _AGY_TRANSIENT_HTTP_CODES
+            for ic in int_codes
+        ):
+            return True, _format_agy_payload_summary(payload)
+
+    match = _AGY_TRANSIENT_ERROR_RE.search(combined_text) if combined_text else None
+    if match:
+        if json_error_text.strip() and _AGY_TRANSIENT_ERROR_RE.search(json_error_text):
+            snippet_src = json_error_text.strip()
+        elif stderr_text.strip() and _AGY_TRANSIENT_ERROR_RE.search(stderr_text):
+            snippet_src = stderr_text.strip()
+        elif stdout_text.strip() and not stdout_is_structured and _AGY_TRANSIENT_ERROR_RE.search(stdout_text):
+            snippet_src = stdout_text.strip()
+        else:
+            snippet_src = match.group(0)
+        summary = " ".join(redact_secrets(snippet_src).split())[:200]
+        return True, summary
+
+    return False, ""
 _AGY_DENIED_RESUME_NUDGE = (
     "Your previous tool call was auto-denied because it targeted a path or action "
     "outside the read-only repository workspace. Do NOT retry that tool call or read "
@@ -1066,11 +1376,43 @@ class AgyCliBackend(ReviewerBackend):
         total_usage = TokenUsage()
         total_rounds = 0
         last_resolved_model = default_model
-        max_attempts = max(1, _AGY_EMPTY_RESPONSE_MAX_RETRIES + 1)
+        empty_retries_used = 0
+        transient_retries_used = 0
+        max_empty_retries = max(0, _AGY_EMPTY_RESPONSE_MAX_RETRIES)
+        max_transient_retries = len(_AGY_TRANSIENT_RETRY_DELAYS_S)
+        max_loop_attempts = 1 + max_empty_retries + max_transient_retries
         resume_conversation_id = ""
         is_raw_json_mode = request.mode in ("resolve", "repro_json")
 
-        for attempt in range(max_attempts):
+        def _maybe_retry_transient(err_summary: str, *, partial_stdout: str = "") -> bool:
+            nonlocal transient_retries_used, resume_conversation_id, total_rounds, last_resolved_model
+            if partial_stdout:
+                partial_model, partial_tool_calls, partial_rounds = _parse_partial_agy_ndjson(
+                    partial_stdout
+                )
+                if partial_tool_calls > 0:
+                    total_usage.tool_calls += partial_tool_calls
+                total_rounds += partial_rounds
+                if partial_model:
+                    last_resolved_model = partial_model
+            if transient_retries_used >= len(_AGY_TRANSIENT_RETRY_DELAYS_S):
+                return False
+            delay_s = float(_AGY_TRANSIENT_RETRY_DELAYS_S[transient_retries_used])
+            if (deadline - time.monotonic()) < (delay_s + _AGY_TRANSIENT_MIN_REMAINING_S):
+                return False
+            transient_retries_used += 1
+            resume_conversation_id = ""
+            print(
+                f"[{request.stage_name} ({self.name})] transient agy CLI error "
+                f"(retry {transient_retries_used}/{len(_AGY_TRANSIENT_RETRY_DELAYS_S)}, "
+                f"fresh session after {delay_s:.1f}s): {redact_secrets(err_summary)}",
+                file=sys.stderr,
+            )
+            if delay_s > 0:
+                time.sleep(delay_s)
+            return True
+
+        for attempt in range(max_loop_attempts):
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
                 progress_suffix = ""
@@ -1227,28 +1569,45 @@ class AgyCliBackend(ReviewerBackend):
 
             elapsed_s = time.monotonic() - start_time
             if proc.returncode != 0:
+                is_transient, transient_reason = _is_transient_agy_error(
+                    stderr_text,
+                    stdout_text,
+                )
+                if is_transient and _maybe_retry_transient(
+                    transient_reason,
+                    partial_stdout=stdout_text,
+                ):
+                    continue
                 err_detail = stderr_text.strip() or stdout_text.strip() or f"exit code {proc.returncode}"
+                retry_suffix = (
+                    f" (after {transient_retries_used} transient "
+                    f"{'retry' if transient_retries_used == 1 else 'retries'})"
+                    if transient_retries_used > 0
+                    else ""
+                )
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
-                    model=default_model,
+                    model=last_resolved_model,
                     body="",
                     usage=total_usage,
                     elapsed_s=elapsed_s,
                     rounds_used=total_rounds,
                     help_wanted=False,
                     ok=False,
-                    error=redact_secrets(f"agy CLI failed (rc={proc.returncode}): {err_detail}"),
+                    error=redact_secrets(f"agy CLI failed (rc={proc.returncode}){retry_suffix}: {err_detail}"),
                 )
 
             raw_stdout = stdout_text.strip()
             if not raw_stdout:
-                can_retry = (
-                    attempt + 1 < max_attempts
+                can_retry_empty = (
+                    empty_retries_used < max_empty_retries
                     and (deadline - time.monotonic())
                     >= (_AGY_EMPTY_RESPONSE_MIN_REMAINING_S + _AGY_EMPTY_RESPONSE_RETRY_DELAY_S)
                 )
-                if can_retry:
+                if can_retry_empty:
+                    empty_retries_used += 1
+                    resume_conversation_id = ""
                     print(
                         f"[{request.stage_name} ({self.name})] empty stdout on attempt {attempt + 1}; "
                         f"retrying once after {_AGY_EMPTY_RESPONSE_RETRY_DELAY_S:.1f}s...",
@@ -1266,7 +1625,7 @@ class AgyCliBackend(ReviewerBackend):
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
-                    model=default_model,
+                    model=last_resolved_model,
                     body="",
                     usage=total_usage,
                     elapsed_s=elapsed_s,
@@ -1282,7 +1641,7 @@ class AgyCliBackend(ReviewerBackend):
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
-                    model=default_model,
+                    model=last_resolved_model,
                     body="",
                     usage=total_usage,
                     elapsed_s=elapsed_s,
@@ -1295,7 +1654,7 @@ class AgyCliBackend(ReviewerBackend):
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
-                    model=default_model,
+                    model=last_resolved_model,
                     body="",
                     usage=total_usage,
                     elapsed_s=elapsed_s,
@@ -1309,17 +1668,40 @@ class AgyCliBackend(ReviewerBackend):
             error_field = data.get("error")
             if (status_val and status_val not in ("success", "ok")) or error_field:
                 err_msg = str(error_field or f"status={data.get('status')}")
+                json_err_objs: list[dict[str, Any]] = []
+                env_meta = _filter_error_meta(data)
+                if env_meta:
+                    json_err_objs.append(env_meta)
+                if isinstance(error_field, dict):
+                    json_err_objs.append(error_field)
+                is_transient, transient_reason = _is_transient_agy_error(
+                    stderr_text,
+                    "",
+                    json_error_text=err_msg,
+                    json_error_objs=json_err_objs,
+                )
+                if is_transient and _maybe_retry_transient(
+                    transient_reason,
+                    partial_stdout=raw_stdout,
+                ):
+                    continue
+                retry_suffix = (
+                    f" (after {transient_retries_used} transient "
+                    f"{'retry' if transient_retries_used == 1 else 'retries'})"
+                    if transient_retries_used > 0
+                    else ""
+                )
                 return StageResult(
                     stage_name=request.stage_name,
                     backend_name=self.name,
-                    model=default_model,
+                    model=last_resolved_model,
                     body="",
                     usage=total_usage,
                     elapsed_s=elapsed_s,
                     rounds_used=total_rounds,
                     help_wanted=False,
                     ok=False,
-                    error=redact_secrets(f"agy CLI error: {err_msg}"),
+                    error=redact_secrets(f"agy CLI error{retry_suffix}: {err_msg}"),
                 )
 
             usage, resolved_model, rounds_used = _extract_usage_and_model(
@@ -1356,12 +1738,13 @@ class AgyCliBackend(ReviewerBackend):
                     rounds_used=rounds_used,
                     stderr_text=stderr_text,
                 )
-                can_retry = (
-                    attempt + 1 < max_attempts
+                can_retry_empty = (
+                    empty_retries_used < max_empty_retries
                     and (deadline - time.monotonic())
                     >= (_AGY_EMPTY_RESPONSE_MIN_REMAINING_S + _AGY_EMPTY_RESPONSE_RETRY_DELAY_S)
                 )
-                if can_retry:
+                if can_retry_empty:
+                    empty_retries_used += 1
                     denied = data.get("denied_actions")
                     raw_cid = data.get("conversation_id")
                     if (
@@ -1411,7 +1794,7 @@ class AgyCliBackend(ReviewerBackend):
         return StageResult(
             stage_name=request.stage_name,
             backend_name=self.name,
-            model=default_model,
+            model=last_resolved_model,
             body="",
             usage=total_usage,
             elapsed_s=time.monotonic() - start_time,

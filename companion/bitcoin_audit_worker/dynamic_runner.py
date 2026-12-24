@@ -32,6 +32,7 @@ from bitcoin_audit_worker.git_sync import (
 )
 from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
 from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_ACTIVE_OOM_WAIT_S,
     DEFAULT_CCACHE_SLOPPINESS,
     DEFAULT_CHILD_OOM_SCORE_ADJ,
     DEFAULT_MAX_CAPTURE_BYTES,
@@ -41,6 +42,7 @@ from bitcoin_audit_worker.proc_utils import (
     _kill_process_group,
     _tail_utf8,
     configure_ram_guard,
+    is_host_memory_oom_guarded,
     is_oom_guarded_result,
     read_host_memory_mb,
     read_process_group_rss_mb,
@@ -2221,7 +2223,11 @@ class DynamicRunner:
         )
         diff_warnings = extract_diff_warnings(build_out, changed_files)
         is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
-        if is_oom and retry_jobs < build_jobs and self._remaining_s(deadline) > 15.0:
+        if (
+            is_oom
+            and (retry_jobs < build_jobs or is_host_memory_oom_guarded(rc, build_out, timed_out=timed_out))
+            and self._remaining_s(deadline) > 15.0
+        ):
             logger.warning(
                 "primary build hit OOM-GUARD at -j %d; retrying once with -j %d...",
                 build_jobs,
@@ -2229,7 +2235,7 @@ class DynamicRunner:
             )
             mem_ok, _mem_reason = wait_for_host_memory(
                 self.config.min_host_free_ram_gb,
-                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
                 suite_name=f"primary build (-j {retry_jobs} retry)",
             )
             rem_retry = self._remaining_s(deadline)
@@ -2350,7 +2356,11 @@ class DynamicRunner:
             low_priority=True,
         )
         is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
-        if is_oom and retry_jobs < build_jobs and self._remaining_s(deadline) > 15.0:
+        if (
+            is_oom
+            and (retry_jobs < build_jobs or is_host_memory_oom_guarded(rc, build_out, timed_out=timed_out))
+            and self._remaining_s(deadline) > 15.0
+        ):
             logger.warning(
                 "fuzz build hit OOM-GUARD at -j %d; retrying once with -j %d...",
                 build_jobs,
@@ -2358,7 +2368,7 @@ class DynamicRunner:
             )
             mem_ok, _mem_reason = wait_for_host_memory(
                 self.config.min_host_free_ram_gb,
-                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
                 suite_name=f"fuzz build (-j {retry_jobs} retry)",
             )
             rem_retry = self._remaining_s(deadline)
@@ -2739,7 +2749,7 @@ class DynamicRunner:
         is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
         if (
             is_oom
-            and retry_jobs < initial_jobs
+            and (retry_jobs < initial_jobs or is_host_memory_oom_guarded(rc, out, timed_out=timed_out))
             and failed == 0
             and stream_stats["failed"] == 0
             and not failed_tests
@@ -2753,7 +2763,7 @@ class DynamicRunner:
             )
             mem_ok, _mem_reason = wait_for_host_memory(
                 self.config.min_host_free_ram_gb,
-                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
                 suite_name=f"ctest_all (-j{retry_jobs} retry)",
             )
             rem_retry = self._remaining_s(deadline)
@@ -3036,6 +3046,7 @@ class DynamicRunner:
                 {
                     "ran": False,
                     "ok": True,
+                    "oom_guarded": False,
                     "runs_per_suite": self.config.unit_runs,
                     "elapsed_s": 0.0,
                     "timed_out": False,
@@ -3052,17 +3063,23 @@ class DynamicRunner:
         runs_target = min(self.config.unit_runs, 5) if used_candidates else self.config.unit_runs
         results: list[dict[str, Any]] = []
         any_timeout = False
+        any_oom = False
 
         for suite in boost_suites:
             s_started = time.monotonic()
             runs_done = 0
             passed_cnt = 0
             failed_cnt = 0
+            non_oom_failures = 0
             tail = ""
-            for _ in range(runs_target):
+            suite_to = False
+            suite_oom = False
+            oom_retries_used = 0
+            while runs_done < runs_target:
                 rem = self._remaining_s(deadline)
                 if rem <= 0:
                     any_timeout = True
+                    suite_to = True
                     failed_cnt += 1
                     runs_done += 1
                     tail = _tail_utf8("overall timeout exceeded during unit_stress", MAX_TAIL_BYTES)
@@ -3081,9 +3098,10 @@ class DynamicRunner:
                     env=env_unit,
                     timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
                 )
-                runs_done += 1
                 if timed_out:
+                    runs_done += 1
                     any_timeout = True
+                    suite_to = True
                     failed_cnt += 1
                     cleaned_out = strip_boost_disabled_lines(out)
                     tail = _tail_utf8(
@@ -3091,14 +3109,47 @@ class DynamicRunner:
                         MAX_TAIL_BYTES,
                     )
                     break
+                run_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+                if (
+                    run_oom
+                    and is_host_memory_oom_guarded(rc, out, timed_out=timed_out)
+                    and non_oom_failures == 0
+                    and oom_retries_used == 0
+                    and self._remaining_s(deadline) > 15.0
+                ):
+                    logger.warning(
+                        "unit_stress:%s hit host-memory OOM-GUARD; waiting for host RAM and retrying iteration once...",
+                        suite,
+                    )
+                    oom_retries_used += 1
+                    mem_ok, _mem_reason = wait_for_host_memory(
+                        self.config.min_host_free_ram_gb,
+                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
+                        suite_name=f"unit_stress:{suite} (host-mem retry)",
+                    )
+                    if mem_ok and self._remaining_s(deadline) > 5.0:
+                        continue
+                runs_done += 1
                 if rc == 0:
                     passed_cnt += 1
+                elif run_oom:
+                    suite_oom = True
+                    any_oom = True
+                    failed_cnt += 1
+                    if non_oom_failures == 0:
+                        tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
+                    break
                 else:
                     failed_cnt += 1
+                    non_oom_failures += 1
                     tail = _tail_utf8(strip_boost_disabled_lines(out), MAX_TAIL_BYTES)
+            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == runs_target)
             results.append(
                 {
                     "suite": suite,
+                    "ok": suite_ok,
+                    "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
+                    "timed_out": bool(suite_to),
                     "runs": runs_done,
                     "passed": passed_cnt,
                     "failed": failed_cnt,
@@ -3115,11 +3166,16 @@ class DynamicRunner:
             runs_done = 0
             passed_cnt = 0
             failed_cnt = 0
+            non_oom_failures = 0
             tail = ""
-            for _ in range(runs_target):
+            suite_to = False
+            suite_oom = False
+            oom_retries_used = 0
+            while runs_done < runs_target:
                 rem = self._remaining_s(deadline)
                 if rem <= 0:
                     any_timeout = True
+                    suite_to = True
                     failed_cnt += 1
                     runs_done += 1
                     tail = _tail_utf8("overall timeout exceeded during test_bitcoin-qt", MAX_TAIL_BYTES)
@@ -3130,20 +3186,54 @@ class DynamicRunner:
                     env=env_qt,
                     timeout_s=min(self.config.unit_timeout_s, max(1.0, rem)),
                 )
-                runs_done += 1
                 if timed_out:
+                    runs_done += 1
                     any_timeout = True
+                    suite_to = True
                     failed_cnt += 1
                     tail = _tail_utf8(out or "test_bitcoin-qt run timed out", MAX_TAIL_BYTES)
                     break
+                run_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
+                if (
+                    run_oom
+                    and is_host_memory_oom_guarded(rc, out, timed_out=timed_out)
+                    and non_oom_failures == 0
+                    and oom_retries_used == 0
+                    and self._remaining_s(deadline) > 15.0
+                ):
+                    logger.warning(
+                        "unit_stress:test_bitcoin-qt hit host-memory OOM-GUARD; "
+                        "waiting for host RAM and retrying iteration once...",
+                    )
+                    oom_retries_used += 1
+                    mem_ok, _mem_reason = wait_for_host_memory(
+                        self.config.min_host_free_ram_gb,
+                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
+                        suite_name="unit_stress:test_bitcoin-qt (host-mem retry)",
+                    )
+                    if mem_ok and self._remaining_s(deadline) > 5.0:
+                        continue
+                runs_done += 1
                 if rc == 0:
                     passed_cnt += 1
+                elif run_oom:
+                    suite_oom = True
+                    any_oom = True
+                    failed_cnt += 1
+                    if non_oom_failures == 0:
+                        tail = _tail_utf8(out, MAX_TAIL_BYTES)
+                    break
                 else:
                     failed_cnt += 1
+                    non_oom_failures += 1
                     tail = _tail_utf8(out, MAX_TAIL_BYTES)
+            suite_ok = (not suite_to) and (not suite_oom) and (failed_cnt == 0) and (runs_done == runs_target)
             results.append(
                 {
                     "suite": "test_bitcoin-qt",
+                    "ok": suite_ok,
+                    "oom_guarded": bool(suite_oom and non_oom_failures == 0 and not suite_ok),
+                    "timed_out": bool(suite_to),
                     "runs": runs_done,
                     "passed": passed_cnt,
                     "failed": failed_cnt,
@@ -3154,6 +3244,7 @@ class DynamicRunner:
 
         ok = (
             (not any_timeout)
+            and (not any_oom)
             and bool(results)
             and all(r["failed"] == 0 and r["runs"] == runs_target for r in results)
         )
@@ -3161,6 +3252,7 @@ class DynamicRunner:
             {
                 "ran": True,
                 "ok": ok,
+                "oom_guarded": bool(any_oom and not ok),
                 "runs_per_suite": runs_target,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "timed_out": any_timeout,
@@ -3466,6 +3558,7 @@ class DynamicRunner:
         try:
             db_holder: dict[str, Any] = {}
             db_thread: threading.Thread | None = None
+            db_env: dict[str, str] = {}
             db_csv = tmp_job_dir / "dbcrash_gcc" / "results.csv"
             if launch_gcc_dbcrash:
                 db_tmp_dir = tmp_job_dir / "dbcrash_gcc"
@@ -3542,7 +3635,7 @@ class DynamicRunner:
                     retry_jobs = max(1, asan_func_jobs // 2)
                     if (
                         asan_oom
-                        and retry_jobs < asan_func_jobs
+                        and (retry_jobs < asan_func_jobs or is_host_memory_oom_guarded(rc, out, timed_out=timed_out))
                         and failed == 0
                         and stream_stats["failed"] == 0
                         and self._remaining_s(deadline) > 15.0
@@ -3593,7 +3686,7 @@ class DynamicRunner:
                         )
                         mem_ok, _mem_reason = wait_for_host_memory(
                             self.config.min_host_free_ram_gb,
-                            max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
                             suite_name=f"functional_all (jobs={retry_jobs} retry)",
                         )
                         rem_retry = self._remaining_s(deadline)
@@ -3662,6 +3755,34 @@ class DynamicRunner:
                         progress_cb("waiting on feature_dbcrash.py (non-ASan GCC)")
                     db_thread.join()
 
+            def _parse_dbcrash_csv(
+                csv_file: Path,
+            ) -> tuple[int, int, int, list[str], list[dict[str, str]]]:
+                d_passed = 0
+                d_skipped = 0
+                d_failed = 0
+                d_skipped_tests: list[str] = []
+                d_failed_results: list[dict[str, str]] = []
+                if csv_file.exists():
+                    with csv_file.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                        for row in csv.reader(fh):
+                            if not row:
+                                continue
+                            tname = row[0].strip()
+                            if not tname or tname.lower() == "test" or tname == "ALL":
+                                continue
+                            st_val = row[1].strip() if len(row) > 1 else ""
+                            low = st_val.lower()
+                            if low == "passed":
+                                d_passed += 1
+                            elif low == "skipped":
+                                d_skipped += 1
+                                d_skipped_tests.append(f"{tname} (gcc)")
+                            else:
+                                d_failed += 1
+                                d_failed_results.append({"test": f"{tname} (gcc)", "status": st_val})
+                return d_passed, d_skipped, d_failed, d_skipped_tests, d_failed_results
+
             ok = (
                 (not timed_out)
                 and (not retry_ran_zero)
@@ -3676,28 +3797,70 @@ class DynamicRunner:
             if "result" in db_holder:
                 db_rc, db_out, db_to, db_elapsed = db_holder["result"]
                 db_oom = is_oom_guarded_result(db_rc, db_out, timed_out=db_to)
+                db_passed, db_skipped, db_failed, db_skipped_tests, db_failed_results = _parse_dbcrash_csv(db_csv)
+                db_out_failed = bool(
+                    re.search(r"(?m)^\s*\d+/\d+\s+-\s+.+?\s+failed\b", db_out or "", re.IGNORECASE)
+                )
+                if (
+                    db_oom
+                    and db_failed == 0
+                    and not db_out_failed
+                    and (run_asan_runner or is_host_memory_oom_guarded(db_rc, db_out, timed_out=db_to))
+                    and self._remaining_s(deadline) > 15.0
+                ):
+                    logger.warning(
+                        "[job %s] functional_all: feature_dbcrash.py (GCC) hit OOM-GUARD%s; retrying once solo...",
+                        job_tag,
+                        " during parallel ASan batch" if run_asan_runner else "",
+                    )
+                    mem_ok, _mem_reason = wait_for_host_memory(
+                        self.config.min_host_free_ram_gb,
+                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
+                        suite_name="functional_all:feature_dbcrash (solo retry)",
+                    )
+                    rem_db_retry = self._remaining_s(deadline)
+                    if mem_ok and rem_db_retry > 5.0:
+                        db_retry_tmp_dir = tmp_job_dir / "dbcrash_gcc_retry"
+                        db_retry_tmp_dir.mkdir(parents=True, exist_ok=True)
+                        db_retry_csv = db_retry_tmp_dir / "results.csv"
+                        db_retry_env = dict(db_env)
+                        db_retry_env["TMPDIR"] = str(db_retry_tmp_dir)
+                        db_retry_cmd = [
+                            sys.executable,
+                            str(gcc_runner),
+                            "feature_dbcrash.py",
+                            "--jobs=1",
+                            f"--timeout-factor={self.config.functional_timeout_factor}",
+                            f"--tmpdirprefix={db_retry_tmp_dir}",
+                            "--combinedlogslen=25",
+                            f"--resultsfile={db_retry_csv}",
+                        ]
+                        db_rc, db_out, db_to, db_retry_elapsed = _call_subprocess(
+                            db_retry_cmd,
+                            cwd=worktree_dir,
+                            env=db_retry_env,
+                            timeout_s=min(2400.0, max(1.0, rem_db_retry)),
+                        )
+                        db_elapsed = round(db_elapsed + db_retry_elapsed, 3)
+                        db_oom = is_oom_guarded_result(db_rc, db_out, timed_out=db_to)
+                        db_csv = db_retry_csv
+                        (
+                            db_passed,
+                            db_skipped,
+                            db_failed,
+                            db_skipped_tests,
+                            db_failed_results,
+                        ) = _parse_dbcrash_csv(db_csv)
+                        logger.info(
+                            "[job %s] functional_all: feature_dbcrash.py (GCC solo retry) -> %s (%.1fs)",
+                            job_tag,
+                            "TIMEOUT" if db_to else ("OK" if db_rc == 0 else "FAIL"),
+                            db_retry_elapsed,
+                        )
+
                 elapsed = round(max(elapsed, time.monotonic() - started), 3)
-                db_passed = 0
-                db_skipped = 0
-                db_failed = 0
-                if db_csv.exists():
-                    with db_csv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                        for row in csv.reader(fh):
-                            if not row:
-                                continue
-                            tname = row[0].strip()
-                            if not tname or tname.lower() == "test" or tname == "ALL":
-                                continue
-                            st_val = row[1].strip() if len(row) > 1 else ""
-                            low = st_val.lower()
-                            if low == "passed":
-                                db_passed += 1
-                            elif low == "skipped":
-                                db_skipped += 1
-                                skipped_tests.append(f"{tname} (gcc)")
-                            else:
-                                db_failed += 1
-                                failed_results.append({"test": f"{tname} (gcc)", "status": st_val})
+                skipped_tests.extend(db_skipped_tests)
+                failed_results.extend(db_failed_results)
                 if (db_passed + db_skipped + db_failed) == 0:
                     if db_to:
                         db_failed = 1
@@ -3992,14 +4155,14 @@ class DynamicRunner:
                 )
                 total_elapsed = round(total_elapsed + elapsed, 3)
                 agg = _parse_attempt_results(out)
-                is_oom = (rc == OOM_GUARD_RETURN_CODE) or ("[OOM-GUARD]" in out)
+                is_oom = is_oom_guarded_result(rc, out, timed_out=timed_out)
                 any_failed = any(entry["failed"] > 0 for entry in agg.values())
 
-                # Safe OOM fallback: if OOM-GUARD killed a parallel run before any test failed,
-                # wait briefly for host RAM recovery and retry once serialized (--jobs=1).
+                # Safe OOM fallback: if OOM-GUARD killed a parallel run (or host-reserve killed jobs=1)
+                # before any test failed, wait for host RAM recovery and retry once serialized (--jobs=1).
                 if (
                     is_oom
-                    and attempt_jobs > 1
+                    and (attempt_jobs > 1 or is_host_memory_oom_guarded(rc, out, timed_out=timed_out))
                     and not retried_single_job
                     and not any_failed
                     and self._remaining_s(deadline) > 15.0
@@ -4014,7 +4177,7 @@ class DynamicRunner:
                     _remove_tree(tmp_job_dir)
                     mem_ok, _mem_reason = wait_for_host_memory(
                         self.config.min_host_free_ram_gb,
-                        max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline) - 10.0)),
+                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline) - 10.0)),
                         suite_name="flake_stress (jobs=1 retry)",
                     )
                     if mem_ok and self._remaining_s(deadline) > 5.0:
@@ -4792,22 +4955,29 @@ class DynamicRunner:
 
         if is_draft_compile:
             draft_compile_failures: list[str] = []
+            draft_compile_oom = bool(build.get("oom_guarded"))
             if not build["ok"]:
                 draft_compile_failures.append(f"[primary]\n{build.get('error_tail', '')}")
             if suite_results["nowallet_compile"]["ran"] and (
                 not suite_results["nowallet_compile"]["ok"] or suite_results["nowallet_compile"]["timed_out"]
             ):
+                if suite_results["nowallet_compile"].get("oom_guarded"):
+                    draft_compile_oom = True
                 draft_compile_failures.append(
                     f"[nowallet_compile]\n{suite_results['nowallet_compile'].get('error_tail', '')}"
                 )
             if suite_results["gcc_compile"]["ran"] and (
                 not suite_results["gcc_compile"]["ok"] or suite_results["gcc_compile"]["timed_out"]
             ):
+                if suite_results["gcc_compile"].get("oom_guarded"):
+                    draft_compile_oom = True
                 draft_compile_failures.append(
                     f"[gcc_compile]\n{suite_results['gcc_compile'].get('error_tail', '')}"
                 )
             if draft_compile_failures:
                 build["ok"] = False
+                if draft_compile_oom:
+                    build["oom_guarded"] = True
                 build["error_tail"] = _tail_utf8("\n\n".join(draft_compile_failures), MAX_TAIL_BYTES)
                 return _finalize("timed_out" if (any_timeout or nw_to or gcc_to) else "failed")
 
@@ -4945,7 +5115,7 @@ class DynamicRunner:
             if will_maybe_flake:
                 mem_ok, mem_reason = wait_for_host_memory(
                     self.config.min_host_free_ram_gb,
-                    max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                    max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline))),
                     suite_name="flake_stress",
                 )
             else:
@@ -5027,7 +5197,7 @@ class DynamicRunner:
             else:
                 mem_ok, mem_reason = wait_for_host_memory(
                     self.config.min_host_free_ram_gb,
-                    max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                    max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline))),
                     suite_name="functional_all",
                 )
                 if not mem_ok:
@@ -5093,7 +5263,7 @@ class DynamicRunner:
         if want_tsan and self._remaining_s(deadline) > 0:
             mem_ok, mem_reason = wait_for_host_memory(
                 self.config.min_host_free_ram_gb,
-                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline))),
                 suite_name="tsan_verify",
             )
             if not mem_ok:
@@ -5364,7 +5534,7 @@ class DynamicRunner:
         elif want_fuzz and selected_fuzz_targets and self._remaining_s(deadline) > 0:
             mem_ok, mem_reason = wait_for_host_memory(
                 self.config.min_host_free_ram_gb,
-                max_wait_s=min(30.0, max(1.0, self._remaining_s(deadline))),
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, self._remaining_s(deadline))),
                 suite_name="fuzz_smoke",
             )
             if not mem_ok:

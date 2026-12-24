@@ -2875,6 +2875,247 @@ class TestFuzzDeepRunner(unittest.TestCase):
                 ],
             )
 
+    def test_single_target_host_reserve_oom_retry_and_solo_child_rss_fail_fast(self) -> None:
+        from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S, OOM_GUARD_RETURN_CODE
+
+        host_oom_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=81): "
+            "host_avail=1600MB dropped below reserve=2048MB\n"
+        )
+        rss_oom_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=82): "
+            "child_rss=29500MB exceeded limit=28672MB\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                valgrind_build_dir=root / "build-valgrind",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=2,
+                build_jobs=1,
+                min_host_free_ram_gb=2,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            sdir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "solo_tgt"
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "seed0").write_bytes(b"seed")
+            for bdir in (cfg.fuzz_build_dir, cfg.valgrind_build_dir, cfg.cov_build_dir):
+                (bdir / "bin").mkdir(parents=True, exist_ok=True)
+                (bdir / "bin" / "fuzz").write_text("", encoding="utf-8")
+
+            # 1. fuzz_smoke single target: retries once on host-reserve OOM (300s cap), fails fast on child_rss
+            fs_host_calls = 0
+
+            def fake_fs_host(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal fs_host_calls
+                if any(a.startswith("-max_total_time=") for a in cmd):
+                    fs_host_calls += 1
+                    if fs_host_calls == 1:
+                        return OOM_GUARD_RETURN_CODE, host_oom_msg, False, 0.2
+                    return 0, "Done 100 runs in 1 second(s)\n", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fs_host),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_fsw,
+            ):
+                fs_res, _ = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["solo_tgt"],
+                    seconds_per_target=30,
+                    head_sha="a" * 40,
+                    fuzz_bin=cfg.fuzz_build_dir / "bin" / "fuzz",
+                    config=cfg,
+                    job_id="fz_solo_host",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertTrue(fs_res["ok"])
+            self.assertFalse(fs_res["oom_guarded"])
+            self.assertEqual(fs_host_calls, 2)
+            m_fsw.assert_called_once()
+            self.assertEqual(m_fsw.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            fs_rss_calls = 0
+
+            def fake_fs_rss(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal fs_rss_calls
+                if any(a.startswith("-max_total_time=") for a in cmd):
+                    fs_rss_calls += 1
+                    return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.2
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fs_rss),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory") as m_fsr,
+            ):
+                fs_rres, _ = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["solo_tgt"],
+                    seconds_per_target=30,
+                    head_sha="a" * 40,
+                    fuzz_bin=cfg.fuzz_build_dir / "bin" / "fuzz",
+                    config=cfg,
+                    job_id="fz_solo_rss",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(fs_rres["ok"])
+            self.assertTrue(fs_rres["oom_guarded"])
+            self.assertEqual(fs_rss_calls, 1)
+            m_fsr.assert_not_called()
+
+            # 2. valgrind_fuzz single target: retries once on host-reserve OOM, fails fast on solo child_rss
+            vg_host_calls = 0
+
+            def fake_vg_host(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal vg_host_calls
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "solo_tgt\n", False, 0.05
+                if Path(cmd[0]).name == "valgrind":
+                    vg_host_calls += 1
+                    if vg_host_calls == 1:
+                        return OOM_GUARD_RETURN_CODE, host_oom_msg, False, 0.2
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_host),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_vgw,
+            ):
+                vg_res, _ = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["solo_tgt"],
+                    cfg,
+                    job_id="vg_solo_host",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertTrue(vg_res["ok"])
+            self.assertEqual(vg_host_calls, 2)
+            m_vgw.assert_called_once()
+            self.assertEqual(m_vgw.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            vg_rss_calls = 0
+
+            def fake_vg_rss(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal vg_rss_calls
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "solo_tgt\n", False, 0.05
+                if Path(cmd[0]).name == "valgrind":
+                    vg_rss_calls += 1
+                    return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.2
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg_rss),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory") as m_vgr,
+            ):
+                vg_rres, _ = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["solo_tgt"],
+                    cfg,
+                    job_id="vg_solo_rss",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(vg_rres["ok"])
+            self.assertTrue(vg_rres["oom_guarded"])
+            self.assertEqual(vg_rss_calls, 1)
+            m_vgr.assert_not_called()
+
+            # 3. fuzz_coverage single target: retries once on host-reserve OOM, fails fast on solo child_rss
+            cov_host_calls = 0
+
+            def fake_cov_host(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal cov_host_calls
+                cmd_list = list(cmd)
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "solo_tgt\n", False, 0.05
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    cov_host_calls += 1
+                    if cov_host_calls == 1:
+                        return OOM_GUARD_RETURN_CODE, host_oom_msg, False, 0.2
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["llvm-cov", "export"]:
+                    payload = {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": f"{cfg.worktree_dir}/src/txmempool.cpp",
+                                        "segments": [[10, 1, 1, True, True, False]],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                    return 0, json.dumps(payload), False, 0.05
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov_host),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory", return_value=(True, "")) as m_covw,
+            ):
+                cov_res, cov_map, _ = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["solo_tgt"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov_solo_host",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                    skip_build=True,
+                )
+            self.assertTrue(cov_res["ran"])
+            self.assertEqual(cov_map, {"src/txmempool.cpp": {10}})
+            self.assertEqual(cov_host_calls, 2)
+            m_covw.assert_called_once()
+            self.assertEqual(m_covw.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            cov_rss_calls = 0
+
+            def fake_cov_rss(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal cov_rss_calls
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "solo_tgt\n", False, 0.05
+                if env and env.get("LLVM_PROFILE_FILE"):
+                    cov_rss_calls += 1
+                    return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.2
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov_rss),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.wait_for_host_memory") as m_covr,
+            ):
+                cov_rres, _, _ = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["solo_tgt"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov_solo_rss",
+                    deadline=time.monotonic() + 600.0,
+                    corpora_lock=threading.Lock(),
+                    skip_build=True,
+                )
+            self.assertFalse(cov_rres["ran"])
+            self.assertEqual(cov_rss_calls, 1)
+            m_covr.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

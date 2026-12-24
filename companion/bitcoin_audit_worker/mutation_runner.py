@@ -19,7 +19,15 @@ from bitcoin_audit_worker.git_sync import (
     apply_patch_index,
     run_git,
 )
-from bitcoin_audit_worker.proc_utils import DEFAULT_CCACHE_SLOPPINESS, scrub_subprocess_env
+from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_ACTIVE_OOM_WAIT_S,
+    DEFAULT_CCACHE_SLOPPINESS,
+    is_host_memory_oom_guarded,
+    is_oom_guarded_result,
+    scrub_subprocess_env,
+    step_down_build_jobs,
+    wait_for_host_memory,
+)
 
 logger = logging.getLogger("bitcoin_audit_worker.mutation")
 
@@ -395,6 +403,76 @@ def _is_oom_guard(rc: int, out: str) -> bool:
     return rc == _OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (out or "")
 
 
+def _build_mutation_targets_with_oom_retry(
+    mutation_build_dir: Path,
+    targets: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    config: Any,
+    deadline: float,
+    label: str,
+) -> tuple[int, str, bool]:
+    """Run cmake --build for mutation targets with a single post-OOM-GUARD step-down retry."""
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return 1, f"overall timeout exceeded before {label}", True
+
+    build_jobs = max(1, int(config.build_jobs))
+    retry_jobs = step_down_build_jobs(build_jobs)
+    rc, build_out, timed_out, _ = _exec_subproc(
+        [
+            "cmake",
+            "--build",
+            str(mutation_build_dir),
+            "--target",
+            *targets,
+            "-j",
+            str(build_jobs),
+        ],
+        cwd=cwd,
+        env=env,
+        timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
+        low_priority=True,
+    )
+    is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+    if (
+        is_oom
+        and (retry_jobs < build_jobs or is_host_memory_oom_guarded(rc, build_out, timed_out=timed_out))
+        and (deadline - time.monotonic()) > 15.0
+    ):
+        logger.warning(
+            "%s hit OOM-GUARD at -j %d; retrying once with -j %d...",
+            label,
+            build_jobs,
+            retry_jobs,
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+            suite_name=f"{label} (-j {retry_jobs} retry)",
+        )
+        rem_retry = deadline - time.monotonic()
+        if mem_ok and rem_retry > 5.0:
+            rc, build_out, timed_out, _ = _exec_subproc(
+                [
+                    "cmake",
+                    "--build",
+                    str(mutation_build_dir),
+                    "--target",
+                    *targets,
+                    "-j",
+                    str(retry_jobs),
+                ],
+                cwd=cwd,
+                env=env,
+                timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem_retry)),
+                low_priority=True,
+            )
+    return rc, build_out, timed_out
+
+
 def _mutation_env(config: Any) -> dict[str, str]:
     env = scrub_subprocess_env()
     env["CCACHE_DIR"] = str(config.ccache_dir)
@@ -711,20 +789,14 @@ def run_mutation_test(
 
         build_targets = ["bitcoind", "bitcoin-cli"] if use_functional_kill else ["test_bitcoin"]
         try:
-            rc, build_out, timed_out, _ = _exec_subproc(
-                [
-                    "cmake",
-                    "--build",
-                    str(mutation_build_dir),
-                    "--target",
-                    *build_targets,
-                    "-j",
-                    str(max(1, int(config.build_jobs))),
-                ],
+            rc, build_out, timed_out = _build_mutation_targets_with_oom_retry(
+                mutation_build_dir,
+                build_targets,
                 cwd=mutation_wt,
                 env=env,
-                timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
-                low_priority=True,
+                config=config,
+                deadline=deadline,
+                label="mutation_test baseline build",
             )
         except OSError as exc:
             res = _default_mutation_result(coverage_guided=coverage_guided)
@@ -1060,20 +1132,14 @@ def run_mutation_test(
                 rem2 = stage2_deadline - time.monotonic()
                 if rem2 > 1.0:
                     try:
-                        b2_rc, _b2_out, b2_to, _ = _exec_subproc(
-                            [
-                                "cmake",
-                                "--build",
-                                str(mutation_build_dir),
-                                "--target",
-                                "bitcoind",
-                                "bitcoin-cli",
-                                f"-j{config.build_jobs}",
-                            ],
+                        b2_rc, _b2_out, b2_to = _build_mutation_targets_with_oom_retry(
+                            mutation_build_dir,
+                            ("bitcoind", "bitcoin-cli"),
                             cwd=mutation_wt,
                             env=env,
-                            timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
-                            low_priority=True,
+                            config=config,
+                            deadline=stage2_deadline,
+                            label="mutation_test Stage-2 daemon build",
                         )
                         stage2_ready = (not b2_to) and (b2_rc == 0)
                     except OSError as exc:
@@ -1111,20 +1177,14 @@ def run_mutation_test(
                         if rem2 <= 1.0:
                             break
                         try:
-                            rb_rc, _rb_out, rb_to, _ = _exec_subproc(
-                                [
-                                    "cmake",
-                                    "--build",
-                                    str(mutation_build_dir),
-                                    "--target",
-                                    "bitcoind",
-                                    "bitcoin-cli",
-                                    f"-j{config.build_jobs}",
-                                ],
+                            rb_rc, _rb_out, rb_to = _build_mutation_targets_with_oom_retry(
+                                mutation_build_dir,
+                                ("bitcoind", "bitcoin-cli"),
                                 cwd=mutation_wt,
                                 env=env,
-                                timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem2)),
-                                low_priority=True,
+                                config=config,
+                                deadline=stage2_deadline,
+                                label=f"mutation_test Stage-2 mutant {mut_id} rebuild",
                             )
                         except OSError as exc:
                             logger.warning("mutation_test Stage-2 rebuild error for mutant %s: %s", mut_id, exc)

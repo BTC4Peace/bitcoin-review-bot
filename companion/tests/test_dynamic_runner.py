@@ -6104,6 +6104,438 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 self.assertIn("feature_fee_estimation.py", seen_cmds[1])
                 self.assertEqual(seen_timeouts[1], 1200.0)
 
+    def test_host_memory_oom_classifier_dbcrash_solo_retry_unit_stress_and_300s_wait(self) -> None:
+        from bitcoin_audit_worker import proc_utils
+        from bitcoin_audit_worker.proc_utils import (
+            DEFAULT_ACTIVE_OOM_WAIT_S,
+            is_host_memory_oom_guarded,
+        )
+
+        # 1. is_host_memory_oom_guarded distinguishes host-reserve kills from child_rss cap kills
+        host_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=10): "
+            "host_avail=1800MB dropped below reserve=2048MB (child_rss=5000MB, total=32768MB)\n"
+        )
+        rss_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=11): "
+            "child_rss=29000MB exceeded limit=28672MB (host_avail=12000MB / total=32768MB)\n"
+        )
+        self.assertTrue(is_host_memory_oom_guarded(OOM_GUARD_RETURN_CODE, host_msg))
+        self.assertFalse(is_host_memory_oom_guarded(OOM_GUARD_RETURN_CODE, rss_msg))
+        self.assertFalse(is_host_memory_oom_guarded(0, host_msg))
+        self.assertFalse(is_host_memory_oom_guarded(OOM_GUARD_RETURN_CODE, host_msg, timed_out=True))
+
+        # 1b. wait_for_host_memory emits periodic 30s progress logs while waiting and recovers cleanly
+        fake_now = [100.0]
+        mem_reads = [(32768.0, 1500.0), (32768.0, 1600.0), (32768.0, 1700.0), (32768.0, 4096.0)]
+        read_idx = [0]
+
+        def _fake_mem():
+            idx = min(read_idx[0], len(mem_reads) - 1)
+            read_idx[0] += 1
+            return mem_reads[idx]
+
+        def _fake_sleep(sec: float) -> None:
+            fake_now[0] += 35.0
+
+        with (
+            mock.patch("bitcoin_audit_worker.proc_utils.time.monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch("bitcoin_audit_worker.proc_utils.time.sleep", side_effect=_fake_sleep),
+            self.assertLogs("bitcoin_audit_worker.proc_utils", level="INFO") as cm_wait,
+        ):
+            ok_w, reason_w = proc_utils.wait_for_host_memory(
+                2.0,
+                max_wait_s=DEFAULT_ACTIVE_OOM_WAIT_S,
+                suite_name="test_suite_300s",
+                read_host_memory_fn=_fake_mem,
+            )
+        self.assertTrue(ok_w)
+        self.assertEqual(reason_w, "")
+        self.assertTrue(any("Still waiting for host memory before test_suite_300s" in ln for ln in cm_wait.output))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            build = root / "build"
+            gcc_build = root / "build-gcc"
+            (wt / "src" / "test").mkdir(parents=True)
+            (wt / "src" / "test" / "mempool_tests.cpp").write_text(
+                "BOOST_FIXTURE_TEST_SUITE(mempool_tests, BasicTestingSetup)\nBOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            (build / "bin").mkdir(parents=True)
+            (build / "bin" / "test_bitcoin").write_text("", encoding="utf-8")
+            (build / "test" / "functional").mkdir(parents=True)
+            (build / "test" / "functional" / "test_runner.py").write_text(
+                "BASE_SCRIPTS = ['feature_a.py']\nEXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+            (gcc_build / "bin").mkdir(parents=True)
+            (gcc_build / "bin" / "bitcoind").write_text("", encoding="utf-8")
+            (gcc_build / "test" / "functional").mkdir(parents=True)
+            (gcc_build / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                gcc_build_dir=gcc_build,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+                functional_jobs=4,
+                unit_runs=3,
+                min_host_free_ram_gb=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            # 2. Offloaded feature_dbcrash.py (GCC) killed by OOM-GUARD during parallel ASan batch
+            #    retries once solo after ASan exits and passes; uses 300s active wait cap.
+            db_cmds: list[list[str]] = []
+
+            def fake_dbcrash_oom_then_pass(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                cmd_list = list(cmd)
+                if "build-gcc" in str(cmd_list[1]):
+                    db_cmds.append(cmd_list)
+                    if len(db_cmds) == 1:
+                        return OOM_GUARD_RETURN_CODE, rss_msg, False, 3.0
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text(
+                        "TEST,STATUS,DURATION\nfeature_dbcrash.py,Passed,2.0\nALL,Passed,2.0\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "ALL Passed\n", False, 2.0
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                Path(res_arg.split("=", 1)[1]).write_text(
+                    "TEST,STATUS,DURATION\nfeature_a.py,Passed,1.0\nALL,Passed,1.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "ALL Passed\n", False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_dbcrash_oom_then_pass),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_db_wait,
+            ):
+                res_db_ok, to_db_ok = runner._run_functional_all(
+                    wt,
+                    "db_oom_retry",
+                    time.monotonic() + 600.0,
+                    changed_files=["src/txdb.cpp"],
+                    gcc_build_ready=True,
+                    candidate_scripts=["feature_a.py"],
+                    scope="candidate",
+                )
+
+            self.assertFalse(to_db_ok)
+            self.assertTrue(res_db_ok["ok"])
+            self.assertFalse(res_db_ok["oom_guarded"])
+            self.assertTrue(res_db_ok["dbcrash_gcc"]["ok"])
+            self.assertEqual(len(db_cmds), 2)
+            db_tmp1 = next(a for a in db_cmds[0] if a.startswith("--tmpdirprefix="))
+            db_tmp2 = next(a for a in db_cmds[1] if a.startswith("--tmpdirprefix="))
+            self.assertNotEqual(db_tmp1, db_tmp2)
+            m_db_wait.assert_called_once()
+            self.assertEqual(m_db_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            # 2b. Offloaded feature_dbcrash.py (GCC) with a real failure recorded in CSV must NOT retry
+            db_fail_calls = 0
+
+            def fake_dbcrash_real_fail_then_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, on_line=None):
+                nonlocal db_fail_calls
+                cmd_list = list(cmd)
+                if "build-gcc" in str(cmd_list[1]):
+                    db_fail_calls += 1
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(res_arg.split("=", 1)[1]).write_text(
+                        "TEST,STATUS,DURATION\nfeature_dbcrash.py,Failed,2.0\nALL,Failed,2.0\n",
+                        encoding="utf-8",
+                    )
+                    return OOM_GUARD_RETURN_CODE, host_msg, False, 2.0
+                res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                Path(res_arg.split("=", 1)[1]).write_text(
+                    "TEST,STATUS,DURATION\nfeature_a.py,Passed,1.0\nALL,Passed,1.0\n",
+                    encoding="utf-8",
+                )
+                return 0, "ALL Passed\n", False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_dbcrash_real_fail_then_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_db_no_wait,
+            ):
+                res_db_fail, _ = runner._run_functional_all(
+                    wt,
+                    "db_fail_noretry",
+                    time.monotonic() + 600.0,
+                    changed_files=["src/txdb.cpp"],
+                    gcc_build_ready=True,
+                    candidate_scripts=["feature_a.py"],
+                    scope="candidate",
+                )
+            self.assertEqual(db_fail_calls, 1)
+            m_db_no_wait.assert_not_called()
+            self.assertFalse(res_db_fail["ok"])
+            self.assertFalse(res_db_fail["dbcrash_gcc"]["ok"])
+
+            # 3. unit_stress: host-reserve OOM retries once and passes; solo child_rss OOM fails fast
+            unit_calls = 0
+
+            def fake_unit_host_oom_once(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal unit_calls
+                unit_calls += 1
+                if unit_calls == 1:
+                    return OOM_GUARD_RETURN_CODE, host_msg, False, 1.0
+                return 0, "*** No errors detected\n", False, 0.2
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_unit_host_oom_once),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_u_wait,
+            ):
+                u_ok, u_to = runner._run_unit_stress(wt, ["src/test/mempool_tests.cpp"], time.monotonic() + 600.0)
+
+            self.assertFalse(u_to)
+            self.assertTrue(u_ok["ok"])
+            self.assertFalse(u_ok["oom_guarded"])
+            self.assertEqual(unit_calls, 4)  # 1 host-OOM + 3 successful stress runs
+            self.assertEqual(u_ok["results"][0]["passed"], 3)
+            self.assertEqual(u_ok["results"][0]["failed"], 0)
+            self.assertTrue(u_ok["results"][0]["ok"])
+            self.assertFalse(u_ok["results"][0]["oom_guarded"])
+            m_u_wait.assert_called_once()
+            self.assertEqual(m_u_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            # Solo child_rss breach fails fast without calling wait_for_host_memory
+            rss_unit_calls = 0
+
+            def fake_unit_rss_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal rss_unit_calls
+                rss_unit_calls += 1
+                return OOM_GUARD_RETURN_CODE, rss_msg, False, 1.0
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_unit_rss_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_u_no_wait,
+            ):
+                u_rss, _ = runner._run_unit_stress(wt, ["src/test/mempool_tests.cpp"], time.monotonic() + 600.0)
+
+            self.assertEqual(rss_unit_calls, 1)
+            m_u_no_wait.assert_not_called()
+            self.assertFalse(u_rss["ok"])
+            self.assertTrue(u_rss["oom_guarded"])
+            self.assertFalse(u_rss["results"][0]["ok"])
+            self.assertTrue(u_rss["results"][0]["oom_guarded"])
+            self.assertEqual(
+                _build_failure_summary(
+                    status="failed",
+                    error="",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={"unit_stress": u_rss},
+                ),
+                "unit_stress aborted by [OOM-GUARD]",
+            )
+
+            # 4. Active primary build uses 300s wait cap, while _build_optional_tree warm-up stays at 30s
+            def fake_single_oom_then_ok_factory():
+                count = [0]
+
+                def _fn(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                    if list(cmd)[:2] == ["cmake", "--build"]:
+                        count[0] += 1
+                        if count[0] == 1:
+                            return OOM_GUARD_RETURN_CODE, rss_msg, False, 1.0
+                    return 0, "", False, 0.1
+
+                return _fn
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_single_oom_then_ok_factory()),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_act_wait,
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+            ):
+                runner._run_primary_build(wt, [], targets=["all"], deadline=time.monotonic() + 600.0)
+            self.assertEqual(m_act_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_single_oom_then_ok_factory()),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_warm_wait,
+            ):
+                runner._build_optional_tree(
+                    root / "build-warm",
+                    ["cmake", "-S", str(wt), "-B", str(root / "build-warm")],
+                    label="warm",
+                    deadline=time.monotonic() + 600.0,
+                )
+            self.assertEqual(m_warm_wait.call_args.kwargs["max_wait_s"], 30.0)
+
+            # 5. Draft compile matrix propagates oom_guarded=True from nowallet_compile onto build
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root / "draft_oom_repo")
+            (upstream / "src" / "validation.cpp").write_text("int ConnectBlock() { return 77; }\n", encoding="utf-8")
+            patch_text = run_git(["diff"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+            cfg_draft = DynamicConfig(
+                worktree_dir=root / "draft_wt",
+                build_dir=root / "draft_build",
+                nowallet_build_dir=root / "draft_nowallet",
+                gcc_build_dir=root / "draft_gcc",
+                ccache_dir=root / "draft_ccache",
+                tmp_dir=root / "draft_tmp",
+                compile_matrix_enabled=True,
+                build_jobs=6,
+            )
+            gm_draft = GitCloneManager(root / "draft_clone", allow_local_repos=True)
+            runner_draft = DynamicRunner(cfg_draft, gm_draft)
+
+            def fake_draft_nowallet_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and str(cfg_draft.nowallet_build_dir) in cmd_list:
+                    return OOM_GUARD_RETURN_CODE, rss_msg, False, 0.5
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_draft_nowallet_oom),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")),
+                ):
+                    res_draft_oom = runner_draft.run_job(
+                        job_id="draft_nw_oom",
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=head_sha,
+                        suites=["draft_compile_check", "nowallet_compile", "gcc_compile"],
+                        patch_text=patch_text,
+                    )
+            self.assertFalse(res_draft_oom["all_passed"])
+            self.assertFalse(res_draft_oom["build"]["ok"])
+            self.assertTrue(res_draft_oom["build"]["oom_guarded"])
+            self.assertTrue(res_draft_oom["suites"]["nowallet_compile"]["oom_guarded"])
+
+    def test_unit_stress_mixed_real_failure_then_oom_and_qt_host_oom_retry(self) -> None:
+        from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S
+
+        host_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=71): "
+            "host_avail=1400MB dropped below reserve=2048MB (child_rss=3000MB, total=32768MB)\n"
+        )
+        rss_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=72): "
+            "child_rss=29500MB exceeded limit=28672MB (host_avail=12000MB / total=32768MB)\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            build = root / "build"
+            (wt / "src" / "test").mkdir(parents=True)
+            (wt / "src" / "test" / "mempool_tests.cpp").write_text(
+                "BOOST_FIXTURE_TEST_SUITE(mempool_tests, BasicTestingSetup)\nBOOST_AUTO_TEST_SUITE_END()\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "qt" / "test").mkdir(parents=True)
+            (wt / "src" / "qt" / "test" / "wallet_tests.cpp").write_text("void test(){}\n", encoding="utf-8")
+            (build / "bin").mkdir(parents=True)
+            (build / "bin" / "test_bitcoin").write_text("", encoding="utf-8")
+            (build / "bin" / "test_bitcoin-qt").write_text("", encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                unit_runs=3,
+                min_host_free_ram_gb=2,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            # 1. Mixed failure: iteration 1 real Boost assertion failure, iteration 2 host-reserve OOM ->
+            #    NO retry, real failure tail preserved (not overwritten by [OOM-GUARD]), and summary reports BOTH.
+            mixed_calls = 0
+
+            def fake_mixed_fail_then_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal mixed_calls
+                mixed_calls += 1
+                if mixed_calls == 1:
+                    return 201, "error: check x == 1 has failed [0 != 1]\n", False, 0.2
+                return OOM_GUARD_RETURN_CODE, host_msg, False, 0.2
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_mixed_fail_then_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_mix_wait,
+            ):
+                u_mix, u_mix_to = runner._run_unit_stress(
+                    wt,
+                    ["src/test/mempool_tests.cpp"],
+                    time.monotonic() + 600.0,
+                )
+            self.assertFalse(u_mix_to)
+            self.assertFalse(u_mix["ok"])
+            self.assertTrue(u_mix["oom_guarded"])
+            self.assertEqual(mixed_calls, 2)
+            m_mix_wait.assert_not_called()
+            self.assertFalse(u_mix["results"][0]["oom_guarded"])
+            self.assertIn("check x == 1 has failed", u_mix["results"][0]["failure_tail"])
+            self.assertNotIn("[OOM-GUARD]", u_mix["results"][0]["failure_tail"])
+            self.assertEqual(
+                _build_failure_summary(
+                    status="failed",
+                    error="",
+                    build={"ok": True},
+                    fuzz_build={"ran": False, "ok": True},
+                    suites={"unit_stress": u_mix},
+                ),
+                "unit_stress failed; unit_stress aborted by [OOM-GUARD]",
+            )
+
+            # 2. test_bitcoin-qt retries once on host-reserve OOM (with 300s cap) and recovers
+            qt_calls = 0
+
+            def fake_qt_host_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal qt_calls
+                qt_calls += 1
+                if qt_calls == 2:
+                    return OOM_GUARD_RETURN_CODE, host_msg, False, 0.2
+                return 0, "PASS: UriTests\n", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_host_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")) as m_qt_wait,
+            ):
+                u_qt, _ = runner._run_unit_stress(
+                    wt,
+                    ["src/qt/test/wallet_tests.cpp"],
+                    time.monotonic() + 600.0,
+                )
+            self.assertTrue(u_qt["ok"])
+            self.assertFalse(u_qt["oom_guarded"])
+            self.assertEqual(qt_calls, 4)
+            m_qt_wait.assert_called_once()
+            self.assertEqual(m_qt_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            # 3. test_bitcoin-qt fails fast on solo child_rss breach
+            qt_rss_calls = 0
+
+            def fake_qt_rss_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal qt_rss_calls
+                qt_rss_calls += 1
+                return OOM_GUARD_RETURN_CODE, rss_msg, False, 0.2
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_qt_rss_oom),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory") as m_qt_rss_wait,
+            ):
+                u_qt_rss, _ = runner._run_unit_stress(
+                    wt,
+                    ["src/qt/test/wallet_tests.cpp"],
+                    time.monotonic() + 600.0,
+                )
+            self.assertFalse(u_qt_rss["ok"])
+            self.assertTrue(u_qt_rss["oom_guarded"])
+            self.assertEqual(qt_rss_calls, 1)
+            m_qt_rss_wait.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,10 +18,14 @@ from typing import Any
 
 from bitcoin_audit_worker.git_sync import _remove_tree, run_git
 from bitcoin_audit_worker.proc_utils import (
+    DEFAULT_ACTIVE_OOM_WAIT_S,
     DEFAULT_CCACHE_SLOPPINESS,
     _effective_ram_limits_mb,
+    is_host_memory_oom_guarded,
+    is_oom_guarded_result,
     read_host_memory_mb,
     scrub_subprocess_env,
+    step_down_build_jobs,
     wait_for_host_memory,
 )
 
@@ -334,7 +338,7 @@ def run_tsan_verify(
             round(time.monotonic() - build_started, 3),
             cfg_out or "TSan cmake configure failed",
             timed_out,
-            oom_guarded=(rc == dynamic_runner.OOM_GUARD_RETURN_CODE),
+            oom_guarded=is_oom_guarded_result(rc, cfg_out, timed_out=timed_out),
         )
 
     rem = deadline - time.monotonic()
@@ -345,26 +349,62 @@ def run_tsan_verify(
             True,
         )
 
+    build_jobs = max(1, int(config.build_jobs))
+    retry_jobs = step_down_build_jobs(build_jobs)
     rc, build_out, timed_out, _ = _exec_subproc(
         [
             "cmake",
             "--build",
             str(tsan_build_dir),
             "-j",
-            str(max(1, int(config.build_jobs))),
+            str(build_jobs),
         ],
         cwd=worktree_dir,
         env=env,
         timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
         low_priority=True,
     )
+    is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+    if (
+        is_oom
+        and (retry_jobs < build_jobs or is_host_memory_oom_guarded(rc, build_out, timed_out=timed_out))
+        and (deadline - time.monotonic()) > 15.0
+    ):
+        logger.warning(
+            "[job %s] tsan_verify build hit OOM-GUARD at -j %d; retrying once with -j %d...",
+            tag,
+            build_jobs,
+            retry_jobs,
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+            suite_name=f"tsan build (-j {retry_jobs} retry)",
+        )
+        rem_retry = deadline - time.monotonic()
+        if mem_ok and rem_retry > 5.0:
+            rc, build_out, timed_out, _ = _exec_subproc(
+                [
+                    "cmake",
+                    "--build",
+                    str(tsan_build_dir),
+                    "-j",
+                    str(retry_jobs),
+                ],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem_retry)),
+                low_priority=True,
+            )
+            is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
     build_elapsed_s = round(time.monotonic() - build_started, 3)
     if timed_out or rc != 0:
         return _fail_build(
             build_elapsed_s,
             build_out or "TSan cmake build failed",
             timed_out,
-            oom_guarded=(rc == dynamic_runner.OOM_GUARD_RETURN_CODE),
+            oom_guarded=is_oom,
         )
 
     # 1. Run 100% ctest under TSan (bounded concurrency & low priority)
@@ -391,17 +431,21 @@ def run_tsan_verify(
             True,
         )
 
-    ctest_cmd = [
-        "ctest",
-        "--test-dir",
-        str(tsan_build_dir),
-        "--output-on-failure",
-        "--no-tests=error",
-        f"-j{tsan_ctest_jobs}",
-    ]
     exclude_secp = not _pr_touches_secp256k1(changed_files)
-    if exclude_secp:
-        ctest_cmd.extend(["-E", r"^secp256k1\."])
+
+    def _build_tsan_ctest_cmd(jobs_n: int) -> list[str]:
+        cmd = [
+            "ctest",
+            "--test-dir",
+            str(tsan_build_dir),
+            "--output-on-failure",
+            "--no-tests=error",
+            f"-j{jobs_n}",
+        ]
+        if exclude_secp:
+            cmd.extend(["-E", r"^secp256k1\."])
+        return cmd
+
     _emit_progress(f"ctest starting (jobs={tsan_ctest_jobs})")
     logger.info(
         "[job %s] tsan_verify: ctest starting (build=%.1fs, jobs=%d%s)...",
@@ -412,6 +456,14 @@ def run_tsan_verify(
     )
     ctest_started = time.monotonic()
     ctest_last_log = ctest_started
+    ctest_stream_stats: dict[str, int] = {"total": 0, "passed": 0, "failed": 0}
+    ctest_stream_failed_tests: list[str] = []
+
+    def _reset_tsan_ctest_stream() -> None:
+        ctest_stream_stats["total"] = 0
+        ctest_stream_stats["passed"] = 0
+        ctest_stream_stats["failed"] = 0
+        ctest_stream_failed_tests.clear()
 
     def _on_ctest_line(raw_line: str) -> None:
         nonlocal ctest_last_log
@@ -420,43 +472,141 @@ def run_tsan_verify(
             return
         cur, tot, name = int(m_prog.group(1)), int(m_prog.group(2)), m_prog.group(3)
         now = time.monotonic()
-        is_fail = "***Failed" in raw_line or "Timeout" in raw_line
+        ctest_stream_stats["total"] = max(ctest_stream_stats["total"], tot)
+        is_pass = " Passed " in raw_line
+        is_fail = (not is_pass) and (
+            "***Failed" in raw_line
+            or "***Exception" in raw_line
+            or "***Timeout" in raw_line
+            or "***Not Run" in raw_line
+        )
+        if is_pass:
+            ctest_stream_stats["passed"] += 1
+        elif is_fail:
+            ctest_stream_stats["failed"] += 1
+            if name and name not in ctest_stream_failed_tests:
+                ctest_stream_failed_tests.append(name)
         if is_fail or cur == tot or cur % 10 == 0 or (now - ctest_last_log) >= 30.0:
             ctest_last_log = now
             detail = f"ctest {cur}/{tot} ({name})"
             logger.info("[job %s] tsan_verify: %s (%.0fs)", tag, detail, now - ctest_started)
             _emit_progress(detail)
 
+    def _parse_tsan_ctest(attempt_out: str, *, incomplete: bool) -> tuple[int, int, int, list[str]]:
+        a_total = 0
+        a_passed = 0
+        a_failed = 0
+        a_failed_tests: list[str] = []
+        m = _CTEST_SUMMARY_RE.search(attempt_out)
+        if m:
+            a_failed = int(m.group(2))
+            a_total = int(m.group(3))
+            a_passed = max(0, a_total - a_failed)
+        elif incomplete:
+            parsed_total = 0
+            parsed_passed = 0
+            parsed_failed = 0
+            parsed_failed_names: list[str] = []
+            for raw_line in attempt_out.splitlines():
+                m_prog = _CTEST_PROGRESS_RE.match(raw_line)
+                if not m_prog:
+                    continue
+                parsed_total = max(parsed_total, int(m_prog.group(2)))
+                if " Passed " in raw_line:
+                    parsed_passed += 1
+                elif (
+                    "***Failed" in raw_line
+                    or "***Exception" in raw_line
+                    or "***Timeout" in raw_line
+                    or "***Not Run" in raw_line
+                ):
+                    parsed_failed += 1
+                    nm = m_prog.group(3)
+                    if nm and nm not in parsed_failed_names:
+                        parsed_failed_names.append(nm)
+            stream_done = ctest_stream_stats["passed"] + ctest_stream_stats["failed"]
+            parsed_done = parsed_passed + parsed_failed
+            if ctest_stream_stats["total"] > 0 and (
+                stream_done >= parsed_done or ctest_stream_stats["failed"] > parsed_failed
+            ):
+                a_total = ctest_stream_stats["total"]
+                a_passed = ctest_stream_stats["passed"]
+                a_failed = ctest_stream_stats["failed"]
+                for nm in ctest_stream_failed_tests:
+                    if nm not in a_failed_tests:
+                        a_failed_tests.append(nm)
+            elif parsed_total > 0:
+                a_total = parsed_total
+                a_passed = parsed_passed
+                a_failed = parsed_failed
+                a_failed_tests.extend(parsed_failed_names)
+
+        in_failed_section = False
+        for line in attempt_out.splitlines():
+            if "The following tests FAILED:" in line:
+                in_failed_section = True
+                continue
+            if in_failed_section:
+                fm = _CTEST_FAILED_LINE_RE.match(line)
+                if fm:
+                    nm = fm.group(1)
+                    if nm not in a_failed_tests:
+                        a_failed_tests.append(nm)
+                elif not line.strip():
+                    in_failed_section = False
+        return a_total, a_passed, a_failed, a_failed_tests
+
     c_rc, c_out, c_to, _ = _exec_subproc(
-        ctest_cmd,
+        _build_tsan_ctest_cmd(tsan_ctest_jobs),
         cwd=worktree_dir,
         env=env,
         timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem)),
         low_priority=True,
         on_line=_on_ctest_line,
     )
-    ctest_oom = c_rc == dynamic_runner.OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in c_out
-    ctest_total = 0
-    ctest_passed = 0
-    ctest_failed = 0
-    m = _CTEST_SUMMARY_RE.search(c_out)
-    if m:
-        ctest_failed = int(m.group(2))
-        ctest_total = int(m.group(3))
-        ctest_passed = max(0, ctest_total - ctest_failed)
+    ctest_oom = is_oom_guarded_result(c_rc, c_out, timed_out=c_to)
+    ctest_total, ctest_passed, ctest_failed, failed_tests = _parse_tsan_ctest(
+        c_out,
+        incomplete=(c_to or c_rc != 0),
+    )
 
-    failed_tests: list[str] = []
-    in_failed_section = False
-    for line in c_out.splitlines():
-        if "The following tests FAILED:" in line:
-            in_failed_section = True
-            continue
-        if in_failed_section:
-            fm = _CTEST_FAILED_LINE_RE.match(line)
-            if fm:
-                failed_tests.append(fm.group(1))
-            elif not line.strip():
-                in_failed_section = False
+    ctest_retry_jobs = max(1, tsan_ctest_jobs // 2)
+    if (
+        ctest_oom
+        and ctest_failed == 0
+        and ctest_stream_stats["failed"] == 0
+        and not failed_tests
+        and (ctest_retry_jobs < tsan_ctest_jobs or is_host_memory_oom_guarded(c_rc, c_out, timed_out=c_to))
+        and (deadline - time.monotonic()) > 15.0
+    ):
+        logger.warning(
+            "[job %s] tsan_verify ctest hit OOM-GUARD at -j%d (0 test failures); retrying once with -j%d...",
+            tag,
+            tsan_ctest_jobs,
+            ctest_retry_jobs,
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+            suite_name=f"tsan ctest (-j{ctest_retry_jobs} retry)",
+        )
+        rem_ctest_retry = deadline - time.monotonic()
+        if mem_ok and rem_ctest_retry > 5.0:
+            _reset_tsan_ctest_stream()
+            c_rc, c_out, c_to, _ = _exec_subproc(
+                _build_tsan_ctest_cmd(ctest_retry_jobs),
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem_ctest_retry)),
+                low_priority=True,
+                on_line=_on_ctest_line,
+            )
+            ctest_oom = is_oom_guarded_result(c_rc, c_out, timed_out=c_to)
+            ctest_total, ctest_passed, ctest_failed, failed_tests = _parse_tsan_ctest(
+                c_out,
+                incomplete=(c_to or c_rc != 0),
+            )
 
     ctest_ok = (not c_to) and (not ctest_oom) and (c_rc == 0) and (ctest_total > 0) and (ctest_failed == 0)
 
@@ -507,12 +657,38 @@ def run_tsan_verify(
                 tsan_timeout_factor,
             )
             func_started = time.monotonic()
+            func_stream_stats: dict[str, int] = {"total": 0, "passed": 0, "skipped": 0, "failed": 0}
+            func_stream_failed_tests: list[str] = []
+            func_stream_completed: dict[str, str] = {}
+
+            def _reset_func_stream() -> None:
+                func_stream_stats["total"] = 0
+                func_stream_stats["passed"] = 0
+                func_stream_stats["skipped"] = 0
+                func_stream_stats["failed"] = 0
+                func_stream_failed_tests.clear()
+                func_stream_completed.clear()
 
             def _on_func_line(raw_line: str) -> None:
                 m_f = _FUNC_PROGRESS_RE.match(raw_line)
                 if not m_f:
                     return
                 cur, tot, name, st = int(m_f.group(1)), int(m_f.group(2)), m_f.group(3).strip(), m_f.group(4).lower()
+                func_stream_stats["total"] = max(func_stream_stats["total"], tot)
+                if st == "passed":
+                    func_stream_stats["passed"] += 1
+                    if name and func_stream_completed.get(name) != "failed":
+                        func_stream_completed[name] = "passed"
+                elif st == "skipped":
+                    func_stream_stats["skipped"] += 1
+                    if name and func_stream_completed.get(name) != "failed":
+                        func_stream_completed[name] = "skipped"
+                else:
+                    func_stream_stats["failed"] += 1
+                    if name:
+                        func_stream_completed[name] = "failed"
+                        if name not in func_stream_failed_tests:
+                            func_stream_failed_tests.append(name)
                 detail = f"func {cur}/{tot} ({name} {st})"
                 logger.info(
                     "[job %s] tsan_verify: %s (%.0fs)",
@@ -521,6 +697,87 @@ def run_tsan_verify(
                     time.monotonic() - func_started,
                 )
                 _emit_progress(detail)
+
+            def _parse_tsan_func_attempt(
+                attempt_csv: Path,
+                attempt_out: str,
+            ) -> tuple[int, int, int, int, list[str], dict[str, str]]:
+                a_passed = 0
+                a_skipped = 0
+                a_failed = 0
+                a_failed_names: list[str] = []
+                a_completed: dict[str, str] = {}
+                if attempt_csv.exists():
+                    with attempt_csv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                        reader = csv.reader(fh)
+                        for row in reader:
+                            if not row:
+                                continue
+                            tname = row[0].strip()
+                            if not tname or tname.lower() == "test" or tname == "ALL":
+                                continue
+                            st = (row[1].strip() if len(row) > 1 else "").lower()
+                            if st == "passed":
+                                a_passed += 1
+                                if a_completed.get(tname) != "failed":
+                                    a_completed[tname] = "passed"
+                            elif st == "skipped":
+                                a_skipped += 1
+                                if a_completed.get(tname) != "failed":
+                                    a_completed[tname] = "skipped"
+                            else:
+                                a_failed += 1
+                                a_failed_names.append(tname)
+                                a_completed[tname] = "failed"
+                a_total = a_passed + a_skipped + a_failed
+                if a_total == 0:
+                    out_passed = 0
+                    out_skipped = 0
+                    out_failed = 0
+                    out_failed_names: list[str] = []
+                    out_completed: dict[str, str] = {}
+                    reported_total = 0
+                    for raw_ln in (attempt_out or "").splitlines():
+                        m_ln = _FUNC_PROGRESS_RE.match(raw_ln)
+                        if not m_ln:
+                            continue
+                        reported_total = max(reported_total, int(m_ln.group(2)))
+                        tname = m_ln.group(3).strip()
+                        st = m_ln.group(4).lower()
+                        if st == "passed":
+                            out_passed += 1
+                            if tname and out_completed.get(tname) != "failed":
+                                out_completed[tname] = "passed"
+                        elif st == "skipped":
+                            out_skipped += 1
+                            if tname and out_completed.get(tname) != "failed":
+                                out_completed[tname] = "skipped"
+                        else:
+                            out_failed += 1
+                            if tname:
+                                out_failed_names.append(tname)
+                                out_completed[tname] = "failed"
+                    stream_done = (
+                        func_stream_stats["passed"]
+                        + func_stream_stats["skipped"]
+                        + func_stream_stats["failed"]
+                    )
+                    out_done = out_passed + out_skipped + out_failed
+                    if stream_done > out_done or func_stream_stats["failed"] > out_failed:
+                        a_passed = func_stream_stats["passed"]
+                        a_skipped = func_stream_stats["skipped"]
+                        a_failed = func_stream_stats["failed"]
+                        a_failed_names = list(func_stream_failed_tests)
+                        a_completed = dict(func_stream_completed)
+                        a_total = max(func_stream_stats["total"], stream_done)
+                    else:
+                        a_passed = out_passed
+                        a_skipped = out_skipped
+                        a_failed = out_failed
+                        a_failed_names = out_failed_names
+                        a_completed = out_completed
+                        a_total = max(reported_total, out_done)
+                return a_total, a_passed, a_skipped, a_failed, a_failed_names, a_completed
 
             try:
                 f_rc, func_out, func_to, _ = _exec_subproc(
@@ -531,24 +788,129 @@ def run_tsan_verify(
                     low_priority=True,
                     on_line=_on_func_line,
                 )
-                func_oom = f_rc == dynamic_runner.OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in func_out
-                if csv_path.exists():
-                    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                        reader = csv.reader(fh)
-                        for row in reader:
-                            if not row:
-                                continue
-                            tname = row[0].strip()
-                            if not tname or tname.lower() == "test" or tname == "ALL":
-                                continue
-                            st = (row[1].strip() if len(row) > 1 else "").lower()
-                            func_total += 1
-                            if st == "passed":
-                                func_passed += 1
-                            elif st != "skipped":
-                                func_failed += 1
-                                failed_tests.append(tname)
-                func_ok = (not func_to) and (not func_oom) and (f_rc == 0) and (func_failed == 0)
+                func_oom = is_oom_guarded_result(f_rc, func_out, timed_out=func_to)
+                (
+                    func_total,
+                    func_passed,
+                    func_skipped,
+                    func_failed,
+                    func_failed_names,
+                    completed_map,
+                ) = _parse_tsan_func_attempt(csv_path, func_out)
+
+                func_retry_jobs = max(1, tsan_func_jobs // 2)
+                retry_ran_zero = False
+                if (
+                    func_oom
+                    and func_failed == 0
+                    and func_stream_stats["failed"] == 0
+                    and (func_retry_jobs < tsan_func_jobs or is_host_memory_oom_guarded(f_rc, func_out, timed_out=func_to))
+                    and (deadline - time.monotonic()) > 15.0
+                ):
+                    prev_total = func_total
+                    carry_passed = 0
+                    carry_skipped = 0
+                    retry_scripts = list(conc_scripts)
+                    wt_runner = worktree_dir / "test" / "functional" / "test_runner.py"
+                    runner_for_ast = tsan_runner if tsan_runner.exists() else wt_runner
+                    multi_variants = dynamic_runner._parse_multi_variant_scripts(runner_for_ast)
+                    if multi_variants is not None:
+                        for s_name in conc_scripts:
+                            if any(k.startswith(f"{s_name} ") for k in completed_map):
+                                multi_variants.add(s_name)
+                        already_done = {
+                            s_name
+                            for s_name in conc_scripts
+                            if s_name not in multi_variants
+                            and completed_map.get(s_name) in ("passed", "skipped")
+                        }
+                        remaining_scripts = [s_name for s_name in conc_scripts if s_name not in already_done]
+                        if remaining_scripts:
+                            retry_scripts = remaining_scripts
+                            carry_passed = sum(
+                                1
+                                for s_name in conc_scripts
+                                if s_name in already_done and completed_map.get(s_name) == "passed"
+                            )
+                            carry_skipped = sum(
+                                1
+                                for s_name in conc_scripts
+                                if s_name in already_done and completed_map.get(s_name) == "skipped"
+                            )
+
+                    logger.warning(
+                        "[job %s] tsan_verify functional hit OOM-GUARD at jobs=%d (0 test failures); "
+                        "retrying once with jobs=%d (%d/%d remaining script(s))...",
+                        tag,
+                        tsan_func_jobs,
+                        func_retry_jobs,
+                        len(retry_scripts),
+                        len(conc_scripts),
+                    )
+                    min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+                    mem_ok, _mem_reason = wait_for_host_memory(
+                        min_free_gb,
+                        max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+                        suite_name=f"tsan functional (jobs={func_retry_jobs} retry)",
+                    )
+                    rem_func_retry = deadline - time.monotonic()
+                    if mem_ok and rem_func_retry > 5.0:
+                        retry_tmp_dir = tmp_job_dir / "retry"
+                        retry_tmp_dir.mkdir(parents=True, exist_ok=True)
+                        retry_csv_path = retry_tmp_dir / "tsan_func_results.csv"
+                        retry_func_cmd = [
+                            sys.executable,
+                            str(tsan_runner),
+                            f"--jobs={func_retry_jobs}",
+                            f"--timeout-factor={tsan_timeout_factor}",
+                            f"--tmpdirprefix={retry_tmp_dir}",
+                            "--combinedlogslen=25",
+                            f"--resultsfile={retry_csv_path}",
+                            *retry_scripts,
+                        ]
+                        _reset_func_stream()
+                        f_rc, func_out, func_to, _ = _exec_subproc(
+                            retry_func_cmd,
+                            cwd=worktree_dir,
+                            env=func_env,
+                            timeout_s=min(float(config.tsan_timeout_s), max(1.0, rem_func_retry)),
+                            low_priority=True,
+                            on_line=_on_func_line,
+                        )
+                        func_oom = is_oom_guarded_result(f_rc, func_out, timed_out=func_to)
+                        (
+                            r_total,
+                            r_passed,
+                            r_skipped,
+                            r_failed,
+                            r_failed_names,
+                            _r_completed,
+                        ) = _parse_tsan_func_attempt(retry_csv_path, func_out)
+                        retry_ran_zero = r_total == 0
+                        func_passed = carry_passed + r_passed
+                        func_skipped = carry_skipped + r_skipped
+                        func_failed = r_failed
+                        func_failed_names = list(r_failed_names)
+                        carried_total = carry_passed + carry_skipped
+                        preserve_prev = (
+                            prev_total
+                            if (carried_total > 0 and (func_to or f_rc != 0 or r_total == 0))
+                            else 0
+                        )
+                        func_total = max(
+                            carried_total + r_total,
+                            func_passed + func_skipped + func_failed,
+                            preserve_prev,
+                        )
+
+                failed_tests.extend(func_failed_names)
+                func_ok = (
+                    (not func_to)
+                    and (not func_oom)
+                    and (not retry_ran_zero)
+                    and (f_rc == 0)
+                    and (func_failed == 0)
+                )
             finally:
                 _remove_tree(tmp_job_dir)
 
@@ -854,31 +1216,36 @@ def run_clang_tidy(
             return tu_path, tu_out, False, False, True
         return tu_path, tu_out, False, True, False
 
-    if len(tu_args) == 1 or tidy_workers <= 1:
+    ran_tidy_parallel = len(tu_args) > 1 and tidy_workers > 1
+    if not ran_tidy_parallel:
         tu_outcomes = [_run_single_tu(tu) for tu in tu_args]
     else:
         with ThreadPoolExecutor(max_workers=tidy_workers) as pool:
             tu_outcomes = list(pool.map(_run_single_tu, tu_args))
 
-        oom_indices = [idx for idx, item in enumerate(tu_outcomes) if item[4]]
-        if oom_indices and not stop_event.is_set() and (tidy_deadline - time.monotonic()) > 5.0:
-            logger.warning(
-                "clang_tidy: %d/%d TU(s) hit OOM-GUARD at workers=%d; retrying sequentially (workers=1)...",
-                len(oom_indices),
-                len(tu_args),
-                tidy_workers,
-            )
-            min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
-            mem_ok, _mem_reason = wait_for_host_memory(
-                min_free_gb,
-                max_wait_s=min(30.0, max(1.0, tidy_deadline - time.monotonic() - 5.0)),
-                suite_name="clang_tidy (workers=1 retry)",
-            )
-            if mem_ok:
-                for idx in oom_indices:
-                    if stop_event.is_set() or (tidy_deadline - time.monotonic()) <= 1.0:
-                        break
-                    tu_outcomes[idx] = _run_single_tu(tu_outcomes[idx][0])
+    oom_indices = [
+        idx
+        for idx, item in enumerate(tu_outcomes)
+        if item[4] and (ran_tidy_parallel or "dropped below reserve=" in (item[1] or ""))
+    ]
+    if oom_indices and not stop_event.is_set() and (tidy_deadline - time.monotonic()) > 5.0:
+        logger.warning(
+            "clang_tidy: %d/%d TU(s) hit OOM-GUARD at workers=%d; retrying sequentially (workers=1)...",
+            len(oom_indices),
+            len(tu_args),
+            tidy_workers if ran_tidy_parallel else 1,
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, tidy_deadline - time.monotonic() - 5.0)),
+            suite_name="clang_tidy (workers=1 retry)",
+        )
+        if mem_ok:
+            for idx in oom_indices:
+                if stop_event.is_set() or (tidy_deadline - time.monotonic()) <= 1.0:
+                    break
+                tu_outcomes[idx] = _run_single_tu(tu_outcomes[idx][0])
 
     if os_err_holder and not any(done for _p, _o, _t, done, _oom in tu_outcomes):
         res = _default_clang_tidy_result()
@@ -1036,6 +1403,7 @@ def _run_compile_matrix_tree(
                 "ran": True,
                 "ok": False,
                 "timed_out": True,
+                "oom_guarded": False,
                 "elapsed_s": 0.0,
                 "ccache_hit_rate": "",
                 "error_tail": f"overall timeout exceeded before {label} configure",
@@ -1051,11 +1419,13 @@ def _run_compile_matrix_tree(
         low_priority=True,
     )
     if timed_out or rc != 0:
+        cfg_oom = is_oom_guarded_result(rc, cfg_out, timed_out=timed_out)
         return (
             {
                 "ran": True,
                 "ok": False,
                 "timed_out": timed_out,
+                "oom_guarded": cfg_oom,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
                 "error_tail": _tail_utf8(cfg_out or f"{label} cmake configure failed", MAX_TAIL_BYTES),
@@ -1070,6 +1440,7 @@ def _run_compile_matrix_tree(
                 "ran": True,
                 "ok": False,
                 "timed_out": True,
+                "oom_guarded": False,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
                 "error_tail": f"overall timeout exceeded before {label} build",
@@ -1077,25 +1448,62 @@ def _run_compile_matrix_tree(
             True,
         )
 
+    build_jobs = max(1, int(config.build_jobs))
+    retry_jobs = step_down_build_jobs(build_jobs)
     rc, build_out, timed_out, _ = _exec_subproc(
         [
             "cmake",
             "--build",
             str(build_dir),
             "-j",
-            str(max(1, int(config.build_jobs))),
+            str(build_jobs),
         ],
         cwd=worktree_dir,
         env=env,
         timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem)),
         low_priority=True,
     )
+    build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+    if (
+        build_oom
+        and (retry_jobs < build_jobs or is_host_memory_oom_guarded(rc, build_out, timed_out=timed_out))
+        and (deadline - time.monotonic()) > 15.0
+    ):
+        logger.warning(
+            "%s hit OOM-GUARD at -j %d; retrying once with -j %d...",
+            label,
+            build_jobs,
+            retry_jobs,
+        )
+        min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+        mem_ok, _mem_reason = wait_for_host_memory(
+            min_free_gb,
+            max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, deadline - time.monotonic() - 10.0)),
+            suite_name=f"{label} (-j {retry_jobs} retry)",
+        )
+        rem_retry = deadline - time.monotonic()
+        if mem_ok and rem_retry > 5.0:
+            rc, build_out, timed_out, _ = _exec_subproc(
+                [
+                    "cmake",
+                    "--build",
+                    str(build_dir),
+                    "-j",
+                    str(retry_jobs),
+                ],
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem_retry)),
+                low_priority=True,
+            )
+            build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
     ok = (not timed_out) and (rc == 0)
     return (
         {
             "ran": True,
             "ok": ok,
             "timed_out": timed_out,
+            "oom_guarded": bool(build_oom and not ok),
             "elapsed_s": round(time.monotonic() - started, 3),
             "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
             "error_tail": "" if ok else _tail_utf8(build_out or f"{label} build failed", MAX_TAIL_BYTES),

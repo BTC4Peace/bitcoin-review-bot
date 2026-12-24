@@ -1281,6 +1281,481 @@ time.sleep(10.0)
             self.assertIn("checklist_audit", rewritten)
             self.assertIn("challenger_audit", rewritten)
 
+    def test_agy_cli_transient_network_retry_fresh_session_denylist_and_budget(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import (
+            _extract_agy_error_payloads,
+            _is_transient_agy_error,
+        )
+
+        # 0. Unit checks on structured AGY_ERROR extraction and permanent denylist precedence
+        pr125_stderr = (
+            'AGY_ERROR: {"retryable": true, "status": "UNAVAILABLE", "error_code": 14, '
+            '"short_error": "dial tcp: lookup cloudcode-pa.googleapis.com: no such host"}\n'
+        )
+        payloads = _extract_agy_error_payloads(pr125_stderr)
+        self.assertEqual(len(payloads), 1)
+        self.assertTrue(payloads[0]["retryable"])
+        is_tr, reason = _is_transient_agy_error(pr125_stderr)
+        self.assertTrue(is_tr)
+        self.assertIn("no such host", reason)
+
+        # Partial NDJSON stdout containing repo snippets like "Invalid argument" must NOT poison denylist
+        partial_ndjson_with_repo_words = "\n".join(
+            [
+                json.dumps({"event": "init", "init": {"model": "gemini-4-neon-xhigh"}}),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "text": "Permission denied / Invalid argument / Bad Request in src/rpc/server.cpp",
+                        },
+                    }
+                ),
+            ]
+        )
+        is_tr_nd, _ = _is_transient_agy_error(pr125_stderr, partial_ndjson_with_repo_words)
+        self.assertTrue(is_tr_nd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            repo.mkdir()
+            work.mkdir()
+            cfg = BackendConfig(
+                name="agy_cli_xhigh",
+                kind="agy_cli",
+                model="gemini-4-neon-xhigh",
+                cli_path="agy",
+                sandbox=True,
+            )
+            backend = AgyCliBackend("agy_cli_xhigh", cfg)
+
+            def _make_req(hard_timeout_s: float = 600.0) -> StageRequest:
+                return StageRequest(
+                    stage_name="Judge",
+                    mode="judge",
+                    system_prompt="SYS_JUDGE",
+                    user_content="USER_DIFF_ORIGINAL",
+                    repo_root=repo,
+                    work_dir=work,
+                    max_rounds=10,
+                    soft_timeout_s=min(300.0, hard_timeout_s),
+                    hard_timeout_s=hard_timeout_s,
+                )
+
+            ok_envelope = json.dumps(
+                {
+                    "status": "SUCCESS",
+                    "response": "## Final Verdict\nLooks good.\nTriage: routine",
+                    "num_turns": 2,
+                    "usage": {"input_tokens": 300, "output_tokens": 80, "total_tokens": 380},
+                }
+            )
+
+            # 1. PR #125 rc=3 transient network error recovers on retry 1 and retry 3
+            #    Verify exact backoff schedule (15s, 45s, 120s), fresh session (no --resume),
+            #    full original prompt resent, and partial NDJSON progress preserved.
+            for fail_count, expected_sleeps in ((1, [15.0]), (3, [15.0, 45.0, 120.0])):
+                seen_cmds: list[list[str]] = []
+                seen_prompts: list[str] = []
+
+                def _popen_transient(
+                    cmd,  # noqa: ANN001
+                    _fail_count=fail_count,
+                    _seen_cmds=seen_cmds,
+                    _seen_prompts=seen_prompts,
+                    **kwargs,  # noqa: ANN003
+                ):  # noqa: ANN202
+                    _seen_cmds.append(list(cmd))
+                    stdin_fh = kwargs.get("stdin")
+                    raw_in = stdin_fh.read() if stdin_fh is not None else b""
+                    if isinstance(raw_in, bytes):
+                        raw_in = raw_in.decode("utf-8", errors="replace")
+                    _seen_prompts.append(raw_in)
+                    p = mock.MagicMock()
+                    p.pid = 30000 + len(_seen_cmds)
+                    if len(_seen_cmds) <= _fail_count:
+                        p.returncode = 3
+                        p.poll.return_value = 3
+                        p.communicate.return_value = (partial_ndjson_with_repo_words, pr125_stderr)
+                    else:
+                        p.returncode = 0
+                        p.poll.return_value = 0
+                        p.communicate.return_value = (ok_envelope, "")
+                    return p
+
+                with (
+                    mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_transient),
+                    mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as sleep_mock,
+                ):
+                    res = backend.run_stage(_make_req(hard_timeout_s=600.0))
+
+                self.assertTrue(res.ok, msg=res.error)
+                self.assertEqual(len(seen_cmds), fail_count + 1)
+                self.assertEqual([c.args[0] for c in sleep_mock.call_args_list], expected_sleeps)
+                for cmd_used, prompt_used in zip(seen_cmds, seen_prompts, strict=True):
+                    self.assertNotIn("--resume", cmd_used)
+                    self.assertIn("USER_DIFF_ORIGINAL", prompt_used)
+                self.assertEqual(res.usage.tool_calls, fail_count)
+
+            # 2. Exhausting all 3 retries returns ok=False with retry count reported
+            def _popen_always_transient(cmd, **kwargs):  # noqa: ANN001, ANN202
+                p = mock.MagicMock()
+                p.pid = 31000
+                p.returncode = 3
+                p.poll.return_value = 3
+                p.communicate.return_value = ("", pr125_stderr)
+                return p
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_always_transient) as popen_ex,
+                mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as sleep_ex,
+            ):
+                res_ex = backend.run_stage(_make_req(hard_timeout_s=600.0))
+
+            self.assertFalse(res_ex.ok)
+            self.assertEqual(popen_ex.call_count, 4)
+            self.assertEqual([c.args[0] for c in sleep_ex.call_args_list], [15.0, 45.0, 120.0])
+            self.assertIn("after 3 transient retries", res_ex.error)
+
+            # 3. denied_actions --resume -> rc=3 transient clears resume_conversation_id and retries fresh;
+            #    and transient rc=3 first does NOT starve denied_actions --resume afterwards.
+            seq_cmds: list[list[str]] = []
+            seq_prompts: list[str] = []
+
+            def _popen_denied_then_transient(cmd, **kwargs):  # noqa: ANN001, ANN202
+                seq_cmds.append(list(cmd))
+                stdin_fh = kwargs.get("stdin")
+                raw_in = stdin_fh.read() if stdin_fh is not None else b""
+                if isinstance(raw_in, bytes):
+                    raw_in = raw_in.decode("utf-8", errors="replace")
+                seq_prompts.append(raw_in)
+                p = mock.MagicMock()
+                p.pid = 32000 + len(seq_cmds)
+                idx = len(seq_cmds)
+                if idx == 1:
+                    p.returncode = 0
+                    p.poll.return_value = 0
+                    p.communicate.return_value = (
+                        json.dumps(
+                            {
+                                "conversation_id": "abc12345-def6-7890-abcd-ef1234567890",
+                                "status": "SUCCESS",
+                                "response": "",
+                                "denied_actions": [{"tool": "read_file", "target": "/etc/hosts"}],
+                                "num_turns": 2,
+                            }
+                        ),
+                        "auto-denied",
+                    )
+                elif idx == 2:
+                    p.returncode = 3
+                    p.poll.return_value = 3
+                    p.communicate.return_value = ("", pr125_stderr)
+                else:
+                    p.returncode = 0
+                    p.poll.return_value = 0
+                    p.communicate.return_value = (ok_envelope, "")
+                return p
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli._AGY_EMPTY_RESPONSE_RETRY_DELAY_S", 0.0),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_denied_then_transient),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as sleep_dt,
+            ):
+                res_dt = backend.run_stage(_make_req(hard_timeout_s=600.0))
+
+            self.assertTrue(res_dt.ok, msg=res_dt.error)
+            self.assertEqual(len(seq_cmds), 3)
+            self.assertNotIn("--resume", seq_cmds[0])
+            self.assertIn("--resume", seq_cmds[1])
+            self.assertNotIn("--resume", seq_cmds[2])
+            self.assertIn("USER_DIFF_ORIGINAL", seq_prompts[2])
+            self.assertEqual([c.args[0] for c in sleep_dt.call_args_list], [15.0])
+
+            # Reverse order: transient rc=3 on attempt 1 -> denied_actions on attempt 2 -> --resume succeeds on attempt 3
+            rev_cmds: list[list[str]] = []
+
+            def _popen_transient_then_denied(cmd, **kwargs):  # noqa: ANN001, ANN202
+                rev_cmds.append(list(cmd))
+                p = mock.MagicMock()
+                p.pid = 33000 + len(rev_cmds)
+                idx = len(rev_cmds)
+                if idx == 1:
+                    p.returncode = 3
+                    p.poll.return_value = 3
+                    p.communicate.return_value = ("", pr125_stderr)
+                elif idx == 2:
+                    p.returncode = 0
+                    p.poll.return_value = 0
+                    p.communicate.return_value = (
+                        json.dumps(
+                            {
+                                "conversation_id": "fedcba98-7654-3210-abcd-ef1234567890",
+                                "status": "SUCCESS",
+                                "response": "",
+                                "denied_actions": [{"tool": "read_file", "target": "/usr/include/x"}],
+                                "num_turns": 2,
+                            }
+                        ),
+                        "auto-denied",
+                    )
+                else:
+                    p.returncode = 0
+                    p.poll.return_value = 0
+                    p.communicate.return_value = (ok_envelope, "")
+                return p
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli._AGY_EMPTY_RESPONSE_RETRY_DELAY_S", 0.0),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_transient_then_denied),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep"),
+            ):
+                res_td = backend.run_stage(_make_req(hard_timeout_s=600.0))
+
+            self.assertTrue(res_td.ok, msg=res_td.error)
+            self.assertEqual(len(rev_cmds), 3)
+            self.assertNotIn("--resume", rev_cmds[0])
+            self.assertNotIn("--resume", rev_cmds[1])
+            self.assertIn("--resume", rev_cmds[2])
+
+            # 4. rc=0 JSON status="ERROR" with transient server overload / 503 retries and recovers
+            json_calls = 0
+
+            def _popen_json_transient(cmd, **kwargs):  # noqa: ANN001, ANN202
+                nonlocal json_calls
+                json_calls += 1
+                p = mock.MagicMock()
+                p.pid = 34000 + json_calls
+                p.returncode = 0
+                p.poll.return_value = 0
+                if json_calls == 1:
+                    p.communicate.return_value = (
+                        json.dumps({"status": "ERROR", "error": "503 Service Unavailable: server overloaded"}),
+                        "",
+                    )
+                else:
+                    p.communicate.return_value = (ok_envelope, "")
+                return p
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_json_transient),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as sleep_json,
+            ):
+                res_json = backend.run_stage(_make_req(hard_timeout_s=600.0))
+
+            self.assertTrue(res_json.ok, msg=res_json.error)
+            self.assertEqual(json_calls, 2)
+            self.assertEqual([c.args[0] for c in sleep_json.call_args_list], [15.0])
+
+            # 5. Permanent denylist errors NEVER retry (even if retryable=true!)
+            permanent_cases = [
+                (3, "", 'AGY_ERROR: {"retryable": true, "status": "UNAUTHENTICATED", "error_code": 16, "short_error": "invalid token"}'),
+                (3, "", 'AGY_ERROR: {"retryable": true, "status": "PERMISSION_DENIED", "error_code": 7, "short_error": "forbidden"}'),
+                (3, "", 'AGY_ERROR: {"retryable": true, "status": "INVALID_ARGUMENT", "error_code": 3, "short_error": "bad request"}'),
+                (3, "", 'AGY_ERROR: {"retryable": true, "short_error": "Model quota exhausted, resets in 3h"}'),
+                (3, "", 'AGY_ERROR: {"retryable": true, "short_error": "out of credits"}'),
+                (1, "", "unexpected internal failure"),
+                (0, json.dumps({"status": "ERROR", "error": "quota exhausted, resets at 12:00 UTC"}), ""),
+                (0, json.dumps({"status": "UNAUTHENTICATED", "error": {"message": "overloaded", "retryable": True}}), ""),
+            ]
+            for rc_val, out_val, err_val in permanent_cases:
+                def _popen_perm(cmd, _rc=rc_val, _out=out_val, _err=err_val, **kwargs):  # noqa: ANN001, ANN202
+                    p = mock.MagicMock()
+                    p.pid = 35000
+                    p.returncode = _rc
+                    p.poll.return_value = _rc
+                    p.communicate.return_value = (_out, _err)
+                    return p
+
+                with (
+                    mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_perm) as p_perm,
+                    mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as s_perm,
+                ):
+                    res_perm = backend.run_stage(_make_req(hard_timeout_s=600.0))
+
+                self.assertFalse(res_perm.ok, msg=f"Expected failure for {err_val or out_val}")
+                self.assertEqual(p_perm.call_count, 1, msg=f"Must not retry permanent error: {err_val or out_val}")
+                s_perm.assert_not_called()
+
+            # 6. Hard timeout budget guard: skips retry when remaining_s < delay + 30.0 (40.0 < 15.0 + 30.0)
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_always_transient) as p_bud,
+                mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as s_bud,
+            ):
+                res_bud = backend.run_stage(_make_req(hard_timeout_s=40.0))
+
+            self.assertFalse(res_bud.ok)
+            self.assertEqual(p_bud.call_count, 1)
+            s_bud.assert_not_called()
+
+    def test_agy_cli_transient_classifier_and_envelope_hardening(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import (
+            _extract_agy_error_payloads,
+            _is_transient_agy_error,
+        )
+
+        # 1. Leading text on same line is parsed; never jumps across newline to unrelated JSON
+        leading_line = (
+            'AGY_ERROR: request failed: {"retryable": true, "short_error": "503 Service Unavailable", '
+            '"nested": {"detail": "quoted \\"brace\\" } ok"}}\n'
+        )
+        extracted = _extract_agy_error_payloads(leading_line)
+        self.assertEqual(len(extracted), 1)
+        self.assertTrue(extracted[0]["retryable"])
+
+        cross_line = 'AGY_ERROR: plain text without json\n{"event": "init", "retryable": true}\n'
+        self.assertEqual(_extract_agy_error_payloads(cross_line), [])
+
+        # 2. String codes ("16", "UNAUTHENTICATED"), dual codes, HTTP 401/403, nested error dicts,
+        #    quota limit, NDJSON error events, and plain-text stdout denials all fail closed!
+        denylist_inputs = [
+            ('AGY_ERROR: {"retryable": true, "error_code": "16", "short_error": "failed"}', ""),
+            ('AGY_ERROR: {"retryable": true, "code": "UNAUTHENTICATED", "short_error": "failed"}', ""),
+            ('AGY_ERROR: {"retryable": true, "error_code": 14, "code": 7, "short_error": "failed"}', ""),
+            ('AGY_ERROR: {"retryable": true, "http_status": 401, "short_error": "failed"}', ""),
+            ('AGY_ERROR: {"retryable": true, "error": {"code": 7, "status": "PERMISSION_DENIED"}}', ""),
+            ('AGY_ERROR: {"retryable": true, "short_error": "You reached your quota limit"}', ""),
+            # Plain-text stdout permanent denial overrides transient stderr hint
+            ("Connection reset by peer", "Fatal error: Invalid API key"),
+            # NDJSON stream ending in permanent error event overrides transient stderr warning
+            (
+                "Warning: transient network jitter",
+                "\n".join(
+                    [
+                        json.dumps({"event": "init", "init": {"model": "gemini-4-neon-xhigh"}}),
+                        json.dumps(
+                            {
+                                "event": "error",
+                                "status": "UNAUTHENTICATED",
+                                "error_code": 16,
+                                "retryable": True,
+                            }
+                        ),
+                    ]
+                ),
+            ),
+        ]
+        for err_txt, out_txt in denylist_inputs:
+            is_tr, _ = _is_transient_agy_error(err_txt, out_txt)
+            self.assertFalse(is_tr, msg=f"Denylist must reject: stderr={err_txt!r} stdout={out_txt!r}")
+
+        # 3. Positive transient edge cases: 429 overload with retryable:true, NDJSON error event,
+        #    and plain-text stdout network error alongside non-empty stderr warning
+        transient_inputs = [
+            (
+                'AGY_ERROR: {"retryable": true, "status": "RESOURCE_EXHAUSTED", "short_error": "429 Too Many Requests"}',
+                "",
+            ),
+            (
+                "",
+                "\n".join(
+                    [
+                        json.dumps({"event": "init", "init": {"model": "gemini-4-neon-xhigh"}}),
+                        json.dumps(
+                            {
+                                "event": "error",
+                                "status": "UNAVAILABLE",
+                                "message": "503 Service Unavailable",
+                            }
+                        ),
+                    ]
+                ),
+            ),
+            ("Warning: using fallback config", "dial tcp: lookup api.example: no such host"),
+        ]
+        for err_txt, out_txt in transient_inputs:
+            is_tr, reason = _is_transient_agy_error(err_txt, out_txt)
+            self.assertTrue(is_tr, msg=f"Should classify transient: stderr={err_txt!r} stdout={out_txt!r}")
+            self.assertTrue(reason)
+
+        # 4. End-to-end rc=0 JSON envelope cases:
+        #    (a) status="error" + message="quota exhausted" + retryable=True (no "error" key) -> fail fast
+        #    (b) status="error" + error_code=16 + nested error.error_code=14 + retryable=True -> fail fast
+        #    (c) status="error" + code=16 + nested error.retryable=True -> fail fast
+        #    (d) status="error" + message="503 Service Unavailable" (no "error" key) -> retries and recovers
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            work = root / "work"
+            repo.mkdir()
+            work.mkdir()
+            cfg = BackendConfig(
+                name="agy_cli_xhigh",
+                kind="agy_cli",
+                model="gemini-4-neon-xhigh",
+                cli_path="agy",
+                sandbox=True,
+            )
+            backend = AgyCliBackend("agy_cli_xhigh", cfg)
+            req = StageRequest(
+                stage_name="Judge",
+                mode="judge",
+                system_prompt="SYS",
+                user_content="USER",
+                repo_root=repo,
+                work_dir=work,
+                max_rounds=5,
+                soft_timeout_s=300.0,
+                hard_timeout_s=600.0,
+            )
+            ok_env = json.dumps({"status": "SUCCESS", "response": "## Verdict\nOK\nTriage: routine"})
+
+            perm_envelopes = [
+                {"status": "error", "message": "Model quota exhausted, resets in 3h", "retryable": True},
+                {"status": "error", "error_code": 16, "error": {"error_code": 14, "retryable": True}},
+                {"status": "error", "code": 16, "error": {"retryable": True, "message": "temporary"}},
+            ]
+            for env_obj in perm_envelopes:
+                payload_json = json.dumps(env_obj)
+
+                def _popen_env(cmd, _payload=payload_json, **kwargs):  # noqa: ANN001, ANN202
+                    p = mock.MagicMock()
+                    p.pid = 36000
+                    p.returncode = 0
+                    p.poll.return_value = 0
+                    p.communicate.return_value = (_payload, "")
+                    return p
+
+                with (
+                    mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_env) as p_e,
+                    mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as s_e,
+                ):
+                    r_e = backend.run_stage(req)
+                self.assertFalse(r_e.ok)
+                self.assertEqual(p_e.call_count, 1, msg=f"Must fail fast for envelope: {env_obj}")
+                s_e.assert_not_called()
+
+            msg_calls = 0
+
+            def _popen_msg_transient(cmd, **kwargs):  # noqa: ANN001, ANN202
+                nonlocal msg_calls
+                msg_calls += 1
+                p = mock.MagicMock()
+                p.pid = 36100 + msg_calls
+                p.returncode = 0
+                p.poll.return_value = 0
+                if msg_calls == 1:
+                    p.communicate.return_value = (
+                        json.dumps({"status": "error", "message": "503 Service Unavailable: overloaded"}),
+                        "",
+                    )
+                else:
+                    p.communicate.return_value = (ok_env, "")
+                return p
+
+            with (
+                mock.patch("bitcoin_review_bot.backends.agy_cli.subprocess.Popen", side_effect=_popen_msg_transient),
+                mock.patch("bitcoin_review_bot.backends.agy_cli.time.sleep") as s_mt,
+            ):
+                r_mt = backend.run_stage(req)
+            self.assertTrue(r_mt.ok, msg=r_mt.error)
+            self.assertEqual(msg_calls, 2)
+            self.assertEqual([c.args[0] for c in s_mt.call_args_list], [15.0])
+
 
 if __name__ == "__main__":
     unittest.main()

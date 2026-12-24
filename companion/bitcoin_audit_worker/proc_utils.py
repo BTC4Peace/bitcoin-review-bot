@@ -22,6 +22,7 @@ MAX_TAIL_BYTES = 8_192
 DEFAULT_MAX_CAPTURE_BYTES = 512 * 1024
 DEFAULT_CHILD_OOM_SCORE_ADJ = 900
 DEFAULT_CCACHE_SLOPPINESS = "include_file_mtime,include_file_ctime,time_macros"
+DEFAULT_ACTIVE_OOM_WAIT_S = 300.0
 OOM_GUARD_RETURN_CODE = -9
 RAM_WATCHDOG_POLL_S = 0.5
 
@@ -421,7 +422,9 @@ def wait_for_host_memory(
         label,
         max_wait_s,
     )
-    deadline = time.monotonic() + max(0.0, max_wait_s)
+    wait_started = time.monotonic()
+    last_progress_log = wait_started
+    deadline = wait_started + max(0.0, max_wait_s)
     while time.monotonic() < deadline:
         if stop_event is not None and stop_event.is_set():
             break
@@ -430,6 +433,8 @@ def wait_for_host_memory(
             stop_event.wait(timeout=sleep_step)
         else:
             time.sleep(sleep_step)
+        if stop_event is not None and stop_event.is_set():
+            break
         mem = host_fn()
         if mem is None:
             return True, ""
@@ -443,6 +448,18 @@ def wait_for_host_memory(
                 label,
             )
             return True, ""
+        now = time.monotonic()
+        if (now - last_progress_log) >= 30.0 and now < deadline:
+            last_progress_log = now
+            logger.info(
+                "[OOM-GUARD] Still waiting for host memory before %s "
+                "(avail=%.0fMB < reserve=%.0fMB, %.0fs/%.0fs)...",
+                label,
+                mem_avail_mb,
+                min_free_mb,
+                now - wait_started,
+                max_wait_s,
+            )
 
     return (
         False,
@@ -705,6 +722,13 @@ def is_oom_guarded_result(rc: int, output: str, *, timed_out: bool = False) -> b
     return rc == OOM_GUARD_RETURN_CODE or "[OOM-GUARD]" in (output or "")
 
 
+def is_host_memory_oom_guarded(rc: int, output: str, *, timed_out: bool = False) -> bool:
+    """Return True if a subprocess was terminated by [OOM-GUARD] due to host reserve pressure."""
+    if not is_oom_guarded_result(rc, output, timed_out=timed_out):
+        return False
+    return "dropped below reserve=" in (output or "")
+
+
 def step_down_build_jobs(build_jobs: int) -> int:
     """Return stepped-down CMake -j concurrency for a single post-OOM-GUARD build retry."""
     jobs = max(1, int(build_jobs))
@@ -712,6 +736,7 @@ def step_down_build_jobs(build_jobs: int) -> int:
 
 
 __all__ = [
+    "DEFAULT_ACTIVE_OOM_WAIT_S",
     "DEFAULT_CHILD_OOM_SCORE_ADJ",
     "DEFAULT_MAX_CAPTURE_BYTES",
     "MAX_TAIL_BYTES",
@@ -730,6 +755,7 @@ __all__ = [
     "configure_ram_guard",
     "get_active_child_pids",
     "get_ram_guard_config",
+    "is_host_memory_oom_guarded",
     "is_oom_guarded_result",
     "read_host_memory_mb",
     "read_process_group_rss_mb",

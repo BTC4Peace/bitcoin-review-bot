@@ -549,6 +549,443 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
                 self.assertEqual(res_oom["files_checked"], 1)
                 self.assertIn("clang-tidy OOM-guarded (1/2 files checked)", res_oom["error"])
 
+    def test_tsan_verify_and_compile_matrix_oom_guard_retries(self) -> None:
+        from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S, OOM_GUARD_RETURN_CODE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir(parents=True, exist_ok=True)
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                tsan_build_dir=root / "build-tsan",
+                nowallet_build_dir=root / "build-nowallet",
+                gcc_build_dir=root / "build-gcc",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+                tsan_ctest_jobs=2,
+                tsan_functional_jobs=1,
+                min_host_free_ram_gb=2,
+            )
+            (cfg.tsan_build_dir / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (cfg.tsan_build_dir / "test" / "functional" / "test_runner.py").write_text(
+                "BASE_SCRIPTS = ['p2p_a.py', 'p2p_b.py']\nEXTENDED_SCRIPTS = []\n",
+                encoding="utf-8",
+            )
+
+            # 1. TSan build (-j6 -> -j2), ctest (-j2 -> -j1), and jobs=1 functional host-reserve OOM retry
+            #    with already-passed script carry-over; verifies 300s active wait ceiling.
+            tsan_build_cmds: list[list[str]] = []
+            tsan_ctest_cmds: list[list[str]] = []
+            tsan_func_cmds: list[list[str]] = []
+
+            def fake_tsan_oom_recover(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, on_line=None):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    tsan_build_cmds.append(cmd_list)
+                    if len(tsan_build_cmds) == 1:
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            "[OOM-GUARD] Terminated subprocess group (pgid=11): child_rss=29000MB exceeded limit=28672MB\n",
+                            False,
+                            1.0,
+                        )
+                    return 0, "", False, 0.5
+                if Path(cmd_list[0]).name == "ctest":
+                    tsan_ctest_cmds.append(cmd_list)
+                    if len(tsan_ctest_cmds) == 1:
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            "[OOM-GUARD] Terminated subprocess group (pgid=12): child_rss=29000MB exceeded limit=28672MB\n",
+                            False,
+                            1.0,
+                        )
+                    return 0, "100% tests passed, 0 tests failed out of 10\n", False, 0.5
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    tsan_func_cmds.append(cmd_list)
+                    res_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    csv_p = Path(res_arg.split("=", 1)[1])
+                    if len(tsan_func_cmds) == 1:
+                        # Host-reserve kill after p2p_a.py already passed
+                        lines = [
+                            "1/2 - p2p_a.py passed, 1 s\n",
+                            "[OOM-GUARD] Terminated subprocess group (pgid=13): host_avail=1800MB dropped below reserve=2048MB\n",
+                        ]
+                        if on_line is not None:
+                            for ln in lines:
+                                on_line(ln)
+                        return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+                    csv_p.write_text(
+                        "test,status,duration(seconds)\np2p_b.py,Passed,1.0\nALL,Passed,1.0\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "1/1 - p2p_b.py passed, 1 s\n", False, 0.5
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tsan_oom_recover),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+            ):
+                res_ok, to_ok = run_tsan_verify(
+                    wt,
+                    ["src/net.cpp"],
+                    {"functional": ["p2p_a.py", "p2p_b.py"]},
+                    cfg,
+                    job_id="tsan_retry_all",
+                    deadline=time.monotonic() + 600.0,
+                )
+
+            self.assertFalse(to_ok)
+            self.assertTrue(res_ok["ok"], msg=res_ok.get("failure_tail"))
+            self.assertFalse(res_ok["oom_guarded"])
+            self.assertEqual(len(tsan_build_cmds), 2)
+            self.assertEqual(tsan_build_cmds[0][-2:], ["-j", "6"])
+            self.assertEqual(tsan_build_cmds[1][-2:], ["-j", "2"])
+            self.assertEqual(len(tsan_ctest_cmds), 2)
+            self.assertIn("-j2", tsan_ctest_cmds[0])
+            self.assertIn("-j1", tsan_ctest_cmds[1])
+            self.assertEqual(len(tsan_func_cmds), 2)
+            self.assertIn("--jobs=1", tsan_func_cmds[0])
+            self.assertIn("--jobs=1", tsan_func_cmds[1])
+            # Carried over p2p_a.py; only ran p2p_b.py on retry in fresh tmpdir/csv
+            self.assertNotIn("p2p_a.py", tsan_func_cmds[1])
+            self.assertIn("p2p_b.py", tsan_func_cmds[1])
+            tmp1 = next(a for a in tsan_func_cmds[0] if a.startswith("--tmpdirprefix="))
+            tmp2 = next(a for a in tsan_func_cmds[1] if a.startswith("--tmpdirprefix="))
+            self.assertNotEqual(tmp1, tmp2)
+            self.assertEqual(res_ok["functional_passed"], 2)
+            self.assertEqual(res_ok["functional_total"], 2)
+            self.assertEqual(res_ok["functional_failed"], 0)
+            self.assertEqual(m_wait.call_count, 3)
+            for call in m_wait.call_args_list:
+                self.assertEqual(call.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            # 2. TSan ctest real failure BEFORE OOM-GUARD must NOT retry
+            ctest_fail_calls = 0
+
+            def fake_tsan_ctest_fail_then_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, on_line=None):
+                nonlocal ctest_fail_calls
+                if Path(cmd[0]).name == "ctest":
+                    ctest_fail_calls += 1
+                    lines = [
+                        "1/2 Test #1: a_tests ..........................   Passed    0.20 sec\n",
+                        "2/2 Test #2: race_tests .......................***Failed    0.40 sec\n",
+                        "[OOM-GUARD] Terminated subprocess group (pgid=14): host_avail=1800MB dropped below reserve=2048MB\n",
+                    ]
+                    if on_line is not None:
+                        for ln in lines:
+                            on_line(ln)
+                    return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tsan_ctest_fail_then_oom),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory") as m_wait_ct_fail,
+            ):
+                res_ct_fail, _ = run_tsan_verify(
+                    wt,
+                    ["src/net.cpp"],
+                    {"functional": ["p2p_a.py"]},
+                    cfg,
+                    job_id="tsan_ct_fail",
+                    deadline=time.monotonic() + 600.0,
+                )
+            self.assertEqual(ctest_fail_calls, 1)
+            m_wait_ct_fail.assert_not_called()
+            self.assertFalse(res_ct_fail["ok"])
+            self.assertEqual(res_ct_fail["ctest_failed"], 1)
+            self.assertIn("race_tests", res_ct_fail["failed_tests"])
+
+            # 3. TSan functional at jobs=1 FAILS FAST on solo child_rss breach (no retry!)
+            func_rss_calls = 0
+
+            def fake_tsan_func_child_rss_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False, on_line=None):
+                nonlocal func_rss_calls
+                cmd_list = list(cmd)
+                if Path(cmd_list[0]).name == "ctest":
+                    return 0, "100% tests passed, 0 tests failed out of 5\n", False, 0.2
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    func_rss_calls += 1
+                    return (
+                        OOM_GUARD_RETURN_CODE,
+                        "[OOM-GUARD] Terminated subprocess group (pgid=15): child_rss=29500MB exceeded limit=28672MB\n",
+                        False,
+                        1.0,
+                    )
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tsan_func_child_rss_oom),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory") as m_wait_rss,
+            ):
+                res_rss, _ = run_tsan_verify(
+                    wt,
+                    ["src/net.cpp"],
+                    {"functional": ["p2p_a.py"]},
+                    cfg,
+                    job_id="tsan_func_rss",
+                    deadline=time.monotonic() + 600.0,
+                )
+            self.assertEqual(func_rss_calls, 1)
+            m_wait_rss.assert_not_called()
+            self.assertFalse(res_rss["ok"])
+            self.assertTrue(res_rss["oom_guarded"])
+
+            # 4. nowallet_compile & gcc_compile build OOM-GUARD step-down retry (-j6 -> -j2)
+            #    plus persistent OOM propagation (oom_guarded=True)
+            for runner_fn, label_name in ((run_nowallet_compile, "nowallet"), (run_gcc_compile, "gcc")):
+                b_cmds: list[list[str]] = []
+
+                def fake_cm_oom_then_ok(
+                    cmd,
+                    *,
+                    cwd,
+                    env=None,
+                    timeout_s=600.0,
+                    low_priority=False,
+                    _b_cmds=b_cmds,
+                ):
+                    cmd_list = list(cmd)
+                    if cmd_list[:2] == ["cmake", "--build"]:
+                        _b_cmds.append(cmd_list)
+                        if len(_b_cmds) == 1:
+                            return (
+                                OOM_GUARD_RETURN_CODE,
+                                "[OOM-GUARD] Terminated subprocess group (pgid=21): child_rss=29000MB exceeded limit=28672MB\n",
+                                False,
+                                1.0,
+                            )
+                        return 0, "", False, 0.5
+                    return 0, "", False, 0.1
+
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cm_oom_then_ok),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as m_cm_wait,
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="90%"),
+                ):
+                    cm_res, cm_to = runner_fn(wt, cfg, deadline=time.monotonic() + 600.0)
+
+                self.assertFalse(cm_to, msg=label_name)
+                self.assertTrue(cm_res["ok"], msg=label_name)
+                self.assertFalse(cm_res["oom_guarded"], msg=label_name)
+                self.assertEqual(len(b_cmds), 2, msg=label_name)
+                self.assertEqual(b_cmds[0][-2:], ["-j", "6"])
+                self.assertEqual(b_cmds[1][-2:], ["-j", "2"])
+                m_cm_wait.assert_called_once()
+                self.assertEqual(m_cm_wait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+                # Persistent OOM propagates oom_guarded=True
+                def fake_cm_always_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    if list(cmd)[:2] == ["cmake", "--build"]:
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            "[OOM-GUARD] Terminated subprocess group (pgid=22): child_rss=29000MB exceeded limit=28672MB\n",
+                            False,
+                            1.0,
+                        )
+                    return 0, "", False, 0.1
+
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cm_always_oom),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value=""),
+                ):
+                    cm_poom, _ = runner_fn(wt, cfg, deadline=time.monotonic() + 600.0)
+                self.assertFalse(cm_poom["ok"], msg=label_name)
+                self.assertTrue(cm_poom["oom_guarded"], msg=label_name)
+
+    def test_tsan_ctest_timeout_named_pass_multivariant_carryover_and_solo_clang_tidy_oom(self) -> None:
+        from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S, OOM_GUARD_RETURN_CODE
+
+        host_oom_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=31): "
+            "host_avail=1700MB dropped below reserve=2048MB\n"
+        )
+        rss_oom_msg = (
+            "[OOM-GUARD] Terminated subprocess group (pgid=32): "
+            "child_rss=29500MB exceeded limit=28672MB\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            tsan_dir = root / "build-tsan"
+            build_dir = root / "build"
+            (wt / "test" / "functional").mkdir(parents=True)
+            (wt / "src").mkdir(parents=True)
+            (wt / "src" / "net.cpp").write_text("int f() { return 1; }\n", encoding="utf-8")
+            (wt / "test" / "functional" / "p2p_a.py").write_text("pass\n", encoding="utf-8")
+            (wt / "test" / "functional" / "p2p_multi.py").write_text("pass\n", encoding="utf-8")
+            (tsan_dir / "test" / "functional").mkdir(parents=True)
+            runner_code = (
+                "BASE_SCRIPTS = [\n"
+                "    'p2p_a.py',\n"
+                "    'p2p_multi.py --v1',\n"
+                "    'p2p_multi.py --v2',\n"
+                "]\n"
+                "EXTENDED_SCRIPTS = []\n"
+            )
+            (tsan_dir / "test" / "functional" / "test_runner.py").write_text(runner_code, encoding="utf-8")
+            (wt / "test" / "functional" / "test_runner.py").write_text(runner_code, encoding="utf-8")
+            build_dir.mkdir(parents=True)
+            (build_dir / "compile_commands.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "directory": str(build_dir),
+                            "command": f"clang++ -c {wt / 'src' / 'net.cpp'}",
+                            "file": str(wt / "src" / "net.cpp"),
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build_dir,
+                tsan_build_dir=tsan_dir,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+                tsan_ctest_jobs=2,
+                tsan_functional_jobs=1,
+                clang_tidy_timeout_s=600,
+                min_host_free_ram_gb=2,
+            )
+
+            # 1. TSan ctest with a PASSED test named "NetTimeoutTests" followed by OOM-GUARD still retries
+            #    AND TSan functional carries over single-variant p2p_a.py while re-running multi-variant p2p_multi.py
+            ctest_cmds: list[list[str]] = []
+            func_cmds: list[list[str]] = []
+
+            def fake_tsan_timeout_name_and_multivariant(
+                cmd,
+                *,
+                cwd,
+                env=None,
+                timeout_s=600.0,
+                low_priority=False,
+                on_line=None,
+            ):
+                cmd_list = list(cmd)
+                if Path(cmd_list[0]).name == "ctest":
+                    ctest_cmds.append(cmd_list)
+                    if len(ctest_cmds) == 1:
+                        lines = [
+                            "1/2 Test #1: NetTimeoutTests ................   Passed    0.20 sec\n",
+                            host_oom_msg,
+                        ]
+                        if on_line is not None:
+                            for ln in lines:
+                                on_line(ln)
+                        return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+                    return 0, "100% tests passed, 0 tests failed out of 2\n", False, 0.5
+                if len(cmd_list) > 1 and "test_runner.py" in str(cmd_list[1]):
+                    func_cmds.append(cmd_list)
+                    if len(func_cmds) == 1:
+                        # No CSV written before SIGKILL; stdout shows p2p_a.py passed and only 1 variant of p2p_multi.py passed
+                        lines = [
+                            "1/3 - p2p_a.py passed, Duration: 2 s\n",
+                            "2/3 - p2p_multi.py --v1 passed, Duration: 3 s\n",
+                            host_oom_msg,
+                        ]
+                        if on_line is not None:
+                            for ln in lines:
+                                on_line(ln)
+                        return OOM_GUARD_RETURN_CODE, "".join(lines), False, 1.0
+                    csv_arg = next(a for a in cmd_list if a.startswith("--resultsfile="))
+                    Path(csv_arg.split("=", 1)[1]).write_text(
+                        "TEST,STATUS,DURATION\np2p_multi.py --v1,Passed,3\np2p_multi.py --v2,Passed,4\n",
+                        encoding="utf-8",
+                    )
+                    return 0, "", False, 0.5
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tsan_timeout_name_and_multivariant),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+            ):
+                res_tm, to_tm = run_tsan_verify(
+                    wt,
+                    ["src/net.cpp"],
+                    {"functional": ["p2p_a.py", "p2p_multi.py"]},
+                    cfg,
+                    job_id="tsan_tm",
+                    deadline=time.monotonic() + 600.0,
+                )
+
+            self.assertFalse(to_tm)
+            self.assertTrue(res_tm["ok"], msg=res_tm)
+            self.assertFalse(res_tm["oom_guarded"])
+            self.assertEqual(len(ctest_cmds), 2)
+            self.assertIn("-j2", ctest_cmds[0])
+            self.assertIn("-j1", ctest_cmds[1])
+            self.assertEqual(len(func_cmds), 2)
+            self.assertNotIn("p2p_a.py", func_cmds[1])
+            self.assertIn("p2p_multi.py", func_cmds[1])
+            self.assertEqual(res_tm["functional_passed"], 3)
+            self.assertEqual(res_tm["functional_total"], 3)
+            self.assertEqual(m_wait.call_count, 2)
+
+            # 2. Single-TU clang_tidy retries once on host-reserve OOM (300s cap), fails fast on solo child_rss
+            tidy_host_calls = 0
+
+            def fake_tidy_host_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal tidy_host_calls
+                tidy_host_calls += 1
+                if tidy_host_calls == 1:
+                    return OOM_GUARD_RETURN_CODE, host_oom_msg, False, 0.5
+                return 0, "", False, 0.2
+
+            with (
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges", return_value={"src/net.cpp": [(1, 1)]}),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tidy_host_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")) as m_twait,
+            ):
+                ct_ok, ct_to = run_clang_tidy(
+                    wt,
+                    ["src/net.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                )
+            self.assertFalse(ct_to)
+            self.assertTrue(ct_ok["ok"])
+            self.assertFalse(ct_ok["oom_guarded"])
+            self.assertEqual(ct_ok["files_checked"], 1)
+            self.assertEqual(tidy_host_calls, 2)
+            m_twait.assert_called_once()
+            self.assertEqual(m_twait.call_args.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            tidy_rss_calls = 0
+
+            def fake_tidy_rss_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal tidy_rss_calls
+                tidy_rss_calls += 1
+                return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.5
+
+            with (
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges", return_value={"src/net.cpp": [(1, 1)]}),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tidy_rss_oom),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory") as m_trss_wait,
+            ):
+                ct_rss, _ = run_clang_tidy(
+                    wt,
+                    ["src/net.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 600.0,
+                )
+            self.assertTrue(ct_rss["oom_guarded"])
+            self.assertEqual(ct_rss["files_checked"], 0)
+            self.assertEqual(tidy_rss_calls, 1)
+            m_trss_wait.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

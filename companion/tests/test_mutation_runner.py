@@ -1344,6 +1344,289 @@ class TestMutationRunner(unittest.TestCase):
             self.assertTrue(res_short["ran"])
             self.assertEqual(stage2_runs_short, 1)
 
+    def test_mutation_baseline_and_stage2_builds_oom_guard_retry(self) -> None:
+        from bitcoin_audit_worker.proc_utils import DEFAULT_ACTIVE_OOM_WAIT_S, OOM_GUARD_RETURN_CODE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "feature_fast.py").write_text("print('ok')\n", encoding="utf-8")
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 1;\n}\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add validation + func script"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 2;\n}\n",
+                encoding="utf-8",
+            )
+            valid_diff = run_git(["diff", "--", "src/validation.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+                min_host_free_ram_gb=2,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            baseline_builds: list[list[str]] = []
+            stage2_builds: list[list[str]] = []
+            rss_oom_msg = (
+                "[OOM-GUARD] Terminated subprocess group (pgid=44): "
+                "child_rss=29000MB exceeded limit=28672MB\n"
+            )
+
+            def fake_mut_oom_recover(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and "test_bitcoin" in cmd_list:
+                    baseline_builds.append(cmd_list)
+                    if len(baseline_builds) == 1:
+                        return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 1.0
+                    return 0, "", False, 0.5
+                if cmd_list[:2] == ["cmake", "--build"] and "bitcoind" in cmd_list:
+                    stage2_builds.append(cmd_list)
+                    if len(stage2_builds) == 1:
+                        return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 1.0
+                    return 0, "", False, 0.5
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS mutants (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                run_id INTEGER NOT NULL,
+                                file_path TEXT NOT NULL,
+                                operator TEXT NOT NULL,
+                                diff TEXT NOT NULL,
+                                command_to_test TEXT NOT NULL,
+                                status TEXT NOT NULL
+                            )
+                            """
+                        )
+                        conn.execute(
+                            "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (1, rel_file, "ReturnVal", valid_diff, "test_bitcoin", "pending"),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if "test_runner.py" in " ".join(cmd_list):
+                    # Stage-2 functional test kills the surviving mutant
+                    return 1, "AssertionError: mutant killed\n", False, 0.2
+                return 0, "", False, 0.02
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_mut_oom_recover),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.wait_for_host_memory", return_value=(True, "")) as m_wait,
+                ):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["feature_fast.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_oom_build_retry",
+                        deadline=time.monotonic() + 600.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["total_mutants"], 1)
+            self.assertEqual(res["killed_by_functional"], 1)
+            self.assertEqual(res["survived"], 0)
+            self.assertEqual(len(baseline_builds), 2)
+            self.assertEqual(baseline_builds[0][-2:], ["-j", "6"])
+            self.assertEqual(baseline_builds[1][-2:], ["-j", "2"])
+            # 1 failed + 1 retry for initial Stage-2 daemon build + 1 per-mutant rebuild = 3
+            self.assertEqual(len(stage2_builds), 3)
+            self.assertEqual(stage2_builds[0][-2:], ["-j", "6"])
+            self.assertEqual(stage2_builds[1][-2:], ["-j", "2"])
+            self.assertEqual(m_wait.call_count, 2)
+            for call in m_wait.call_args_list:
+                self.assertEqual(call.kwargs["max_wait_s"], DEFAULT_ACTIVE_OOM_WAIT_S)
+
+            # Solo build_jobs=1 fails fast on child_rss breach, but retries once on host-reserve OOM
+            cfg_j1 = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                build_jobs=1,
+                min_host_free_ram_gb=2,
+            )
+            j1_rss_calls = 0
+
+            def fake_j1_rss_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal j1_rss_calls
+                if list(cmd)[:2] == ["cmake", "--build"]:
+                    j1_rss_calls += 1
+                    return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 1.0
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt_j1 = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg_j1.worktree_dir)
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_j1_rss_oom),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.wait_for_host_memory") as m_j1_no,
+                ):
+                    res_j1, _ = run_mutation_test(
+                        wt_j1,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=[],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg_j1,
+                        git_manager=gm,
+                        job_id="mut_j1_rss",
+                        deadline=time.monotonic() + 600.0,
+                    )
+            self.assertEqual(j1_rss_calls, 1)
+            m_j1_no.assert_not_called()
+            self.assertIn("[OOM-GUARD]", res_j1["error"])
+
+            # Solo build_jobs=1 DOES retry once on host-reserve OOM (dropped below reserve=)
+            host_oom_msg = (
+                "[OOM-GUARD] Terminated subprocess group (pgid=45): "
+                "host_avail=1800MB dropped below reserve=2048MB\n"
+            )
+            j1_host_calls = 0
+
+            def fake_j1_host_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal j1_host_calls
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and "test_bitcoin" in cmd_list:
+                    j1_host_calls += 1
+                    if j1_host_calls == 1:
+                        return OOM_GUARD_RETURN_CODE, host_oom_msg, False, 1.0
+                    return 0, "", False, 0.5
+                return fake_mut_oom_recover(cmd, cwd=cwd, env=env, timeout_s=timeout_s, low_priority=low_priority)
+
+            stage2_builds.clear()
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt_j1h = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg_j1.worktree_dir)
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_j1_host_oom_then_ok),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.wait_for_host_memory", return_value=(True, "")) as m_j1_yes,
+                ):
+                    res_j1h, _ = run_mutation_test(
+                        wt_j1h,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=[],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg_j1,
+                        git_manager=gm,
+                        job_id="mut_j1_host",
+                        deadline=time.monotonic() + 600.0,
+                    )
+            self.assertEqual(j1_host_calls, 2)
+            m_j1_yes.assert_called_once()
+            self.assertEqual(res_j1h["total_mutants"], 1)
+
+            # Stage-2 per-mutant rebuild OOM-GUARD step-down retry + tight-deadline guard
+            from bitcoin_audit_worker.mutation_runner import _build_mutation_targets_with_oom_retry
+
+            tight_calls = 0
+
+            def fake_tight_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                nonlocal tight_calls
+                tight_calls += 1
+                return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.5
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tight_oom),
+                mock.patch("bitcoin_audit_worker.mutation_runner.wait_for_host_memory") as m_tight_wait,
+            ):
+                rc_t, _out_t, to_t = _build_mutation_targets_with_oom_retry(
+                    root / "mut_build",
+                    ("bitcoind", "bitcoin-cli"),
+                    cwd=root,
+                    env={},
+                    config=cfg,
+                    deadline=time.monotonic() + 10.0,
+                    label="mutation_test Stage-2 mutant 1 rebuild",
+                )
+            self.assertFalse(to_t)
+            self.assertEqual(rc_t, OOM_GUARD_RETURN_CODE)
+            self.assertEqual(tight_calls, 1)
+            m_tight_wait.assert_not_called()
+
+            # Stage-2 per-mutant rebuild succeeds on step-down retry when deadline has headroom
+            rebuild_cmds: list[list[str]] = []
+
+            def fake_stage2_per_mutant_rebuild_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["cmake", "--build"] and "bitcoind" in cmd_list:
+                    rebuild_cmds.append(cmd_list)
+                    # Call 1 = Stage-2 initial daemon build (OK); Call 2 = per-mutant rebuild (OOM); Call 3 = retry (OK)
+                    if len(rebuild_cmds) == 2:
+                        return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 0.5
+                    return 0, "", False, 0.2
+                if cmd_list[:2] == ["cmake", "--build"] and "test_bitcoin" in cmd_list:
+                    return 0, "", False, 0.2
+                return fake_mut_oom_recover(cmd, cwd=cwd, env=env, timeout_s=timeout_s, low_priority=low_priority)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt_s2m = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with (
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_stage2_per_mutant_rebuild_oom),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.wait_for_host_memory", return_value=(True, "")) as m_s2m_wait,
+                ):
+                    res_s2m, _ = run_mutation_test(
+                        wt_s2m,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["feature_fast.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_s2_rebuild",
+                        deadline=time.monotonic() + 600.0,
+                    )
+            self.assertEqual(len(rebuild_cmds), 3)
+            self.assertEqual(rebuild_cmds[1][-2:], ["-j", "6"])
+            self.assertEqual(rebuild_cmds[2][-2:], ["-j", "2"])
+            m_s2m_wait.assert_called_once()
+            self.assertEqual(res_s2m["killed_by_functional"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
