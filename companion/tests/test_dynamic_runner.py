@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -7323,6 +7326,558 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                         )
                 after_tmp = set(cfg.tmp_dir.iterdir()) if cfg.tmp_dir.exists() else set()
                 self.assertEqual(before_tmp, after_tmp)
+
+    def test_collect_fuzz_targets_bounded_one_hop_test_helper_expansion(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            MAX_TEST_HELPER_FUZZ_FANOUT,
+            _expand_test_helper_fuzz_targets,
+        )
+        from bitcoin_audit_worker.fuzz_deep_runner import find_directly_relevant_fuzz_targets
+
+        self.assertEqual(MAX_TEST_HELPER_FUZZ_FANOUT, 15)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+
+            # Production files
+            (wt / "src" / "wallet").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "wallet" / "sqlite.h").write_text("// sqlite header\n", encoding="utf-8")
+            (wt / "src" / "wallet" / "sqlite.cpp").write_text("#include <wallet/sqlite.h>\n", encoding="utf-8")
+            (wt / "src" / "core").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "core" / "boundary.h").write_text("// boundary\n", encoding="utf-8")
+            (wt / "src" / "core" / "boiler.h").write_text("// boiler\n", encoding="utf-8")
+            (wt / "src" / "core" / "twohop.h").write_text("// twohop\n", encoding="utf-8")
+            (wt / "src" / "core" / "cfile.c").write_text("// cfile\n", encoding="utf-8")
+            (wt / "src" / "core" / "cfile.h").write_text("// cfile header\n", encoding="utf-8")
+
+            # Valid 1-hop test-helper header (fanout=4 <= 15)
+            (wt / "src" / "wallet" / "test").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "wallet" / "test" / "util.h").write_text(
+                "#include <wallet/sqlite.h>\n",
+                encoding="utf-8",
+            )
+            # Excluded *_test.h and *_tests.h headers
+            (wt / "src" / "wallet" / "test" / "sqlite_test.h").write_text(
+                "#include <wallet/sqlite.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "wallet" / "test" / "sqlite_tests.h").write_text(
+                "#include <wallet/sqlite.h>\n",
+                encoding="utf-8",
+            )
+            # Test helpers for fanout boundary (15 kept vs 16 dropped), 2-hop exclusion, and .c pairing
+            (wt / "src" / "test" / "util").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "util" / "exact15.h").write_text(
+                "#include <core/boundary.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "util" / "boiler16.h").write_text(
+                "#include <core/boiler.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "util" / "hop1.h").write_text(
+                "#include <core/twohop.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "util" / "hop2.h").write_text(
+                "#include <test/util/hop1.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "util" / "cfile_helper.h").write_text(
+                '#include "core/cfile.h"\n',
+                encoding="utf-8",
+            )
+
+            # Wallet fuzz targets using src/wallet/test/util.h (mirrors real Bitcoin Core)
+            wallet_fuzz_dir = wt / "src" / "wallet" / "test" / "fuzz"
+            wallet_fuzz_dir.mkdir(parents=True, exist_ok=True)
+            (wallet_fuzz_dir / "coincontrol.cpp").write_text(
+                "#include <wallet/test/util.h>\nFUZZ_TARGET(coincontrol) {}\n",
+                encoding="utf-8",
+            )
+            (wallet_fuzz_dir / "fees.cpp").write_text(
+                "#include <wallet/test/util.h>\nFUZZ_TARGET(wallet_fees) {}\n",
+                encoding="utf-8",
+            )
+            (wallet_fuzz_dir / "scriptpubkeyman.cpp").write_text(
+                "#include <wallet/test/util.h>\n"
+                "FUZZ_TARGET(scriptpubkeyman) {}\n"
+                "FUZZ_TARGET_INIT(spkm_migration, init) {}\n",
+                encoding="utf-8",
+            )
+            (wallet_fuzz_dir / "spend.cpp").write_text(
+                "#include <wallet/test/util.h>\nFUZZ_TARGET(wallet_create_transaction) {}\n",
+                encoding="utf-8",
+            )
+            # Fuzz files including excluded *_test.h / *_tests.h / path traversal
+            (wallet_fuzz_dir / "excluded_helpers.cpp").write_text(
+                "#include <wallet/test/sqlite_test.h>\n"
+                "#include <wallet/test/sqlite_tests.h>\n"
+                "#include <../../outside.h>\n"
+                "FUZZ_TARGET(should_not_expand) {}\n",
+                encoding="utf-8",
+            )
+
+            # Fanout=15 (kept, including duplicate include line in first file AND a non-target util .cpp
+            # with zero FUZZ_TARGETs that must NOT inflate fan-out to 16), Fanout=16 (dropped), 2-hop (dropped)
+            fuzz_dir = wt / "src" / "test" / "fuzz"
+            fuzz_dir.mkdir(parents=True, exist_ok=True)
+            (fuzz_dir / "util").mkdir(parents=True, exist_ok=True)
+            (fuzz_dir / "util" / "exact15.cpp").write_text(
+                "#include <test/util/exact15.h>\nint exact15_helper_impl() { return 1; }\n",
+                encoding="utf-8",
+            )
+            for idx in range(15):
+                dup = "#include <test/util/exact15.h>\n" if idx == 0 else ""
+                (fuzz_dir / f"exact15_{idx:02d}.cpp").write_text(
+                    f"#include <test/util/exact15.h>\n{dup}FUZZ_TARGET(exact15_t{idx:02d}) {{}}\n",
+                    encoding="utf-8",
+                )
+            for idx in range(16):
+                (fuzz_dir / f"boiler16_{idx:02d}.cpp").write_text(
+                    f"#include <test/util/boiler16.h>\nFUZZ_TARGET(boiler16_t{idx:02d}) {{}}\n",
+                    encoding="utf-8",
+                )
+            (fuzz_dir / "twohop_fuzz.cpp").write_text(
+                "#include <test/util/hop2.h>\nFUZZ_TARGET(twohop_target) {}\n",
+                encoding="utf-8",
+            )
+            (fuzz_dir / "cfile_fuzz.cpp").write_text(
+                "#include <test/util/cfile_helper.h>\n#include <test/util/bad\x00name.h>\nFUZZ_TARGET(cfile_target) {}\n",
+                encoding="utf-8",
+            )
+
+            cfg = DynamicConfig(tmp_dir=root / "tmp", build_dir=root / "build", fuzz_coverage_enabled=True)
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone", allow_local_repos=True))
+
+            # 1. Changing paired .cpp expands to all 5 wallet targets, deduping candidates and ignoring *_test(s).h
+            collected = runner._collect_fuzz_targets(
+                wt,
+                ["src/wallet/sqlite.cpp"],
+                {"fuzz": ["fuzz:wallet_fees"]},
+            )
+            self.assertEqual(
+                collected,
+                [
+                    "wallet_fees",
+                    "coincontrol",
+                    "scriptpubkeyman",
+                    "spkm_migration",
+                    "wallet_create_transaction",
+                ],
+            )
+
+            # 2. Changing production .h directly and paired .c also expand
+            self.assertEqual(
+                set(_expand_test_helper_fuzz_targets(wt, ["src/wallet/sqlite.h"])),
+                {"coincontrol", "wallet_fees", "scriptpubkeyman", "spkm_migration", "wallet_create_transaction"},
+            )
+            self.assertEqual(_expand_test_helper_fuzz_targets(wt, ["src/core/cfile.c"]), ["cfile_target"])
+
+            # 3. Exact fanout boundary: 15 included (non-target util .cpp does NOT inflate count to 16),
+            #    16 ignored; 2-hop ignored; non-prod & malformed NUL/traversal paths safely ignored
+            self.assertEqual(len(_expand_test_helper_fuzz_targets(wt, ["src/core/boundary.h"])), 15)
+            self.assertEqual(_expand_test_helper_fuzz_targets(wt, ["src/core/boiler.h"]), [])
+            self.assertEqual(_expand_test_helper_fuzz_targets(wt, ["src/core/twohop.h"]), [])
+            self.assertEqual(_expand_test_helper_fuzz_targets(wt, ["src/wallet/test/util.h"]), [])
+            self.assertEqual(_expand_test_helper_fuzz_targets(wt, ["src/wallet/test/sqlite_tests.cpp"]), [])
+            self.assertEqual(
+                _expand_test_helper_fuzz_targets(wt, ["src/core/bad\x00.cpp", "src/core/../core/cfile.c"]),
+                [],
+            )
+
+            # 3b. Symlinked fuzz directory or helper header escaping worktree is rejected (when OS permits symlinks)
+            sym_wt = root / "sym_wt"
+            outside_dir = root / "outside_escape"
+            (sym_wt / "src" / "core").mkdir(parents=True, exist_ok=True)
+            (sym_wt / "src" / "core" / "escaped.h").write_text("// escaped\n", encoding="utf-8")
+            (sym_wt / "src" / "test" / "util").mkdir(parents=True, exist_ok=True)
+            outside_dir.mkdir(parents=True, exist_ok=True)
+            (outside_dir / "escape.cpp").write_text(
+                "#include <test/util/escape_helper.h>\nFUZZ_TARGET(escape_target) {}\n",
+                encoding="utf-8",
+            )
+            (outside_dir / "outside_helper.h").write_text("#include <core/escaped.h>\n", encoding="utf-8")
+            try:
+                (sym_wt / "src" / "test" / "fuzz").symlink_to(outside_dir, target_is_directory=True)
+                (sym_wt / "src" / "test" / "util" / "escape_helper.h").symlink_to(outside_dir / "outside_helper.h")
+            except OSError:
+                pass
+            else:
+                self.assertEqual(_expand_test_helper_fuzz_targets(sym_wt, ["src/core/escaped.h"]), [])
+
+            # 4. 1-hop helper targets are NOT pinned by find_directly_relevant_fuzz_targets()
+            pinned = find_directly_relevant_fuzz_targets(
+                wt,
+                ["src/wallet/sqlite.cpp", "src/wallet/sqlite.h"],
+                collected,
+            )
+            self.assertEqual(pinned, set())
+
+            # 5. End-to-end pre-filter in run_job drops 0-hit 1-hop target (coincontrol) and keeps hitting 4
+            upstream, _base, head, pr_sha = _create_local_repo(root)
+            (upstream / "src" / "wallet" / "test" / "fuzz").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "wallet" / "sqlite.h").write_text("// h\n", encoding="utf-8")
+            (upstream / "src" / "wallet" / "sqlite.cpp").write_text("int sql() { return 1; }\n", encoding="utf-8")
+            (upstream / "src" / "wallet" / "test" / "util.h").write_text(
+                "#include <wallet/sqlite.h>\n", encoding="utf-8"
+            )
+            for fname, body in (
+                ("coincontrol.cpp", "#include <wallet/test/util.h>\nFUZZ_TARGET(coincontrol) {}\n"),
+                ("fees.cpp", "#include <wallet/test/util.h>\nFUZZ_TARGET(wallet_fees) {}\n"),
+                (
+                    "scriptpubkeyman.cpp",
+                    "#include <wallet/test/util.h>\nFUZZ_TARGET(scriptpubkeyman) {}\nFUZZ_TARGET(spkm_migration) {}\n",
+                ),
+                ("spend.cpp", "#include <wallet/test/util.h>\nFUZZ_TARGET(wallet_create_transaction) {}\n"),
+            ):
+                (upstream / "src" / "wallet" / "test" / "fuzz" / fname).write_text(body, encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add wallet sqlite + 1-hop fuzz helpers"], cwd=upstream)
+            b_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            (upstream / "src" / "wallet" / "sqlite.cpp").write_text("int sql() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "modify sqlite.cpp"], cwd=upstream)
+            h_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg_job = DynamicConfig(
+                worktree_dir=root / "wt_job",
+                build_dir=root / "build_job",
+                fuzz_build_dir=root / "build_fuzz_job",
+                ccache_dir=root / "ccache_job",
+                fuzz_corpora_dir=root / "corpora_job",
+                tmp_dir=root / "tmp_job",
+                fuzz_enabled=True,
+                fuzz_coverage_enabled=True,
+                valgrind_fuzz_enabled=False,
+                mutation_enabled=False,
+                clang_tidy_enabled=False,
+                tsan_enabled=False,
+                compile_matrix_enabled=False,
+                idle_fuzz_enabled=False,
+            )
+            job_runner = DynamicRunner(cfg_job, GitCloneManager(root / "clone_job", allow_local_repos=True))
+            cov_seen_targets: list[list[str]] = []
+
+            def fake_cov(_wt, targets, _chg, _cfg, **_kwargs):
+                cov_seen_targets.append(list(targets))
+                reaching = [t for t in targets if t != "coincontrol"]
+                filtered = [t for t in targets if t == "coincontrol"]
+                return (
+                    {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 1.0,
+                        "changed_lines_total": 1,
+                        "changed_lines_covered": 1,
+                        "coverage_pct": 100.0,
+                        "uncovered_hunks": [],
+                        "targets_checked": list(targets),
+                        "targets_reaching_changed_files": reaching,
+                        "targets_filtered_out": filtered,
+                        "target_hits": {t: (0 if t == "coincontrol" else 10) for t in targets},
+                        "target_replay_s": {t: 0.1 for t in targets},
+                        "prefilter_complete": True,
+                        "error": "",
+                    },
+                    {"src/wallet/sqlite.cpp": {1}},
+                    False,
+                )
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch.object(
+                    job_runner,
+                    "_run_primary_build",
+                    return_value=({"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""}, False),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=fake_cov),
+                mock.patch.object(
+                    job_runner,
+                    "_run_fuzz_smoke",
+                    return_value=(
+                        {"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""},
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "seconds_per_target": 10,
+                            "elapsed_s": 0.2,
+                            "timed_out": False,
+                            "nondeterminism_ok": True,
+                            "results": [],
+                        },
+                        False,
+                        [],
+                    ),
+                ) as m_smoke,
+            ):
+                job_res = job_runner.run_job(
+                    job_id="one_hop_pf",
+                    repo_url=upstream.as_uri(),
+                    base_sha=b_sha,
+                    head_sha=h_sha,
+                    has_prod_cpp_changes=True,
+                    suites=["fuzz_smoke", "fuzz_coverage"],
+                    changed_files=["src/wallet/sqlite.cpp"],
+                    candidate_tests={"fuzz": []},
+                )
+
+            self.assertEqual(job_res["status"], "completed")
+            self.assertEqual(
+                set(cov_seen_targets[0]),
+                {"coincontrol", "wallet_fees", "scriptpubkeyman", "spkm_migration", "wallet_create_transaction"},
+            )
+            self.assertEqual(
+                set(m_smoke.call_args.args[1]),
+                {"wallet_fees", "scriptpubkeyman", "spkm_migration", "wallet_create_transaction"},
+            )
+            self.assertEqual(job_res["suites"]["fuzz_smoke"]["filtered_out_targets"], ["coincontrol"])
+            self.assertEqual(job_res["suites"]["fuzz_coverage"]["targets_pinned"], [])
+
+    def test_expand_test_helper_fuzz_targets_prunes_symlinked_subdirectories(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _expand_test_helper_fuzz_targets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            outside_dir = root / "outside_fuzz_escape"
+
+            (wt / "src" / "core").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "core" / "target.h").write_text("// target\n", encoding="utf-8")
+            (wt / "src" / "core" / "decoy.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(in_tree_symlink_target) {}\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "core" / "in_tree_helper.h").write_text(
+                "#include <core/target.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "util").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "util" / "helper.h").write_text(
+                "#include <core/target.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "fuzz" / "real_sub").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "fuzz" / "real_sub" / "nested.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(real_nested_target) {}\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "fuzz" / "via_sym_helper.cpp").write_text(
+                "#include <test/util_sym/in_tree_helper.h>\nFUZZ_TARGET(via_sym_helper_target) {}\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "wallet" / "test" / "fuzz").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "wallet" / "test" / "fuzz" / "wallet_real.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(wallet_real_target) {}\n",
+                encoding="utf-8",
+            )
+            (outside_dir / "deep").mkdir(parents=True, exist_ok=True)
+            (outside_dir / "escape.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(outside_escape_target) {}\n",
+                encoding="utf-8",
+            )
+            (outside_dir / "deep" / "deep_escape.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(outside_deep_target) {}\n",
+                encoding="utf-8",
+            )
+
+            try:
+                (wt / "src" / "test" / "fuzz" / "symlink_outside").symlink_to(
+                    outside_dir, target_is_directory=True
+                )
+                (wt / "src" / "test" / "fuzz" / "real_sub" / "nested_symlink_outside").symlink_to(
+                    outside_dir, target_is_directory=True
+                )
+                (wt / "src" / "wallet" / "test" / "fuzz" / "symlink_outside_wallet").symlink_to(
+                    outside_dir, target_is_directory=True
+                )
+                (wt / "src" / "test" / "fuzz" / "symlink_in_tree").symlink_to(
+                    wt / "src" / "core", target_is_directory=True
+                )
+                (wt / "src" / "test" / "fuzz" / "symlink_loop").symlink_to(
+                    wt / "src" / "test" / "fuzz", target_is_directory=True
+                )
+                (wt / "src" / "test" / "fuzz" / "symlink_dir.cpp").symlink_to(
+                    outside_dir, target_is_directory=True
+                )
+                (wt / "src" / "test" / "fuzz" / "broken_symlink.cpp").symlink_to(
+                    outside_dir / "missing.cpp"
+                )
+                (wt / "src" / "test" / "fuzz" / "symlink_file.cpp").symlink_to(
+                    outside_dir / "escape.cpp"
+                )
+                (wt / "src" / "test" / "util_sym").symlink_to(
+                    wt / "src" / "core", target_is_directory=True
+                )
+            except NotImplementedError as exc:
+                self.skipTest(f"Symlink creation unavailable on this host: {exc}")
+            except OSError as exc:
+                if os.name == "nt":
+                    self.skipTest(f"Symlink creation unavailable on unprivileged Windows: {exc}")
+                raise
+
+            scanned_dirs: list[Path] = []
+            orig_scandir = os.scandir
+
+            def spy_scandir(path: Any = "."):
+                scanned_dirs.append(Path(os.fspath(path)))
+                return orig_scandir(path)
+
+            with (
+                mock.patch("os.scandir", side_effect=spy_scandir),
+                mock.patch.object(Path, "rglob", side_effect=AssertionError("must not call rglob")),
+            ):
+                expanded = _expand_test_helper_fuzz_targets(wt, ["src/core/target.h"])
+
+            self.assertEqual(expanded, ["real_nested_target", "wallet_real_target"])
+            self.assertIn(wt / "src" / "test" / "fuzz" / "real_sub", scanned_dirs)
+            self.assertIn(wt / "src" / "wallet" / "test" / "fuzz", scanned_dirs)
+            forbidden_names = {
+                "symlink_outside",
+                "nested_symlink_outside",
+                "symlink_outside_wallet",
+                "symlink_in_tree",
+                "symlink_loop",
+                "symlink_dir.cpp",
+            }
+            outside_resolved = outside_dir.resolve()
+            core_resolved = (wt / "src" / "core").resolve()
+            for scanned in scanned_dirs:
+                self.assertNotIn(scanned.name, forbidden_names)
+                scanned_resolved = scanned.resolve()
+                self.assertFalse(scanned_resolved.is_relative_to(outside_resolved))
+                self.assertFalse(scanned_resolved.is_relative_to(core_resolved))
+
+    def test_expand_test_helper_fuzz_targets_prunes_symlinked_subdir_without_symlink_privs(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import _expand_test_helper_fuzz_targets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            (wt / "src" / "core").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "core" / "target.h").write_text("// target\n", encoding="utf-8")
+            (wt / "src" / "test" / "util").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "util" / "helper.h").write_text(
+                "#include <core/target.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "wallet" / "test").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "wallet" / "test" / "util.h").write_text(
+                "#include <core/target.h>\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "fuzz" / "real_sub").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "fuzz" / "real_sub" / "kept.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(kept_target) {}\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "test" / "fuzz" / "pruned_sym_sub").mkdir(parents=True, exist_ok=True)
+            (wt / "src" / "test" / "fuzz" / "pruned_sym_sub" / "escaped.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(pruned_target) {}\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "wallet" / "test" / "fuzz" / "pruned_wallet_sub").mkdir(
+                parents=True, exist_ok=True
+            )
+            (wt / "src" / "wallet" / "test" / "fuzz" / "pruned_wallet_sub" / "escaped_w.cpp").write_text(
+                "#include <test/util/helper.h>\nFUZZ_TARGET(pruned_wallet_target) {}\n",
+                encoding="utf-8",
+            )
+            (wt / "src" / "wallet" / "test" / "fuzz" / "wallet_kept.cpp").write_text(
+                "#include <wallet/test/util.h>\nFUZZ_TARGET(wallet_kept_target) {}\n",
+                encoding="utf-8",
+            )
+
+            orig_is_symlink = Path.is_symlink
+            orig_lstat = Path.lstat
+            orig_walk = os.walk
+            orig_scandir = os.scandir
+            walk_followlinks: list[bool] = []
+            scanned_dirs: list[Path] = []
+
+            def fake_is_symlink(self_path: Path) -> bool:
+                if self_path.name in {"pruned_sym_sub", "pruned_wallet_sub"}:
+                    return True
+                return orig_is_symlink(self_path)
+
+            def spy_walk(top: Any, topdown: bool = True, onerror: Any = None, followlinks: bool = False):
+                walk_followlinks.append(followlinks)
+                return orig_walk(top, topdown=topdown, onerror=onerror, followlinks=followlinks)
+
+            def spy_scandir(path: Any = "."):
+                scanned_dirs.append(Path(os.fspath(path)))
+                return orig_scandir(path)
+
+            with (
+                mock.patch.object(Path, "is_symlink", fake_is_symlink),
+                mock.patch.object(Path, "rglob", side_effect=AssertionError("must not call rglob")),
+                mock.patch("os.walk", side_effect=spy_walk),
+                mock.patch("os.scandir", side_effect=spy_scandir),
+            ):
+                expanded = _expand_test_helper_fuzz_targets(wt, ["src/core/target.h"])
+
+            self.assertEqual(expanded, ["kept_target", "wallet_kept_target"])
+            self.assertEqual(walk_followlinks, [False, False])
+            self.assertIn(wt / "src" / "test" / "fuzz" / "real_sub", scanned_dirs)
+            self.assertNotIn("pruned_sym_sub", {p.name for p in scanned_dirs})
+            self.assertNotIn("pruned_wallet_sub", {p.name for p in scanned_dirs})
+
+            # Intermediate ancestor symlink (src/test) must block BOTH walking src/test/fuzz
+            # AND reading src/test/util/helper.h, while non-symlinked wallet helpers still expand
+            def fake_ancestor_symlink(self_path: Path) -> bool:
+                if self_path == wt / "src" / "test":
+                    return True
+                return orig_is_symlink(self_path)
+
+            ancestor_scanned: list[Path] = []
+
+            def spy_ancestor_scandir(path: Any = "."):
+                ancestor_scanned.append(Path(os.fspath(path)))
+                return orig_scandir(path)
+
+            with (
+                mock.patch.object(Path, "is_symlink", fake_ancestor_symlink),
+                mock.patch("os.scandir", side_effect=spy_ancestor_scandir),
+            ):
+                expanded_ancestor = _expand_test_helper_fuzz_targets(wt, ["src/core/target.h"])
+
+            self.assertEqual(expanded_ancestor, ["wallet_kept_target"])
+            self.assertFalse(
+                any((wt / "src" / "test" / "fuzz") == p for p in ancestor_scanned)
+            )
+
+            # Windows NTFS junction / reparse-point fallback (covers Python 3.11 where Path.is_junction is absent)
+            reparse_bit = 0x400
+            reparse_scanned: list[Path] = []
+
+            def spy_reparse_scandir(path: Any = "."):
+                reparse_scanned.append(Path(os.fspath(path)))
+                return orig_scandir(path)
+
+            def fake_reparse_lstat(self_path: Path) -> Any:
+                real_st = orig_lstat(self_path)
+                if self_path.name == "pruned_sym_sub":
+                    return types.SimpleNamespace(st_mode=real_st.st_mode, st_file_attributes=reparse_bit)
+                return real_st
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(Path, "is_symlink", lambda _self: False))
+                if hasattr(Path, "is_junction"):
+                    stack.enter_context(mock.patch.object(Path, "is_junction", lambda _self: False))
+                stack.enter_context(mock.patch.object(stat, "FILE_ATTRIBUTE_REPARSE_POINT", reparse_bit, create=True))
+                stack.enter_context(mock.patch.object(Path, "lstat", fake_reparse_lstat))
+                stack.enter_context(mock.patch("os.scandir", side_effect=spy_reparse_scandir))
+                expanded_reparse = _expand_test_helper_fuzz_targets(wt, ["src/core/target.h"])
+
+            self.assertEqual(
+                expanded_reparse,
+                ["kept_target", "pruned_wallet_target", "wallet_kept_target"],
+            )
+            self.assertIn(wt / "src" / "test" / "fuzz" / "real_sub", reparse_scanned)
+            self.assertNotIn("pruned_sym_sub", {p.name for p in reparse_scanned})
 
 
 if __name__ == "__main__":

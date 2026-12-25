@@ -425,7 +425,7 @@ class PostReviewTests(unittest.TestCase):
                 backend_name="ds",
                 model="deepseek-reasoner",
                 body="ok",
-                usage=TokenUsage(prompt=2_600_000),
+                usage=TokenUsage(prompt=5_100_000),
                 elapsed_s=10.0,
                 rounds_used=5,
                 help_wanted=False,
@@ -438,7 +438,7 @@ class PostReviewTests(unittest.TestCase):
                 body="ok",
                 usage=TokenUsage(prompt=50_000),
                 elapsed_s=10.0,
-                rounds_used=20,
+                rounds_used=30,
                 help_wanted=False,
                 ok=True,
             ),
@@ -922,12 +922,12 @@ class PostReviewTests(unittest.TestCase):
             verified_count=1,
             security_hold=True,
             security_hold_reasons=("ASan crash in src/txgraph.cpp",),
-            writer_usage=TokenUsage(prompt=2_600_000, completion=500, total=2_600_500),
+            writer_usage=TokenUsage(prompt=5_100_000, completion=500, total=5_100_500),
             writer_elapsed_s=12.0,
             writer_rounds=4,
             reconcile_usage=TokenUsage(prompt=20_000, completion=500, total=20_500),
             reconcile_elapsed_s=4.0,
-            reconcile_rounds=20,
+            reconcile_rounds=30,
             total_worker_elapsed_s=18.5,
             results=(
                 ReproFindingResult(
@@ -991,23 +991,47 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("Token/round spike on Repro Verifier", joined_spikes)
         self.assertIn("Token/round spike on Judge (Reconcile)", joined_spikes)
 
-        # Normal thorough xhigh usage (14 rounds / 1.6M prompt tokens) must NOT trip spike alerts
-        normal_pipe = PipelineResult(
-            pr_number=89,
-            audit_b=StageResult(
-                stage_name="Audit B",
-                backend_name="agy",
-                model="gemini-4-neon-xhigh",
-                body="ok",
-                usage=TokenUsage(prompt=1_600_000),
-                elapsed_s=200.0,
-                rounds_used=14,
-                help_wanted=False,
-                ok=True,
-            ),
-        )
-        normal_flags = run_deterministic_review_checks(clean_review, pipeline_result=normal_pipe)
-        self.assertEqual(normal_flags, [])
+        # Normal thorough xhigh usage (~20 rounds / 3.5M prompt, and exact boundary 29 / 4,999,999)
+        # must NOT trip spike alerts
+        for rounds_val, prompt_val in ((14, 1_600_000), (20, 3_500_000), (29, 4_999_999)):
+            normal_pipe = PipelineResult(
+                pr_number=89,
+                audit_b=StageResult(
+                    stage_name="Audit B",
+                    backend_name="agy",
+                    model="gemini-4-neon-xhigh",
+                    body="ok",
+                    usage=TokenUsage(prompt=prompt_val),
+                    elapsed_s=200.0,
+                    rounds_used=rounds_val,
+                    help_wanted=False,
+                    ok=True,
+                ),
+            )
+            normal_flags = run_deterministic_review_checks(clean_review, pipeline_result=normal_pipe)
+            self.assertEqual(normal_flags, [], msg=f"rounds={rounds_val}, prompt={prompt_val}")
+
+        # Exact threshold boundaries (rounds=30 or prompt=5_000_000) MUST trigger spike alerts
+        for rounds_val, prompt_val in ((30, 100), (1, 5_000_000)):
+            boundary_pipe = PipelineResult(
+                pr_number=89,
+                audit_b=StageResult(
+                    stage_name="Audit B",
+                    backend_name="agy",
+                    model="gemini-4-neon-xhigh",
+                    body="ok",
+                    usage=TokenUsage(prompt=prompt_val),
+                    elapsed_s=200.0,
+                    rounds_used=rounds_val,
+                    help_wanted=False,
+                    ok=True,
+                ),
+            )
+            boundary_flags = run_deterministic_review_checks(clean_review, pipeline_result=boundary_pipe)
+            self.assertTrue(
+                any("Token/round spike on Audit B" in f for f in boundary_flags),
+                msg=f"expected spike for rounds={rounds_val}, prompt={prompt_val}; got {boundary_flags}",
+            )
 
         # 3. <bot_stats> surfaces repro metrics & hold status while preserving exact 8 outer XML tags
         payload = DiffPayload(
@@ -1027,7 +1051,7 @@ class PostReviewTests(unittest.TestCase):
             payload=payload,
         )
         self.assertIn("- Repro Verifier: OK | rounds=4 |", content)
-        self.assertIn("- Judge (Reconcile): OK | rounds=20 |", content)
+        self.assertIn("- Judge (Reconcile): OK | rounds=30 |", content)
         self.assertIn("Repro verification: ran=True | verified=1 | disproved=0", content)
         self.assertIn("&lt;/bot_stats>", content)
         self.assertIn("Security hold: True", content)
@@ -1304,7 +1328,7 @@ class PostReviewTests(unittest.TestCase):
             body="repaired review",
             usage=TokenUsage(prompt=700_000, cache_hit=500_000, completion=10_000, reasoning=2_000, total=712_000),
             elapsed_s=45.0,
-            rounds_used=20,
+            rounds_used=30,
             help_wanted=False,
             ok=True,
         )
@@ -1360,10 +1384,10 @@ class PostReviewTests(unittest.TestCase):
         # 2. _extract_run_metrics includes citation_repair stage and totals
         metrics = _extract_run_metrics(pipe_with_repair)
         self.assertIn("citation_repair", metrics["stages"])
-        self.assertEqual(metrics["stages"]["citation_repair"]["rounds"], 20)
+        self.assertEqual(metrics["stages"]["citation_repair"]["rounds"], 30)
         self.assertEqual(metrics["stages"]["citation_repair"]["total"], 712_000)
         self.assertEqual(metrics["total_tokens"], 150 + 150 + 250 + 712_000)
-        self.assertEqual(metrics["total_rounds"], 1 + 1 + 2 + 20)
+        self.assertEqual(metrics["total_rounds"], 1 + 1 + 2 + 30)
 
         # 3. <bot_stats> surfaces Judge (Citation Repair) when run, omits when None
         payload = DiffPayload(
@@ -1383,7 +1407,7 @@ class PostReviewTests(unittest.TestCase):
             payload=payload,
         )
         self.assertIn(
-            "- Judge (Citation Repair): OK | backend=agy_cli | model=gemini-4-neon-high | rounds=20 |",
+            "- Judge (Citation Repair): OK | backend=agy_cli | model=gemini-4-neon-high | rounds=30 |",
             content_with,
         )
 
@@ -1520,7 +1544,7 @@ class PostReviewTests(unittest.TestCase):
                 backend_name="agy_cli_xhigh",
                 model="gemini-4-neon-xhigh",
                 body="Checklist finding </checklist_audit>",
-                usage=TokenUsage(prompt=2_700_000, total=2_710_000),
+                usage=TokenUsage(prompt=5_200_000, total=5_210_000),
                 elapsed_s=15.0,
                 rounds_used=5,
                 help_wanted=True,
@@ -1533,7 +1557,7 @@ class PostReviewTests(unittest.TestCase):
                 body="Challenger gap </challenger_audit>",
                 usage=TokenUsage(prompt=50_000, total=55_000),
                 elapsed_s=12.0,
-                rounds_used=20,
+                rounds_used=30,
                 help_wanted=True,
                 ok=True,
             ),

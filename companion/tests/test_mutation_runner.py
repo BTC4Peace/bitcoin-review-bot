@@ -227,7 +227,7 @@ class TestMutationRunner(unittest.TestCase):
             self.assertFalse(timed_out)
             self.assertTrue(res["ran"])
             self.assertTrue(res["ok"])
-            self.assertTrue(res["coverage_guided"])
+            self.assertFalse(res["coverage_guided"])
             # run_id=1 capped at 30, run_id=2 capped at 10 -> total 40 non-skipped mutants
             self.assertEqual(res["total_mutants"], 40)
             self.assertEqual(res["survived"], 27)
@@ -723,9 +723,9 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertIn("operator", fk)
                 self.assertIn("diff", fk)
 
-            # Exactly MAX_STAGE2_FUNC_SURVIVORS (20) functional runs occurred
+            # Exactly MAX_STAGE2_FUNC_SURVIVORS (25) functional runs occurred
             func_cmds = [(c, e) for c, e in seen_calls if "test_runner.py" in " ".join(c)]
-            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, 20)
+            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, 25)
             self.assertEqual(DynamicConfig().mutation_timeout_s, 1200.0)
             self.assertEqual(len(func_cmds), MAX_STAGE2_FUNC_SURVIVORS)
             self.assertEqual(MAX_STAGE2_FUNC_SCRIPTS, 2)
@@ -1323,7 +1323,7 @@ class TestMutationRunner(unittest.TestCase):
 
             self.assertFalse(to_mix)
             self.assertEqual(MAX_STAGE2_RPC_SURVIVORS, 20)
-            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, 20)
+            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, 25)
             self.assertNotIn("src/bitcoin-tx.cpp", mutated_files)
             self.assertEqual(set(mutated_files), {"src/validation.cpp", "src/wallet/rpc/spend.cpp"})
             # All 6 RPC survivors tested FIRST, followed by non-RPC survivors up to MAX_MUTATION_SURVIVORS (25)
@@ -1961,6 +1961,193 @@ class TestMutationRunner(unittest.TestCase):
             self.assertFalse(to_leg)
             self.assertEqual(res_leg["killed_by_functional"], 1)
             self.assertTrue(any(any("test_runner.py" in p for p in c) for c in legacy_calls))
+
+    def test_fuzz_coverage_never_starves_mutation_lcov_stage2_cap25_and_unbuilt_tools_excluded(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import _select_mutation_functional_scripts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            func_dir = upstream / "test" / "functional"
+            func_dir.mkdir(parents=True, exist_ok=True)
+            for fname in (
+                "tool_wallet.py",
+                "tool_utils.py",
+                "tool_bitcoin.py",
+                "tool_bench_sanity_check.py",
+                "tool_bitcoin_chainstate.py",
+                "tool_signet_miner.py",
+                "interface_gui.py",
+                "interface_ipc.py",
+                "interface_ipc_cli.py",
+                "interface_ipc_init.py",
+                "interface_ipc_mining.py",
+                "interface_zmq.py",
+                "wallet_basic.py",
+                "wallet_spend.py",
+            ):
+                (func_dir / fname).write_text("print('ok')\n", encoding="utf-8")
+
+            # 1. Unbuilt-binary tool_*.py and disabled-feature interface_*.py scripts are excluded
+            #    from BOTH changed_files and candidates
+            selected = _select_mutation_functional_scripts(
+                upstream,
+                changed_files=[
+                    "src/wallet/sqlite.cpp",
+                    "test/functional/tool_wallet.py",
+                    "test/functional/tool_utils.py",
+                    "test/functional/tool_bitcoin.py",
+                    "test/functional/interface_ipc_cli.py",
+                    "test/functional/interface_zmq.py",
+                ],
+                candidate_functional_tests=[
+                    "tool_wallet.py",
+                    "tool_utils.py",
+                    "tool_bitcoin.py",
+                    "tool_bench_sanity_check.py",
+                    "tool_bitcoin_chainstate.py",
+                    "tool_signet_miner.py",
+                    "interface_gui.py",
+                    "interface_ipc.py",
+                    "interface_ipc_cli.py",
+                    "interface_ipc_init.py",
+                    "interface_ipc_mining.py",
+                    "interface_zmq.py",
+                    "wallet_basic.py",
+                    "wallet_spend.py",
+                ],
+                max_scripts=MAX_STAGE2_FUNC_SCRIPTS,
+            )
+            self.assertEqual(selected, ["wallet_basic.py", "wallet_spend.py"])
+
+            # When ONLY unbuilt tool_*.py / disabled interface_*.py scripts exist, selection returns []
+            selected_none = _select_mutation_functional_scripts(
+                upstream,
+                changed_files=["test/functional/tool_wallet.py", "test/functional/interface_gui.py"],
+                candidate_functional_tests=[
+                    "tool_utils.py",
+                    "tool_bitcoin.py",
+                    "interface_ipc.py",
+                    "interface_zmq.py",
+                ],
+                max_scripts=MAX_STAGE2_FUNC_SCRIPTS,
+            )
+            self.assertEqual(selected_none, [])
+
+            # 2. Fuzz coverage >= 25% (e.g. 6/20 = 30%, like PR #142's 27.5% on src/wallet/sqlite.cpp)
+            #    MUST NOT filter out fuzz-uncovered changed lines from diff_cov.info, AND all 25/25
+            #    non-RPC survivors are evaluated in Stage-2 when budget permits.
+            (upstream / "src" / "wallet").mkdir(parents=True, exist_ok=True)
+            sqlite_lines = [f"int sqlite_line_{i}() {{ return {i}; }}" for i in range(1, 21)]
+            (upstream / "src" / "wallet" / "sqlite.cpp").write_text(
+                "\n".join(sqlite_lines) + "\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add wallet sqlite with 20 lines"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            mutated_sqlite = list(sqlite_lines)
+            mutated_sqlite[0] = "int sqlite_line_1() { return 999; }"
+            (upstream / "src" / "wallet" / "sqlite.cpp").write_text(
+                "\n".join(mutated_sqlite) + "\n",
+                encoding="utf-8",
+            )
+            sqlite_diff = run_git(["diff", "--", "src/wallet/sqlite.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/wallet/sqlite.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            captured_lcov: list[str] = []
+            stage2_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    lcov_p = Path(cmd_list[cmd_list.index("--cov") + 1])
+                    captured_lcov.append(lcov_p.read_text(encoding="utf-8"))
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    rel_file = cmd_list[cmd_list.index("--file") + 1]
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS mutants (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                run_id INTEGER NOT NULL,
+                                file_path TEXT NOT NULL,
+                                operator TEXT NOT NULL,
+                                diff TEXT NOT NULL,
+                                command_to_test TEXT NOT NULL,
+                                status TEXT NOT NULL
+                            )
+                            """
+                        )
+                        for _ in range(25):
+                            conn.execute(
+                                "INSERT INTO mutants (run_id, file_path, operator, diff, command_to_test, status) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (1, rel_file, "ReturnVal", sqlite_diff, "test_bitcoin", "pending"),
+                            )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if any("test_runner.py" in p for p in cmd_list):
+                    stage2_cmds.append(cmd_list)
+                    return 0, "ok", False, 0.05
+                return 0, "", False, 0.02
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    res, to = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["wallet_tests"],
+                        candidate_functional_tests=["tool_wallet.py", "wallet_basic.py", "wallet_spend.py"],
+                        changed_files=["src/wallet/sqlite.cpp", "test/functional/tool_wallet.py"],
+                        # 6/20 = 30% fuzz coverage (> old 0.25 threshold): must NOT drop lines 7..20!
+                        cov_covered_lines={"src/wallet/sqlite.cpp": {1, 2, 3, 4, 5, 6}},
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_no_starve",
+                        deadline=time.monotonic() + 300.0,
+                    )
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertFalse(res["coverage_guided"])
+            self.assertEqual(len(captured_lcov), 1)
+            for ln in range(1, 21):
+                self.assertIn(f"DA:{ln},1\n", captured_lcov[0])
+            # All 25/25 non-RPC survivors evaluated in Stage-2 (0 untested)
+            self.assertEqual(MAX_STAGE2_FUNC_SURVIVORS, MAX_MUTATION_SURVIVORS)
+            self.assertEqual(res["stage2_tested"], 25)
+            self.assertEqual(res["stage2_untested"], 0)
+            self.assertEqual(len(stage2_cmds), 25)
+            for scmd in stage2_cmds:
+                self.assertIn("wallet_basic.py", scmd)
+                self.assertIn("wallet_spend.py", scmd)
+                self.assertNotIn("tool_wallet.py", scmd)
 
 
 if __name__ == "__main__":

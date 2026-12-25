@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, proc_utils, repro_runner, tsan_matrix_runner
@@ -79,6 +80,7 @@ ADVISORY_DYNAMIC_SUITES = frozenset({"mutation_test", "fuzz_coverage", "clang_ti
 MAX_TAIL_BYTES = 8_192
 MAX_DIFF_WARNINGS = 50
 MAX_PATCH_BYTES = 1_048_576
+MAX_TEST_HELPER_FUZZ_FANOUT = 15
 JOB_RING_BUFFER_SIZE = 32
 DEFAULT_SANITIZERS = "address,float-divide-by-zero,integer,undefined"
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
@@ -1707,6 +1709,185 @@ def _normalize_candidate_list(items: Any) -> list[str]:
             seen.add(val)
             out.append(val)
     return out
+
+
+_PROD_HEADER_EXTENSIONS = (".h", ".hpp", ".hh")
+_PROD_SOURCE_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c")
+
+
+def _expand_test_helper_fuzz_targets(
+    worktree_dir: Path,
+    changed_files: Sequence[str],
+    *,
+    max_helper_fanout: int = MAX_TEST_HELPER_FUZZ_FANOUT,
+) -> list[str]:
+    """Expand changed production headers (+ paired .h of changed .cpp/.cc/.c) via 1 hop of test-helper headers.
+
+    Scans fuzz-target .cpp files under src/test/fuzz/ and src/wallet/test/fuzz/ to collect
+    test-helper headers (src/**/test/**/*.h, excluding *_test.h and *_tests.h) whose
+    fuzz-target .cpp fan-out is <= max_helper_fanout. Non-target helper .cpp files
+    (e.g. src/test/fuzz/util/*.cpp, fuzz.cpp) define no FUZZ_TARGET and do not count
+    toward fan-out. Targets in matching fuzz .cpp files are returned unpinned so
+    downstream fuzz_coverage pre-filtering drops 0-hit targets automatically.
+    """
+    try:
+        wt_resolved = fuzz_deep_runner._strip_win_extended_prefix(worktree_dir.resolve())
+    except (OSError, ValueError):
+        return []
+
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+    def _is_safe_worktree_path(target: Path, *, expect_dir: bool) -> bool:
+        try:
+            cur = target
+            while cur != worktree_dir:
+                if cur.is_symlink():
+                    return False
+                is_junc = getattr(cur, "is_junction", None)
+                if callable(is_junc) and is_junc():
+                    return False
+                if reparse_flag:
+                    cur_st = cur.lstat()
+                    if getattr(cur_st, "st_file_attributes", 0) & reparse_flag:
+                        return False
+                parent = cur.parent
+                if parent == cur:
+                    return False
+                cur = parent
+            if expect_dir:
+                if not target.is_dir():
+                    return False
+            elif not target.is_file():
+                return False
+            target_resolved = fuzz_deep_runner._strip_win_extended_prefix(target.resolve())
+            return target_resolved.is_relative_to(wt_resolved)
+        except (OSError, ValueError):
+            return False
+
+    changed_prod_headers: set[str] = set()
+    for raw in changed_files:
+        norm = _normalize_rel_path(str(raw or ""))
+        if not norm or "\x00" in norm or ".." in PurePosixPath(norm).parts:
+            continue
+        if not mutation_runner.is_production_cpp_path(norm):
+            continue
+        lowered = norm.lower()
+        if any(lowered.endswith(ext) for ext in _PROD_HEADER_EXTENSIONS):
+            changed_prod_headers.add(norm)
+            if norm.startswith("src/"):
+                changed_prod_headers.add(norm[4:])
+            continue
+        for ext in _PROD_SOURCE_EXTENSIONS:
+            if lowered.endswith(ext):
+                stem = norm[: -len(ext)]
+                paired_h = f"{stem}.h"
+                changed_prod_headers.add(paired_h)
+                if paired_h.startswith("src/"):
+                    changed_prod_headers.add(paired_h[4:])
+                for extra_ext in (".hpp", ".hh"):
+                    paired_extra = f"{stem}{extra_ext}"
+                    paired_extra_path = worktree_dir / paired_extra
+                    if _is_safe_worktree_path(paired_extra_path, expect_dir=False):
+                        changed_prod_headers.add(paired_extra)
+                        if paired_extra.startswith("src/"):
+                            changed_prod_headers.add(paired_extra[4:])
+                break
+
+    if not changed_prod_headers:
+        return []
+
+    fuzz_dirs = (
+        worktree_dir / "src" / "test" / "fuzz",
+        worktree_dir / "src" / "wallet" / "test" / "fuzz",
+    )
+    helper_to_cpps: dict[str, list[Path]] = {}
+    cpp_to_targets: dict[Path, list[str]] = {}
+
+    for fdir in fuzz_dirs:
+        if not _is_safe_worktree_path(fdir, expect_dir=True):
+            continue
+        cpp_paths: list[Path] = []
+        for cur_dir, dirnames, filenames in os.walk(fdir, followlinks=False):
+            cur_path = Path(cur_dir)
+            dirnames[:] = sorted(
+                dname for dname in dirnames if _is_safe_worktree_path(cur_path / dname, expect_dir=True)
+            )
+            for fname in sorted(filenames):
+                if fname.endswith(".cpp"):
+                    cpp_paths.append(cur_path / fname)
+        for cpp_path in sorted(cpp_paths):
+            if not _is_safe_worktree_path(cpp_path, expect_dir=False):
+                continue
+            try:
+                text = cpp_path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            cpp_targets = [
+                t
+                for t in dict.fromkeys(_FUZZ_TARGET_RE.findall(text))
+                if fuzz_deep_runner.is_safe_fuzz_target(t)
+            ]
+            if not cpp_targets:
+                continue
+            cpp_to_targets[cpp_path] = cpp_targets
+            seen_in_cpp: set[str] = set()
+            for line in text.splitlines():
+                m = fuzz_deep_runner._INCLUDE_LINE_RE.match(line)
+                if not m:
+                    continue
+                inc_path = _normalize_rel_path(m.group(1))
+                if not inc_path or "\x00" in inc_path or ".." in PurePosixPath(inc_path).parts:
+                    continue
+                rel_helper = inc_path if inc_path.startswith("src/") else f"src/{inc_path}"
+                low_helper = rel_helper.lower()
+                if "/test/" not in f"/{low_helper}":
+                    continue
+                if not low_helper.endswith(".h") or low_helper.endswith(("_test.h", "_tests.h")):
+                    continue
+                if rel_helper not in seen_in_cpp:
+                    seen_in_cpp.add(rel_helper)
+                    helper_to_cpps.setdefault(rel_helper, []).append(cpp_path)
+
+    if not helper_to_cpps:
+        return []
+
+    matched_cpps: list[Path] = []
+    seen_cpps: set[Path] = set()
+    for rel_helper, cpps in sorted(helper_to_cpps.items()):
+        if len(cpps) > max_helper_fanout:
+            continue
+        helper_path = worktree_dir / rel_helper
+        if not _is_safe_worktree_path(helper_path, expect_dir=False):
+            continue
+        try:
+            helper_text = helper_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        matched_prod = False
+        for line in helper_text.splitlines():
+            m = fuzz_deep_runner._INCLUDE_LINE_RE.match(line)
+            if not m:
+                continue
+            inc_path = _normalize_rel_path(m.group(1))
+            if not inc_path or "\x00" in inc_path or ".." in PurePosixPath(inc_path).parts:
+                continue
+            if inc_path in changed_prod_headers or f"src/{inc_path}" in changed_prod_headers:
+                matched_prod = True
+                break
+        if matched_prod:
+            for cpp_path in cpps:
+                if cpp_path not in seen_cpps:
+                    seen_cpps.add(cpp_path)
+                    matched_cpps.append(cpp_path)
+
+    expanded_targets: list[str] = []
+    seen_targets: set[str] = set()
+    for cpp_path in sorted(matched_cpps):
+        for t in cpp_to_targets.get(cpp_path, ()):
+            if t not in seen_targets:
+                seen_targets.add(t)
+                expanded_targets.append(t)
+    return expanded_targets
 
 
 def _collect_deterministic_cli_functional_scripts(
@@ -4380,7 +4561,8 @@ class DynamicRunner:
     ) -> list[str]:
         targets: list[str] = []
         seen: set[str] = set()
-        for rel in changed_files:
+        norm_changed = [_normalize_rel_path(str(raw or "")) for raw in changed_files]
+        for rel in norm_changed:
             if _PURE_FUZZ_CPP_RE.fullmatch(rel):
                 cpp_path = worktree_dir / rel
                 if cpp_path.exists():
@@ -4393,6 +4575,10 @@ class DynamicRunner:
                 if fuzz_deep_runner.is_safe_fuzz_target(t) and t not in seen:
                     seen.add(t)
                     targets.append(t)
+        for t in _expand_test_helper_fuzz_targets(worktree_dir, norm_changed):
+            if t not in seen:
+                seen.add(t)
+                targets.append(t)
         return targets
 
     def _run_fuzz_smoke(
@@ -5959,7 +6145,7 @@ class DynamicRunner:
             elif not prefilter_ran_cov:
                 suite_results["fuzz_coverage"] = fc_res
 
-        # 8. mutation_test (advisory; consumes diff-filtered LCOV from step 7)
+        # 8. mutation_test (advisory; mutates all diff-changed production lines)
         if want_mutation and self._remaining_s(deadline) > 0:
             _notify("suite_start", "mutation_test", "running diff-scoped mutants")
             logger.info("[job %s] mutation_test -> starting...", job_tag)

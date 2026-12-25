@@ -38,9 +38,8 @@ MAX_MUTATION_SURVIVORS = 25
 MAX_UNMAPPED_MUTANTS = 25
 MAX_FUNCTIONAL_MUTATION_SCRIPTS = 2
 MAX_STAGE2_RPC_SURVIVORS = 20
-MAX_STAGE2_FUNC_SURVIVORS = 20
+MAX_STAGE2_FUNC_SURVIVORS = 25
 MAX_STAGE2_FUNC_SCRIPTS = 2
-MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER = 0.25
 _OOM_GUARD_RETURN_CODE = -9
 _MAX_TAIL_BYTES = 8_192
 _MUTATION_KILL_FSIZE_BLOCKS_512 = 524_288  # 256 MiB in 512-byte POSIX ulimit -f blocks
@@ -67,6 +66,22 @@ _UNBUILT_MUTATION_EXACT = frozenset(
         "src/bitcoin-util.cpp",
         "src/bitcoin-wallet.cpp",
         "src/bitcoin.cpp",
+    }
+)
+_UNBUILT_MUTATION_FUNC_SCRIPTS = frozenset(
+    {
+        "tool_wallet.py",
+        "tool_utils.py",
+        "tool_bitcoin.py",
+        "tool_bench_sanity_check.py",
+        "tool_bitcoin_chainstate.py",
+        "tool_signet_miner.py",
+        "interface_gui.py",
+        "interface_ipc.py",
+        "interface_ipc_cli.py",
+        "interface_ipc_init.py",
+        "interface_ipc_mining.py",
+        "interface_zmq.py",
     }
 )
 
@@ -320,27 +335,6 @@ def build_mutation_cmake_configure_cmd(
     ]
 
 
-def _filter_cov_for_mutation(
-    changed_lines_by_file: Mapping[str, set[int]],
-    cov_covered_lines: Mapping[str, set[int]] | None,
-) -> dict[str, set[int]]:
-    """Avoid starving unit/functional-tested files when fuzz coverage hit <25% of changed lines."""
-    if not cov_covered_lines:
-        return {}
-    filtered: dict[str, set[int]] = {}
-    for raw_file, changed_set in changed_lines_by_file.items():
-        rel = _normalize_rel_path(raw_file)
-        if not rel or not changed_set:
-            continue
-        cov_set = cov_covered_lines.get(rel)
-        if not cov_set:
-            continue
-        overlap = changed_set & cov_set
-        if len(overlap) / len(changed_set) >= MIN_FUZZ_COV_RATIO_FOR_LCOV_FILTER:
-            filtered[rel] = set(cov_set)
-    return filtered
-
-
 def _preferred_functional_prefixes(changed_files: Sequence[str] | None) -> tuple[str, ...]:
     """Return functional-test filename prefixes corresponding to changed production subsystems."""
     prefixes: list[str] = []
@@ -442,7 +436,7 @@ def _select_mutation_functional_scripts(
         ):
             return
         low = short.lower()
-        if low in skipped_set:
+        if low in skipped_set or low in _UNBUILT_MUTATION_FUNC_SCRIPTS:
             return
         if any(bad in low for bad in _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS):
             return
@@ -721,10 +715,14 @@ def run_mutation_test(
     job_id: str,
     deadline: float,
 ) -> tuple[dict[str, Any], bool]:
-    """Run coverage-guided diff-scoped mutation testing via bcore-mutation."""
+    """Run diff-scoped mutation testing via bcore-mutation across all changed production lines."""
     started = time.monotonic()
-    effective_cov: dict[str, set[int]] = {}
-    coverage_guided = bool(cov_covered_lines)
+    # Fuzz-only llvm-cov coverage must NOT be intersected with diff-changed lines:
+    # fuzz harnesses only reach a subset of unit/functional-tested lines, so filtering
+    # would starve mutation testing on fuzz-uncovered lines. Deterministic SQLite caps
+    # (mutation_max_high_risk / mutation_max_normal) bound per-run cost instead.
+    _ = cov_covered_lines
+    coverage_guided = False
 
     diff_head = effective_head_sha or head_sha
     changed_lines_by_file: dict[str, set[int]] = {}
@@ -813,12 +811,10 @@ def run_mutation_test(
         if not changed_lines_by_file:
             return _default_mutation_result(coverage_guided=coverage_guided), False
 
-        effective_cov = _filter_cov_for_mutation(changed_lines_by_file, cov_covered_lines)
-        coverage_guided = bool(effective_cov)
         write_diff_filtered_lcov(
             lcov_path,
             changed_lines_by_file,
-            effective_cov or None,
+            None,
             worktree_dir=mutation_wt,
         )
         if not lcov_path.read_text(encoding="utf-8").strip():

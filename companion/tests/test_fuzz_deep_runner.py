@@ -3254,6 +3254,301 @@ class TestFuzzDeepRunner(unittest.TestCase):
                 for _cmd, fsize in seen:
                     self.assertIsNone(fsize)
 
+    def test_all_five_execution_paths_route_tmpdir_to_short_job_dir_and_cleanup(self) -> None:
+        from bitcoin_audit_worker.proc_utils import short_job_tmp_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                fuzz_nosan_build_dir=root / "build-fuzz-nosan",
+                valgrind_build_dir=root / "build-valgrind",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                fuzz_discovered_dir=root / "fuzz_discovered",
+                fuzz_crashes_dir=root / "fuzz_crashes",
+                tmp_dir=root / "tmp",
+                fuzz_jobs=1,
+                idle_fuzz_enabled=False,
+            )
+            cfg.worktree_dir.mkdir(parents=True, exist_ok=True)
+            for bdir in (cfg.build_dir, cfg.fuzz_build_dir, cfg.fuzz_nosan_build_dir, cfg.valgrind_build_dir, cfg.cov_build_dir):
+                (bdir / "bin").mkdir(parents=True, exist_ok=True)
+                (bdir / "bin" / "fuzz").write_text("", encoding="utf-8")
+            seed_dir = cfg.fuzz_corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "s0").write_bytes(b"seed")
+            (cfg.fuzz_corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / "fuzz"
+
+            # 1. run_deep_fuzz sets TMPDIR = short_job_tmp_dir(..., "fz"), exists during run, cleaned up in finally
+            expected_fz_tmp = short_job_tmp_dir(cfg.tmp_dir, "job_fz_tmp", "fz")
+            fz_seen_tmpdirs: list[tuple[str, bool]] = []
+
+            def fake_fz(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                td = (env or {}).get("TMPDIR", "")
+                fz_seen_tmpdirs.append((td, bool(td and Path(td).is_dir())))
+                return 0, "Done 10 runs in 1 second(s)\n", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner._probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fz),
+            ):
+                res_fz, to_fz = run_deep_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    seconds_per_target=15,
+                    head_sha="a" * 40,
+                    fuzz_bin=fuzz_bin,
+                    config=cfg,
+                    job_id="job_fz_tmp",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(to_fz)
+            self.assertTrue(res_fz["ok"])
+            self.assertGreaterEqual(len(fz_seen_tmpdirs), 2)
+            for td, existed in fz_seen_tmpdirs:
+                self.assertEqual(td, str(expected_fz_tmp))
+                self.assertTrue(existed)
+            self.assertFalse(expected_fz_tmp.exists())
+
+            # Exception during run_deep_fuzz still cleans up fuzz_tmpdir
+            expected_fz_err_tmp = short_job_tmp_dir(cfg.tmp_dir, "job_fz_err", "fz")
+            with (
+                mock.patch("bitcoin_audit_worker.fuzz_deep_runner._probe_lsan_supported", return_value=False),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=RuntimeError("boom")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    run_deep_fuzz(
+                        cfg.worktree_dir,
+                        ["tx_pool"],
+                        seconds_per_target=15,
+                        head_sha="a" * 40,
+                        fuzz_bin=fuzz_bin,
+                        config=cfg,
+                        job_id="job_fz_err",
+                        deadline=time.monotonic() + 120.0,
+                        corpora_lock=threading.Lock(),
+                    )
+            self.assertFalse(expected_fz_err_tmp.exists())
+
+            # 2. run_valgrind_fuzz sets TMPDIR = short_job_tmp_dir(..., "vgt") (distinct from _vg), cleaned up on success & early fail
+            expected_vg_tmp = short_job_tmp_dir(cfg.tmp_dir, "vg1", "vgt")
+            self.assertNotEqual(expected_vg_tmp, cfg.tmp_dir / "vg1_vg")
+            vg_seen_tmpdirs: list[tuple[str, bool]] = []
+
+            def fake_vg(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                td = (env or {}).get("TMPDIR", "")
+                vg_seen_tmpdirs.append((td, bool(td and Path(td).is_dir())))
+                if (env or {}).get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False, 0.01
+                return 0, "", False, 0.02
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_vg):
+                res_vg, _ = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg1",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertTrue(res_vg["ok"])
+            self.assertGreaterEqual(len(vg_seen_tmpdirs), 4)
+            for td, existed in vg_seen_tmpdirs:
+                self.assertEqual(td, str(expected_vg_tmp))
+                self.assertTrue(existed)
+            self.assertFalse(expected_vg_tmp.exists())
+
+            # Early failure in run_valgrind_fuzz (cmake configure fail) still cleans up vg_tmpdir
+            expected_vg_fail_tmp = short_job_tmp_dir(cfg.tmp_dir, "vg_fail", "vgt")
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                return_value=(1, "cmake fail", False, 0.01),
+            ):
+                res_vg_fail, _ = run_valgrind_fuzz(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    cfg,
+                    job_id="vg_fail",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(res_vg_fail["ok"])
+            self.assertFalse(expected_vg_fail_tmp.exists())
+
+            # 3. run_fuzz_coverage sets TMPDIR = short_job_tmp_dir(..., "cv"), cleaned up on success & early fail
+            expected_cov_tmp = short_job_tmp_dir(cfg.tmp_dir, "cov1", "cv")
+            cov_seen_tmpdirs: list[tuple[str, bool]] = []
+
+            def fake_cov(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_capture_bytes=None):
+                cmd_list = list(cmd)
+                td = (env or {}).get("TMPDIR", "")
+                cov_seen_tmpdirs.append((td, bool(td and Path(td).is_dir())))
+                if (env or {}).get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False, 0.01
+                if (env or {}).get("LLVM_PROFILE_FILE"):
+                    Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                    return 0, "", False, 0.02
+                if cmd_list[0] == "llvm-profdata":
+                    Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"profdata")
+                    return 0, "", False, 0.01
+                if cmd_list[0] == "llvm-cov":
+                    return (
+                        0,
+                        json.dumps({"data": [{"files": [{"filename": "src/txmempool.cpp", "lines": [{"line": 10, "count": 1}]}]}]}),
+                        False,
+                        0.01,
+                    )
+                return 0, "", False, 0.01
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov):
+                res_cov, _, _ = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov1",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertTrue(res_cov["ran"])
+            self.assertGreaterEqual(len(cov_seen_tmpdirs), 5)
+            for td, existed in cov_seen_tmpdirs:
+                self.assertEqual(td, str(expected_cov_tmp))
+                self.assertTrue(existed)
+            self.assertFalse(expected_cov_tmp.exists())
+
+            # Early failure in run_fuzz_coverage (cmake configure fail) still cleans up cov_tmpdir
+            expected_cov_fail_tmp = short_job_tmp_dir(cfg.tmp_dir, "cov_fail", "cv")
+            with mock.patch(
+                "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                return_value=(1, "cov cmake fail", False, 0.01),
+            ):
+                res_cov_fail, _, _ = run_fuzz_coverage(
+                    cfg.worktree_dir,
+                    ["tx_pool"],
+                    {"src/txmempool.cpp": {10}},
+                    cfg,
+                    job_id="cov_fail",
+                    deadline=time.monotonic() + 120.0,
+                    corpora_lock=threading.Lock(),
+                )
+            self.assertFalse(res_cov_fail["ran"])
+            self.assertFalse(expected_cov_fail_tmp.exists())
+
+            # 4. IdleFuzzerController._run_idle_iteration routes TMPDIR (list + per-target) and cleans up
+            #    idle_list_tmpdir immediately after listing (before target fuzzing starts)
+            idle_ctrl = IdleFuzzerController(cfg, can_run_fn=lambda: (True, "a" * 40, "a" * 40))
+            idle_seen_tmpdirs: list[tuple[str, str, bool]] = []
+            list_dir_already_removed_at_target_start: list[bool] = []
+
+            def fake_preemptible(cmd, *, cwd, env, timeout_s):
+                td = env.get("TMPDIR", "")
+                role = "list" if env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1" else "target"
+                idle_seen_tmpdirs.append((role, td, bool(td and Path(td).is_dir())))
+                if role == "list":
+                    return 0, "tx_pool\n", False
+                list_dir_already_removed_at_target_start.append(not Path(idle_seen_tmpdirs[0][1]).exists())
+                return 0, "", False
+
+            with mock.patch.object(idle_ctrl, "_run_preemptible", side_effect=fake_preemptible):
+                idle_ctrl._run_idle_iteration("a" * 40)
+
+            self.assertEqual(len(idle_seen_tmpdirs), 2)
+            list_role, list_td, list_existed = idle_seen_tmpdirs[0]
+            tgt_role, tgt_td, tgt_existed = idle_seen_tmpdirs[1]
+            self.assertEqual(list_role, "list")
+            self.assertEqual(tgt_role, "target")
+            self.assertTrue(list_existed)
+            self.assertTrue(tgt_existed)
+            self.assertEqual(list_dir_already_removed_at_target_start, [True])
+            self.assertTrue(Path(list_td).is_relative_to(cfg.tmp_dir))
+            self.assertTrue(Path(tgt_td).is_relative_to(cfg.tmp_dir))
+            self.assertTrue(Path(list_td).name.endswith("_idl"))
+            self.assertTrue(Path(tgt_td).name.endswith("_id"))
+            self.assertFalse(Path(list_td).exists())
+            self.assertFalse(Path(tgt_td).exists())
+
+            # Preemption during IdleFuzzerController._run_idle_iteration cleans up BOTH list and target TMPDIRs
+            idle_preempt_tmpdirs: list[str] = []
+
+            def fake_preempted(cmd, *, cwd, env, timeout_s):
+                td = env.get("TMPDIR", "")
+                idle_preempt_tmpdirs.append(td)
+                if env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "tx_pool\n", False
+                return -1, "", True
+
+            with mock.patch.object(idle_ctrl, "_run_preemptible", side_effect=fake_preempted):
+                idle_ctrl._run_idle_iteration("a" * 40)
+            self.assertEqual(len(idle_preempt_tmpdirs), 2)
+            for td in idle_preempt_tmpdirs:
+                self.assertTrue(td)
+                self.assertFalse(Path(td).exists())
+
+            # 5. run_eval_harness sets TMPDIR = short_job_tmp_dir(..., "ev") for BOTH modes and cleans up
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            ev_seen_tmpdirs: list[tuple[str, bool]] = []
+
+            def fake_eval(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True, max_capture_bytes=None):
+                td = (env or {}).get("TMPDIR", "")
+                ev_seen_tmpdirs.append((td, bool(td and Path(td).is_dir())))
+                return 0, "ok", False, 0.02
+
+            for eval_mode, jid, payload in (
+                ("fuzz_inputs", "ev_fuzz", b"seedbytes"),
+                ("functional_script", "ev_func", b"print('hello')\n"),
+            ):
+                expected_ev_tmp = short_job_tmp_dir(cfg.tmp_dir, jid, "ev")
+                ev_seen_tmpdirs.clear()
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_eval),
+                ):
+                    ev_res = run_eval_harness(
+                        job_id=jid,
+                        repo_url=upstream.as_uri(),
+                        head_sha=head_sha,
+                        mode=eval_mode,
+                        target="tx_pool",
+                        timeout_s=30.0,
+                        payload_bytes=payload,
+                        config=cfg,
+                        git_manager=gm,
+                    )
+                self.assertTrue(ev_res["all_passed"], msg=ev_res)
+                self.assertGreaterEqual(len(ev_seen_tmpdirs), 1)
+                for td, existed in ev_seen_tmpdirs:
+                    self.assertEqual(td, str(expected_ev_tmp))
+                    self.assertTrue(existed)
+                self.assertFalse(expected_ev_tmp.exists())
+
+            # Exception inside run_eval_harness still cleans up eval_tmpdir
+            expected_ev_err_tmp = short_job_tmp_dir(cfg.tmp_dir, "ev_err", "ev")
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=RuntimeError("eval boom")),
+            ):
+                ev_err_res = run_eval_harness(
+                    job_id="ev_err",
+                    repo_url=upstream.as_uri(),
+                    head_sha=head_sha,
+                    mode="fuzz_inputs",
+                    target="tx_pool",
+                    timeout_s=30.0,
+                    payload_bytes=b"seedbytes",
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(ev_err_res["status"], "failed")
+            self.assertFalse(expected_ev_err_tmp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
