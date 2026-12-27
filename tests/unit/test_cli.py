@@ -1349,6 +1349,154 @@ app_private_key_path = "{pem.as_posix()}"
                 )
             self.assertEqual(rc_bad, 2)
 
+    def test_cli_queue_dismiss_held_cancel_rereview_and_list_held_offline(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            enqueue_manual_rereview,
+            load_dismiss_held_queue,
+            load_manual_rereview_queue,
+        )
+        from bitcoin_review_bot.repro_verify import generate_hold_id, persist_private_repro_bundle
+
+        parser = build_parser()
+        args_dh = parser.parse_args(
+            [
+                "--config",
+                "c.toml",
+                "queue-dismiss-held",
+                "20261227T034907Z_pr122_qulwatog",
+                "--delete-bundle",
+                "--reason",
+                "Synthetic UBSan",
+            ]
+        )
+        self.assertEqual(args_dh.command, "queue-dismiss-held")
+        self.assertEqual(args_dh.hold_id, "20261227T034907Z_pr122_qulwatog")
+        self.assertTrue(args_dh.delete_bundle)
+        self.assertEqual(args_dh.reason, "Synthetic UBSan")
+
+        args_cr = parser.parse_args(["--config", "c.toml", "cancel-rereview", "122"])
+        self.assertEqual(args_cr.command, "cancel-rereview")
+        self.assertEqual(args_cr.pr_number, 122)
+        self.assertFalse(args_cr.cancel_all)
+
+        args_lh = parser.parse_args(["--config", "c.toml", "list-held", "--all", "--json"])
+        self.assertEqual(args_lh.command, "list-held")
+        self.assertTrue(args_lh.include_all)
+        self.assertTrue(args_lh.json_output)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_test_config(root)
+            cfg = load_config(cfg_path)
+            work_dir = cfg.repository.work_dir
+            work_dir.mkdir(parents=True, exist_ok=True)
+
+            sha = "a" * 40
+            hid = generate_hold_id(pr_number=122, head_sha=sha)
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hid,
+                target_repo="example-owner/bitcoin-fork",
+                source_kind="p0_manual_rereview",
+                pr_number=122,
+                head_sha=sha,
+                base_sha="b" * 40,
+                title="PR #122",
+                url="https://github.com/example-owner/bitcoin-fork/pull/122",
+                audit_markdown="Held body\n",
+                help_wanted=False,
+                degraded=False,
+                security_hold_reasons=("Synthetic NodeId UBSan",),
+                repro_summary=None,
+                publish_metadata={"pr_number": 122, "head_sha": sha},
+            )
+            enqueue_manual_rereview(work_dir, 122)
+            enqueue_manual_rereview(work_dir, 123)
+
+            # Run ALL three commands strictly offline with GH_TOKEN unset
+            offline_env = {"BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with mock.patch.dict(os.environ, offline_env, clear=True):
+                # 1. queue-dismiss-held error paths & happy path
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_bad_id = main(["--config", str(cfg_path), "queue-dismiss-held", "../escape"])
+                self.assertEqual(rc_bad_id, 2)
+
+                with mock.patch("sys.stderr", io.StringIO()):
+                    rc_missing_id = main(
+                        ["--config", str(cfg_path), "queue-dismiss-held", generate_hold_id(pr_number=999, head_sha=sha)]
+                    )
+                self.assertEqual(rc_missing_id, 2)
+
+                out_dh = io.StringIO()
+                with mock.patch("sys.stdout", out_dh):
+                    rc_dh = main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "queue-dismiss-held",
+                            hid,
+                            "--delete-bundle",
+                            "--reason",
+                            "Synthetic INT64_MIN NodeId",
+                        ]
+                    )
+                self.assertEqual(rc_dh, 0)
+                self.assertIn(hid, out_dh.getvalue())
+                dq = load_dismiss_held_queue(work_dir)
+                self.assertEqual(len(dq), 1)
+                self.assertTrue(dq[0]["delete_bundle"])
+                self.assertEqual(dq[0]["reason"], "Synthetic INT64_MIN NodeId")
+
+                # 2. cancel-rereview: validation errors, single PR, missing PR, --all
+                with mock.patch("sys.stderr", io.StringIO()):
+                    self.assertEqual(main(["--config", str(cfg_path), "cancel-rereview"]), 2)
+                    self.assertEqual(main(["--config", str(cfg_path), "cancel-rereview", "122", "--all"]), 2)
+                    self.assertEqual(main(["--config", str(cfg_path), "cancel-rereview", "0"]), 2)
+
+                out_cr1 = io.StringIO()
+                with mock.patch("sys.stdout", out_cr1):
+                    rc_cr1 = main(["--config", str(cfg_path), "cancel-rereview", "122"])
+                self.assertEqual(rc_cr1, 0)
+                self.assertIn("#122", out_cr1.getvalue())
+                self.assertEqual([r["pr_number"] for r in load_manual_rereview_queue(work_dir)], [123])
+
+                out_cr_miss = io.StringIO()
+                with mock.patch("sys.stdout", out_cr_miss):
+                    rc_cr_miss = main(["--config", str(cfg_path), "cancel-rereview", "122"])
+                self.assertEqual(rc_cr_miss, 0)
+                self.assertIn("not pending", out_cr_miss.getvalue())
+
+                out_cr_all = io.StringIO()
+                with mock.patch("sys.stdout", out_cr_all):
+                    rc_cr_all = main(["--config", str(cfg_path), "cancel-rereview", "--all"])
+                self.assertEqual(rc_cr_all, 0)
+                self.assertEqual(load_manual_rereview_queue(work_dir), [])
+
+                out_cr_empty = io.StringIO()
+                with mock.patch("sys.stdout", out_cr_empty):
+                    rc_cr_empty = main(["--config", str(cfg_path), "cancel-rereview", "--all"])
+                self.assertEqual(rc_cr_empty, 0)
+                self.assertIn("already empty", out_cr_empty.getvalue())
+
+                # 3. list-held: text & --json
+                out_lh_txt = io.StringIO()
+                with mock.patch("sys.stdout", out_lh_txt):
+                    rc_lh_txt = main(["--config", str(cfg_path), "list-held"])
+                self.assertEqual(rc_lh_txt, 0)
+                self.assertIn(hid, out_lh_txt.getvalue())
+                self.assertIn("pending=dismiss", out_lh_txt.getvalue())
+
+                out_lh_json = io.StringIO()
+                with mock.patch("sys.stdout", out_lh_json):
+                    rc_lh_json = main(["--config", str(cfg_path), "list-held", "--all", "--json"])
+                self.assertEqual(rc_lh_json, 0)
+                parsed_json = json.loads(out_lh_json.getvalue())
+                self.assertEqual(parsed_json["active_holds_count"], 1)
+                self.assertEqual(parsed_json["holds"][0]["hold_id"], hid)
+                self.assertEqual(len(parsed_json["queues"]["dismiss_held"]), 1)
+                self.assertEqual(parsed_json["queues"]["manual_rereview"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

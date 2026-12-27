@@ -4832,7 +4832,15 @@ class DirectSyncTests(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, env, clear=False),
                 mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_spy_run_git),
-                mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit") as mock_post_review,
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.run_post_review_audit",
+                    return_value=PostReviewReport(
+                        ok=True,
+                        verdict="good",
+                        summary_markdown="GOOD",
+                        backend_name="agy_cli",
+                    ),
+                ) as mock_post_review,
                 mock.patch("sys.stdout", io.StringIO()),
             ):
                 # --- Path 5: auto_drop under security_hold ---
@@ -4883,13 +4891,16 @@ class DirectSyncTests(unittest.TestCase):
                 self.assertEqual(git_pushes, [])
                 m_auto_comment.assert_not_called()
                 m_auto_promote.assert_not_called()
-                mock_post_review.assert_not_called()
+                self.assertEqual(mock_post_review.call_count, 1)
+                self.assertEqual(mock_post_review.call_args.kwargs["action"], "held")
+                self.assertEqual(mock_post_review.call_args.kwargs["mode"], "auto_drop")
                 st_auto = load_direct_sync_state(st_path)
                 self.assertEqual(st_auto["auto_resolved_prs"], {})
                 self.assertEqual(len(st_auto["held_security_reviews"]), 1)
                 hold_id_auto = st_auto["held_security_reviews"][0]["hold_id"]
                 self.assertEqual(st_auto["held_security_reviews"][0]["source_kind"], "auto_drop")
                 self.assertFalse(st_auto["held_security_reviews"][0]["published"])
+                self.assertTrue(load_private_repro_bundle(cfg.repository.work_dir, hold_id_auto)["post_review_completed"])
 
                 # --- Path 4: pending_conflict under security_hold ---
                 pending_state = {
@@ -4997,7 +5008,9 @@ class DirectSyncTests(unittest.TestCase):
                 self.assertEqual(pipeline_calls, [11, 0, 21])
                 m_pub_pr.assert_not_called()
                 m_post_pr.assert_not_called()
-                mock_post_review.assert_not_called()
+                # Immediate Post-Review QA ran for all 5 security holds (auto_drop, pending_conflict, p0, p1, p2)
+                self.assertEqual(mock_post_review.call_count, 5)
+                self.assertTrue(all(c.kwargs["action"] == "held" for c in mock_post_review.call_args_list))
                 self.assertEqual(list(pending_audits_dir(cfg.repository.work_dir).glob("*.json")), [])
                 self.assertEqual(load_manual_rereview_queue(cfg.repository.work_dir), [])
 
@@ -5014,17 +5027,24 @@ class DirectSyncTests(unittest.TestCase):
                 hold_id_p0 = held_items[0]["hold_id"]
                 hold_id_p1 = held_items[1]["hold_id"]
                 hold_id_p2 = held_items[2]["hold_id"]
-                self.assertEqual(len(embed_posts), 3)
-                for url_sent, payload_sent in embed_posts:
+                # 3 security-hold alerts + 3 immediate Post-Review QA embeds
+                self.assertEqual(len(embed_posts), 6)
+                hold_embeds = [
+                    (u, p["embeds"][0])
+                    for u, p in embed_posts
+                    if p["embeds"][0]["title"] == "[SECURITY HOLD] PR / Commit Held From Public GitHub"
+                ]
+                self.assertEqual(len(hold_embeds), 3)
+                for url_sent, embed_obj in hold_embeds:
                     self.assertEqual(url_sent, post_review_webhook)
-                    embed_obj = payload_sent["embeds"][0]
-                    self.assertEqual(embed_obj["title"], "[SECURITY HOLD] PR / Commit Held From Public GitHub")
                     self.assertIn("queue-publish-held", json.dumps(embed_obj))
 
-                # Bundle files exist and contain release commands + metadata
+                # Bundle files exist and contain release commands + metadata + post_review_completed
                 p1_bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id_p1)
                 self.assertFalse(p1_bundle["published"])
+                self.assertTrue(p1_bundle["post_review_completed"])
                 self.assertIn(f"queue-publish-held {hold_id_p1}", Path(held_items[1]["private_repro_path"]).read_text(encoding="utf-8"))
+                self.assertIn(f"queue-dismiss-held {hold_id_p1}", Path(held_items[1]["private_repro_path"]).read_text(encoding="utf-8"))
                 if os.name == "posix":
                     self.assertEqual(Path(held_items[1]["private_repro_path"]).stat().st_mode & 0o777, 0o600)
 
@@ -5176,9 +5196,11 @@ class DirectSyncTests(unittest.TestCase):
                 self.assertEqual(len(posted_auto_comments), 1)
                 self.assertEqual(promoted_prs, [77])
 
-                # Post-review called with pipeline_result=None for all 5 releases
-                self.assertEqual(len(post_review_calls), 5)
+                # Post-review deduplicated on the 2 include_repro=False releases (already QA'd on hold),
+                # and re-run on the 3 include_repro=True releases with pipeline_result=None
+                self.assertEqual(len(post_review_calls), 3)
                 self.assertTrue(all(call["pipeline_result"] is None for call in post_review_calls))
+                self.assertTrue(all("<summary>Verified Repro" in call["posted_review"] for call in post_review_calls))
 
                 # Bundles & state marked published, security_hold cleared from pr_reviews
                 st_after_rel = load_direct_sync_state(st_path)
@@ -8595,28 +8617,47 @@ class DirectSyncTests(unittest.TestCase):
                 security_hold_reasons=("Verified crash",),
             )
 
+            captured_reports: list[PostReviewReport] = []
+            captured_dyn_args: list[DynamicVerificationResult | None] = []
+
+            def _spy_real_post_review(cfg_a: Any, **kw: Any) -> PostReviewReport:
+                captured_dyn_args.append(kw.get("dynamic_result"))
+                # Run the REAL run_post_review_audit with unconfigured backend so deterministic checks + summary execute!
+                cfg_det = dc_replace(cfg_a, pipeline=dc_replace(cfg_a.pipeline, post_review_auditor=""))
+                rep = real_run_post_review_audit(cfg_det, **kw)
+                captured_reports.append(rep)
+                return rep
+
             # 1. _handle_security_hold persists dynamic_summary in private_repros/<hold_id>.json
-            _dc, _pn, hold_id, _md_path = _handle_security_hold(
-                cfg,
-                source_kind="p2_target_pr",
-                pr_number=77,
-                base_sha=c0,
-                head_sha=c1,
-                title="Held PR 77",
-                url="https://github.com/example-org/example-repo/pull/77",
-                ref_label="example-org/example-repo#77",
-                result=held_pipe,
-                publish_metadata={"pr_number": 77, "head_sha": c1, "base_sha": c0},
-                state=state,
-                state_path=st_path,
-                daily_count=0,
-                processed_new=0,
-                notifier=notifier,
-                secrets=("ghp_tok_secret",),
-            )
+            #    and runs immediate hold-time QA (since fallback ok=False, post_review_completed remains False so publish retries QA)
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit", side_effect=_spy_real_post_review),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                _dc, _pn, hold_id, _md_path = _handle_security_hold(
+                    cfg,
+                    source_kind="p2_target_pr",
+                    pr_number=77,
+                    base_sha=c0,
+                    head_sha=c1,
+                    title="Held PR 77",
+                    url="https://github.com/example-org/example-repo/pull/77",
+                    ref_label="example-org/example-repo#77",
+                    result=held_pipe,
+                    publish_metadata={"pr_number": 77, "head_sha": c1, "base_sha": c0},
+                    state=state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    notifier=notifier,
+                    secrets=("ghp_tok_secret",),
+                )
+            self.assertEqual(len(captured_dyn_args), 1)
+            self.assertIs(captured_dyn_args[0], held_dyn)
             saved_bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
             self.assertIn("dynamic_summary", saved_bundle)
             self.assertEqual(saved_bundle["dynamic_summary"]["survivors_count"], 2)
+            self.assertFalse(saved_bundle["post_review_completed"])
 
             # 2. Also persist a legacy bundle WITHOUT dynamic_summary to verify backward compatibility
             legacy_hid = generate_hold_id(pr_number=78, head_sha=c1)
@@ -8639,16 +8680,8 @@ class DirectSyncTests(unittest.TestCase):
             )
 
             embed_posts.clear()
-            captured_reports: list[PostReviewReport] = []
-            captured_dyn_args: list[DynamicVerificationResult | None] = []
-
-            def _spy_real_post_review(cfg_a: Any, **kw: Any) -> PostReviewReport:
-                captured_dyn_args.append(kw.get("dynamic_result"))
-                # Run the REAL run_post_review_audit with unconfigured backend so deterministic checks + summary execute!
-                cfg_det = dc_replace(cfg_a, pipeline=dc_replace(cfg_a.pipeline, post_review_auditor=""))
-                rep = real_run_post_review_audit(cfg_det, **kw)
-                captured_reports.append(rep)
-                return rep
+            captured_reports.clear()
+            captured_dyn_args.clear()
 
             with (
                 mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", return_value=501),
@@ -8690,6 +8723,798 @@ class DirectSyncTests(unittest.TestCase):
             self.assertIn("min_mem_avail_mb=2150", embed0_json)
             # Legacy bundle had no dynamic_summary -> dynamic_result is None, still succeeds cleanly
             self.assertIsNone(captured_dyn_args[1])
+
+    def test_security_hold_immediate_post_review_qa_and_publish_deduplication(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        from bitcoin_review_bot.direct_sync import (
+            _execute_publish_held_queue,
+            _handle_security_hold,
+        )
+        from bitcoin_review_bot.models import ReproFindingResult, ReproVerificationSummary
+        from bitcoin_review_bot.repro_verify import load_private_repro_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() { return 0; }\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int f() { return 1; }\n"}, "Head")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            cfg = dc_replace(
+                base_cfg,
+                pipeline=dc_replace(base_cfg.pipeline, post_review_auditor="agy_cli"),
+            )
+            assert cfg.direct_sync is not None
+            st_path = state_file_path(cfg.repository.work_dir)
+            state: dict[str, Any] = {}
+            notifier = DiscordWebhookNotifier("", http_post_fn=lambda *a, **k: 204, sleep_fn=lambda _: None)
+
+            def _make_pipe(pr_num: int) -> PipelineResult:
+                return PipelineResult(
+                    pr_number=pr_num,
+                    final_markdown=f"> **Risk:** High | **Triage:** `help-wanted`\n\nHeld PR #{pr_num}.\n\nTriage: help-wanted\n",
+                    help_wanted=True,
+                    ok=True,
+                    repro_result=ReproVerificationSummary(
+                        ran=True,
+                        verified_count=1,
+                        security_hold=True,
+                        security_hold_reasons=("UBSan crash",),
+                        results=(
+                            ReproFindingResult(
+                                finding_title="UBSan crash",
+                                severity="Bug",
+                                mode="boost_unit",
+                                test_code="BOOST_CHECK(false);",
+                                outcome="REPRODUCED_REGRESSION",
+                                security_sensitive=True,
+                                security_reason="UBSan crash",
+                            ),
+                        ),
+                    ),
+                    security_hold=True,
+                    security_hold_reason="UBSan crash",
+                    security_hold_reasons=("UBSan crash",),
+                )
+
+            qa_calls: list[dict[str, Any]] = []
+            qa_path = cfg.repository.work_dir / "post_reviews" / "qa_report.md"
+
+            def _ok_post_review(_cfg: Any, **kw: Any) -> PostReviewReport:
+                qa_calls.append(dict(kw))
+                return PostReviewReport(
+                    ok=True,
+                    verdict="good",
+                    summary_markdown="GOOD",
+                    backend_name="agy_cli",
+                    report_path=qa_path,
+                )
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit", side_effect=_ok_post_review),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                _, _, hid1, _ = _handle_security_hold(
+                    cfg,
+                    source_kind="p2_target_pr",
+                    pr_number=101,
+                    base_sha=c0,
+                    head_sha=c1,
+                    title="PR 101",
+                    url="https://github.com/example-org/example-repo/pull/101",
+                    ref_label="example-org/example-repo#101",
+                    result=_make_pipe(101),
+                    publish_metadata={"pr_number": 101, "head_sha": c1, "base_sha": c0},
+                    state=state,
+                    state_path=st_path,
+                    daily_count=0,
+                    processed_new=0,
+                    notifier=notifier,
+                    secrets=(),
+                )
+                _, _, hid2, _ = _handle_security_hold(
+                    cfg,
+                    source_kind="p2_target_pr",
+                    pr_number=102,
+                    base_sha=c0,
+                    head_sha=c1,
+                    title="PR 102",
+                    url="https://github.com/example-org/example-repo/pull/102",
+                    ref_label="example-org/example-repo#102",
+                    result=_make_pipe(102),
+                    publish_metadata={"pr_number": 102, "head_sha": c1, "base_sha": c0},
+                    state=state,
+                    state_path=st_path,
+                    daily_count=1,
+                    processed_new=1,
+                    notifier=notifier,
+                    secrets=(),
+                )
+
+            self.assertEqual(len(qa_calls), 2)
+            self.assertEqual(qa_calls[0]["action"], "held")
+            self.assertEqual(qa_calls[0]["mode"], "p2_target_pr")
+            self.assertIsNotNone(qa_calls[0]["pipeline_result"])
+
+            b1 = load_private_repro_bundle(cfg.repository.work_dir, hid1)
+            b2 = load_private_repro_bundle(cfg.repository.work_dir, hid2)
+            self.assertTrue(b1["post_review_completed"])
+            self.assertEqual(b1["post_review_report_path"], str(qa_path))
+            self.assertTrue(b2["post_review_completed"])
+
+            # Release hid1 without --include-repro (skip QA) and hid2 with --include-repro (re-run QA)
+            qa_calls.clear()
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels", return_value=701),
+                mock.patch("bitcoin_review_bot.direct_sync.run_post_review_audit", side_effect=_ok_post_review),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_pub, _ = _execute_publish_held_queue(
+                    cfg,
+                    cfg.direct_sync,
+                    publish_held_requests=[
+                        {"hold_id": hid1, "include_repro": False},
+                        {"hold_id": hid2, "include_repro": True},
+                    ],
+                    target_base_sha=c0,
+                    fork_token="ghp_f",
+                    read_token="ghp_f",
+                    get_app_token=lambda: "ghs_a",
+                    rest_client=mock.MagicMock(),
+                    state=state,
+                    state_path=st_path,
+                    dry_run=False,
+                    secrets=(),
+                    notifier=notifier,
+                )
+            self.assertTrue(ok_pub)
+            self.assertEqual(len(qa_calls), 1)
+            self.assertEqual(qa_calls[0]["pr_number"], 102)
+            self.assertIn("<summary>Verified Repro", qa_calls[0]["posted_review"])
+
+    def test_dismiss_held_queue_p0a_multi_hold_delete_bundle_and_cap_bypass(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        from bitcoin_review_bot.direct_sync import (
+            _execute_dismiss_held_queue,
+            _has_active_security_hold,
+            _pin_held_commit,
+            dismiss_held_queue_path,
+            enqueue_dismiss_held,
+            enqueue_publish_held,
+            load_dismiss_held_queue,
+            load_publish_held_queue,
+        )
+        from bitcoin_review_bot.fs_utils import is_symlink_or_reparse
+        from bitcoin_review_bot.repro_verify import (
+            generate_hold_id,
+            load_private_repro_bundle,
+            persist_private_repro_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() { return 0; }\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int f() { return 1; }\n"}, "Head")
+            run_git(["update-ref", "refs/remotes/upstream/master", c0], cwd=clone_dir)
+            run_git(["update-ref", "refs/remotes/target/master", c0], cwd=clone_dir)
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            base_cfg = load_config(cfg_path)
+            assert base_cfg.direct_sync is not None
+            cfg = dc_replace(
+                base_cfg,
+                direct_sync=dc_replace(
+                    base_cfg.direct_sync,
+                    max_reviews_per_day=1,
+                    review_target_prs=False,
+                    cleanup_fork_branches=False,
+                ),
+            )
+            st_path = state_file_path(cfg.repository.work_dir)
+            work_dir = cfg.repository.work_dir
+
+            # Create two active holds on PR #122 (multi-hold), plus one hold with deleted bundle on PR #123,
+            # plus one already-published hold on PR #124.
+            hid_1 = generate_hold_id(pr_number=122, head_sha=c1)
+            hid_2 = generate_hold_id(pr_number=122, head_sha=c1)
+            hid_no_bundle = generate_hold_id(pr_number=123, head_sha=c1)
+            hid_published = generate_hold_id(pr_number=124, head_sha=c1)
+
+            for hid, pr_n in ((hid_1, 122), (hid_2, 122), (hid_published, 124)):
+                persist_private_repro_bundle(
+                    work_dir,
+                    hold_id=hid,
+                    target_repo="example-org/example-repo",
+                    source_kind="p0_manual_rereview",
+                    pr_number=pr_n,
+                    head_sha=c1,
+                    base_sha=c0,
+                    title=f"PR #{pr_n}",
+                    url=f"https://github.com/example-org/example-repo/pull/{pr_n}",
+                    audit_markdown="Held body\n",
+                    help_wanted=False,
+                    degraded=False,
+                    security_hold_reasons=("Synthetic UBSan",),
+                    repro_summary=None,
+                    publish_metadata={"pr_number": pr_n, "head_sha": c1},
+                )
+            _pin_held_commit(clone_dir, hid_1, c1)
+            _pin_held_commit(clone_dir, hid_2, c1)
+            _pin_held_commit(clone_dir, hid_no_bundle, c1)
+
+            # Mark hid_published as published in bundle
+            pub_json = work_dir / "private_repros" / f"{hid_published}.json"
+            pub_data = json.loads(pub_json.read_text(encoding="utf-8"))
+            pub_data["published"] = True
+            pub_data["published_at_utc"] = "2026-12-26T00:00:00Z"
+            pub_json.write_text(json.dumps(pub_data), encoding="utf-8")
+
+            # Also seed cli_held_reviews.json for PR #122
+            (work_dir / "cli_held_reviews.json").write_text(
+                json.dumps({"122": {"pr_number": 122, "head_sha": c1, "hold_id": hid_2, "created_at_utc": "2026-12-26T00:00:00Z"}}),
+                encoding="utf-8",
+            )
+
+            init_state = {
+                "last_seen_sha": c0,
+                "last_target_base_sha": c0,
+                "daily_reviews": {"date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "count": 1},  # AT CAP!
+                "pr_reviews": {
+                    "122": {"count": 2, "last_head_sha": c1, "last_comment_id": 9991, "security_hold": True},
+                    "123": {"count": 1, "last_head_sha": c1, "last_comment_id": 9992, "security_hold": True},
+                },
+                "held_security_reviews": [
+                    {
+                        "hold_id": hid_1,
+                        "source_kind": "p0_manual_rereview",
+                        "pr_number": 122,
+                        "base_sha": c0,
+                        "head_sha": c1,
+                        "title": "PR #122 hold 1",
+                        "security_hold_reason": "UBSan 1",
+                        "published": False,
+                    },
+                    {
+                        "hold_id": hid_2,
+                        "source_kind": "p0_manual_rereview",
+                        "pr_number": 122,
+                        "base_sha": c0,
+                        "head_sha": c1,
+                        "title": "PR #122 hold 2",
+                        "security_hold_reason": "UBSan 2",
+                        "published": False,
+                    },
+                    {
+                        "hold_id": hid_no_bundle,
+                        "source_kind": "p2_target_pr",
+                        "pr_number": 123,
+                        "base_sha": c0,
+                        "head_sha": c1,
+                        "title": "PR #123 deleted bundle",
+                        "security_hold_reason": "Old hold",
+                        "published": False,
+                    },
+                    {
+                        "hold_id": hid_published,
+                        "source_kind": "p2_target_pr",
+                        "pr_number": 124,
+                        "base_sha": c0,
+                        "head_sha": c1,
+                        "title": "PR #124 published",
+                        "security_hold_reason": "Published",
+                        "published": True,
+                        "published_at_utc": "2026-12-26T00:00:00Z",
+                    },
+                ],
+            }
+            save_direct_sync_state(st_path, init_state)
+
+            # Validation errors: invalid ID, missing ID, already-published ID
+            with self.assertRaises(ValueError):
+                enqueue_dismiss_held(work_dir, "../escape")
+            with self.assertRaises(FileNotFoundError):
+                enqueue_dismiss_held(work_dir, generate_hold_id(pr_number=999, head_sha=c1))
+            with self.assertRaises(ValueError):
+                enqueue_dismiss_held(work_dir, hid_published)
+
+            # Enqueue conflicting publish-held + dismiss-held on hid_1: dismiss strips publish-held!
+            enqueue_publish_held(work_dir, hid_1, include_repro=False)
+            self.assertEqual(len(load_publish_held_queue(work_dir)), 1)
+            enqueue_dismiss_held(work_dir, hid_1, delete_bundle=False, reason="Synthetic NodeId UBSan")
+            self.assertEqual(load_publish_held_queue(work_dir), [])
+            self.assertEqual(len(load_dismiss_held_queue(work_dir)), 1)
+
+            # Dry-run leaves everything untouched
+            env = {"GH_TOKEN": "ghp_fork_tok", "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_dry = run_direct_sync_cycle(cfg, dry_run=True)
+            self.assertTrue(ok_dry)
+            self.assertEqual(len(load_dismiss_held_queue(work_dir)), 1)
+            self.assertFalse(load_private_repro_bundle(work_dir, hid_1)["dismissed"])
+
+            # Live cycle AT DAILY CAP and IDLE (review_target_prs=False, 0 upstream commits):
+            # Dismisses hid_1 ONLY -> PR #122 STILL keeps security_hold=True because hid_2 is still active!
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_d1 = run_direct_sync_cycle(
+                    cfg,
+                    pipeline_runner=lambda *a, **k: self.fail("dismiss-held must spend 0 pipeline calls"),
+                )
+            self.assertTrue(ok_d1)
+            self.assertEqual(load_dismiss_held_queue(work_dir), [])
+            self.assertFalse(dismiss_held_queue_path(work_dir).exists())
+
+            st_after_1 = load_direct_sync_state(st_path)
+            # Daily cap not incremented by dismissal
+            self.assertEqual(st_after_1["daily_reviews"]["count"], 1)
+            # Multi-hold invariant: PR #122 still has security_hold=True because hid_2 is active!
+            self.assertTrue(st_after_1["pr_reviews"]["122"]["security_hold"])
+            self.assertTrue(_has_active_security_hold(st_after_1, pr_number=122))
+            self.assertTrue((work_dir / "cli_held_reviews.json").is_file())
+            # hid_1 marked dismissed in both state & bundle, and ref unpinned
+            b1_after = load_private_repro_bundle(work_dir, hid_1)
+            self.assertTrue(b1_after["dismissed"])
+            self.assertEqual(b1_after["dismiss_reason"], "Synthetic NodeId UBSan")
+            self.assertTrue(bool(b1_after["dismissed_at_utc"]))
+            self.assertNotEqual(
+                run_git(["show-ref", "--verify", f"refs/review-bot/held/{hid_1}"], cwd=clone_dir, check=False).returncode,
+                0,
+            )
+
+            # Now dismiss hid_2 WITH --delete-bundle AND hid_no_bundle (whose bundle files don't exist)
+            # Also re-add hid_2 to publish_held_queue directly to test same-cycle in-memory filter!
+            enqueue_dismiss_held(work_dir, hid_2, delete_bundle=True, reason="Second hold dismissed")
+            enqueue_dismiss_held(work_dir, hid_no_bundle, delete_bundle=False, reason="Bundle already gone")
+            enqueue_publish_held(work_dir, hid_2, include_repro=False)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.direct_sync._ensure_sync_clone", return_value=(c0, c0)),
+                mock.patch("bitcoin_review_bot.direct_sync._load_recent_target_prs", return_value=[]),
+                mock.patch("bitcoin_review_bot.direct_sync.GitHubClient._rest_request", return_value=(200, "[]")),
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels") as m_never_pub,
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                ok_d2 = run_direct_sync_cycle(cfg)
+            self.assertTrue(ok_d2)
+            m_never_pub.assert_not_called()
+            self.assertEqual(load_publish_held_queue(work_dir), [])
+            self.assertEqual(load_dismiss_held_queue(work_dir), [])
+
+            st_after_2 = load_direct_sync_state(st_path)
+            # PR #122 & PR #123 security_hold cleared, preserving last_head_sha, last_comment_id, and count!
+            self.assertNotIn("security_hold", st_after_2["pr_reviews"]["122"])
+            self.assertEqual(st_after_2["pr_reviews"]["122"]["last_head_sha"], c1)
+            self.assertEqual(st_after_2["pr_reviews"]["122"]["last_comment_id"], 9991)
+            self.assertEqual(st_after_2["pr_reviews"]["122"]["count"], 2)
+            self.assertFalse(_has_active_security_hold(st_after_2, pr_number=122))
+            self.assertNotIn("security_hold", st_after_2["pr_reviews"]["123"])
+            self.assertFalse(_has_active_security_hold(st_after_2, pr_number=123))
+            self.assertFalse((work_dir / "cli_held_reviews.json").exists())
+            # --delete-bundle deleted both .json and .md for hid_2
+            self.assertFalse((work_dir / "private_repros" / f"{hid_2}.json").exists())
+            self.assertFalse((work_dir / "private_repros" / f"{hid_2}.md").exists())
+            self.assertNotEqual(
+                run_git(["show-ref", "--verify", f"refs/review-bot/held/{hid_2}"], cwd=clone_dir, check=False).returncode,
+                0,
+            )
+            self.assertNotEqual(
+                run_git(["show-ref", "--verify", f"refs/review-bot/held/{hid_no_bundle}"], cwd=clone_dir, check=False).returncode,
+                0,
+            )
+
+            # Symlink rejection when delete_bundle=True (mock is_symlink_or_reparse for cross-platform determinism)
+            hid_sym = generate_hold_id(pr_number=125, head_sha=c1)
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hid_sym,
+                target_repo="example-org/example-repo",
+                source_kind="p2_target_pr",
+                pr_number=125,
+                head_sha=c1,
+                base_sha=c0,
+                title="PR #125",
+                url="",
+                audit_markdown="body",
+                help_wanted=False,
+                degraded=False,
+                security_hold_reasons=("sec",),
+                repro_summary=None,
+                publish_metadata={"pr_number": 125},
+            )
+            sym_md = work_dir / "private_repros" / f"{hid_sym}.md"
+            real_is_sym = is_symlink_or_reparse
+            with (
+                mock.patch(
+                    "bitcoin_review_bot.direct_sync.is_symlink_or_reparse",
+                    side_effect=lambda p: True if Path(p) == sym_md else real_is_sym(Path(p)),
+                ),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                sym_ok, sym_dismissed = _execute_dismiss_held_queue(
+                    cfg,
+                    dismiss_held_requests=[{"hold_id": hid_sym, "delete_bundle": True, "reason": "sym"}],
+                    state=st_after_2,
+                    state_path=st_path,
+                    dry_run=False,
+                    secrets=(),
+                )
+            self.assertFalse(sym_ok)
+            self.assertEqual(sym_dismissed, set())
+            self.assertTrue(sym_md.exists())
+
+    def test_cancel_manual_rereview_and_list_held_snapshot_report(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            cancel_manual_rereview,
+            collect_held_and_queues_snapshot,
+            enqueue_dismiss_held,
+            enqueue_manual_rereview,
+            enqueue_publish_held,
+            format_held_and_queues_report,
+            load_manual_rereview_queue,
+        )
+        from bitcoin_review_bot.repro_verify import generate_hold_id, persist_private_repro_bundle
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td) / "work"
+            work_dir.mkdir(parents=True, exist_ok=True)
+
+            # Empty snapshot must be strictly read-only (does not create queues.lock!)
+            empty_snap = collect_held_and_queues_snapshot(work_dir)
+            self.assertEqual(empty_snap["active_holds_count"], 0)
+            self.assertEqual(empty_snap["total_holds_count"], 0)
+            self.assertFalse((work_dir / "queues.lock").exists())
+            empty_txt = format_held_and_queues_report(empty_snap)
+            self.assertIn("Held Security Reviews (active: 0; active=0, total=0):", empty_txt)
+            self.assertIn("(none)", empty_txt)
+
+            # cancel_manual_rereview: single PR, missing PR, --all, validation
+            enqueue_manual_rereview(work_dir, 10)
+            enqueue_manual_rereview(work_dir, 20, allow_dynamic=False)
+            enqueue_manual_rereview(work_dir, 30)
+
+            removed1, rem1 = cancel_manual_rereview(work_dir, 20)
+            self.assertEqual(removed1, [20])
+            self.assertEqual(rem1, [10, 30])
+
+            removed_missing, rem_missing = cancel_manual_rereview(work_dir, 999)
+            self.assertEqual(removed_missing, [])
+            self.assertEqual(rem_missing, [10, 30])
+
+            removed_all, rem_all = cancel_manual_rereview(work_dir, cancel_all=True)
+            self.assertEqual(removed_all, [10, 30])
+            self.assertEqual(rem_all, [])
+            self.assertEqual(load_manual_rereview_queue(work_dir), [])
+
+            with self.assertRaises(ValueError):
+                cancel_manual_rereview(work_dir, 10, cancel_all=True)
+            with self.assertRaises(ValueError):
+                cancel_manual_rereview(work_dir, None, cancel_all=False)
+
+            # Populate holds (1 active, 1 dismissed, 1 published) + all 3 queues and inspect snapshot
+            sha = "a" * 40
+            hid_active = generate_hold_id(pr_number=122, head_sha=sha)
+            hid_dismissed = generate_hold_id(pr_number=123, head_sha=sha)
+            hid_pub = generate_hold_id(pr_number=124, head_sha=sha)
+
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hid_active,
+                target_repo="o/r",
+                source_kind="p0_manual_rereview",
+                pr_number=122,
+                head_sha=sha,
+                base_sha="b" * 40,
+                title="Active PR 122",
+                url="",
+                audit_markdown="secret audit body",
+                help_wanted=False,
+                degraded=False,
+                security_hold_reasons=("UBSan NodeId",),
+                repro_summary=None,
+                publish_metadata={"pr_number": 122},
+            )
+            save_direct_sync_state(
+                state_file_path(work_dir),
+                {
+                    "pr_reviews": {"122": {"count": 1, "last_head_sha": sha, "security_hold": True}},
+                    "held_security_reviews": [
+                        {
+                            "hold_id": hid_active,
+                            "source_kind": "p0_manual_rereview",
+                            "pr_number": 122,
+                            "head_sha": sha,
+                            "title": "Active PR 122",
+                            "security_hold_reason": "UBSan NodeId",
+                            "published": False,
+                            "dismissed": False,
+                        },
+                        {
+                            "hold_id": hid_dismissed,
+                            "source_kind": "p2_target_pr",
+                            "pr_number": 123,
+                            "head_sha": sha,
+                            "title": "Dismissed PR 123",
+                            "published": False,
+                            "dismissed": True,
+                            "dismiss_reason": "False positive",
+                        },
+                        {
+                            "hold_id": hid_pub,
+                            "source_kind": "p1_upstream",
+                            "pr_number": None,
+                            "head_sha": sha,
+                            "title": "Published upstream",
+                            "published": True,
+                        },
+                    ],
+                },
+            )
+            enqueue_manual_rereview(work_dir, 55, head_sha=sha)
+            enqueue_dismiss_held(work_dir, hid_active, reason="Dismiss active")
+            # Queue publish on a separate active hold to verify all 3 queues appear
+            hid_active2 = generate_hold_id(pr_number=125, head_sha=sha)
+            persist_private_repro_bundle(
+                work_dir,
+                hold_id=hid_active2,
+                target_repo="o/r",
+                source_kind="p2_target_pr",
+                pr_number=125,
+                head_sha=sha,
+                base_sha="b" * 40,
+                title="Active PR 125",
+                url="",
+                audit_markdown="body",
+                help_wanted=False,
+                degraded=False,
+                security_hold_reasons=("Crash",),
+                repro_summary=None,
+                publish_metadata={"pr_number": 125},
+            )
+            enqueue_publish_held(work_dir, hid_active2, include_repro=True)
+
+            active_snap = collect_held_and_queues_snapshot(work_dir, include_all=False)
+            self.assertEqual(active_snap["active_holds_count"], 2)
+            self.assertEqual(active_snap["total_holds_count"], 4)
+            self.assertEqual(len(active_snap["holds"]), 2)
+            self.assertEqual(active_snap["pr_security_hold_flags"], [122])
+            self.assertEqual(len(active_snap["queues"]["dismiss_held"]), 1)
+            self.assertEqual(len(active_snap["queues"]["publish_held"]), 1)
+            self.assertEqual(len(active_snap["queues"]["manual_rereview"]), 1)
+
+            all_snap = collect_held_and_queues_snapshot(work_dir, include_all=True)
+            self.assertEqual(len(all_snap["holds"]), 4)
+            statuses = {h["hold_id"]: h["status"] for h in all_snap["holds"]}
+            self.assertEqual(statuses[hid_active], "active")
+            self.assertEqual(statuses[hid_active2], "active")
+            self.assertEqual(statuses[hid_dismissed], "dismissed")
+            self.assertEqual(statuses[hid_pub], "published")
+
+            report_txt = format_held_and_queues_report(all_snap, include_all=True)
+            self.assertIn(hid_active, report_txt)
+            self.assertIn("pending=dismiss", report_txt)
+            self.assertIn("pending=publish", report_txt)
+            self.assertIn("False positive", report_txt)
+            self.assertIn("PR #55", report_txt)
+            self.assertIn("Active PR security_hold flags", report_txt)
+            # Never leaks audit markdown body into snapshot or report
+            self.assertNotIn("secret audit body", json.dumps(all_snap))
+            self.assertNotIn("secret audit body", report_txt)
+
+            # Malformed JSON inside private_repros/ must be skipped cleanly alongside valid bundles
+            bad_hid = generate_hold_id(pr_number=129, head_sha=sha)
+            (work_dir / "private_repros" / f"{bad_hid}.json").write_text("{not valid json", encoding="utf-8")
+            snap_with_bad = collect_held_and_queues_snapshot(work_dir, include_all=True)
+            self.assertEqual(snap_with_bad["total_holds_count"], 4)
+
+    def test_dismiss_preserves_distinct_cli_hold_blocks_republish_and_handles_p1_upstream(self) -> None:
+        from bitcoin_review_bot.direct_sync import (
+            _execute_dismiss_held_queue,
+            _execute_publish_held_queue,
+            _has_active_security_hold,
+            enqueue_dismiss_held,
+            enqueue_publish_held,
+        )
+        from bitcoin_review_bot.repro_verify import (
+            generate_hold_id,
+            load_private_repro_bundle,
+            persist_private_repro_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+            clone_dir = root / "clone"
+            c0 = _init_repo(clone_dir, {"src/a.cpp": "int f() { return 0; }\n"}, "Base")
+            c1 = _commit(clone_dir, {"src/a.cpp": "int f() { return 1; }\n"}, "Head")
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            work_dir = cfg.repository.work_dir
+            work_dir.mkdir(parents=True, exist_ok=True)
+            st_path = state_file_path(work_dir)
+
+            hid_state = generate_hold_id(pr_number=122, head_sha=c1)
+            hid_cli_only = generate_hold_id(pr_number=122, head_sha=c1)
+            hid_p1 = generate_hold_id(pr_number=None, head_sha=c1)
+
+            for hid, skind, pr_n in (
+                (hid_state, "p2_target_pr", 122),
+                (hid_p1, "p1_upstream", None),
+            ):
+                persist_private_repro_bundle(
+                    work_dir,
+                    hold_id=hid,
+                    target_repo="example-org/example-repo",
+                    source_kind=skind,
+                    pr_number=pr_n,
+                    head_sha=c1,
+                    base_sha=c0,
+                    title=f"Hold {hid}",
+                    url="",
+                    audit_markdown="Held review\n",
+                    help_wanted=False,
+                    degraded=False,
+                    security_hold_reasons=("UBSan",),
+                    repro_summary=None,
+                    publish_metadata={"pr_number": pr_n, "head_sha": c1} if pr_n else {"head_sha": c1},
+                )
+
+            # Distinct active CLI hold on PR #122 (NOT in direct_sync_state.json)
+            (work_dir / "cli_held_reviews.json").write_text(
+                json.dumps(
+                    {
+                        "122": {
+                            "pr_number": 122,
+                            "head_sha": c1,
+                            "hold_id": hid_cli_only,
+                            "created_at_utc": "2026-12-27T00:00:00Z",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state: dict[str, Any] = {
+                "pr_reviews": {"122": {"count": 1, "last_head_sha": c1, "security_hold": True}},
+                "held_security_reviews": [
+                    {
+                        "hold_id": hid_state,
+                        "source_kind": "p2_target_pr",
+                        "pr_number": 122,
+                        "base_sha": c0,
+                        "head_sha": c1,
+                        "published": False,
+                        "dismissed": False,
+                    },
+                    {
+                        "hold_id": hid_p1,
+                        "source_kind": "p1_upstream",
+                        "pr_number": None,
+                        "base_sha": c0,
+                        "head_sha": c1,
+                        "published": False,
+                        "dismissed": False,
+                    },
+                ],
+            }
+            save_direct_sync_state(st_path, state)
+            self.assertTrue(_has_active_security_hold(state, upstream_sha=c1))
+
+            # 1. Dismiss hid_state -> MUST preserve distinct hid_cli_only in cli_held_reviews.json AND PR #122 security_hold!
+            with mock.patch("sys.stdout", io.StringIO()):
+                ok_1, dismissed_1 = _execute_dismiss_held_queue(
+                    cfg,
+                    dismiss_held_requests=[
+                        {"hold_id": hid_state, "delete_bundle": False, "reason": "Dismiss state hold"},
+                        {"hold_id": hid_p1, "delete_bundle": False, "reason": "Dismiss p1 commit hold"},
+                    ],
+                    state=state,
+                    state_path=st_path,
+                    dry_run=False,
+                    secrets=(),
+                )
+            self.assertTrue(ok_1)
+            self.assertEqual(dismissed_1, {hid_state, hid_p1})
+            self.assertTrue((work_dir / "cli_held_reviews.json").is_file())
+            self.assertEqual(
+                json.loads((work_dir / "cli_held_reviews.json").read_text(encoding="utf-8"))["122"]["hold_id"],
+                hid_cli_only,
+            )
+            st1 = load_direct_sync_state(st_path)
+            self.assertTrue(st1["pr_reviews"]["122"]["security_hold"])
+            self.assertFalse(_has_active_security_hold(st1, upstream_sha=c1))
+            orig_dismiss_ts = load_private_repro_bundle(work_dir, hid_state)["dismissed_at_utc"]
+            self.assertTrue(bool(orig_dismiss_ts))
+
+            # 2. Already-dismissed hold MUST be rejected by BOTH enqueue_publish_held AND _execute_publish_held_queue!
+            with self.assertRaises(ValueError):
+                enqueue_publish_held(work_dir, hid_state, include_repro=False)
+
+            notifier = DiscordWebhookNotifier("", http_post_fn=lambda *a, **k: 204, sleep_fn=lambda _: None)
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync._post_target_pr_review_and_labels") as m_pub,
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                ok_pub, _ = _execute_publish_held_queue(
+                    cfg,
+                    cfg.direct_sync,
+                    publish_held_requests=[{"hold_id": hid_state, "include_repro": False}],
+                    target_base_sha=c0,
+                    fork_token="ghp_f",
+                    read_token="ghp_f",
+                    get_app_token=lambda: "ghs_a",
+                    rest_client=mock.MagicMock(),
+                    state=state,
+                    state_path=st_path,
+                    dry_run=False,
+                    secrets=(),
+                    notifier=notifier,
+                )
+            self.assertFalse(ok_pub)
+            m_pub.assert_not_called()
+
+            # 3. Enqueue & dismiss CLI-only hold hid_cli_only -> clears cli_held_reviews.json AND PR #122 security_hold!
+            #    Also re-dismiss hid_state with delete_bundle=True -> preserves original dismissed_at_utc in state!
+            enqueue_dismiss_held(work_dir, hid_cli_only, reason="Dismiss CLI hold")
+            with mock.patch("sys.stdout", io.StringIO()):
+                ok_2, dismissed_2 = _execute_dismiss_held_queue(
+                    cfg,
+                    dismiss_held_requests=[
+                        {"hold_id": hid_cli_only, "delete_bundle": False, "reason": "Dismiss CLI hold"},
+                        {"hold_id": hid_state, "delete_bundle": True, "reason": "Cleanup archive"},
+                    ],
+                    state=state,
+                    state_path=st_path,
+                    dry_run=False,
+                    secrets=(),
+                )
+            self.assertTrue(ok_2)
+            self.assertEqual(dismissed_2, {hid_cli_only, hid_state})
+            self.assertFalse((work_dir / "cli_held_reviews.json").exists())
+            st2 = load_direct_sync_state(st_path)
+            self.assertNotIn("security_hold", st2["pr_reviews"]["122"])
+            self.assertFalse((work_dir / "private_repros" / f"{hid_state}.json").exists())
+            self.assertEqual(st2["held_security_reviews"][0]["dismissed_at_utc"], orig_dismiss_ts)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from bitcoin_review_bot.backends.base import ReviewerBackend, StageRequest, Stag
 from bitcoin_review_bot.config import BotConfig
 from bitcoin_review_bot.fs_utils import (
     atomic_write_text,
+    is_symlink_or_reparse,
     strip_code_fences,
     strip_details_blocks,
     truncate_utf8,
@@ -1607,6 +1608,16 @@ def format_repro_xml_for_judge(summary: ReproVerificationSummary) -> str:
     if summary.breaker_error:
         lines.append(f"Active Breaker error: {escape_tags(summary.breaker_error)}")
 
+    retry_title_suffix = " (domain-fixed retry)"
+    emitted_actionable_breaker_titles: set[str] = {
+        r.finding_title
+        for r in summary.results
+        if r.source == "active_breaker"
+        and (
+            r.outcome in _REPRODUCED_OUTCOMES
+            or (r.outcome == "TIMEOUT" and r.security_sensitive)
+        )
+    }
     emitted_results: list[ReproFindingResult] = []
     omitted_clean_breaker = 0
     for res in summary.results:
@@ -1614,7 +1625,12 @@ def format_repro_xml_for_judge(summary: ReproVerificationSummary) -> str:
             is_actionable_breaker = res.outcome in _REPRODUCED_OUTCOMES or (
                 res.outcome == "TIMEOUT" and res.security_sensitive
             )
-            if not is_actionable_breaker:
+            is_paired_domain_retry = (
+                res.finding_title.endswith(retry_title_suffix)
+                and res.finding_title[: -len(retry_title_suffix)]
+                in emitted_actionable_breaker_titles
+            )
+            if not is_actionable_breaker and not is_paired_domain_retry:
                 omitted_clean_breaker += 1
                 continue
         emitted_results.append(res)
@@ -2087,10 +2103,10 @@ def persist_private_repro_bundle(
         raise ValueError(f"Invalid hold_id: {hold_id!r}")
 
     base_work = Path(work_dir)
-    if base_work.is_symlink():
+    if is_symlink_or_reparse(base_work):
         raise ValueError(f"Refusing symlink work_dir: {base_work}")
     out_dir = base_work / "private_repros"
-    if out_dir.is_symlink():
+    if is_symlink_or_reparse(out_dir):
         raise ValueError(f"Refusing symlink private_repros dir: {out_dir}")
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
@@ -2169,6 +2185,10 @@ def persist_private_repro_bundle(
         "publish_metadata": _redact_value(dict(publish_metadata), extra_secrets),
         "published": False,
         "published_at_utc": "",
+        "dismissed": False,
+        "dismissed_at_utc": "",
+        "dismiss_reason": "",
+        "post_review_completed": False,
     }
     if dyn_summary is not None:
         bundle["dynamic_summary"] = dyn_summary
@@ -2189,6 +2209,11 @@ def persist_private_repro_bundle(
         "Publish this held review AND attach the verified PoC `<details>` snippet:",
         "```bash",
         f"docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-publish-held {hold_id} --include-repro",
+        "```",
+        "",
+        "Or dismiss this hold without publishing (clears hold, keeps archive):",
+        "```bash",
+        f"docker exec -u bot bitcoin-review-bot bitcoin-review-bot --config /data/config.toml queue-dismiss-held {hold_id}",
         "```",
     ]
     if has_pr:
@@ -2285,16 +2310,16 @@ def load_private_repro_bundle(work_dir: Path, hold_id: str) -> dict[str, Any]:
         raise ValueError(f"Invalid hold_id: {hold_id!r}")
 
     base_work = Path(work_dir)
-    if base_work.is_symlink():
+    if is_symlink_or_reparse(base_work):
         raise ValueError(f"Refusing symlink work_dir: {base_work}")
     out_dir = base_work / "private_repros"
-    if out_dir.is_symlink():
+    if is_symlink_or_reparse(out_dir):
         raise ValueError(f"Refusing symlink private_repros directory: {out_dir}")
     if not out_dir.is_dir():
         raise FileNotFoundError(f"Private repro directory does not exist: {out_dir}")
 
     json_path = out_dir / f"{hold_id}.json"
-    if json_path.is_symlink():
+    if is_symlink_or_reparse(json_path):
         raise ValueError(f"Refusing symlink private repro bundle: {json_path}")
     resolved_dir = out_dir.resolve()
     resolved_json = json_path.resolve()

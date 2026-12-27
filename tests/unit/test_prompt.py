@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import unittest
 
+from bitcoin_review_bot.git_ops import _ESCAPE_TAGS_RE
 from bitcoin_review_bot.models import TokenUsage
 from bitcoin_review_bot.post_review import (
     _FINDING_BULLET_START_RE,
@@ -13,6 +14,7 @@ from bitcoin_review_bot.post_review import (
     run_deterministic_review_checks,
 )
 from bitcoin_review_bot.prompt import (
+    ACTIVE_BREAKER_SETUP_RETRY_PROMPT,
     ACTIVE_BREAKER_SYSTEM_PROMPT,
     BITCOIN_CPP_SEMANTICS_BASELINE,
     BOOST_REPRO_RECIPES,
@@ -931,6 +933,40 @@ class PromptTests(unittest.TestCase):
             self.assertIn("and ensure `Triage: help-wanted`", reconcile_prompt)
             self.assertIsNone(ruff_sql_re.search(reconcile_prompt))
         self.assertIsNone(ruff_sql_re.search(ACTIVE_BREAKER_SYSTEM_PROMPT))
+        self.assertIsNone(ruff_sql_re.search(ACTIVE_BREAKER_SETUP_RETRY_PROMPT))
+
+        # Caller-domain precondition rules in ACTIVE_BREAKER_SYSTEM_PROMPT
+        for domain_marker in (
+            "Caller-Domain Precondition Rule",
+            "NodeId",
+            "CConnman::GetNewNodeId()",
+            "INT64_MIN",
+            "caller-valid",
+        ):
+            self.assertIn(domain_marker, ACTIVE_BREAKER_SYSTEM_PROMPT)
+
+        # ACTIVE_BREAKER_SETUP_RETRY_PROMPT contracts: registered XML tags only + no security downgrade
+        for retry_marker in (
+            "<repro_verification>",
+            "<previous_repro_spec>",
+            "<target_finding>",
+            "<judge_pass1>",
+            "<diff>",
+            "SECURITY RULE:",
+            'NEVER downgrade `"security_sensitive": true` to `false`',
+            '"action": "skip"',
+            "DIFF_OUT:",
+        ):
+            self.assertIn(retry_marker, ACTIVE_BREAKER_SETUP_RETRY_PROMPT)
+
+        # Verify every XML wrapper tag referenced in ACTIVE_BREAKER_SETUP_RETRY_PROMPT is registered in _ESCAPE_TAGS_RE
+        for raw_tag in re.findall(r"`<(/?[a-z][a-z0-9_]+)(?:\s[^>]*)?>`", ACTIVE_BREAKER_SETUP_RETRY_PROMPT):
+            if raw_tag in ("iostream", "key", "val"):
+                continue
+            self.assertIsNotNone(
+                _ESCAPE_TAGS_RE.search(f"<{raw_tag}>"),
+                f"Unregistered XML tag <{raw_tag}> in ACTIVE_BREAKER_SETUP_RETRY_PROMPT",
+            )
 
         cleaned = sanitize_markdown("Checked `&lt;already_tested_findings>` against `&lt;repro_verification>`.")
         self.assertEqual(cleaned, "Checked `<already_tested_findings>` against `<repro_verification>`.")

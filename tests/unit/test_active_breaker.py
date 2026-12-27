@@ -10,7 +10,12 @@ from unittest.mock import patch
 
 from bitcoin_review_bot.active_breaker import (
     _build_active_breaker_user_content,
+    _extract_crash_file_line,
+    _extract_diff_changed_lines,
     _extract_prioritized_audit_excerpt,
+    _is_untouched_setup_abort,
+    _make_retry_test_case_name,
+    _sync_boost_test_case_name_in_code,
     is_active_breaker_eligible,
     is_high_risk_cpp_path,
     is_production_cpp_path,
@@ -19,6 +24,7 @@ from bitcoin_review_bot.active_breaker import (
     resolve_active_breaker_max_probes,
     run_active_breaker_loop,
 )
+from bitcoin_review_bot.prompt import ACTIVE_BREAKER_SETUP_RETRY_PROMPT
 from bitcoin_review_bot.backends.base import ReviewerBackend, StageRequest, StageResult
 from bitcoin_review_bot.config import BackendConfig, BotConfig, PipelineConfig, RepositoryConfig
 from bitcoin_review_bot.models import (
@@ -1167,6 +1173,722 @@ class MergeSummariesTests(unittest.TestCase):
         assert merged_hold is not None
         self.assertTrue(merged_hold.security_hold)
         self.assertEqual(merged_hold.security_hold_reasons, ("Consensus divergence",))
+
+
+class ActiveBreakerSetupAbortRetryTests(unittest.TestCase):
+    def test_extract_diff_changed_lines_and_crash_file_line(self) -> None:
+        diff = (
+            "diff --git a/src/txrequest.cpp b/src/txrequest.cpp\n"
+            "--- a/src/txrequest.cpp\n"
+            "+++ b/src/txrequest.cpp\n"
+            "@@ -238,4 +238,5 @@ void ForgetTxHashOfType()\n"
+            "     int a = 0;\n"
+            "-    old_call();\n"
+            "+    new_call_1();\n"
+            "+    new_call_2();\n"
+            "     return;\n"
+            "diff --git a/src/deleted.cpp b/src/deleted.cpp\n"
+            "--- a/src/deleted.cpp\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-bye\n"
+        )
+        changed = _extract_diff_changed_lines(diff)
+        self.assertEqual(changed, {"src/txrequest.cpp": {239, 240}})
+
+        self.assertEqual(
+            _extract_crash_file_line(
+                "/data/worktrees/dynamic/src/txrequest.cpp:117:23: runtime error: implicit conversion"
+            ),
+            ("src/txrequest.cpp", 117),
+        )
+        self.assertEqual(
+            _extract_crash_file_line("/home/test/repo/src/txrequest.cpp:117: runtime error"),
+            ("src/txrequest.cpp", 117),
+        )
+        self.assertEqual(
+            _extract_crash_file_line("src/test/txrequest_tests.cpp(42): fatal error"),
+            ("src/test/txrequest_tests.cpp", 42),
+        )
+        self.assertEqual(
+            _extract_crash_file_line(
+                'File "/data/worktrees/dynamic/test/functional/p2p_txrequest.py", line 85, in run_test'
+            ),
+            ("test/functional/p2p_txrequest.py", 85),
+        )
+        self.assertEqual(
+            _extract_crash_file_line("AddressSanitizer: SEGV on unknown address 0x0000"),
+            ("", None),
+        )
+        self.assertEqual(
+            _extract_crash_file_line("/data/worktrees/dynamic/src/../etc/passwd.cpp:1"),
+            ("", None),
+        )
+
+    def test_is_untouched_setup_abort_conditions(self) -> None:
+        changed = {"src/txrequest.cpp": {239, 240}}
+        diff_probe = {"differential": True, "mode": "boost_unit"}
+        non_diff_probe = {"differential": False, "mode": "boost_unit"}
+
+        # Positive: differential PRE_EXISTING with 0 DIFF_OUT: lines
+        res_zero_diff = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="boost_unit",
+            head_output_tail="Running 1 test case...\n",
+            crash_signature="src/txrequest.cpp:240: runtime error",
+        )
+        self.assertTrue(_is_untouched_setup_abort(diff_probe, res_zero_diff, changed))
+
+        # Positive: untouched line in modified file (outside +-3 context)
+        res_untouched_line = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="boost_unit",
+            head_output_tail="DIFF_OUT:step=0\n",
+            crash_signature="/data/worktrees/dynamic/src/txrequest.cpp:117:23: runtime error",
+        )
+        self.assertTrue(_is_untouched_setup_abort(non_diff_probe, res_untouched_line, changed))
+        self.assertTrue(_is_untouched_setup_abort(diff_probe, res_untouched_line, changed))
+
+        # Positive: untouched file
+        res_untouched_file = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="boost_unit",
+            crash_signature="src/net.cpp:50: runtime error",
+        )
+        self.assertTrue(_is_untouched_setup_abort(non_diff_probe, res_untouched_file, changed))
+
+        # Negative: touched diff line (and within +-3 context lines)
+        res_touched = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="boost_unit",
+            head_output_tail="DIFF_OUT:step=0\n",
+            crash_signature="src/txrequest.cpp:243: runtime error",
+        )
+        self.assertFalse(_is_untouched_setup_abort(non_diff_probe, res_touched, changed))
+        self.assertFalse(_is_untouched_setup_abort(diff_probe, res_touched, changed))
+
+        # Negative: fuzz_input mode
+        res_fuzz = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="fuzz_input",
+            crash_signature="src/txrequest.cpp:117: runtime error",
+        )
+        self.assertFalse(_is_untouched_setup_abort(non_diff_probe, res_fuzz, changed))
+
+        # Negative: REPRODUCED_REGRESSION
+        res_reg = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="REPRODUCED_REGRESSION",
+            mode="boost_unit",
+            crash_signature="src/txrequest.cpp:117: runtime error",
+        )
+        self.assertFalse(_is_untouched_setup_abort(diff_probe, res_reg, changed))
+
+        # Negative: truncated file in truncated_changed_files
+        self.assertFalse(
+            _is_untouched_setup_abort(
+                non_diff_probe,
+                res_untouched_file,
+                changed,
+                truncated_changed_files=frozenset({"src/net.cpp"}),
+            )
+        )
+
+    def test_make_retry_test_case_name_uniqueness_and_length_cap(self) -> None:
+        self.assertEqual(
+            _make_retry_test_case_name("audit_repro_other_name", "audit_repro_orig"),
+            "audit_repro_other_name",
+        )
+        self.assertEqual(
+            _make_retry_test_case_name("audit_repro_txreq_diff", "audit_repro_txreq_diff"),
+            "audit_repro_txreq_diff_domain",
+        )
+        long_a1 = "audit_repro_" + ("a" * 48)
+        renamed = _make_retry_test_case_name(long_a1, long_a1)
+        self.assertNotEqual(renamed, long_a1)
+        self.assertTrue(renamed.endswith("_domain"))
+        self.assertLessEqual(len(renamed) - len("audit_repro_"), 48)
+
+        long_dom = "audit_repro_" + ("b" * 41) + "_domain"
+        renamed2 = _make_retry_test_case_name(long_dom, long_dom)
+        self.assertNotEqual(renamed2, long_dom)
+        self.assertLessEqual(len(renamed2) - len("audit_repro_"), 48)
+
+    def test_dual_track_setup_abort_preserves_attempt1_security_hold_and_records_attempt2_equiv(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp))
+            payload = DiffPayload(
+                base_sha="a" * 40,
+                merge_sha="b" * 40,
+                title="PR #122",
+                body="txrequest ForgetTxHashOfType refactor",
+                diff_stat=" src/txrequest.cpp | 6 +++---",
+                diff=(
+                    "diff --git a/src/txrequest.cpp b/src/txrequest.cpp\n"
+                    "--- a/src/txrequest.cpp\n"
+                    "+++ b/src/txrequest.cpp\n"
+                    "@@ -238,2 +238,3 @@\n"
+                    "-old();\n"
+                    "+new_forget();\n"
+                ),
+                diff_mode="full",
+                changed_files=("src/txrequest.cpp",),
+                truncated=False,
+            )
+            plan_json = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Differential check on ForgetTxHashOfType",
+                            "probe_kind": "differential",
+                            "mode": "boost_unit",
+                            "target_file": "src/test/txrequest_tests.cpp",
+                            "test_case_name": "audit_repro_txreq_forget_type_diff",
+                            "includes": ["#include <iostream>"],
+                            "test_code": "NodeId p = std::numeric_limits<NodeId>::min();",
+                            "differential": True,
+                            "security_sensitive": False,
+                        }
+                    ]
+                }
+            )
+            retry_json = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txrequest_tests.cpp",
+                    "test_case_name": "audit_repro_txreq_forget_type_diff",
+                    "includes": ["#include <iostream>"],
+                    "test_code": 'NodeId p = 0; std::cout << "DIFF_OUT:ok=1\\n";',
+                    "security_sensitive": False,
+                }
+            )
+            backend = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult(
+                        stage_name="Active Breaker",
+                        backend_name="agy_cli_xhigh",
+                        model="gemini-4-neon-xhigh",
+                        body=plan_json,
+                        usage=TokenUsage(total=500),
+                        elapsed_s=2.0,
+                        rounds_used=2,
+                        help_wanted=False,
+                        ok=True,
+                    ),
+                    StageResult(
+                        stage_name="Active Breaker",
+                        backend_name="agy_cli_xhigh",
+                        model="gemini-4-neon-xhigh",
+                        body=retry_json,
+                        usage=TokenUsage(total=400),
+                        elapsed_s=1.5,
+                        rounds_used=2,
+                        help_wanted=False,
+                        ok=True,
+                    ),
+                ],
+            )
+            worker = _StubWorkerClient(
+                [
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="PRE_EXISTING",
+                        mode="boost_unit",
+                        target_file="src/test/txrequest_tests.cpp",
+                        test_case_name="audit_repro_txreq_forget_type_diff",
+                        head_passed=False,
+                        base_ran=True,
+                        base_passed=False,
+                        differential=True,
+                        head_output_tail="",
+                        crash_signature="/data/worktrees/dynamic/src/txrequest.cpp:117:23: runtime error: implicit conversion",
+                        deterministic_security_sensitive=True,
+                        deterministic_security_reason="PRE_EXISTING UBSan crash in production src/txrequest.cpp",
+                        elapsed_s=4.0,
+                    ),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="DIFFERENTIAL_EQUIVALENT",
+                        mode="boost_unit",
+                        target_file="src/test/txrequest_tests.cpp",
+                        test_case_name="audit_repro_txreq_forget_type_diff_domain",
+                        head_passed=True,
+                        base_ran=True,
+                        base_passed=True,
+                        differential=True,
+                        head_output_tail="DIFF_OUT:ok=1\n",
+                        base_output_tail="DIFF_OUT:ok=1\n",
+                        deterministic_security_sensitive=False,
+                        elapsed_s=5.0,
+                    ),
+                ]
+            )
+            summary = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend,
+                worker_client=worker,
+            )
+            self.assertEqual(len(backend.requests), 2)
+            self.assertEqual(backend.requests[1].system_prompt, ACTIVE_BREAKER_SETUP_RETRY_PROMPT)
+            self.assertIn("<repro_verification>", backend.requests[1].user_content)
+            self.assertIn("<previous_repro_spec>", backend.requests[1].user_content)
+            self.assertIn("src/txrequest.cpp:117", backend.requests[1].user_content)
+            self.assertEqual(len(worker.calls), 2)
+            self.assertEqual(
+                worker.calls[1]["kwargs"]["test_case_name"],
+                "audit_repro_txreq_forget_type_diff_domain",
+            )
+            self.assertTrue(worker.calls[1]["kwargs"]["differential"])
+
+            # BOTH Attempt 1 and Attempt 2 recorded; security_hold preserved fail-closed from Attempt 1!
+            self.assertEqual(len(summary.results), 2)
+            self.assertEqual(summary.results[0].outcome, "PRE_EXISTING")
+            self.assertTrue(summary.results[0].security_sensitive)
+            self.assertEqual(summary.results[1].outcome, "DIFFERENTIAL_EQUIVALENT")
+            self.assertEqual(
+                summary.results[1].finding_title,
+                "Differential check on ForgetTxHashOfType (domain-fixed retry)",
+            )
+            self.assertFalse(summary.results[1].security_sensitive)
+            self.assertTrue(summary.security_hold)
+            self.assertEqual(summary.pre_existing_count, 1)
+            self.assertEqual(summary.verified_count, 0)
+            self.assertEqual(summary.breaker_probes_executed, 2)
+            self.assertEqual(summary.breaker_hits_count, 1)
+            self.assertEqual(summary.breaker_usage.total, 900)
+
+    def test_dual_track_setup_abort_attempt2_divergence_skip_and_budget_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp))
+            payload = _make_payload(changed_files=("src/txrequest.cpp",))
+            plan_json = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Differential txrequest probe",
+                            "probe_kind": "differential",
+                            "mode": "boost_unit",
+                            "target_file": "src/test/txrequest_tests.cpp",
+                            "test_case_name": "audit_repro_txreq_probe",
+                            "test_code": "NodeId p = -1;",
+                            "differential": True,
+                        }
+                    ]
+                }
+            )
+            attempt1_worker = WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="PRE_EXISTING",
+                mode="boost_unit",
+                target_file="src/test/txrequest_tests.cpp",
+                test_case_name="audit_repro_txreq_probe",
+                head_passed=False,
+                base_ran=True,
+                base_passed=False,
+                differential=True,
+                head_output_tail="",
+                crash_signature="src/txrequest.cpp:117: runtime error",
+                deterministic_security_sensitive=True,
+                deterministic_security_reason="UBSan crash",
+                elapsed_s=2.0,
+            )
+
+            # 1. Attempt 2 finds a real DIFFERENTIAL_DIVERGENCE
+            retry_div_json = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txrequest_tests.cpp",
+                    "test_case_name": "audit_repro_txreq_probe_valid",
+                    "test_code": 'std::cout << "DIFF_OUT:x=1\\n";',
+                    "security_sensitive": False,
+                }
+            )
+            backend_div = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_div_json, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_div = _StubWorkerClient(
+                [
+                    attempt1_worker,
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="DIFFERENTIAL_DIVERGENCE",
+                        mode="boost_unit",
+                        target_file="src/test/txrequest_tests.cpp",
+                        test_case_name="audit_repro_txreq_probe_valid",
+                        head_passed=True,
+                        base_ran=True,
+                        base_passed=True,
+                        differential=True,
+                        head_output_tail="DIFF_OUT:x=1",
+                        base_output_tail="DIFF_OUT:x=2",
+                        elapsed_s=3.0,
+                    ),
+                ]
+            )
+            sum_div = run_active_breaker_loop(
+                cfg, _make_pr(), payload, "Triage: routine",
+                breaker_backend=backend_div, worker_client=worker_div,
+            )
+            self.assertEqual(len(sum_div.results), 2)
+            self.assertEqual(sum_div.verified_count, 1)
+            self.assertEqual(sum_div.pre_existing_count, 1)
+            self.assertEqual(sum_div.breaker_hits_count, 2)
+            self.assertTrue(sum_div.security_hold)
+
+            # 2. Setup retry returns action="skip" (confirms real pre-existing bug) -> keep Attempt 1 only
+            retry_skip_json = json.dumps(
+                {
+                    "action": "skip",
+                    "skip_reason": "Caller-valid input triggers genuine pre-existing bug.",
+                    "security_sensitive": True,
+                    "security_reason": "Real pre-existing crash",
+                }
+            )
+            backend_skip = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_skip_json, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_skip = _StubWorkerClient([attempt1_worker])
+            sum_skip = run_active_breaker_loop(
+                cfg, _make_pr(), payload, "Triage: routine",
+                breaker_backend=backend_skip, worker_client=worker_skip,
+            )
+            self.assertEqual(len(worker_skip.calls), 1)
+            self.assertEqual(len(sum_skip.results), 1)
+            self.assertEqual(sum_skip.results[0].outcome, "PRE_EXISTING")
+            self.assertTrue(sum_skip.security_hold)
+
+            # 3. Budget exhausted before setup-abort retry -> keeps Attempt 1 cleanly without crashing
+            backend_budget = _StubBackend(
+                "agy_cli_xhigh",
+                [StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True)],
+            )
+            worker_budget = _StubWorkerClient([attempt1_worker])
+            # Monotonic sequence: deadline=100+10=110; rem_plan=10; rem_probe=9; probe_start=101;
+            # rem_attempt=8; elapsed=102; then after Attempt 1 -> _remaining() <= 0!
+            mono_vals = iter([100.0, 100.0, 101.0, 101.0, 102.0, 102.0, 115.0, 115.0, 115.0])
+            with patch("bitcoin_review_bot.active_breaker.time.monotonic", side_effect=lambda: next(mono_vals, 115.0)):
+                cfg_short = _make_cfg(Path(tmp), active_breaker_total_budget_s=10.0)
+                sum_budget = run_active_breaker_loop(
+                    cfg_short, _make_pr(), payload, "Triage: routine",
+                    breaker_backend=backend_budget, worker_client=worker_budget,
+                )
+            self.assertEqual(len(backend_budget.requests), 1)
+            self.assertEqual(len(worker_budget.calls), 1)
+            self.assertEqual(len(sum_budget.results), 1)
+            self.assertEqual(sum_budget.results[0].outcome, "PRE_EXISTING")
+            self.assertTrue(sum_budget.security_hold)
+
+    def test_setup_abort_edge_cases_hunk_dashes_py_frames_asan_and_embedded_boost_rename(
+        self,
+    ) -> None:
+        from bitcoin_review_bot.repro_verify import format_repro_xml_for_judge
+
+        # 1. Unified diff hunk containing deleted '-- ' and added '++ ' lines must not corrupt hunk parsing
+        diff_with_dashes = (
+            "diff --git a/src/foo.cpp b/src/foo.cpp\n"
+            "--- a/src/foo.cpp\n"
+            "+++ b/src/foo.cpp\n"
+            "@@ -10,5 +10,5 @@ void f()\n"
+            " int a = 1;\n"
+            "--- old banner\n"
+            "+++ new banner\n"
+            "-int bad = 0;\n"
+            "+int good = 1;\n"
+            " return;\n"
+        )
+        self.assertEqual(_extract_diff_changed_lines(diff_with_dashes), {"src/foo.cpp": {11, 12}})
+
+        # 2. Multi-frame Python traceback extracts innermost exception frame, not outer test_framework.py
+        py_tb = (
+            'Traceback (most recent call last):\n'
+            '  File "/data/worktrees/dynamic/test/functional/test_framework/test_framework.py", line 142, in main\n'
+            '    self.run_test()\n'
+            '  File "/data/worktrees/dynamic/test/functional/p2p_txrequest.py", line 85, in run_test\n'
+            '    assert False\n'
+        )
+        self.assertEqual(_extract_crash_file_line(py_tb), ("test/functional/p2p_txrequest.py", 85))
+
+        # 3. ASan crash_signature without file:line falls back to head_error_tail frame #0
+        asan_res = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="boost_unit",
+            crash_signature="==12345==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020",
+            head_error_tail="    #0 0x555555 in Foo /data/worktrees/dynamic/src/txrequest.cpp:117:9\n",
+        )
+        self.assertTrue(
+            _is_untouched_setup_abort(
+                {"differential": False, "mode": "boost_unit"},
+                asan_res,
+                {"src/txrequest.cpp": {239, 240}},
+            )
+        )
+
+        # 4. Truncated diff: modified file with partial hunks in changed_lines must NOT false-positive
+        res_trunc_partial = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="boost_unit",
+            crash_signature="src/txrequest.cpp:245: runtime error",
+        )
+        self.assertFalse(
+            _is_untouched_setup_abort(
+                {"differential": False, "mode": "boost_unit"},
+                res_trunc_partial,
+                {"src/txrequest.cpp": {10, 11, 12}},
+                truncated_changed_files=frozenset({"src/txrequest.cpp"}),
+            )
+        )
+
+        # 5. Embedded BOOST_FIXTURE_TEST_CASE / BOOST_AUTO_TEST_CASE macro sync preserves strings/comments
+        raw_cpp = (
+            "// BOOST_AUTO_TEST_CASE(audit_repro_orig)\n"
+            "BOOST_FIXTURE_TEST_CASE(audit_repro_orig, BasicTestingSetup)\n"
+            "{\n"
+            '    const char* s = "BOOST_FIXTURE_TEST_CASE(audit_repro_orig, X)";\n'
+            '    std::cout << "DIFF_OUT:ok=1\\n";\n'
+            "}\n"
+        )
+        synced_cpp = _sync_boost_test_case_name_in_code(
+            raw_cpp,
+            "audit_repro_orig_domain",
+            old_names=("audit_repro_orig",),
+        )
+        self.assertIn("BOOST_FIXTURE_TEST_CASE(audit_repro_orig_domain, BasicTestingSetup)", synced_cpp)
+        self.assertIn("// BOOST_AUTO_TEST_CASE(audit_repro_orig)", synced_cpp)
+        self.assertIn('"BOOST_FIXTURE_TEST_CASE(audit_repro_orig, X)"', synced_cpp)
+
+        # 6. End-to-end Attempt 2 with embedded BOOST_FIXTURE_TEST_CASE + compile-fix retry
+        #    AND Attempt 1 compile-fix security_sensitive preservation + Attempt 2 skip security upgrade
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp))
+            payload = DiffPayload(
+                base_sha="a" * 40,
+                merge_sha="b" * 40,
+                title="PR #122",
+                body="txrequest refactor",
+                diff_stat=" src/txrequest.cpp | 2 +-",
+                diff=(
+                    "diff --git a/src/txrequest.cpp b/src/txrequest.cpp\n"
+                    "--- a/src/txrequest.cpp\n"
+                    "+++ b/src/txrequest.cpp\n"
+                    "@@ -238,2 +238,2 @@\n"
+                    "-old();\n"
+                    "+new_fn();\n"
+                ),
+                diff_mode="full",
+                changed_files=("src/txrequest.cpp",),
+                truncated=False,
+            )
+
+            # 6a. Attempt 1 compile-fix drops security_sensitive -> preserved on <previous_repro_spec> & Attempt 2;
+            #     Attempt 2 returns embedded BOOST_FIXTURE_TEST_CASE colliding with Attempt 1 name, hits COMPILE_ERROR,
+            #     compile-fix ALSO collides with Attempt 1 name -> synced in test_code both times!
+            plan_a = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Fixture differential probe",
+                            "probe_kind": "differential",
+                            "mode": "boost_unit",
+                            "target_file": "src/test/txrequest_tests.cpp",
+                            "test_case_name": "audit_repro_fix_diff",
+                            "test_code": "BOOST_FIXTURE_TEST_CASE(audit_repro_fix_diff, BasicTestingSetup) { bad; }",
+                            "differential": True,
+                            "security_sensitive": True,
+                            "security_reason": "Remote peer crash",
+                        }
+                    ]
+                }
+            )
+            a1_fix = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txrequest_tests.cpp",
+                    "test_case_name": "audit_repro_fix_diff",
+                    "test_code": "BOOST_FIXTURE_TEST_CASE(audit_repro_fix_diff, BasicTestingSetup) { NodeId p = -1; }",
+                    "security_sensitive": False,
+                }
+            )
+            a2_retry = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txrequest_tests.cpp",
+                    "test_case_name": "audit_repro_fix_diff",
+                    "test_code": "BOOST_FIXTURE_TEST_CASE(audit_repro_fix_diff, BasicTestingSetup) { typo(); }",
+                    "security_sensitive": False,
+                }
+            )
+            a2_fix = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "boost_unit",
+                    "target_file": "src/test/txrequest_tests.cpp",
+                    "test_case_name": "audit_repro_fix_diff",
+                    "test_code": (
+                        "BOOST_FIXTURE_TEST_CASE(audit_repro_fix_diff, BasicTestingSetup)\n"
+                        '{ std::cout << "DIFF_OUT:ok=1\\n"; }'
+                    ),
+                    "security_sensitive": False,
+                }
+            )
+            backend_a = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_a, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", a1_fix, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", a2_retry, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", a2_fix, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_a = _StubWorkerClient(
+                [
+                    WorkerReproResult(ok=True, ran=False, outcome="COMPILE_ERROR", mode="boost_unit", head_error_tail="err"),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="PRE_EXISTING",
+                        mode="boost_unit",
+                        target_file="src/test/txrequest_tests.cpp",
+                        test_case_name="audit_repro_fix_diff",
+                        differential=True,
+                        head_output_tail="",
+                        crash_signature="src/txrequest.cpp:117: runtime error",
+                        deterministic_security_sensitive=False,
+                    ),
+                    WorkerReproResult(ok=True, ran=False, outcome="COMPILE_ERROR", mode="boost_unit", head_error_tail="typo"),
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="DIFFERENTIAL_EQUIVALENT",
+                        mode="boost_unit",
+                        target_file="src/test/txrequest_tests.cpp",
+                        test_case_name="audit_repro_fix_diff_domain",
+                        differential=True,
+                        head_output_tail="DIFF_OUT:ok=1\n",
+                        base_output_tail="DIFF_OUT:ok=1\n",
+                        deterministic_security_sensitive=False,
+                    ),
+                ]
+            )
+            sum_a = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_a,
+                worker_client=worker_a,
+            )
+            # <previous_repro_spec> sent to Attempt 2 preserved security_sensitive=true after Attempt 1 compile-fix!
+            self.assertIn('"security_sensitive": true', backend_a.requests[2].user_content)
+            # Both Attempt 2 initial run AND Attempt 2 compile-fix synced BOOST_FIXTURE_TEST_CASE name!
+            self.assertEqual(worker_a.calls[2]["kwargs"]["test_case_name"], "audit_repro_fix_diff_domain")
+            self.assertIn(
+                "BOOST_FIXTURE_TEST_CASE(audit_repro_fix_diff_domain, BasicTestingSetup)",
+                worker_a.calls[2]["kwargs"]["test_code"],
+            )
+            self.assertEqual(worker_a.calls[3]["kwargs"]["test_case_name"], "audit_repro_fix_diff_domain")
+            self.assertIn(
+                "BOOST_FIXTURE_TEST_CASE(audit_repro_fix_diff_domain, BasicTestingSetup)",
+                worker_a.calls[3]["kwargs"]["test_code"],
+            )
+            self.assertEqual(len(sum_a.results), 2)
+            self.assertTrue(sum_a.results[0].security_sensitive)
+            self.assertEqual(sum_a.results[1].outcome, "DIFFERENTIAL_EQUIVALENT")
+            # Judge Reconcile XML MUST include BOTH Attempt 1 AND Attempt 2!
+            judge_xml = format_repro_xml_for_judge(sum_a)
+            self.assertIn("Fixture differential probe", judge_xml)
+            self.assertIn("Fixture differential probe (domain-fixed retry)", judge_xml)
+            self.assertIn("DIFFERENTIAL_EQUIVALENT", judge_xml)
+
+            # 6b. Attempt 2 action="skip" upgrading security_sensitive=True upgrades Attempt 1 fail-closed
+            plan_b = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Functional py setup probe",
+                            "probe_kind": "assumption_falsify",
+                            "mode": "functional_py",
+                            "test_code": "print('hi')\n",
+                            "security_sensitive": False,
+                        }
+                    ]
+                }
+            )
+            skip_b = json.dumps(
+                {
+                    "action": "skip",
+                    "skip_reason": "Caller-valid P2P message triggers genuine pre-existing DoS",
+                    "security_sensitive": True,
+                    "security_reason": "Genuine P2P pre-existing DoS",
+                }
+            )
+            backend_b = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_b, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", skip_b, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_b = _StubWorkerClient(
+                [
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="PRE_EXISTING",
+                        mode="functional_py",
+                        crash_signature='File "/data/worktrees/dynamic/test/functional/p2p_txrequest.py", line 85, in run_test',
+                        deterministic_security_sensitive=False,
+                    )
+                ]
+            )
+            sum_b = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_b,
+                worker_client=worker_b,
+            )
+            self.assertEqual(len(sum_b.results), 1)
+            self.assertTrue(sum_b.results[0].security_sensitive)
+            self.assertIn("Genuine P2P pre-existing DoS", sum_b.results[0].security_reason)
+            self.assertTrue(sum_b.security_hold)
 
 
 if __name__ == "__main__":

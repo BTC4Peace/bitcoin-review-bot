@@ -27,8 +27,12 @@ from bitcoin_review_bot.config import (
     resolve_webhook_url,
 )
 from bitcoin_review_bot.direct_sync import (
+    cancel_manual_rereview,
+    collect_held_and_queues_snapshot,
+    enqueue_dismiss_held,
     enqueue_manual_rereview,
     enqueue_publish_held,
+    format_held_and_queues_report,
     rebase_direct_sync_pr,
     run_direct_sync_cycle,
 )
@@ -1024,6 +1028,59 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Attach the verified PoC <details> snippet when publishing.",
     )
+    queue_dh = subparsers.add_parser(
+        "queue-dismiss-held",
+        help="Enqueue a held security review (<HOLD_ID>) for Priority-0 dismissal on the next sync-upstream cycle without publishing.",
+    )
+    queue_dh.add_argument(
+        "hold_id",
+        type=str,
+        help="Hold ID from work_dir/private_repros/<HOLD_ID>.md or direct_sync_state.json.",
+    )
+    queue_dh.add_argument(
+        "--delete-bundle",
+        action="store_true",
+        help="Also delete private_repros/<HOLD_ID>.json and .md when dismissing.",
+    )
+    queue_dh.add_argument(
+        "--reason",
+        default="",
+        type=str,
+        help="Optional audit trail reason explaining why the hold was dismissed.",
+    )
+    cancel_rr = subparsers.add_parser(
+        "cancel-rereview",
+        help="Immediately remove one PR (or --all) from manual_rereview_queue.json under queues.lock.",
+    )
+    cancel_rr.add_argument(
+        "pr_number",
+        type=int,
+        nargs="?",
+        default=None,
+        help="Target-repo pull request number to remove from the re-review queue.",
+    )
+    cancel_rr.add_argument(
+        "--all",
+        dest="cancel_all",
+        action="store_true",
+        help="Remove all pending entries from manual_rereview_queue.json.",
+    )
+    list_held = subparsers.add_parser(
+        "list-held",
+        help="Read-only inspection of active/historical security holds and pending operator queues (no network or LLM calls).",
+    )
+    list_held.add_argument(
+        "--all",
+        dest="include_all",
+        action="store_true",
+        help="Include published and dismissed holds in addition to active holds.",
+    )
+    list_held.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Print the holds and queues snapshot as JSON.",
+    )
     rebase_pr = subparsers.add_parser(
         "rebase-pr",
         help="Rebase a bot-owned direct-sync PR onto live target_base, strip any stale Draft banner, and optionally queue a fresh re-review.",
@@ -1178,6 +1235,77 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Queued held review {entry['hold_id']} for Priority-0 publishing "
             f"(include_repro={entry['include_repro']})."
         )
+        return 0
+
+    if args.command == "queue-dismiss-held":
+        try:
+            entry = enqueue_dismiss_held(
+                cfg.repository.work_dir,
+                str(args.hold_id).strip(),
+                delete_bundle=bool(args.delete_bundle),
+                reason=str(args.reason or "").strip(),
+            )
+        except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
+            _log_stderr(f"Failed to queue held review dismissal: {exc}")
+            return 2
+        reason_note = f", reason={entry['reason']!r}" if entry.get("reason") else ""
+        _log_info(
+            f"Queued held review {entry['hold_id']} for Priority-0 dismissal "
+            f"(delete_bundle={entry['delete_bundle']}{reason_note})."
+        )
+        return 0
+
+    if args.command == "cancel-rereview":
+        cancel_all = bool(args.cancel_all)
+        pr_arg = args.pr_number
+        if cancel_all and pr_arg is not None:
+            _log_stderr("Specify either <pr_number> or --all, not both.")
+            return 2
+        if not cancel_all and pr_arg is None:
+            _log_stderr("Specify a PR number or pass --all.")
+            return 2
+        try:
+            removed_prs, remaining_prs = cancel_manual_rereview(
+                cfg.repository.work_dir,
+                pr_arg,
+                cancel_all=cancel_all,
+            )
+        except (ValueError, OSError) as exc:
+            _log_stderr(f"Failed to cancel queued re-review: {exc}")
+            return 2
+        if removed_prs:
+            removed_str = ", ".join(f"#{n}" for n in removed_prs)
+            _log_info(
+                f"Removed {removed_str} from manual_rereview_queue.json "
+                f"(remaining pending: {len(remaining_prs)})."
+            )
+        elif cancel_all:
+            _log_info("manual_rereview_queue.json is already empty.")
+        else:
+            _log_info(
+                f"PR #{pr_arg} was not pending in manual_rereview_queue.json "
+                f"(it may have already started running or finished; remaining pending: {len(remaining_prs)})."
+            )
+        return 0
+
+    if args.command == "list-held":
+        try:
+            snapshot = collect_held_and_queues_snapshot(
+                cfg.repository.work_dir,
+                include_all=bool(args.include_all),
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            _log_stderr(f"Failed to inspect held reviews and queues: {exc}")
+            return 2
+        if args.json_output:
+            print(json.dumps(snapshot, indent=2, ensure_ascii=False), file=sys.stdout, flush=True)
+        else:
+            print(
+                format_held_and_queues_report(snapshot, include_all=bool(args.include_all)),
+                end="",
+                file=sys.stdout,
+                flush=True,
+            )
         return 0
 
     if args.command == "check-credits":

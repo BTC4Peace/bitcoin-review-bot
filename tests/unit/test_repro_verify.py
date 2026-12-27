@@ -554,6 +554,7 @@ class ReproVerifyTests(unittest.TestCase):
             self.assertTrue(md_text.startswith("## Operator Release Commands"))
             self.assertIn(f"queue-publish-held {hold_pr}", md_text)
             self.assertIn(f"queue-publish-held {hold_pr} --include-repro", md_text)
+            self.assertIn(f"queue-dismiss-held {hold_pr}", md_text)
             self.assertIn("queue-rereview 123 --allow-security-publish", md_text)
             self.assertNotIn(secret, md_text)
             self.assertIn("[REDACTED]", md_text)
@@ -562,6 +563,10 @@ class ReproVerifyTests(unittest.TestCase):
             self.assertEqual(loaded["hold_id"], hold_pr)
             self.assertEqual(loaded["pr_number"], 123)
             self.assertFalse(loaded["published"])
+            self.assertFalse(loaded["dismissed"])
+            self.assertEqual(loaded["dismissed_at_utc"], "")
+            self.assertEqual(loaded["dismiss_reason"], "")
+            self.assertFalse(loaded["post_review_completed"])
             self.assertNotIn(secret, json.dumps(loaded))
             self.assertIn("Verified Repro", loaded["verified_repro_markdown"])
 
@@ -2108,6 +2113,59 @@ class ReproVerifyTests(unittest.TestCase):
         head_sum = _summarize_head_result(w_nodiff, ())
         self.assertIn("DIFF_OUT:", head_sum)
         self.assertTrue(head_sum.startswith("inconclusive:"))
+
+    def test_format_repro_xml_emits_paired_domain_fixed_retry_while_omitting_unrelated_clean_probes(
+        self,
+    ) -> None:
+        summary = ReproVerificationSummary(
+            ran=True,
+            pre_existing_count=1,
+            security_hold=True,
+            security_hold_reasons=("PRE_EXISTING UBSan crash",),
+            breaker_ran=True,
+            breaker_probes_planned=2,
+            breaker_probes_executed=3,
+            breaker_hits_count=1,
+            results=(
+                ReproFindingResult(
+                    finding_title="Differential ForgetTxHashOfType",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="PRE_EXISTING",
+                    security_sensitive=True,
+                    security_reason="PRE_EXISTING UBSan crash",
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+                ReproFindingResult(
+                    finding_title="Differential ForgetTxHashOfType (domain-fixed retry)",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="DIFFERENTIAL_EQUIVALENT",
+                    security_sensitive=False,
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+                ReproFindingResult(
+                    finding_title="Unrelated clean probe",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="DIFFERENTIAL_EQUIVALENT",
+                    security_sensitive=False,
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+            ),
+        )
+        xml = format_repro_xml_for_judge(summary)
+        self.assertIn("Differential ForgetTxHashOfType", xml)
+        self.assertIn("Differential ForgetTxHashOfType (domain-fixed retry)", xml)
+        self.assertIn("DIFFERENTIAL_EQUIVALENT", xml)
+        self.assertNotIn("Unrelated clean probe", xml)
+        self.assertIn("Active Breaker clean/non-hit probes omitted: 1", xml)
 
 
 if __name__ == "__main__":

@@ -341,6 +341,10 @@ def publish_held_queue_path(work_dir: Path) -> Path:
     return Path(work_dir) / "publish_held_queue.json"
 
 
+def dismiss_held_queue_path(work_dir: Path) -> Path:
+    return Path(work_dir) / "dismiss_held_queue.json"
+
+
 def _queues_lock(work_dir: Path) -> FileLock:
     return FileLock(Path(work_dir) / "queues.lock", blocking=True, timeout_s=10.0)
 
@@ -534,12 +538,28 @@ def enqueue_publish_held(
     *,
     include_repro: bool = False,
 ) -> dict[str, Any]:
-    """Validate `hold_id` and private bundle existence, then enqueue Priority-0 release."""
+    """Validate `hold_id` and private bundle existence (and undismissed status), then enqueue Priority-0 release."""
     cleaned = str(hold_id or "").strip()
     if not HOLD_ID_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid hold_id {hold_id!r}.")
     # Ensure the private repro bundle exists and is valid JSON before queueing.
-    load_private_repro_bundle(work_dir, cleaned)
+    bundle = load_private_repro_bundle(work_dir, cleaned)
+    if bool(bundle.get("dismissed", False)):
+        raise ValueError(
+            f"Held review {cleaned!r} was already dismissed and cannot be published."
+        )
+    st_path = state_file_path(work_dir)
+    if st_path.exists() or is_symlink_or_reparse(st_path):
+        cur_state = load_direct_sync_state(st_path)
+        for pub_st_item in cur_state.get("held_security_reviews") or []:
+            if (
+                isinstance(pub_st_item, dict)
+                and pub_st_item.get("hold_id") == cleaned
+                and bool(pub_st_item.get("dismissed", False))
+            ):
+                raise ValueError(
+                    f"Held review {cleaned!r} was already dismissed and cannot be published."
+                )
     with _queues_lock(work_dir):
         existing = [req for req in _load_publish_held_queue_unlocked(work_dir) if req["hold_id"] != cleaned]
         entry: dict[str, Any] = {
@@ -550,6 +570,548 @@ def enqueue_publish_held(
         existing.append(entry)
         _save_publish_held_queue_unlocked(work_dir, existing)
         return entry
+
+
+def _load_dismiss_held_queue_unlocked(work_dir: Path) -> list[dict[str, Any]]:
+    qpath = dismiss_held_queue_path(work_dir)
+    if is_symlink_or_reparse(qpath) or not qpath.is_file():
+        return []
+    try:
+        raw = json.loads(qpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = raw.get("requests") if isinstance(raw, Mapping) else raw
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for d_item in items:
+        if not isinstance(d_item, Mapping):
+            continue
+        hold_id = str(d_item.get("hold_id") or "").strip()
+        if not hold_id or not HOLD_ID_RE.fullmatch(hold_id) or hold_id in seen:
+            continue
+        seen.add(hold_id)
+        result.append(
+            {
+                "hold_id": hold_id,
+                "delete_bundle": bool(d_item.get("delete_bundle", False)),
+                "reason": str(d_item.get("reason") or "").strip()[:800],
+                "requested_at": str(d_item.get("requested_at") or ""),
+            }
+        )
+    return result
+
+
+def _save_dismiss_held_queue_unlocked(
+    work_dir: Path,
+    requests: Sequence[Mapping[str, Any]],
+) -> None:
+    qpath = dismiss_held_queue_path(work_dir)
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for d_item in requests:
+        if not isinstance(d_item, Mapping):
+            continue
+        hold_id = str(d_item.get("hold_id") or "").strip()
+        if not hold_id or not HOLD_ID_RE.fullmatch(hold_id) or hold_id in seen:
+            continue
+        seen.add(hold_id)
+        normalized.append(
+            {
+                "hold_id": hold_id,
+                "delete_bundle": bool(d_item.get("delete_bundle", False)),
+                "reason": str(d_item.get("reason") or "").strip()[:800],
+                "requested_at": str(d_item.get("requested_at") or ""),
+            }
+        )
+    if not normalized:
+        if is_symlink_or_reparse(qpath):
+            raise OSError(f"Refusing to unlink symlink queue file: {qpath}")
+        try:
+            qpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    atomic_write_json(qpath, {"requests": normalized}, mode=0o600)
+
+
+def load_dismiss_held_queue(work_dir: Path) -> list[dict[str, Any]]:
+    """Load Priority-0a operator requests to dismiss held security reviews."""
+    with _queues_lock(work_dir):
+        return _load_dismiss_held_queue_unlocked(work_dir)
+
+
+def save_dismiss_held_queue(
+    work_dir: Path,
+    requests: Sequence[Mapping[str, Any]],
+) -> None:
+    """Atomically persist the Priority-0a dismiss-held queue (removing file when empty)."""
+    with _queues_lock(work_dir):
+        _save_dismiss_held_queue_unlocked(work_dir, requests)
+
+
+def _load_cli_held_reviews_readonly(work_dir: Path) -> dict[str, dict[str, Any]]:
+    """Read cli_held_reviews.json strictly read-only without acquiring locks or mutating files."""
+    cli_path = Path(work_dir) / "cli_held_reviews.json"
+    if is_symlink_or_reparse(cli_path):
+        raise ValueError(f"Refusing symlink cli_held_reviews.json at {cli_path}")
+    if not cli_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cli_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.isdigit() or not isinstance(val, Mapping):
+            continue
+        cleaned[key] = {
+            "pr_number": int(key),
+            "head_sha": str(val.get("head_sha") or "").strip(),
+            "hold_id": str(val.get("hold_id") or "").strip(),
+            "created_at_utc": str(val.get("created_at_utc") or "").strip(),
+        }
+    return cleaned
+
+
+def enqueue_dismiss_held(
+    work_dir: Path,
+    hold_id: str,
+    *,
+    delete_bundle: bool = False,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Validate `hold_id` existence and unpublished status, enqueue Priority-0a dismissal, and cancel pending publish."""
+    cleaned = str(hold_id or "").strip()
+    if not HOLD_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid hold_id {hold_id!r}.")
+
+    bundle: dict[str, Any] | None = None
+    try:
+        bundle = load_private_repro_bundle(work_dir, cleaned)
+    except FileNotFoundError:
+        bundle = None
+
+    state_entry: dict[str, Any] | None = None
+    st_path = state_file_path(work_dir)
+    if st_path.exists() or is_symlink_or_reparse(st_path):
+        cur_state = load_direct_sync_state(st_path)
+        for st_item in cur_state.get("held_security_reviews") or []:
+            if isinstance(st_item, dict) and st_item.get("hold_id") == cleaned:
+                state_entry = st_item
+                break
+
+    cli_entry: dict[str, Any] | None = None
+    cli_held_map = _load_cli_held_reviews_readonly(work_dir)
+    for cli_rec in cli_held_map.values():
+        if cli_rec.get("hold_id") == cleaned:
+            cli_entry = cli_rec
+            break
+
+    if bundle is None and state_entry is None and cli_entry is None:
+        raise FileNotFoundError(
+            f"Held review {cleaned!r} not found in private_repros or direct_sync_state.json."
+        )
+
+    if (bundle is not None and bool(bundle.get("published", False))) or (
+        state_entry is not None and bool(state_entry.get("published", False))
+    ):
+        raise ValueError(
+            f"Held review {cleaned!r} was already published and cannot be dismissed."
+        )
+
+    clean_reason = str(reason or "").strip()[:800]
+    with _queues_lock(work_dir):
+        existing = [
+            req
+            for req in _load_dismiss_held_queue_unlocked(work_dir)
+            if req["hold_id"] != cleaned
+        ]
+        entry: dict[str, Any] = {
+            "hold_id": cleaned,
+            "delete_bundle": bool(delete_bundle),
+            "reason": clean_reason,
+            "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        existing.append(entry)
+        _save_dismiss_held_queue_unlocked(work_dir, existing)
+
+        pub_queue = _load_publish_held_queue_unlocked(work_dir)
+        filtered_pub = [req for req in pub_queue if req["hold_id"] != cleaned]
+        if len(filtered_pub) != len(pub_queue):
+            _save_publish_held_queue_unlocked(work_dir, filtered_pub)
+        return entry
+
+
+def cancel_manual_rereview(
+    work_dir: Path,
+    pr_number: int | None = None,
+    *,
+    cancel_all: bool = False,
+) -> tuple[list[int], list[int]]:
+    """Immediately remove one PR or all PRs from manual_rereview_queue.json under queues.lock.
+
+    Returns (removed_prs, remaining_prs).
+    """
+    if cancel_all and pr_number is not None:
+        raise ValueError("Specify either pr_number or cancel_all=True, not both.")
+    if not cancel_all:
+        if (
+            pr_number is None
+            or isinstance(pr_number, bool)
+            or not isinstance(pr_number, int)
+            or pr_number <= 0
+        ):
+            raise ValueError(f"pr_number must be a positive integer (got {pr_number!r}).")
+
+    with _queues_lock(work_dir):
+        existing = _load_manual_rereview_queue_unlocked(work_dir)
+        if cancel_all:
+            removed = [int(req["pr_number"]) for req in existing]
+            remaining_entries: list[dict[str, Any]] = []
+        else:
+            removed = [
+                int(req["pr_number"])
+                for req in existing
+                if int(req["pr_number"]) == pr_number
+            ]
+            remaining_entries = [
+                req for req in existing if int(req["pr_number"]) != pr_number
+            ]
+        if removed:
+            _save_manual_rereview_queue_unlocked(work_dir, remaining_entries)
+        remaining = [int(req["pr_number"]) for req in remaining_entries]
+        return removed, remaining
+
+
+def collect_held_and_queues_snapshot(
+    work_dir: Path,
+    *,
+    include_all: bool = False,
+) -> dict[str, Any]:
+    """Read-only inspection of active/historical security holds and pending operator queues."""
+    base_work = Path(work_dir)
+    if is_symlink_or_reparse(base_work):
+        raise ValueError(f"Refusing symlink work_dir: {base_work}")
+
+    st_path = state_file_path(base_work)
+    state_data: dict[str, Any]
+    if st_path.exists() or is_symlink_or_reparse(st_path):
+        state_data = load_direct_sync_state(st_path)
+    else:
+        state_data = {
+            "held_security_reviews": [],
+            "pr_reviews": {},
+        }
+
+    cli_held_map = _load_cli_held_reviews_readonly(base_work)
+    dismiss_queue = _load_dismiss_held_queue_unlocked(base_work)
+    publish_queue = _load_publish_held_queue_unlocked(base_work)
+    manual_queue = _load_manual_rereview_queue_unlocked(base_work)
+
+    pending_dismiss_ids = {str(d_req["hold_id"]) for d_req in dismiss_queue}
+    pending_publish_ids = {str(p_req["hold_id"]) for p_req in publish_queue}
+
+    merged: dict[str, dict[str, Any]] = {}
+
+    def _ensure_record(hid: str) -> dict[str, Any]:
+        rec = merged.get(hid)
+        if rec is None:
+            rec = {
+                "hold_id": hid,
+                "status": "active",
+                "source_kind": "",
+                "pr_number": None,
+                "head_sha": "",
+                "created_at_utc": "",
+                "title": "",
+                "security_hold_reason": "",
+                "published": False,
+                "published_at_utc": "",
+                "dismissed": False,
+                "dismissed_at_utc": "",
+                "dismiss_reason": "",
+                "post_review_completed": False,
+                "post_review_report_path": "",
+                "bundle_exists": False,
+                "in_state": False,
+                "in_cli_held": False,
+                "pending_action": "",
+            }
+            merged[hid] = rec
+        return rec
+
+    for st_hold in state_data.get("held_security_reviews") or []:
+        if not isinstance(st_hold, Mapping):
+            continue
+        hid = str(st_hold.get("hold_id") or "").strip()
+        if not hid or not HOLD_ID_RE.fullmatch(hid):
+            continue
+        rec = _ensure_record(hid)
+        rec["in_state"] = True
+        rec["source_kind"] = str(st_hold.get("source_kind") or rec["source_kind"])
+        raw_pr = st_hold.get("pr_number")
+        if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
+            rec["pr_number"] = raw_pr
+        rec["head_sha"] = str(st_hold.get("head_sha") or rec["head_sha"])
+        rec["created_at_utc"] = str(st_hold.get("created_at_utc") or rec["created_at_utc"])
+        rec["title"] = str(st_hold.get("title") or rec["title"])
+        rec["security_hold_reason"] = str(
+            st_hold.get("security_hold_reason") or rec["security_hold_reason"]
+        )
+        if bool(st_hold.get("published", False)):
+            rec["published"] = True
+            rec["published_at_utc"] = str(
+                st_hold.get("published_at_utc") or rec["published_at_utc"]
+            )
+        if bool(st_hold.get("dismissed", False)):
+            rec["dismissed"] = True
+            rec["dismissed_at_utc"] = str(
+                st_hold.get("dismissed_at_utc") or rec["dismissed_at_utc"]
+            )
+            rec["dismiss_reason"] = str(
+                st_hold.get("dismiss_reason") or rec["dismiss_reason"]
+            )
+
+    repros_dir = base_work / "private_repros"
+    if is_symlink_or_reparse(repros_dir):
+        raise ValueError(f"Refusing symlink private_repros directory: {repros_dir}")
+    if repros_dir.is_dir():
+        resolved_repros = repros_dir.resolve()
+        try:
+            repro_children = sorted(repros_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            repro_children = []
+        for child in repro_children:
+            if not child.name.endswith(".json"):
+                continue
+            stem = child.name[:-5]
+            if not HOLD_ID_RE.fullmatch(stem):
+                continue
+            if is_symlink_or_reparse(child) or not child.is_file():
+                continue
+            try:
+                if not child.resolve().is_relative_to(resolved_repros):
+                    continue
+                b_raw = json.loads(child.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(b_raw, Mapping):
+                continue
+            rec = _ensure_record(stem)
+            rec["bundle_exists"] = True
+            if not rec["source_kind"]:
+                rec["source_kind"] = str(b_raw.get("source_kind") or "")
+            if rec["pr_number"] is None:
+                b_pr = b_raw.get("pr_number")
+                if isinstance(b_pr, int) and not isinstance(b_pr, bool) and b_pr > 0:
+                    rec["pr_number"] = b_pr
+            if not rec["head_sha"]:
+                rec["head_sha"] = str(b_raw.get("head_sha") or "")
+            if not rec["created_at_utc"]:
+                rec["created_at_utc"] = str(b_raw.get("created_at_utc") or "")
+            if not rec["title"]:
+                rec["title"] = str(b_raw.get("title") or "")[:300]
+            if not rec["security_hold_reason"]:
+                b_reasons = b_raw.get("security_hold_reasons")
+                if isinstance(b_reasons, list):
+                    rec["security_hold_reason"] = "; ".join(
+                        str(r).strip() for r in b_reasons if isinstance(r, str) and str(r).strip()
+                    )[:800]
+            if bool(b_raw.get("published", False)):
+                rec["published"] = True
+                if not rec["published_at_utc"]:
+                    rec["published_at_utc"] = str(b_raw.get("published_at_utc") or "")
+            if bool(b_raw.get("dismissed", False)):
+                rec["dismissed"] = True
+                if not rec["dismissed_at_utc"]:
+                    rec["dismissed_at_utc"] = str(b_raw.get("dismissed_at_utc") or "")
+                if not rec["dismiss_reason"]:
+                    rec["dismiss_reason"] = str(b_raw.get("dismiss_reason") or "")[:800]
+            if bool(b_raw.get("post_review_completed", False)):
+                rec["post_review_completed"] = True
+            b_qa_path = str(b_raw.get("post_review_report_path") or "").strip()
+            if b_qa_path:
+                rec["post_review_report_path"] = b_qa_path
+
+    cli_held_prs: list[int] = []
+    for cli_key, cli_val in cli_held_map.items():
+        cli_pr = int(cli_key)
+        cli_held_prs.append(cli_pr)
+        cli_hid = str(cli_val.get("hold_id") or "").strip()
+        if cli_hid and HOLD_ID_RE.fullmatch(cli_hid):
+            rec = _ensure_record(cli_hid)
+            rec["in_cli_held"] = True
+            if rec["pr_number"] is None:
+                rec["pr_number"] = cli_pr
+            if not rec["head_sha"]:
+                rec["head_sha"] = str(cli_val.get("head_sha") or "")
+            if not rec["created_at_utc"]:
+                rec["created_at_utc"] = str(cli_val.get("created_at_utc") or "")
+            if not rec["source_kind"]:
+                rec["source_kind"] = "cli_review_pr"
+    cli_held_prs.sort()
+
+    all_holds: list[dict[str, Any]] = []
+    for hid, rec in merged.items():
+        if rec["published"]:
+            rec["status"] = "published"
+        elif rec["dismissed"]:
+            rec["status"] = "dismissed"
+        else:
+            rec["status"] = "active"
+        if hid in pending_dismiss_ids:
+            rec["pending_action"] = "dismiss"
+        elif hid in pending_publish_ids:
+            rec["pending_action"] = "publish"
+        all_holds.append(rec)
+
+    all_holds.sort(
+        key=lambda r: (str(r.get("created_at_utc") or ""), str(r.get("hold_id") or "")),
+        reverse=True,
+    )
+    active_holds = [h for h in all_holds if h["status"] == "active"]
+    shown_holds = all_holds if include_all else active_holds
+
+    pr_reviews_map = state_data.get("pr_reviews")
+    pr_hold_flags: list[int] = []
+    if isinstance(pr_reviews_map, Mapping):
+        for pr_k, pr_v in pr_reviews_map.items():
+            if (
+                isinstance(pr_k, str)
+                and pr_k.isdigit()
+                and isinstance(pr_v, Mapping)
+                and bool(pr_v.get("security_hold", False))
+            ):
+                pr_hold_flags.append(int(pr_k))
+    pr_hold_flags.sort()
+
+    return {
+        "holds": shown_holds,
+        "active_holds_count": len(active_holds),
+        "total_holds_count": len(all_holds),
+        "pr_security_hold_flags": pr_hold_flags,
+        "cli_held_prs": cli_held_prs,
+        "queues": {
+            "dismiss_held": dismiss_queue,
+            "publish_held": publish_queue,
+            "manual_rereview": manual_queue,
+        },
+    }
+
+
+def format_held_and_queues_report(
+    snapshot: Mapping[str, Any],
+    *,
+    include_all: bool = False,
+) -> str:
+    """Format a read-only snapshot of security holds and operator queues as plain text."""
+    holds = snapshot.get("holds")
+    hold_items = list(holds) if isinstance(holds, list) else []
+    active_cnt = int(snapshot.get("active_holds_count") or 0)
+    total_cnt = int(snapshot.get("total_holds_count") or 0)
+    scope_label = "all" if include_all else "active"
+
+    lines: list[str] = [
+        f"Held Security Reviews ({scope_label}: {len(hold_items)}; active={active_cnt}, total={total_cnt}):",
+    ]
+    if not hold_items:
+        lines.append("  (none)")
+    else:
+        for h_rec in hold_items:
+            if not isinstance(h_rec, Mapping):
+                continue
+            hid = str(h_rec.get("hold_id") or "")
+            status = str(h_rec.get("status") or "active")
+            pr_num = h_rec.get("pr_number")
+            head_sha = str(h_rec.get("head_sha") or "")
+            ref_str = (
+                f"PR #{pr_num}"
+                if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
+                else (f"commit {head_sha[:12]}" if head_sha else "N/A")
+            )
+            src_kind = str(h_rec.get("source_kind") or "unknown")
+            qa_done = "yes" if bool(h_rec.get("post_review_completed", False)) else "no"
+            pending = str(h_rec.get("pending_action") or "")
+            pending_part = f" | pending={pending}" if pending else ""
+            bundle_part = "" if bool(h_rec.get("bundle_exists", False)) else " | bundle=missing"
+            title_txt = str(h_rec.get("title") or "").strip()
+            lines.append(
+                f"  - {hid} [{status}] | {ref_str} | {src_kind} | post_review_qa={qa_done}"
+                f"{pending_part}{bundle_part}"
+            )
+            if title_txt:
+                lines.append(f"      title: {title_txt}")
+            reason_txt = str(h_rec.get("security_hold_reason") or "").strip()
+            if reason_txt:
+                lines.append(f"      reason: {reason_txt}")
+            dismiss_txt = str(h_rec.get("dismiss_reason") or "").strip()
+            if dismiss_txt:
+                lines.append(f"      dismiss_reason: {dismiss_txt}")
+
+    pr_flags = snapshot.get("pr_security_hold_flags")
+    if isinstance(pr_flags, list) and pr_flags:
+        lines.append(
+            "Active PR security_hold flags (direct_sync_state.json): "
+            + ", ".join(f"#{n}" for n in pr_flags)
+        )
+    cli_prs = snapshot.get("cli_held_prs")
+    if isinstance(cli_prs, list) and cli_prs:
+        lines.append(
+            "Active CLI held PRs (cli_held_reviews.json): "
+            + ", ".join(f"#{n}" for n in cli_prs)
+        )
+
+    queues = _as_mapping(snapshot.get("queues"))
+    dismiss_q = _as_list(queues.get("dismiss_held"))
+    publish_q = _as_list(queues.get("publish_held"))
+    manual_q = _as_list(queues.get("manual_rereview"))
+
+    lines.append("")
+    lines.append("Pending Operator Queues:")
+    if dismiss_q:
+        d_bits = [
+            f"{d.get('hold_id')} (delete_bundle={bool(d.get('delete_bundle', False))})"
+            for d in dismiss_q
+            if isinstance(d, Mapping)
+        ]
+        lines.append(f"  - dismiss_held ({len(d_bits)}): " + ", ".join(d_bits))
+    else:
+        lines.append("  - dismiss_held (0): (empty)")
+
+    if publish_q:
+        p_bits = [
+            f"{p.get('hold_id')} (include_repro={bool(p.get('include_repro', False))})"
+            for p in publish_q
+            if isinstance(p, Mapping)
+        ]
+        lines.append(f"  - publish_held ({len(p_bits)}): " + ", ".join(p_bits))
+    else:
+        lines.append("  - publish_held (0): (empty)")
+
+    if manual_q:
+        m_bits: list[str] = []
+        for m_item in manual_q:
+            if not isinstance(m_item, Mapping):
+                continue
+            sha_part = (
+                f", head={str(m_item['head_sha'])[:12]}"
+                if str(m_item.get("head_sha") or "").strip()
+                else ""
+            )
+            m_bits.append(
+                f"PR #{m_item.get('pr_number')} "
+                f"(dynamic={bool(m_item.get('allow_dynamic', True))}, "
+                f"allow_security_publish={bool(m_item.get('allow_security_publish', False))}{sha_part})"
+            )
+        lines.append(f"  - manual_rereview ({len(m_bits)}): " + ", ".join(m_bits))
+    else:
+        lines.append("  - manual_rereview (0): (empty)")
+
+    return "\n".join(lines) + "\n"
 
 
 def pending_audits_dir(work_dir: Path) -> Path:
@@ -802,6 +1364,9 @@ def _normalize_held_security_reviews(raw_list: Any) -> list[dict[str, Any]]:
                 "private_repro_path": str(item.get("private_repro_path") or "").strip(),
                 "published": bool(item.get("published", False)),
                 "published_at_utc": str(item.get("published_at_utc") or "").strip(),
+                "dismissed": bool(item.get("dismissed", False)),
+                "dismissed_at_utc": str(item.get("dismissed_at_utc") or "").strip(),
+                "dismiss_reason": str(item.get("dismiss_reason") or "").strip()[:800],
             }
         )
     return cleaned
@@ -1266,7 +1831,7 @@ def _has_active_security_hold(
     pr_number: int | None = None,
     upstream_sha: str = "",
 ) -> bool:
-    """Return True if an active (unpublished) security hold covers pr_number or upstream_sha."""
+    """Return True if an active (unpublished and undismissed) security hold covers pr_number or upstream_sha."""
     valid_pr = (
         isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0
     )
@@ -1282,7 +1847,7 @@ def _has_active_security_hold(
         for item in held_list:
             if not isinstance(item, Mapping):
                 continue
-            if bool(item.get("published", False)):
+            if bool(item.get("published", False)) or bool(item.get("dismissed", False)):
                 continue
             if valid_pr:
                 item_pr = item.get("pr_number")
@@ -3986,8 +4551,9 @@ def _handle_security_hold(
     notifier: DiscordWebhookNotifier | None,
     secrets: Sequence[str],
     target_repo: str = "",
+    dry_run: bool = False,
 ) -> tuple[int, int, str, Path]:
-    """Fail-closed responsible-disclosure hold: persist private bundle, record state, alert Discord."""
+    """Fail-closed responsible-disclosure hold: persist private bundle, record state, alert Discord, run QA."""
     hold_id = generate_hold_id(pr_number=pr_number, head_sha=head_sha)
     effective_secrets = _collect_post_review_secrets(cfg, secrets, notifier=notifier)
 
@@ -4048,6 +4614,9 @@ def _handle_security_hold(
             "private_repro_path": str(bundle_md_path),
             "published": False,
             "published_at_utc": "",
+            "dismissed": False,
+            "dismissed_at_utc": "",
+            "dismiss_reason": "",
         }
     )
     state["held_security_reviews"] = held_list
@@ -4058,7 +4627,7 @@ def _handle_security_hold(
     _log_info(
         f"[SECURITY HOLD] Held {source_kind} ({ref_label}) from public GitHub: {reason_summary}. "
         f"Saved private bundle to {bundle_md_path}. "
-        f"Release via: queue-publish-held {hold_id}",
+        f"Release via: queue-publish-held {hold_id} (or dismiss via: queue-dismiss-held {hold_id})",
         effective_secrets,
     )
 
@@ -4086,6 +4655,34 @@ def _handle_security_hold(
         webhook_url_override=override_url,
         extra_secrets=effective_secrets,
     )
+
+    post_report = _run_post_review_after_publish(
+        cfg,
+        posted_review=result.final_markdown,
+        pr_url=url,
+        pr_number=eff_pr,
+        title=title,
+        head_sha=head_sha,
+        action="held",
+        mode=source_kind,
+        pipeline_result=result,
+        dynamic_result=result.dynamic_result,
+        notifier=target_notifier,
+        dry_run=dry_run,
+        secrets=effective_secrets,
+    )
+    if post_report is not None and bool(post_report.ok):
+        try:
+            _mark_private_repro_bundle_post_reviewed(
+                cfg.repository.work_dir,
+                hold_id,
+                post_report.report_path,
+            )
+        except Exception as exc:
+            _log_err(
+                f"[SECURITY HOLD] Failed to update post_review_completed on {hold_id}: {_format_exc(exc)}",
+                effective_secrets,
+            )
     return daily_count, processed_new, hold_id, bundle_md_path
 
 
@@ -4189,23 +4786,330 @@ def _compose_held_publish_markdown(
     return _truncate_markdown_balanced(full, max_comment_chars, notice=notice)
 
 
+def _validate_private_repro_bundle_json_path(work_dir: Path, hold_id: str) -> Path:
+    """Validate hold_id and ensure work_dir/private_repros/<hold_id>.json has no symlinks/reparse points."""
+    if not isinstance(hold_id, str) or not HOLD_ID_RE.fullmatch(hold_id):
+        raise ValueError(f"Invalid hold_id: {hold_id!r}")
+    base_work = Path(work_dir)
+    if is_symlink_or_reparse(base_work):
+        raise ValueError(f"Refusing symlink work_dir: {base_work}")
+    out_dir = base_work / "private_repros"
+    if is_symlink_or_reparse(out_dir):
+        raise ValueError(f"Refusing symlink private_repros directory: {out_dir}")
+    json_path = out_dir / f"{hold_id}.json"
+    if is_symlink_or_reparse(json_path):
+        raise ValueError(f"Refusing symlink private repro bundle: {json_path}")
+    return json_path
+
+
 def _mark_private_repro_bundle_published(
     work_dir: Path,
     hold_id: str,
     published_at_utc: str,
 ) -> None:
+    json_path = _validate_private_repro_bundle_json_path(work_dir, hold_id)
     bundle = load_private_repro_bundle(work_dir, hold_id)
     bundle["published"] = True
     bundle["published_at_utc"] = published_at_utc
-    out_dir = Path(work_dir) / "private_repros"
-    json_path = out_dir / f"{hold_id}.json"
-    if is_symlink_or_reparse(json_path):
-        raise ValueError(f"Refusing symlink private repro bundle: {json_path}")
     atomic_write_json(json_path, bundle, mode=0o600, ensure_ascii=False)
 
 
-def _clear_cli_held_review_if_present(work_dir: Path, pr_number: int) -> None:
+def _mark_private_repro_bundle_post_reviewed(
+    work_dir: Path,
+    hold_id: str,
+    report_path: Path | None,
+) -> None:
+    """Atomically record post_review_completed=True and report path in <HOLD_ID>.json (symlink-safe)."""
+    json_path = _validate_private_repro_bundle_json_path(work_dir, hold_id)
+    bundle = load_private_repro_bundle(work_dir, hold_id)
+    bundle["post_review_completed"] = True
+    if isinstance(report_path, (Path, str)) and str(report_path).strip():
+        bundle["post_review_report_path"] = str(report_path)
+    else:
+        bundle["post_review_report_path"] = str(bundle.get("post_review_report_path") or "")
+    atomic_write_json(json_path, bundle, mode=0o600, ensure_ascii=False)
+
+
+def _mark_private_repro_bundle_dismissed(
+    work_dir: Path,
+    hold_id: str,
+    dismissed_at_utc: str,
+    reason: str,
+) -> None:
+    """Atomically mark <HOLD_ID>.json as dismissed when present (rejects symlinks)."""
+    json_path = _validate_private_repro_bundle_json_path(work_dir, hold_id)
+    bundle = load_private_repro_bundle(work_dir, hold_id)
+    if bool(bundle.get("published", False)):
+        raise ValueError(f"Held bundle {hold_id} is already published and cannot be dismissed.")
+    already_dismissed = bool(bundle.get("dismissed", False))
+    existing_ts = str(bundle.get("dismissed_at_utc") or "").strip()
+    bundle["dismissed"] = True
+    bundle["dismissed_at_utc"] = existing_ts if (already_dismissed and existing_ts) else dismissed_at_utc
+    clean_reason = str(reason or "").strip()[:800]
+    if clean_reason or not str(bundle.get("dismiss_reason") or "").strip():
+        bundle["dismiss_reason"] = clean_reason
+    atomic_write_json(json_path, bundle, mode=0o600, ensure_ascii=False)
+
+
+def _delete_private_repro_bundle_files(work_dir: Path, hold_id: str) -> None:
+    """Safely delete <HOLD_ID>.json and <HOLD_ID>.md, refusing any symlinks or path escapes."""
+    if not isinstance(hold_id, str) or not HOLD_ID_RE.fullmatch(hold_id):
+        raise ValueError(f"Invalid hold_id: {hold_id!r}")
+    base_work = Path(work_dir)
+    if is_symlink_or_reparse(base_work):
+        raise ValueError(f"Refusing symlink work_dir: {base_work}")
+    out_dir = base_work / "private_repros"
+    if is_symlink_or_reparse(out_dir):
+        raise ValueError(f"Refusing symlink private_repros directory: {out_dir}")
+    if not out_dir.exists():
+        return
+    resolved_dir = out_dir.resolve()
+    targets = (out_dir / f"{hold_id}.json", out_dir / f"{hold_id}.md")
+    for candidate in targets:
+        if is_symlink_or_reparse(candidate):
+            raise ValueError(f"Refusing to delete symlink private repro file: {candidate}")
+        if candidate.exists():
+            resolved_target = candidate.resolve()
+            if not resolved_target.is_relative_to(resolved_dir):
+                raise ValueError(f"Private repro path escapes directory: {candidate}")
+            if not candidate.is_file():
+                raise ValueError(f"Refusing to delete non-file private repro path: {candidate}")
+    for candidate in targets:
+        if candidate.exists():
+            candidate.unlink()
+
+
+def _has_other_active_hold_for_pr(
+    state: Mapping[str, Any],
+    pr_number: int,
+    *,
+    exclude_hold_id: str,
+    cli_held_map: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bool:
+    """Return True if any other active (unpublished & undismissed) hold exists for pr_number."""
+    for h_rec in state.get("held_security_reviews") or []:
+        if not isinstance(h_rec, Mapping):
+            continue
+        hid = str(h_rec.get("hold_id") or "").strip()
+        if not hid or hid == exclude_hold_id:
+            continue
+        if bool(h_rec.get("published", False)) or bool(h_rec.get("dismissed", False)):
+            continue
+        rec_pr = h_rec.get("pr_number")
+        if isinstance(rec_pr, int) and not isinstance(rec_pr, bool) and rec_pr == pr_number:
+            return True
+    if cli_held_map is not None:
+        cli_rec = cli_held_map.get(str(pr_number))
+        if isinstance(cli_rec, Mapping):
+            cli_hid = str(cli_rec.get("hold_id") or "").strip()
+            if cli_hid and cli_hid != exclude_hold_id:
+                return True
+    return False
+
+
+def _execute_dismiss_held_queue(
+    cfg: BotConfig,
+    *,
+    dismiss_held_requests: Sequence[Mapping[str, Any]],
+    state: dict[str, Any],
+    state_path: Path,
+    dry_run: bool,
+    secrets: Sequence[str],
+) -> tuple[bool, set[str]]:
+    """Process Priority-0a operator requests to dismiss held security reviews without publishing.
+
+    Returns (all_ok, dismissed_hold_ids).
+    """
+    all_ok = True
+    completed_or_dropped: set[str] = set()
+    dismissed_ids: set[str] = set()
+
+    for d_req in dismiss_held_requests:
+        hold_id = str(d_req.get("hold_id") or "").strip()
+        delete_bundle = bool(d_req.get("delete_bundle", False))
+        reason = str(d_req.get("reason") or "").strip()[:800]
+        if not HOLD_ID_RE.fullmatch(hold_id):
+            _log_err(
+                f"[P0 dismiss-held] Invalid hold_id {hold_id!r}; dropping from queue.",
+                secrets,
+            )
+            completed_or_dropped.add(hold_id)
+            all_ok = False
+            continue
+
+        if dry_run:
+            _log_info(
+                f"[dry-run] [P0 dismiss-held] Would dismiss {hold_id} "
+                f"(delete_bundle={delete_bundle}, reason={reason!r}).",
+                secrets,
+            )
+            continue
+
+        try:
+            bundle: dict[str, Any] | None = None
+            try:
+                bundle = load_private_repro_bundle(cfg.repository.work_dir, hold_id)
+            except FileNotFoundError:
+                bundle = None
+
+            held_entries = list(state.get("held_security_reviews") or [])
+            matched_state_items = [
+                h_entry
+                for h_entry in held_entries
+                if isinstance(h_entry, dict) and str(h_entry.get("hold_id") or "").strip() == hold_id
+            ]
+            already_published = (bundle is not None and bool(bundle.get("published", False))) or any(
+                bool(m_item.get("published", False)) for m_item in matched_state_items
+            )
+            if already_published:
+                _log_err(
+                    f"[P0 dismiss-held] Held review {hold_id} was already published; "
+                    f"refusing dismissal and dropping from queue.",
+                    secrets,
+                )
+                completed_or_dropped.add(hold_id)
+                all_ok = False
+                continue
+
+            cli_held_map = _load_cli_held_reviews_readonly(cfg.repository.work_dir)
+            matched_cli_prs = [
+                int(cli_rec["pr_number"])
+                for cli_rec in cli_held_map.values()
+                if str(cli_rec.get("hold_id") or "").strip() == hold_id
+            ]
+
+            if bundle is None and not matched_state_items and not matched_cli_prs:
+                _unpin_held_commit(cfg.repository.clone_dir, hold_id)
+                _log_err(
+                    f"[P0 dismiss-held] Held review {hold_id} not found in private_repros, "
+                    f"direct_sync_state.json, or cli_held_reviews.json; dropping from queue.",
+                    secrets,
+                )
+                completed_or_dropped.add(hold_id)
+                all_ok = False
+                continue
+
+            pr_nums: set[int] = set(matched_cli_prs)
+            for m_item in matched_state_items:
+                raw_pr = m_item.get("pr_number")
+                if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
+                    pr_nums.add(raw_pr)
+            if bundle is not None:
+                b_meta = _as_mapping(bundle.get("publish_metadata"))
+                for raw_pr in (bundle.get("pr_number"), b_meta.get("pr_number")):
+                    if isinstance(raw_pr, int) and not isinstance(raw_pr, bool) and raw_pr > 0:
+                        pr_nums.add(raw_pr)
+
+            dismissed_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            if delete_bundle:
+                _delete_private_repro_bundle_files(cfg.repository.work_dir, hold_id)
+            else:
+                try:
+                    _mark_private_repro_bundle_dismissed(
+                        cfg.repository.work_dir,
+                        hold_id,
+                        dismissed_at_utc,
+                        reason,
+                    )
+                except FileNotFoundError:
+                    pass
+
+            for m_item in matched_state_items:
+                was_dismissed = bool(m_item.get("dismissed", False))
+                existing_dismiss_ts = str(m_item.get("dismissed_at_utc") or "").strip()
+                m_item["dismissed"] = True
+                m_item["dismissed_at_utc"] = (
+                    existing_dismiss_ts if (was_dismissed and existing_dismiss_ts) else dismissed_at_utc
+                )
+                if reason or not m_item.get("dismiss_reason"):
+                    m_item["dismiss_reason"] = reason
+            state["held_security_reviews"] = held_entries
+
+            pr_reviews_map = _normalize_pr_reviews(state.get("pr_reviews"))
+            pr_reviews_changed = False
+            for pr_num in sorted(pr_nums):
+                _clear_cli_held_review_if_present(
+                    cfg.repository.work_dir,
+                    pr_num,
+                    hold_id=hold_id,
+                    allow_empty_hold_id=False,
+                )
+                if not _has_other_active_hold_for_pr(
+                    state,
+                    pr_num,
+                    exclude_hold_id=hold_id,
+                    cli_held_map=cli_held_map,
+                ):
+                    pr_key = str(pr_num)
+                    if pr_key in pr_reviews_map and "security_hold" in pr_reviews_map[pr_key]:
+                        updated_rec = dict(pr_reviews_map[pr_key])
+                        updated_rec.pop("security_hold", None)
+                        pr_reviews_map[pr_key] = updated_rec
+                        pr_reviews_changed = True
+                    _clear_cli_held_review_if_present(
+                        cfg.repository.work_dir,
+                        pr_num,
+                        hold_id=hold_id,
+                        allow_empty_hold_id=True,
+                    )
+            if pr_reviews_changed:
+                state["pr_reviews"] = pr_reviews_map
+
+            _unpin_held_commit(cfg.repository.clone_dir, hold_id)
+            save_direct_sync_state(state_path, state)
+            completed_or_dropped.add(hold_id)
+            dismissed_ids.add(hold_id)
+
+            pr_note = (
+                f" (PR {', '.join(f'#{n}' for n in sorted(pr_nums))})" if pr_nums else ""
+            )
+            reason_note = f" — {reason}" if reason else ""
+            _log_info(
+                f"[P0 dismiss-held] Dismissed held review {hold_id}{pr_note} "
+                f"(delete_bundle={delete_bundle}){reason_note}.",
+                secrets,
+            )
+        except Exception as exc:
+            _log_err(
+                f"[P0 dismiss-held] Failed to dismiss held review {hold_id}: {_format_exc(exc)}",
+                secrets,
+            )
+            all_ok = False
+            continue
+
+    if not dry_run and completed_or_dropped:
+        with _queues_lock(cfg.repository.work_dir):
+            latest_dismiss = _load_dismiss_held_queue_unlocked(cfg.repository.work_dir)
+            still_dismiss = [
+                d_entry
+                for d_entry in latest_dismiss
+                if str(d_entry["hold_id"]) not in completed_or_dropped
+            ]
+            _save_dismiss_held_queue_unlocked(cfg.repository.work_dir, still_dismiss)
+
+            if dismissed_ids:
+                latest_pub = _load_publish_held_queue_unlocked(cfg.repository.work_dir)
+                still_pub = [
+                    p_entry
+                    for p_entry in latest_pub
+                    if str(p_entry["hold_id"]) not in dismissed_ids
+                ]
+                if len(still_pub) != len(latest_pub):
+                    _save_publish_held_queue_unlocked(cfg.repository.work_dir, still_pub)
+
+    return all_ok, dismissed_ids
+
+
+def _clear_cli_held_review_if_present(
+    work_dir: Path,
+    pr_number: int,
+    *,
+    hold_id: str = "",
+    allow_empty_hold_id: bool = True,
+) -> None:
     cli_held_path = Path(work_dir) / "cli_held_reviews.json"
+    expected_hid = str(hold_id or "").strip()
     with _queues_lock(work_dir):
         if is_symlink_or_reparse(cli_held_path) or not cli_held_path.is_file():
             return
@@ -4215,6 +5119,18 @@ def _clear_cli_held_review_if_present(work_dir: Path, pr_number: int) -> None:
             return
         if not isinstance(raw, dict) or str(pr_number) not in raw:
             return
+        if expected_hid:
+            stored_rec = raw.get(str(pr_number))
+            stored_hid = (
+                str(stored_rec.get("hold_id") or "").strip()
+                if isinstance(stored_rec, Mapping)
+                else ""
+            )
+            if stored_hid:
+                if stored_hid != expected_hid:
+                    return
+            elif not allow_empty_hold_id:
+                return
         raw.pop(str(pr_number), None)
         if not raw:
             try:
@@ -4290,6 +5206,22 @@ def _execute_publish_held_queue(
                 secrets,
             )
             completed_or_dropped.add(hold_id)
+            continue
+
+        matched_state_dismissed = any(
+            isinstance(h_st, Mapping)
+            and str(h_st.get("hold_id") or "").strip() == hold_id
+            and bool(h_st.get("dismissed", False))
+            for h_st in (state.get("held_security_reviews") or [])
+        )
+        if bool(bundle.get("dismissed", False)) or matched_state_dismissed:
+            _log_err(
+                f"[P0 publish-held] Held bundle {hold_id} was already dismissed; "
+                f"refusing to publish and dropping from queue.",
+                secrets,
+            )
+            completed_or_dropped.add(hold_id)
+            all_ok = False
             continue
 
         source_kind = str(bundle.get("source_kind") or "").strip()
@@ -4583,10 +5515,29 @@ def _execute_publish_held_queue(
                     ignored_held = set(_normalize_auto_resolved_ignored_prs(state.get("auto_resolved_ignored_prs")))
                     ignored_held.add(str(pr_num))
                     state["auto_resolved_ignored_prs"] = _normalize_auto_resolved_ignored_prs(list(ignored_held))
+                pub_cli_held_auto = _load_cli_held_reviews_readonly(cfg.repository.work_dir)
+                _clear_cli_held_review_if_present(
+                    cfg.repository.work_dir,
+                    pr_num,
+                    hold_id=hold_id,
+                    allow_empty_hold_id=False,
+                )
                 pr_reviews_auto = _normalize_pr_reviews(state.get("pr_reviews"))
                 if str(pr_num) in pr_reviews_auto:
                     rec_auto = dict(pr_reviews_auto[str(pr_num)])
-                    rec_auto.pop("security_hold", None)
+                    if not _has_other_active_hold_for_pr(
+                        state,
+                        pr_num,
+                        exclude_hold_id=hold_id,
+                        cli_held_map=pub_cli_held_auto,
+                    ):
+                        rec_auto.pop("security_hold", None)
+                        _clear_cli_held_review_if_present(
+                            cfg.repository.work_dir,
+                            pr_num,
+                            hold_id=hold_id,
+                            allow_empty_hold_id=True,
+                        )
                     rec_auto["last_head_sha"] = clean_push_sha
                     pr_reviews_auto[str(pr_num)] = rec_auto
                     state["pr_reviews"] = pr_reviews_auto
@@ -4645,7 +5596,12 @@ def _execute_publish_held_queue(
                         )
                         if add_lbls or rem_lbls:
                             cli_client.update_pr_labels(pr_num, add=add_lbls, remove=rem_lbls)
-                    _clear_cli_held_review_if_present(cfg.repository.work_dir, pr_num)
+                    _clear_cli_held_review_if_present(
+                        cfg.repository.work_dir,
+                        pr_num,
+                        hold_id=hold_id,
+                        allow_empty_hold_id=True,
+                    )
                     published_pr_url = str(
                         bundle.get("url") or f"https://github.com/{cli_repo}/pull/{pr_num}"
                     )
@@ -4677,17 +5633,35 @@ def _execute_publish_held_queue(
                         state=state,
                     )
 
+                    pub_cli_held_pr = _load_cli_held_reviews_readonly(cfg.repository.work_dir)
+                    _clear_cli_held_review_if_present(
+                        cfg.repository.work_dir,
+                        pr_num,
+                        hold_id=hold_id,
+                        allow_empty_hold_id=False,
+                    )
                     pr_reviews_map = _normalize_pr_reviews(state.get("pr_reviews"))
                     pr_key = str(pr_num)
                     existing_rec = dict(pr_reviews_map.get(pr_key) or {"count": 1, "last_head_sha": head_sha})
-                    existing_rec.pop("security_hold", None)
+                    if not _has_other_active_hold_for_pr(
+                        state,
+                        pr_num,
+                        exclude_hold_id=hold_id,
+                        cli_held_map=pub_cli_held_pr,
+                    ):
+                        existing_rec.pop("security_hold", None)
+                        _clear_cli_held_review_if_present(
+                            cfg.repository.work_dir,
+                            pr_num,
+                            hold_id=hold_id,
+                            allow_empty_hold_id=True,
+                        )
                     if head_sha:
                         existing_rec["last_head_sha"] = head_sha
                     if isinstance(posted_cid, int) and not isinstance(posted_cid, bool) and posted_cid > 0:
                         existing_rec["last_comment_id"] = posted_cid
                     pr_reviews_map[pr_key] = existing_rec
                     state["pr_reviews"] = pr_reviews_map
-                    _clear_cli_held_review_if_present(cfg.repository.work_dir, pr_num)
 
                 published_pr_num = pr_num
                 published_is_draft = bool(meta.get("is_draft", False))
@@ -4736,22 +5710,30 @@ def _execute_publish_held_queue(
             help_wanted=help_wanted,
             degraded=degraded,
         )
-        held_dynamic_result = deserialize_dynamic_summary(bundle.get("dynamic_summary"))
-        _run_post_review_after_publish(
-            cfg,
-            posted_review=post_review_body,
-            pr_url=published_pr_url,
-            pr_number=published_pr_num,
-            title=title_str,
-            head_sha=published_head_sha,
-            action=published_action,
-            mode=published_mode,
-            pipeline_result=None,
-            dynamic_result=held_dynamic_result,
-            notifier=notifier,
-            dry_run=dry_run,
-            secrets=secrets,
-        )
+        already_post_reviewed = bool(bundle.get("post_review_completed", False))
+        if already_post_reviewed and not include_repro:
+            _log_info(
+                f"[P0 publish-held] Skipping duplicate Post-Review QA for {hold_id} "
+                f"(already completed during security hold and include_repro=False).",
+                secrets,
+            )
+        else:
+            held_dynamic_result = deserialize_dynamic_summary(bundle.get("dynamic_summary"))
+            _run_post_review_after_publish(
+                cfg,
+                posted_review=post_review_body,
+                pr_url=published_pr_url,
+                pr_number=published_pr_num,
+                title=title_str,
+                head_sha=published_head_sha,
+                action=published_action,
+                mode=published_mode,
+                pipeline_result=None,
+                dynamic_result=held_dynamic_result,
+                notifier=notifier,
+                dry_run=dry_run,
+                secrets=secrets,
+            )
 
     if not dry_run and completed_or_dropped:
         with _queues_lock(cfg.repository.work_dir):
@@ -5768,6 +6750,7 @@ def _reconcile_auto_resolved_prs(
                 notifier=notifier,
                 secrets=secrets,
                 target_repo=ds.target_repo,
+                dry_run=dry_run,
             )
             continue
 
@@ -6985,6 +7968,7 @@ def _reconcile_pending_conflicts(
                 notifier=notifier,
                 secrets=secrets,
                 target_repo=ds.target_repo,
+                dry_run=dry_run,
             )
             continue
 
@@ -7174,6 +8158,7 @@ def run_direct_sync_cycle(
         _prune_expired_pending_audits(cfg.repository.work_dir)
 
     manual_requests = load_manual_rereview_queue(cfg.repository.work_dir)
+    dismiss_held_requests = load_dismiss_held_queue(cfg.repository.work_dir)
     publish_held_requests = load_publish_held_queue(cfg.repository.work_dir)
     daily = _normalize_daily_reviews(state.get("daily_reviews"))
     state["daily_reviews"] = daily
@@ -7183,6 +8168,7 @@ def run_direct_sync_cycle(
         daily_count >= ds.max_reviews_per_day
         and not has_pending
         and not manual_requests
+        and not dismiss_held_requests
         and not publish_held_requests
     ):
         _log_info(
@@ -7232,6 +8218,7 @@ def run_direct_sync_cycle(
         and not needs_auto_resolved_backfill
         and not has_pending_conflicts_to_check
         and not manual_requests
+        and not dismiss_held_requests
         and not publish_held_requests
         and (not pending_conflicts_map or dry_run)
     ):
@@ -7376,7 +8363,26 @@ def run_direct_sync_cycle(
 
     conflicts_changed = False
     try:
-        # --- Priority 0a: Operator-queued releases for held security reviews ---
+        # --- Priority 0a: Operator-queued dismissals for held security reviews ---
+        if dismiss_held_requests:
+            dismiss_ok, dismissed_ids = _execute_dismiss_held_queue(
+                cfg,
+                dismiss_held_requests=dismiss_held_requests,
+                state=state,
+                state_path=state_path,
+                dry_run=dry_run,
+                secrets=all_secrets,
+            )
+            if not dismiss_ok:
+                all_ok = False
+            if dismissed_ids and publish_held_requests:
+                publish_held_requests = [
+                    req
+                    for req in publish_held_requests
+                    if str(req.get("hold_id") or "").strip() not in dismissed_ids
+                ]
+
+        # --- Priority 0b: Operator-queued releases for held security reviews ---
         if publish_held_requests:
             held_ok, held_conflicts_changed = _execute_publish_held_queue(
                 cfg,
@@ -7684,6 +8690,7 @@ def run_direct_sync_cycle(
                         notifier=effective_notifier,
                         secrets=all_secrets,
                         target_repo=ds.target_repo,
+                        dry_run=dry_run,
                     )
                     continue
                 tok = _get_app_token()
@@ -7726,6 +8733,7 @@ def run_direct_sync_cycle(
                             isinstance(h_item, dict)
                             and h_item.get("pr_number") == pr_num
                             and not bool(h_item.get("published", False))
+                            and not bool(h_item.get("dismissed", False))
                         ):
                             h_item["published"] = True
                             h_item["published_at_utc"] = pub_ts
@@ -8508,6 +9516,7 @@ def run_direct_sync_cycle(
                         notifier=effective_notifier,
                         secrets=all_secrets,
                         target_repo=ds.target_repo,
+                        dry_run=dry_run,
                     )
                     continue
 
@@ -9003,6 +10012,7 @@ def run_direct_sync_cycle(
                             notifier=effective_notifier,
                             secrets=all_secrets,
                             target_repo=ds.target_repo,
+                            dry_run=dry_run,
                         )
                         continue
 
@@ -9535,10 +10545,16 @@ def rebase_direct_sync_pr(
 
 
 __all__ = [
+    "cancel_manual_rereview",
+    "collect_held_and_queues_snapshot",
+    "dismiss_held_queue_path",
+    "enqueue_dismiss_held",
     "enqueue_manual_rereview",
     "enqueue_publish_held",
     "format_compact_overlap_line",
+    "format_held_and_queues_report",
     "load_direct_sync_state",
+    "load_dismiss_held_queue",
     "load_manual_rereview_queue",
     "load_publish_held_queue",
     "manual_rereview_queue_path",
@@ -9547,6 +10563,7 @@ __all__ = [
     "rebase_direct_sync_pr",
     "run_direct_sync_cycle",
     "save_direct_sync_state",
+    "save_dismiss_held_queue",
     "save_manual_rereview_queue",
     "save_publish_held_queue",
     "state_file_path",
