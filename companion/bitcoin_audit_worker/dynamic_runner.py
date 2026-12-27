@@ -6367,6 +6367,7 @@ class DynamicJobManager:
             return {
                 "enabled": self.config.enabled,
                 "repro_verify_enabled": self.config.repro_verify_enabled,
+                "differential_repro_supported": True,
                 "state": self._state,
                 "warmed_sha": self._warmed_sha,
                 "fuzz_warmed_sha": self._fuzz_warmed_sha,
@@ -6792,6 +6793,8 @@ class DynamicJobManager:
             repro_params.setdefault("fuzz_target", "")
             repro_params.setdefault("input_b64", "")
             repro_params.setdefault("input_builder", "")
+            repro_params.setdefault("differential", False)
+            repro_params.setdefault("harvest_fuzz_seed", False)
             initial_record: dict[str, Any] = {
                 "job_id": job_id,
                 "job_type": "verify_repro",
@@ -7363,9 +7366,14 @@ class DynamicJobManager:
                         input_builder=params.get("input_builder", ""),
                         changed_files=params.get("changed_files", ()),
                         timeout_s=params.get("timeout_s", repro_runner.DEFAULT_REPRO_TIMEOUT_S),
+                        differential=bool(params.get("differential", False)),
+                        harvest_fuzz_seed=bool(params.get("harvest_fuzz_seed", False)),
                         config=self.config,
                         git_manager=self.git_manager,
                     )
+                    repro_res_obj = result.get("repro_result")
+                    if isinstance(repro_res_obj, Mapping) and bool(repro_res_obj.get("seed_harvested", False)):
+                        self.idle_fuzzer.invalidate_discovered_cache()
                     repro_stamp_path = self.config.fuzz_build_dir / ".repro_head_sha"
                     try:
                         repro_stamp_sha = repro_stamp_path.read_text(encoding="utf-8").strip().lower()

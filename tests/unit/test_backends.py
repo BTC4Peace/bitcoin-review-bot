@@ -1756,6 +1756,18 @@ time.sleep(10.0)
             self.assertEqual(msg_calls, 2)
             self.assertEqual([c.args[0] for c in s_mt.call_args_list], [15.0])
 
+    def test_already_tested_findings_tag_registered_for_offload_and_escaping(self) -> None:
+        from bitcoin_review_bot.backends.agy_cli import _OFFLOAD_BLOCK_RE, _OFFLOAD_SECTION_TAGS
+        from bitcoin_review_bot.git_ops import escape_tags
+
+        self.assertIn("already_tested_findings", _OFFLOAD_SECTION_TAGS)
+        sample = "<already_tested_findings>\n1. Finding A\n</already_tested_findings>"
+        m = _OFFLOAD_BLOCK_RE.search(sample)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.group(1), "already_tested_findings")
+        self.assertIn("&lt;already_tested_findings>", escape_tags(sample))
+
 
 if __name__ == "__main__":
     unittest.main()

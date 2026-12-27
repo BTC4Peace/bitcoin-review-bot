@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -265,6 +266,16 @@ _CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
 _NEW_API_PY_RE = re.compile(
     r"(?:\bAttributeError\b|\bImportError\b|\bModuleNotFoundError\b|Method not found|-32601)",
     re.IGNORECASE,
+)
+
+_DIFF_OUT_RE = re.compile(r"^[ \t]*DIFF_OUT:(.*)$")
+_MAX_DIFF_OUT_LINES = 64
+_MAX_DIFF_OUT_BYTES = 16_384
+_CONSENSUS_SCRIPT_CRYPTO_PREFIXES = (
+    "src/consensus/",
+    "src/script/",
+    "src/crypto/",
+    "src/secp256k1/",
 )
 
 
@@ -1020,6 +1031,17 @@ def validate_repro_spec(
     if not isinstance(mode, str) or mode not in ("boost_unit", "functional_py", "fuzz_input"):
         raise ValueError("mode must be 'boost_unit', 'functional_py', or 'fuzz_input'")
 
+    raw_differential = spec.get("differential", False)
+    if not isinstance(raw_differential, bool):
+        raise ValueError("differential must be a boolean")
+    raw_harvest = spec.get("harvest_fuzz_seed", False)
+    if not isinstance(raw_harvest, bool):
+        raise ValueError("harvest_fuzz_seed must be a boolean")
+    if raw_differential and mode == "fuzz_input":
+        raise ValueError(
+            "differential=True is not supported for mode 'fuzz_input' (use 'boost_unit' or 'functional_py')"
+        )
+
     test_code = ""
     if mode in ("boost_unit", "functional_py"):
         raw_tc = spec.get("test_code")
@@ -1117,6 +1139,8 @@ def validate_repro_spec(
             "includes": includes_list,
             "test_code": test_code,
             "timeout_s": timeout_val,
+            "differential": raw_differential,
+            "harvest_fuzz_seed": raw_harvest,
         }
 
     if mode == "functional_py":
@@ -1131,6 +1155,8 @@ def validate_repro_spec(
             "includes": includes_list,
             "test_code": test_code,
             "timeout_s": timeout_val,
+            "differential": raw_differential,
+            "harvest_fuzz_seed": raw_harvest,
         }
 
     # mode == "fuzz_input"
@@ -1186,6 +1212,8 @@ def validate_repro_spec(
         "fuzz_target": fuzz_target,
         "input_b64": input_b64,
         "input_builder": input_builder,
+        "differential": raw_differential,
+        "harvest_fuzz_seed": raw_harvest,
     }
 
 
@@ -1470,6 +1498,134 @@ def _format_path_list(paths: Sequence[str], *, max_items: int = 3) -> str:
     return f"{shown} (+{len(unique) - max_items} more)"
 
 
+def _extract_diff_out_lines(text: str) -> list[str]:
+    """Extract deterministic stripped DIFF_OUT: lines bounded to 64 lines / 16 KiB."""
+    if not text:
+        return []
+    out: list[str] = []
+    total_bytes = 0
+    for raw_line in text.splitlines():
+        m = _DIFF_OUT_RE.match(raw_line)
+        if not m:
+            continue
+        val = m.group(1).strip()
+        val_bytes = len(val.encode("utf-8", errors="replace"))
+        if total_bytes + val_bytes > _MAX_DIFF_OUT_BYTES:
+            rem_bytes = _MAX_DIFF_OUT_BYTES - total_bytes
+            if rem_bytes > 0:
+                clipped = val.encode("utf-8", errors="replace")[:rem_bytes].decode(
+                    "utf-8", errors="ignore"
+                )
+                out.append(clipped)
+            break
+        out.append(val)
+        total_bytes += val_bytes
+        if len(out) >= _MAX_DIFF_OUT_LINES:
+            break
+    return out
+
+
+def _format_diff_out_summary(
+    label: str,
+    own_lines: Sequence[str],
+    other_label: str,
+    other_lines: Sequence[str],
+    *,
+    max_bytes: int = 2048,
+) -> str:
+    """Build a bounded human-readable summary of DIFF_OUT mismatch between Head and Base."""
+    parts: list[str] = [
+        f"[DIFF_OUT mismatch: {label} ({len(own_lines)} line(s)) != {other_label} ({len(other_lines)} line(s))]",
+    ]
+    max_len = max(len(own_lines), len(other_lines))
+    shown_diffs = 0
+    for idx in range(max_len):
+        a = own_lines[idx] if idx < len(own_lines) else "<missing>"
+        b = other_lines[idx] if idx < len(other_lines) else "<missing>"
+        if a != b:
+            parts.append(f"  line {idx + 1}: {label}={a!r} vs {other_label}={b!r}")
+            shown_diffs += 1
+            if shown_diffs >= 8:
+                break
+    return _tail_utf8("\n".join(parts), max_bytes)
+
+
+def _harvest_clean_fuzz_seed(
+    *,
+    ftarget: str,
+    fuzz_bin: Path,
+    input_file: Path,
+    wt: Path,
+    head_env: Mapping[str, str],
+    job_tmp_dir: Path,
+    config: Any,
+    deadline: float,
+    rss_limit_mb: int,
+) -> bool:
+    """Harvest a clean fuzz_input probe into fuzz_discovered/<ftarget> via 1-seed -merge=1 (fail-open)."""
+    from bitcoin_audit_worker import fuzz_deep_runner
+
+    if not fuzz_deep_runner.is_safe_fuzz_target(ftarget):
+        return False
+    if not input_file.is_file() or input_file.is_symlink():
+        return False
+    rem = deadline - time.monotonic()
+    if rem <= 1.0:
+        return False
+
+    raw_disc = getattr(config, "fuzz_discovered_dir", None)
+    if not raw_disc or not str(raw_disc).strip():
+        return False
+    discovered_root = Path(raw_disc)
+    harvest_in = job_tmp_dir / "harvest_in"
+    try:
+        if discovered_root.is_symlink():
+            return False
+        discovered_root.mkdir(parents=True, exist_ok=True)
+        target_dir = fuzz_deep_runner._safe_child_path(discovered_root, ftarget)
+        if target_dir.is_symlink():
+            return False
+        target_dir.mkdir(parents=True, exist_ok=True)
+        before_names = {
+            p.name for p in target_dir.iterdir() if p.is_file() and not p.is_symlink()
+        }
+        if harvest_in.exists():
+            _remove_tree(harvest_in)
+        harvest_in.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(input_file, harvest_in / "probe_seed.bin")
+
+        merge_cmd = [
+            str(fuzz_bin),
+            "-merge=1",
+            "-set_cover_merge=1",
+            "-prefer_small=1",
+            f"-rss_limit_mb={rss_limit_mb}",
+            str(target_dir),
+            str(harvest_in),
+        ]
+        m_rc, _m_out, m_to, _ = _invoke_exec_subproc(
+            merge_cmd,
+            cwd=wt,
+            env=head_env,
+            timeout_s=min(30.0, max(1.0, rem)),
+            low_priority=True,
+            max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+        )
+        if m_to or m_rc != 0:
+            return False
+        after_names = {
+            p.name for p in target_dir.iterdir() if p.is_file() and not p.is_symlink()
+        }
+        return bool(after_names - before_names)
+    except Exception as exc:
+        err_detail = (exc.strerror or type(exc).__name__) if isinstance(exc, OSError) else str(exc)
+        logger.warning("Failed to harvest clean fuzz seed for %s (fail-open): %s", ftarget, err_detail)
+        return False
+    finally:
+        if harvest_in.exists():
+            _remove_tree(harvest_in)
+
+
 def classify_repro_security_floor(
     outcome: str,
     head_output: str = "",
@@ -1478,7 +1634,102 @@ def classify_repro_security_floor(
     target_file: str = "",
 ) -> tuple[bool, str, str]:
     """Deterministically classify crash signatures and security-sensitive floor holds."""
-    crash_sig = _extract_crash_signature(head_output) or _extract_crash_signature(base_output)
+    head_crash_sig = _extract_crash_signature(head_output)
+    base_crash_sig = _extract_crash_signature(base_output)
+    crash_sig = head_crash_sig or base_crash_sig
+
+    if outcome == "DIFFERENTIAL_DIVERGENCE":
+        if base_crash_sig:
+            if _is_prod_src_path(target_file):
+                norm_target = _normalize_rel_path(target_file)
+                return (
+                    True,
+                    f"Differential probe crashed Base on production source {norm_target}: {base_crash_sig[:120]}",
+                    crash_sig,
+                )
+            prod_paths = list(
+                dict.fromkeys(
+                    norm
+                    for raw_path in changed_files
+                    if (norm := _normalize_rel_path(raw_path)) and _is_prod_src_path(norm)
+                )
+            )
+            if len(prod_paths) == 1:
+                return (
+                    True,
+                    f"Differential probe crashed Base on production source {prod_paths[0]}: {base_crash_sig[:120]}",
+                    crash_sig,
+                )
+            if prod_paths:
+                return (
+                    True,
+                    f"Differential probe crashed Base on PR touching production sources ({_format_path_list(prod_paths)}): {base_crash_sig[:120]}",
+                    crash_sig,
+                )
+        if head_crash_sig:
+            high_risk_paths = list(
+                dict.fromkeys(
+                    norm
+                    for raw_path in changed_files
+                    if (norm := _normalize_rel_path(raw_path)) and is_high_risk_cpp_path(norm)
+                )
+            )
+            mapped = _target_maps_to_high_risk(target_file)
+            if mapped:
+                matched_hr = [
+                    p for p in high_risk_paths if p == mapped or p.startswith(mapped)
+                ]
+                if len(matched_hr) == 1:
+                    return (
+                        True,
+                        f"Crash/sanitizer signature in high-risk subsystem {matched_hr[0]}: {head_crash_sig[:120]}",
+                        crash_sig,
+                    )
+                if not high_risk_paths:
+                    return (
+                        True,
+                        f"Crash/sanitizer signature in high-risk subsystem {mapped}: {head_crash_sig[:120]}",
+                        crash_sig,
+                    )
+            if len(high_risk_paths) == 1:
+                return (
+                    True,
+                    f"Crash/sanitizer signature in high-risk subsystem {high_risk_paths[0]}: {head_crash_sig[:120]}",
+                    crash_sig,
+                )
+            if high_risk_paths:
+                return (
+                    True,
+                    f"Crash/sanitizer signature on PR touching high-risk subsystems ({_format_path_list(high_risk_paths)}): {head_crash_sig[:120]}",
+                    crash_sig,
+                )
+        csc_paths = list(
+            dict.fromkeys(
+                norm
+                for raw_path in changed_files
+                if (norm := _normalize_rel_path(raw_path))
+                and _is_prod_src_path(norm)
+                and norm.lower().startswith(_CONSENSUS_SCRIPT_CRYPTO_PREFIXES)
+            )
+        )
+        if csc_paths:
+            return (
+                True,
+                f"Consensus/script/crypto differential divergence on {_format_path_list(csc_paths)}",
+                crash_sig,
+            )
+        mapped_csc = _target_maps_to_high_risk(target_file)
+        if (
+            not changed_files
+            and mapped_csc
+            and mapped_csc.lower().startswith(_CONSENSUS_SCRIPT_CRYPTO_PREFIXES)
+        ):
+            return (
+                True,
+                f"Consensus/script/crypto differential divergence on {mapped_csc}",
+                crash_sig,
+            )
+        return False, "", crash_sig
 
     if outcome == "PRE_EXISTING":
         if _is_prod_src_path(target_file):
@@ -1769,15 +2020,26 @@ def _build_repro_job_record(
     repro_result: dict[str, Any] | None,
     rebuilt_fuzz_at_base: bool = False,
 ) -> dict[str, Any]:
+    outcome = (
+        str(repro_result.get("outcome") or "").strip()
+        if isinstance(repro_result, Mapping)
+        else ""
+    )
+    all_passed = bool(
+        status == "completed"
+        and outcome in ("NOT_REPRODUCED", "DIFFERENTIAL_EQUIVALENT")
+    )
     failure_summary = ""
     if status != "completed":
         failure_summary = error.splitlines()[0][:200] if error else f"verify_repro {status}"
+    elif outcome == "DIFFERENTIAL_DIVERGENCE":
+        failure_summary = "verify_repro DIFFERENTIAL_DIVERGENCE"
     return {
         "job_id": job_id,
         "job_type": "verify_repro",
         "priority": "high",
         "status": status,
-        "all_passed": False,
+        "all_passed": all_passed,
         "failure_summary": failure_summary,
         "repo_url": repo_url,
         "base_sha": base_sha,
@@ -1809,6 +2071,8 @@ def run_repro_verification(
     input_builder: str = "",
     changed_files: Sequence[str] = (),
     timeout_s: float = DEFAULT_REPRO_TIMEOUT_S,
+    differential: bool = False,
+    harvest_fuzz_seed: bool = False,
     config: Any,
     git_manager: GitCloneManager,
     deadline: float | None = None,
@@ -1831,6 +2095,8 @@ def run_repro_verification(
         "input_b64": input_b64,
         "input_builder": input_builder,
         "timeout_s": timeout_s,
+        "differential": differential,
+        "harvest_fuzz_seed": harvest_fuzz_seed,
     }
     validated = validate_repro_spec(spec)
     single_timeout_s = validated["timeout_s"]
@@ -1852,6 +2118,7 @@ def run_repro_verification(
     patch_applied = False
     base_checked_out = False
     rebuilt_fuzz_at_base = False
+    seed_harvested = False
     repro_command = ""
 
     def _finish_normal(
@@ -1877,6 +2144,8 @@ def run_repro_verification(
             "test_case_name": validated["test_case_name"],
             "fuzz_target": validated.get("fuzz_target", ""),
             "outcome": outcome,
+            "differential": bool(validated.get("differential", False)),
+            "seed_harvested": bool(seed_harvested),
             "repro_command": repro_command,
             "crash_signature": crash_sig,
             "deterministic_security_sensitive": det_sec,
@@ -2333,13 +2602,48 @@ def run_repro_verification(
                 head_out_full=head_out_scan,
                 effective_changed=effective_changed,
             )
-        if head_result["passed"]:
+        if validated["mode"] == "functional_py" and int(rc) == 77 and not head_crash:
             return _finish_normal(
-                "NOT_REPRODUCED",
+                "INCONCLUSIVE",
                 head_out_full=head_out_scan,
                 effective_changed=effective_changed,
+                top_error="functional_py probe skipped (SkipTest exit 77)",
             )
-        if validated["mode"] == "functional_py" and _is_functional_setup_crash(head_out_scan):
+        head_diff_lines: list[str] = []
+        head_passed_for_diff = False
+        if head_result["passed"]:
+            if validated["mode"] == "fuzz_input" and validated.get("harvest_fuzz_seed", False):
+                seed_harvested = _harvest_clean_fuzz_seed(
+                    ftarget=validated["fuzz_target"],
+                    fuzz_bin=_resolve_binary(Path(config.fuzz_build_dir) / "bin" / "fuzz"),
+                    input_file=job_tmp_dir / "repro_input.bin",
+                    wt=wt,
+                    head_env=head_env,
+                    job_tmp_dir=job_tmp_dir,
+                    config=config,
+                    deadline=eff_deadline,
+                    rss_limit_mb=max(128, int(getattr(config, "fuzz_rss_limit_mb", 4096))),
+                )
+            if not validated.get("differential", False):
+                return _finish_normal(
+                    "NOT_REPRODUCED",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                )
+            head_diff_lines = _extract_diff_out_lines(head_out_scan)
+            if not head_diff_lines:
+                missing_diff_msg = (
+                    "Differential probe exited 0 without emitting any DIFF_OUT: lines"
+                )
+                head_result["error_tail"] = missing_diff_msg
+                return _finish_normal(
+                    "INCONCLUSIVE",
+                    head_out_full=head_out_scan,
+                    effective_changed=effective_changed,
+                    top_error=missing_diff_msg,
+                )
+            head_passed_for_diff = True
+        if not head_passed_for_diff and validated["mode"] == "functional_py" and _is_functional_setup_crash(head_out_scan):
             return _finish_normal(
                 "INCONCLUSIVE",
                 head_out_full=head_out_scan,
@@ -2518,7 +2822,7 @@ def run_repro_verification(
                 )
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
-                    "REPRODUCED_NEW_API",
+                    "INCONCLUSIVE" if head_passed_for_diff else "REPRODUCED_NEW_API",
                     head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
@@ -2534,7 +2838,7 @@ def run_repro_verification(
                 base_result["error_tail"] = _tail_utf8(str(exc))
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
-                    "REPRODUCED_NEW_API",
+                    "INCONCLUSIVE" if head_passed_for_diff else "REPRODUCED_NEW_API",
                     head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
@@ -2573,7 +2877,7 @@ def run_repro_verification(
                 base_result["error_tail"] = b_err
                 base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                 return _finish_normal(
-                    "REPRODUCED_NEW_API",
+                    "INCONCLUSIVE" if head_passed_for_diff else "REPRODUCED_NEW_API",
                     head_out_full=head_out_scan,
                     effective_changed=effective_changed,
                 )
@@ -2633,7 +2937,7 @@ def run_repro_verification(
                     base_result["error_tail"] = b_err
                     base_result["elapsed_s"] = round(time.monotonic() - base_started, 3)
                     return _finish_normal(
-                        "REPRODUCED_NEW_API",
+                        "INCONCLUSIVE" if head_passed_for_diff else "REPRODUCED_NEW_API",
                         head_out_full=head_out_scan,
                         effective_changed=effective_changed,
                     )
@@ -2714,6 +3018,69 @@ def run_repro_verification(
                 base_out_full=base_out_scan,
                 effective_changed=effective_changed,
             )
+        if head_passed_for_diff:
+            if validated["mode"] == "functional_py":
+                if int(b_rc) == 77 and not base_crash:
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        head_out_full=head_out_scan,
+                        base_out_full=base_out_scan,
+                        effective_changed=effective_changed,
+                        top_error="functional_py base calibration skipped (SkipTest exit 77)",
+                    )
+                if _is_functional_setup_crash(base_out_scan):
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        head_out_full=head_out_scan,
+                        base_out_full=base_out_scan,
+                        effective_changed=effective_changed,
+                        top_error="functional_py base calibration aborted during BitcoinTestFramework setup",
+                    )
+                if (
+                    not base_result["passed"]
+                    and _NEW_API_PY_RE.search(base_out_scan)
+                    and not _NEW_API_PY_RE.search(head_out_scan)
+                ):
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        head_out_full=head_out_scan,
+                        base_out_full=base_out_scan,
+                        effective_changed=effective_changed,
+                    )
+            if not base_result["passed"]:
+                return _finish_normal(
+                    "DIFFERENTIAL_DIVERGENCE",
+                    head_out_full=head_out_scan,
+                    base_out_full=base_out_scan,
+                    effective_changed=effective_changed,
+                )
+            base_diff_lines = _extract_diff_out_lines(base_out_scan)
+            if head_diff_lines == base_diff_lines:
+                return _finish_normal(
+                    "DIFFERENTIAL_EQUIVALENT",
+                    head_out_full=head_out_scan,
+                    base_out_full=base_out_scan,
+                    effective_changed=effective_changed,
+                )
+            head_diff_note = _format_diff_out_summary(
+                "head", head_diff_lines, "base", base_diff_lines
+            )
+            base_diff_note = _format_diff_out_summary(
+                "base", base_diff_lines, "head", head_diff_lines
+            )
+            head_result["output_tail"] = _tail_utf8(
+                f"{head_result['output_tail']}\n{head_diff_note}".strip()
+            )
+            base_result["output_tail"] = _tail_utf8(
+                f"{base_result['output_tail']}\n{base_diff_note}".strip()
+            )
+            return _finish_normal(
+                "DIFFERENTIAL_DIVERGENCE",
+                head_out_full=head_out_scan,
+                base_out_full=base_out_scan,
+                effective_changed=effective_changed,
+            )
+
         if base_result["passed"]:
             return _finish_normal(
                 "REPRODUCED_REGRESSION",

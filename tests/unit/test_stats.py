@@ -251,6 +251,9 @@ class StatsTests(unittest.TestCase):
                             "total_rounds": 14,
                             "stages": {
                                 "challenge_reconcile": dict(stage_stub),
+                                "repro_reconcile": dict(stage_stub),
+                                "active_breaker": dict(stage_stub),
+                                "repro_writer": dict(stage_stub),
                                 "challenger": dict(stage_stub),
                                 "judge": dict(stage_stub),
                                 "test_auditor": dict(stage_stub),
@@ -259,7 +262,14 @@ class StatsTests(unittest.TestCase):
                                 "audit_a": dict(stage_stub),
                             },
                             "dynamic": {"ran": False},
-                            "repro": {"ran": False},
+                            "repro": {
+                                "ran": False,
+                                "breaker_ran": True,
+                                "breaker_probes_planned": 2,
+                                "breaker_probes_executed": 2,
+                                "breaker_hits_count": 1,
+                                "breaker_seeds_harvested": 1,
+                            },
                         }
                     },
                 },
@@ -273,11 +283,19 @@ class StatsTests(unittest.TestCase):
                 "judge",
                 "challenger",
                 "challenge_reconcile",
+                "repro_writer",
+                "active_breaker",
+                "repro_reconcile",
             ]
             self.assertEqual(list(stats["stages"].keys()), expected_order)
+            self.assertEqual(stats["repro"]["breaker_ran_count"], 1)
+            self.assertEqual(stats["repro"]["breaker_probes_planned"], 2)
+            self.assertEqual(stats["repro"]["breaker_hits_count"], 1)
+            self.assertEqual(stats["repro"]["breaker_seeds_harvested"], 1)
             rendered = format_stats_report(stats)
             positions = [rendered.index(name) for name in expected_order]
             self.assertEqual(positions, sorted(positions))
+            self.assertIn("Active Breaker: runs=1 | planned=2 | executed=2 | hits=1 | seeds_harvested=1", rendered)
 
 
 if __name__ == "__main__":

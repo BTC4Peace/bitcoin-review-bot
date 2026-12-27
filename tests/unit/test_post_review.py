@@ -1767,6 +1767,67 @@ class PostReviewTests(unittest.TestCase):
             self.assertIn("stage2_timed_out=True", user_xml)
             self.assertIn("uncovered_lines=9", user_xml)
 
+    def test_active_breaker_metrics_spike_leak_and_bot_stats(self) -> None:
+        repro_sum = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            breaker_ran=True,
+            breaker_probes_planned=2,
+            breaker_probes_executed=2,
+            breaker_hits_count=1,
+            breaker_seeds_harvested=1,
+            breaker_usage=TokenUsage(prompt=5_500_000, completion=1_000, total=5_501_000),
+            breaker_elapsed_s=22.0,
+            breaker_rounds=31,
+            breaker_model="gemini-4-neon-xhigh",
+            breaker_ok=True,
+            results=(
+                ReproFindingResult(
+                    finding_title="Differential split",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+            ),
+        )
+        pipe = PipelineResult(
+            pr_number=299,
+            repro_result=repro_sum,
+            final_markdown=(
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n\n"
+                "Check 14_already_tested_findings.md for details.\n\n"
+                "Triage: help-wanted\n"
+            ),
+            help_wanted=True,
+        )
+        flags = run_deterministic_review_checks(pipe.final_markdown, pipeline_result=pipe)
+        joined = "\n".join(flags)
+        self.assertIn("14_already_tested_findings.md", joined)
+        self.assertIn("Token/round spike on Active Breaker", joined)
+
+        metrics = _extract_run_metrics(pipe)
+        self.assertIn("active_breaker", metrics["stages"])
+        self.assertEqual(metrics["stages"]["active_breaker"]["model"], "gemini-4-neon-xhigh")
+        self.assertTrue(metrics["repro"]["breaker_ran"])
+        self.assertEqual(metrics["repro"]["breaker_probes_planned"], 2)
+        self.assertEqual(metrics["repro"]["breaker_hits_count"], 1)
+        self.assertEqual(metrics["repro"]["breaker_seeds_harvested"], 1)
+
+        user_xml = build_post_review_user_content(
+            pipe.final_markdown,
+            pr_number=299,
+            pipeline_result=pipe,
+        )
+        self.assertIn("- Repro Verifier: not run", user_xml)
+        self.assertNotIn("- Repro Verifier: OK |", user_xml)
+        self.assertIn("- Active Breaker: OK |", user_xml)
+        self.assertIn("Active Breaker: ran=True | planned=2 | executed=2 | hits=1 | seeds_harvested=1", user_xml)
+        self.assertIn("source=active_breaker", user_xml)
+        self.assertIn("differential=True", user_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

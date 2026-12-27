@@ -17,6 +17,13 @@ const TEST_AUDITOR_CHOICES = {
   disabled: i18n('Disabled'),
 } as const
 
+const ACTIVE_BREAKER_CHOICES = {
+  default: i18n('Same as Repro Verifier (default)'),
+  agy_cli_xhigh: i18n('Antigravity CLI xHigh (agy)'),
+  agy_cli: i18n('Antigravity CLI (agy)'),
+  deepseek_api: i18n('DeepSeek API'),
+} as const
+
 const REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/
 const HTTPS_URL_PATTERN = /^https:\/\/[^\s/$.?#].[^\s]*$/i
 
@@ -434,6 +441,86 @@ const inputSpec = InputSpec.of({
     min: 1,
     max: 16,
   }),
+  activeBreakerEnabled: Value.toggle({
+    name: i18n('Phase 3b Active Breaker Enabled'),
+    description: i18n(
+      'Proactively write and execute adversarial C++/Python/fuzz probes on non-trivial production src/ C++ PRs even when static audits find zero bugs.',
+    ),
+    default: true,
+  }),
+  activeBreaker: Value.select({
+    name: i18n('Phase 3b Active Breaker Backend'),
+    description: i18n(
+      'Optional dedicated backend for Phase 3b Active Breaker (defaults to Repro Verifier backend when left at default).',
+    ),
+    default: 'default',
+    values: ACTIVE_BREAKER_CHOICES,
+  }),
+  activeBreakerMaxProbes: Value.number({
+    name: i18n('Active Breaker Max Probes'),
+    description: i18n(
+      'Maximum proactive probes executed per standard production src/ C++ PR (1 to 10).',
+    ),
+    required: true,
+    default: 2,
+    integer: true,
+    min: 1,
+    max: 10,
+  }),
+  activeBreakerHighRiskMaxProbes: Value.number({
+    name: i18n('Active Breaker High-Risk Max Probes'),
+    description: i18n(
+      'Maximum proactive probes executed per high-risk subsystem PR such as consensus, script, mempool, net, or wallet (1 to 10).',
+    ),
+    required: true,
+    default: 3,
+    integer: true,
+    min: 1,
+    max: 10,
+  }),
+  activeBreakerMaxRetries: Value.number({
+    name: i18n('Active Breaker Max Compile Retries'),
+    description: i18n(
+      'Maximum compile/test fix retries per Active Breaker probe (0 to 5).',
+    ),
+    required: true,
+    default: 1,
+    integer: true,
+    min: 0,
+    max: 5,
+  }),
+  activeBreakerMaxRounds: Value.number({
+    name: i18n('Active Breaker Max Rounds'),
+    required: true,
+    default: 12,
+    integer: true,
+    min: 1,
+    max: 32,
+  }),
+  activeBreakerSoftTimeoutS: Value.number({
+    name: i18n('Active Breaker Soft Timeout (seconds)'),
+    required: true,
+    default: 480,
+    integer: true,
+    min: 30,
+    max: 3600,
+  }),
+  activeBreakerHardTimeoutS: Value.number({
+    name: i18n('Active Breaker Hard Timeout (seconds)'),
+    required: true,
+    default: 660,
+    integer: true,
+    min: 30,
+    max: 3600,
+  }),
+  activeBreakerTotalBudgetS: Value.number({
+    name: i18n('Active Breaker Total Budget (seconds)'),
+    required: true,
+    default: 1800,
+    integer: true,
+    min: 60,
+    max: 7200,
+  }),
   fallbackOnFailure: Value.toggle({
     name: i18n('Fallback on Single-Model Failure'),
     description: i18n(
@@ -722,6 +809,15 @@ export const configureBot = sdk.Action.withInput(
       reproTotalBudgetS: s.reproTotalBudgetS,
       reproSingleRunTimeoutS: s.reproSingleRunTimeoutS,
       reproReconcileMaxRounds: s.reproReconcileMaxRounds,
+      activeBreakerEnabled: s.activeBreakerEnabled,
+      activeBreaker: s.activeBreaker,
+      activeBreakerMaxProbes: s.activeBreakerMaxProbes,
+      activeBreakerHighRiskMaxProbes: s.activeBreakerHighRiskMaxProbes,
+      activeBreakerMaxRetries: s.activeBreakerMaxRetries,
+      activeBreakerMaxRounds: s.activeBreakerMaxRounds,
+      activeBreakerSoftTimeoutS: s.activeBreakerSoftTimeoutS,
+      activeBreakerHardTimeoutS: s.activeBreakerHardTimeoutS,
+      activeBreakerTotalBudgetS: s.activeBreakerTotalBudgetS,
       fallbackOnFailure: s.fallbackOnFailure,
       deepseekModel: s.deepseekModel,
       agyModel: s.agyModel,
@@ -852,6 +948,21 @@ export const configureBot = sdk.Action.withInput(
       reproTotalBudgetS: input.reproTotalBudgetS,
       reproSingleRunTimeoutS: input.reproSingleRunTimeoutS,
       reproReconcileMaxRounds: input.reproReconcileMaxRounds,
+      activeBreakerEnabled: input.activeBreakerEnabled,
+      activeBreaker: input.activeBreaker,
+      activeBreakerMaxProbes: input.activeBreakerMaxProbes,
+      activeBreakerHighRiskMaxProbes: Math.max(
+        input.activeBreakerMaxProbes,
+        input.activeBreakerHighRiskMaxProbes,
+      ),
+      activeBreakerMaxRetries: input.activeBreakerMaxRetries,
+      activeBreakerMaxRounds: input.activeBreakerMaxRounds,
+      activeBreakerSoftTimeoutS: input.activeBreakerSoftTimeoutS,
+      activeBreakerHardTimeoutS: Math.max(
+        input.activeBreakerSoftTimeoutS,
+        input.activeBreakerHardTimeoutS,
+      ),
+      activeBreakerTotalBudgetS: input.activeBreakerTotalBudgetS,
       fallbackOnFailure: input.fallbackOnFailure,
       deepseekModel: input.deepseekModel.trim(),
       agyModel: input.agyModel.trim(),

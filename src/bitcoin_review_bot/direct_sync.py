@@ -3802,9 +3802,14 @@ def _extract_post_review_embed_meta(
             pipeline_result.judge,
             pipeline_result.challenger,
             pipeline_result.challenge_reconcile,
+            pipeline_result.citation_repair,
         ):
             if stage is not None:
                 usage_total.add(stage.usage)
+        if pipeline_result.repro_result is not None:
+            usage_total.add(pipeline_result.repro_result.writer_usage)
+            usage_total.add(pipeline_result.repro_result.breaker_usage)
+            usage_total.add(pipeline_result.repro_result.reconcile_usage)
         if usage_total.total > 0:
             if usage_total.api_calls > 0:
                 tokens_summary = f"{usage_total.total:,} tok ({usage_total.api_calls} calls)"
@@ -3912,7 +3917,12 @@ def _summarize_repro_for_hold_alert(
     chosen = sec_results or [
         r
         for r in repro_summary.results
-        if r.outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API", "PRE_EXISTING")
+        if r.outcome in (
+            "REPRODUCED_REGRESSION",
+            "REPRODUCED_NEW_API",
+            "DIFFERENTIAL_DIVERGENCE",
+            "PRE_EXISTING",
+        )
     ] or list(repro_summary.results)
     outcomes = list(dict.fromkeys(r.outcome for r in chosen if r.outcome))
     outcome_str = ", ".join(outcomes) if outcomes else "SECURITY_HOLD"
@@ -7345,6 +7355,8 @@ def run_direct_sync_cycle(
             active_names.add(cfg.pipeline.challenger)
         if cfg.pipeline.repro_verifier:
             active_names.add(cfg.pipeline.repro_verifier)
+        if cfg.pipeline.active_breaker_enabled and cfg.pipeline.active_breaker:
+            active_names.add(cfg.pipeline.active_breaker)
         has_worker = bool(cfg.audit_worker and cfg.audit_worker.url)
         has_checklists = cfg.pipeline.checklists_dir is not None
         if has_worker or has_checklists or any(cfg.backends[n].check_credits for n in active_names if n in cfg.backends):

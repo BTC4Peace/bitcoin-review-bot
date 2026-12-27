@@ -67,6 +67,17 @@ repro_hard_timeout_s = 630.0
 repro_total_budget_s = 2400.0
 repro_single_run_timeout_s = 180.0
 repro_reconcile_max_rounds = 4
+# Optional Phase 3b Proactive Active Breaker (proactively probes non-trivial production src/ C++ PRs;
+# set active_breaker = "" to fall back to repro_verifier, or e.g. "agy_cli_xhigh" for dedicated probing).
+active_breaker_enabled = true
+active_breaker = ""
+active_breaker_max_probes = 2
+active_breaker_high_risk_max_probes = 3
+active_breaker_max_retries = 1
+active_breaker_max_rounds = 12
+active_breaker_soft_timeout_s = 480.0
+active_breaker_hard_timeout_s = 660.0
+active_breaker_total_budget_s = 1800.0
 
 [backends.agy_cli_xhigh]
 kind = "agy_cli"

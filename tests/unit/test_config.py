@@ -1145,6 +1145,81 @@ post_review_url_env = "POST_REVIEW_WEBHOOK_URL"
                 with self.assertRaisesRegex(ConfigError, "strictly outside repository.clone_dir"):
                     load_config(_write_toml(root, inside_empty_toml, "mr_bad_inside_empty.toml"))
 
+    def test_active_breaker_config_defaults_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Defaults
+            cfg_def = load_config(_write_toml(root, _BASE_VALID_TOML, "ab_def.toml"))
+            self.assertTrue(cfg_def.pipeline.active_breaker_enabled)
+            self.assertEqual(cfg_def.pipeline.active_breaker, "")
+            self.assertEqual(cfg_def.pipeline.active_breaker_max_probes, 2)
+            self.assertEqual(cfg_def.pipeline.active_breaker_high_risk_max_probes, 3)
+            self.assertEqual(cfg_def.pipeline.active_breaker_max_retries, 1)
+            self.assertEqual(cfg_def.pipeline.active_breaker_max_rounds, 12)
+            self.assertEqual(cfg_def.pipeline.active_breaker_soft_timeout_s, 480.0)
+            self.assertEqual(cfg_def.pipeline.active_breaker_hard_timeout_s, 660.0)
+            self.assertEqual(cfg_def.pipeline.active_breaker_total_budget_s, 1800.0)
+
+            # 2. Explicit valid values + apply_pipeline_overrides
+            valid_toml = _BASE_VALID_TOML.replace(
+                'judge = "agy_cli"',
+                'judge = "agy_cli"\n'
+                "active_breaker_enabled = true\n"
+                'active_breaker = "deepseek_api"\n'
+                "active_breaker_max_probes = 3\n"
+                "active_breaker_high_risk_max_probes = 4\n"
+                "active_breaker_max_retries = 0\n"
+                "active_breaker_max_rounds = 10\n"
+                "active_breaker_soft_timeout_s = 300.0\n"
+                "active_breaker_hard_timeout_s = 300.0\n"
+                "active_breaker_total_budget_s = 900.0",
+            )
+            cfg_ok = load_config(_write_toml(root, valid_toml, "ab_ok.toml"))
+            self.assertEqual(cfg_ok.pipeline.active_breaker, "deepseek_api")
+            self.assertEqual(cfg_ok.pipeline.active_breaker_max_probes, 3)
+            self.assertEqual(cfg_ok.pipeline.active_breaker_high_risk_max_probes, 4)
+            self.assertEqual(cfg_ok.pipeline.active_breaker_max_retries, 0)
+            self.assertEqual(cfg_ok.pipeline.active_breaker_max_rounds, 10)
+            self.assertEqual(cfg_ok.pipeline.active_breaker_soft_timeout_s, 300.0)
+            self.assertEqual(cfg_ok.pipeline.active_breaker_hard_timeout_s, 300.0)
+            self.assertEqual(cfg_ok.pipeline.active_breaker_total_budget_s, 900.0)
+
+            overridden = apply_pipeline_overrides(cfg_ok, active_breaker="agy_cli")
+            self.assertEqual(overridden.pipeline.active_breaker, "agy_cli")
+            fallback_reset = apply_pipeline_overrides(cfg_ok, active_breaker="")
+            self.assertEqual(fallback_reset.pipeline.active_breaker, "")
+            with self.assertRaises(ConfigError):
+                apply_pipeline_overrides(cfg_ok, active_breaker="missing_backend")
+
+            # 3. Validation failures
+            bad_cases = [
+                ("non_bool_enabled", 'active_breaker_enabled = "yes"'),
+                ("unknown_backend", 'active_breaker = "missing_backend"'),
+                ("zero_max_probes", "active_breaker_max_probes = 0"),
+                ("bool_max_probes", "active_breaker_max_probes = true"),
+                (
+                    "high_risk_lt_max_probes",
+                    "active_breaker_max_probes = 4\nactive_breaker_high_risk_max_probes = 3",
+                ),
+                ("neg_max_retries", "active_breaker_max_retries = -1"),
+                ("bool_max_retries", "active_breaker_max_retries = false"),
+                ("zero_max_rounds", "active_breaker_max_rounds = 0"),
+                (
+                    "hard_lt_soft",
+                    "active_breaker_soft_timeout_s = 500.0\nactive_breaker_hard_timeout_s = 400.0",
+                ),
+                ("zero_total_budget", "active_breaker_total_budget_s = 0.0"),
+            ]
+            for label, injection in bad_cases:
+                with self.subTest(label=label):
+                    bad_toml = _BASE_VALID_TOML.replace(
+                        'judge = "agy_cli"',
+                        f'judge = "agy_cli"\n{injection}',
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(_write_toml(root, bad_toml, f"ab_bad_{label}.toml"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2394,6 +2394,145 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("nondeterminism_ok=false, nondeterminism_timed_out=true", md_mix)
         self.assertIn("standalone primary fuzz replay exited -6: CheckGlobals", md_mix)
 
+    def test_differential_repro_capability_forwarding_and_fast_path_flags(self) -> None:
+        cfg = AuditWorkerConfig(
+            url="http://127.0.0.1:8787",
+            dynamic_enabled=True,
+            dynamic_poll_interval_s=0.01,
+        )
+
+        # 1. Modern worker advertises differential_repro_supported=True
+        client_new = AuditWorkerClient(cfg)
+        self.assertIsNone(client_new.differential_repro_supported())
+        with mock.patch(
+            "bitcoin_review_bot.audit_worker.get_json",
+            return_value={
+                "status": "ok",
+                "ready": True,
+                "differential_repro_supported": True,
+                "capabilities": ["analyze_patch", "differential_repro"],
+                "rag": {"state": "ready", "records": 5},
+                "dynamic": {"enabled": True, "repro_verify_enabled": True, "differential_repro_supported": True},
+            },
+        ):
+            pf = client_new.check_health()
+        self.assertTrue(pf.ok)
+        self.assertIs(client_new.differential_repro_supported(), True)
+
+        with (
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.post_json",
+                return_value={"job_id": "repro_diff_1", "status": "queued"},
+            ) as p_new,
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "job_id": "repro_diff_1",
+                    "status": "completed",
+                    "repro_result": {
+                        "outcome": "DIFFERENTIAL_EQUIVALENT",
+                        "mode": "boost_unit",
+                        "target_file": "src/test/util_tests.cpp",
+                        "test_case_name": "audit_repro_eq",
+                        "differential": True,
+                        "seed_harvested": True,
+                        "head_result": {"compile_ok": True, "passed": True},
+                        "base_result": {"ran": True, "compile_ok": True, "passed": True},
+                        "elapsed_s": 2.5,
+                    },
+                },
+            ),
+        ):
+            res_new = client_new.run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="boost_unit",
+                target_file="src/test/util_tests.cpp",
+                test_case_name="audit_repro_eq",
+                test_code='std::cout << "DIFF_OUT:x=1\\n";',
+                differential=True,
+                harvest_fuzz_seed=True,
+            )
+        sent_body = p_new.call_args.args[2]
+        self.assertTrue(sent_body.get("differential"))
+        self.assertTrue(sent_body.get("harvest_fuzz_seed"))
+        self.assertTrue(res_new.differential)
+        self.assertTrue(res_new.seed_harvested)
+        self.assertEqual(res_new.outcome, "DIFFERENTIAL_EQUIVALENT")
+
+        # 2. Legacy worker lacking differential_repro_supported omits those keys cleanly
+        client_old = AuditWorkerClient(cfg)
+        with mock.patch(
+            "bitcoin_review_bot.audit_worker.get_json",
+            return_value={
+                "status": "ok",
+                "ready": True,
+                "rag": {"state": "ready", "records": 5},
+                "dynamic": {"enabled": True, "repro_verify_enabled": True},
+            },
+        ):
+            client_old.check_health()
+        self.assertIs(client_old.differential_repro_supported(), False)
+
+        with (
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.post_json",
+                return_value={"job_id": "repro_old_1", "status": "queued"},
+            ) as p_old,
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "job_id": "repro_old_1",
+                    "status": "completed",
+                    "repro_result": {
+                        "outcome": "NOT_REPRODUCED",
+                        "mode": "boost_unit",
+                        "head_result": {"compile_ok": True, "passed": True},
+                    },
+                },
+            ),
+        ):
+            client_old.run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="boost_unit",
+                target_file="src/test/util_tests.cpp",
+                test_case_name="audit_repro_old",
+                test_code="BOOST_CHECK(true);",
+                differential=True,
+                harvest_fuzz_seed=True,
+            )
+        old_sent = p_old.call_args.args[2]
+        self.assertNotIn("differential", old_sent)
+        self.assertNotIn("harvest_fuzz_seed", old_sent)
+
+        # 3. DynamicVerificationResult parses iwyu_fast_path and comment_only_fast_path
+        with (
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.post_json",
+                return_value={"job_id": "dyn_iwyu", "status": "queued"},
+            ),
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={
+                    "job_id": "dyn_iwyu",
+                    "status": "completed",
+                    "all_passed": True,
+                    "iwyu_fast_path": True,
+                    "comment_only_fast_path": False,
+                    "build": {"ran": True, "ok": True},
+                    "suites": {},
+                },
+            ),
+        ):
+            dyn_res = client_new.run_dynamic_job(
+                "https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40
+            )
+        self.assertTrue(dyn_res.iwyu_fast_path)
+        self.assertFalse(dyn_res.comment_only_fast_path)
+
 
 if __name__ == "__main__":
     unittest.main()

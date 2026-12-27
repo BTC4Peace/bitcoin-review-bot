@@ -112,6 +112,8 @@ class DynamicVerificationResult:
     timed_out: bool = False
     worker_log_summary: str = ""
     telemetry_summary: str = ""
+    iwyu_fast_path: bool = False
+    comment_only_fast_path: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +144,8 @@ class WorkerReproResult:
     elapsed_s: float = 0.0
     error: str = ""
     fuzz_target: str = ""
+    differential: bool = False
+    seed_harvested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +170,10 @@ class ReproFindingResult:
     fuzz_target: str = ""
     input_b64: str = ""
     input_builder: str = ""
+    source: str = "reactive"
+    probe_kind: str = ""
+    differential: bool = False
+    seed_harvested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +199,17 @@ class ReproVerificationSummary:
     reconcile_ok: bool = True
     total_worker_elapsed_s: float = 0.0
     error: str = ""
+    breaker_ran: bool = False
+    breaker_probes_planned: int = 0
+    breaker_probes_executed: int = 0
+    breaker_hits_count: int = 0
+    breaker_seeds_harvested: int = 0
+    breaker_usage: TokenUsage = field(default_factory=TokenUsage)
+    breaker_elapsed_s: float = 0.0
+    breaker_rounds: int = 0
+    breaker_model: str = ""
+    breaker_ok: bool = True
+    breaker_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)

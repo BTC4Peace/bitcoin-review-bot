@@ -91,6 +91,15 @@ _PIPELINE_KEYS = frozenset(
         "repro_total_budget_s",
         "repro_single_run_timeout_s",
         "repro_reconcile_max_rounds",
+        "active_breaker_enabled",
+        "active_breaker",
+        "active_breaker_max_probes",
+        "active_breaker_high_risk_max_probes",
+        "active_breaker_max_retries",
+        "active_breaker_max_rounds",
+        "active_breaker_soft_timeout_s",
+        "active_breaker_hard_timeout_s",
+        "active_breaker_total_budget_s",
     }
 )
 _BACKEND_KEYS = frozenset(
@@ -263,6 +272,15 @@ class PipelineConfig:
     repro_total_budget_s: float = 2400.0
     repro_single_run_timeout_s: float = 180.0
     repro_reconcile_max_rounds: int = 4
+    active_breaker_enabled: bool = True
+    active_breaker: str = ""
+    active_breaker_max_probes: int = 2
+    active_breaker_high_risk_max_probes: int = 3
+    active_breaker_max_retries: int = 1
+    active_breaker_max_rounds: int = 12
+    active_breaker_soft_timeout_s: float = 480.0
+    active_breaker_hard_timeout_s: float = 660.0
+    active_breaker_total_budget_s: float = 1800.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1034,6 +1052,54 @@ def load_config(path: Path) -> BotConfig:
         pipe_tbl.get("repro_reconcile_max_rounds", 4),
         "pipeline.repro_reconcile_max_rounds",
     )
+    active_breaker_enabled = _as_bool(
+        pipe_tbl.get("active_breaker_enabled", True),
+        "pipeline.active_breaker_enabled",
+    )
+    active_breaker = _as_str(pipe_tbl.get("active_breaker", ""), "pipeline.active_breaker")
+    if active_breaker and active_breaker not in backends:
+        raise ConfigError(
+            f"pipeline.active_breaker references unknown backend {active_breaker!r} "
+            f"(available: {sorted(backends)})."
+        )
+    active_breaker_max_probes = _as_positive_int(
+        pipe_tbl.get("active_breaker_max_probes", 2),
+        "pipeline.active_breaker_max_probes",
+    )
+    active_breaker_high_risk_max_probes = _as_positive_int(
+        pipe_tbl.get("active_breaker_high_risk_max_probes", max(3, active_breaker_max_probes)),
+        "pipeline.active_breaker_high_risk_max_probes",
+    )
+    if active_breaker_high_risk_max_probes < active_breaker_max_probes:
+        raise ConfigError(
+            f"pipeline.active_breaker_high_risk_max_probes ({active_breaker_high_risk_max_probes}) "
+            f"must be >= pipeline.active_breaker_max_probes ({active_breaker_max_probes})."
+        )
+    active_breaker_max_retries = _as_nonneg_int(
+        pipe_tbl.get("active_breaker_max_retries", 1),
+        "pipeline.active_breaker_max_retries",
+    )
+    active_breaker_max_rounds = _as_positive_int(
+        pipe_tbl.get("active_breaker_max_rounds", 12),
+        "pipeline.active_breaker_max_rounds",
+    )
+    active_breaker_soft_timeout_s = _as_positive_float(
+        pipe_tbl.get("active_breaker_soft_timeout_s", 480.0),
+        "pipeline.active_breaker_soft_timeout_s",
+    )
+    active_breaker_hard_timeout_s = _as_positive_float(
+        pipe_tbl.get("active_breaker_hard_timeout_s", 660.0),
+        "pipeline.active_breaker_hard_timeout_s",
+    )
+    if active_breaker_hard_timeout_s < active_breaker_soft_timeout_s:
+        raise ConfigError(
+            f"pipeline.active_breaker_hard_timeout_s ({active_breaker_hard_timeout_s}) must be >= "
+            f"pipeline.active_breaker_soft_timeout_s ({active_breaker_soft_timeout_s})."
+        )
+    active_breaker_total_budget_s = _as_positive_float(
+        pipe_tbl.get("active_breaker_total_budget_s", 1800.0),
+        "pipeline.active_breaker_total_budget_s",
+    )
 
     pipeline = PipelineConfig(
         audit_a=audit_a,
@@ -1083,6 +1149,15 @@ def load_config(path: Path) -> BotConfig:
         repro_total_budget_s=repro_total_budget_s,
         repro_single_run_timeout_s=repro_single_run_timeout_s,
         repro_reconcile_max_rounds=repro_reconcile_max_rounds,
+        active_breaker_enabled=active_breaker_enabled,
+        active_breaker=active_breaker,
+        active_breaker_max_probes=active_breaker_max_probes,
+        active_breaker_high_risk_max_probes=active_breaker_high_risk_max_probes,
+        active_breaker_max_retries=active_breaker_max_retries,
+        active_breaker_max_rounds=active_breaker_max_rounds,
+        active_breaker_soft_timeout_s=active_breaker_soft_timeout_s,
+        active_breaker_hard_timeout_s=active_breaker_hard_timeout_s,
+        active_breaker_total_budget_s=active_breaker_total_budget_s,
     )
 
     direct_sync: DirectSyncConfig | None = None
@@ -1488,6 +1563,7 @@ def apply_pipeline_overrides(
     judge: str | None = None,
     checklist_auditor: str | None = None,
     challenger: str | None = None,
+    active_breaker: str | None = None,
 ) -> BotConfig:
     """Return a BotConfig with validated runtime overrides for pipeline roles."""
     updates: dict[str, Any] = {}
@@ -1509,6 +1585,7 @@ def apply_pipeline_overrides(
     for role, flag, raw in (
         ("checklist_auditor", "--checklist-auditor", checklist_auditor),
         ("challenger", "--challenger", challenger),
+        ("active_breaker", "--active-breaker", active_breaker),
     ):
         if raw is None:
             continue

@@ -12,6 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from bitcoin_review_bot.active_breaker import (
+    is_active_breaker_eligible,
+    merge_repro_and_breaker_summaries,
+    run_active_breaker_loop,
+)
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
 from bitcoin_review_bot.backends import ReviewerBackend, StageRequest, StageResult, create_backend
 from bitcoin_review_bot.backends.base import redact_secrets
@@ -322,6 +327,12 @@ def run_preflight_checks(
         ordered_names.append(cfg.pipeline.post_review_auditor)
     if cfg.pipeline.repro_verifier and cfg.pipeline.repro_verifier not in ordered_names:
         ordered_names.append(cfg.pipeline.repro_verifier)
+    if (
+        cfg.pipeline.active_breaker_enabled
+        and cfg.pipeline.active_breaker
+        and cfg.pipeline.active_breaker not in ordered_names
+    ):
+        ordered_names.append(cfg.pipeline.active_breaker)
     if include_all_configured:
         for name in sorted(cfg.backends.keys()):
             if name not in ordered_names:
@@ -413,6 +424,10 @@ def format_credit_report(
         role_entries.append(("Post-Review Auditor", cfg.pipeline.post_review_auditor))
     if cfg.pipeline.repro_verifier:
         role_entries.append(("Repro Verifier", cfg.pipeline.repro_verifier))
+    if cfg.pipeline.active_breaker_enabled:
+        eff_ab = cfg.pipeline.active_breaker or cfg.pipeline.repro_verifier
+        if eff_ab:
+            role_entries.append(("Active Breaker", eff_ab))
     for role_label, bname in role_entries:
         role_map.setdefault(bname, []).append(role_label)
 
@@ -1731,6 +1746,11 @@ def _run_phase3b_repro(
     banners: list[str],
     allow_dynamic: bool,
     is_pre_merge: bool | None = None,
+    audit_a: StageResult | None = None,
+    audit_b: StageResult | None = None,
+    checklist_auditor: StageResult | None = None,
+    test_auditor: StageResult | None = None,
+    challenger: StageResult | None = None,
     repo_url: str,
     worker_repo_url: str,
     worker_base_sha: str,
@@ -1743,7 +1763,7 @@ def _run_phase3b_repro(
     extra_secrets: Sequence[str],
     cycle_events: list[str],
 ) -> tuple[ReproVerificationSummary | None, str, bool, bool, list[str]]:
-    """Phase 3b: bounded PoC Repro Verifier + Judge Pass 2 evidence-guided reconciliation."""
+    """Phase 3b: bounded reactive PoC Repro Verifier + proactive Active Breaker + Judge Pass 2 reconciliation."""
     payload = phase0.payload
     dyn_res = phase0.dyn_res
     effective_worker = phase0.effective_worker
@@ -1760,17 +1780,25 @@ def _run_phase3b_repro(
         else False
     )
     repro_confirmed_by_judge = True
-    should_trigger_repro = detect_help_wanted(clean_body) or has_top_level_repro_candidate(clean_body)
+    eff_breaker_name = cfg.pipeline.active_breaker or cfg.pipeline.repro_verifier
+    should_trigger_repro = bool(
+        cfg.pipeline.repro_verifier
+        and (detect_help_wanted(clean_body) or has_top_level_repro_candidate(clean_body))
+    )
+    should_trigger_breaker = bool(
+        cfg.pipeline.active_breaker_enabled
+        and eff_breaker_name
+        and is_active_breaker_eligible(payload.changed_files, dyn_res)
+    )
     if (
         judge_res is not None
         and judge_res.ok
-        and cfg.pipeline.repro_verifier
         and effective_worker is not None
         and hasattr(effective_worker, "run_repro_verification")
         and worker_supports_repro
         and (cfg.audit_worker is None or cfg.audit_worker.dynamic_enabled)
         and allow_dynamic
-        and should_trigger_repro
+        and (should_trigger_repro or should_trigger_breaker)
     ):
         try:
             repro_repo_url = dynamic_repo_url or worker_repo_url or repo_url or cfg.repository.clone_url
@@ -1782,57 +1810,143 @@ def _run_phase3b_repro(
                 if (isinstance(pr.number, int) and not isinstance(pr.number, bool) and pr.number > 0)
                 else None
             )
-            backend_repro = _resolve_backend(cfg.pipeline.repro_verifier, cfg, backend_overrides)
-            _log_pipeline(
-                f"PR #{pr.number}: running Phase 3b Repro Verifier ({cfg.pipeline.repro_verifier})...",
-                extra_secrets,
-            )
-            repro_summary = run_repro_verification_loop(
-                cfg,
-                pr,
-                payload,
-                clean_body,
-                repro_backend=backend_repro,
-                worker_client=effective_worker,
-                dyn_res=dyn_res,
-                repo_url=repro_repo_url,
-                base_sha=repro_base,
-                head_sha=repro_head,
-                patch_text=repro_patch,
-                pr_number=repro_pr_number,
-                changed_files=payload.changed_files,
-                extra_secrets=extra_secrets,
-                require_help_wanted=False,
-            )
-            if (
-                repro_summary.writer_rounds > 0
-                or repro_summary.writer_usage.total > 0
-                or repro_summary.writer_elapsed_s > 0.0
-                or repro_summary.ran
-                or not repro_summary.writer_ok
-            ):
-                repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
-                repro_model = (
-                    repro_summary.writer_model
-                    or (
-                        repro_bcfg.model
-                        if (repro_bcfg is not None and repro_bcfg.model)
-                        else backend_repro.name
-                    )
+
+            reactive_summary: ReproVerificationSummary | None = None
+            reactive_ran = False
+            if should_trigger_repro:
+                backend_repro = _resolve_backend(cfg.pipeline.repro_verifier, cfg, backend_overrides)
+                _log_pipeline(
+                    f"PR #{pr.number}: running Phase 3b Repro Verifier ({cfg.pipeline.repro_verifier})...",
+                    extra_secrets,
                 )
-                if not repro_summary.writer_model and repro_model:
-                    repro_summary = replace(repro_summary, writer_model=repro_model)
-                stages.append(
-                    (
-                        "Repro Verifier",
-                        repro_model,
-                        repro_summary.writer_usage,
-                        repro_summary.writer_elapsed_s,
-                        repro_summary.writer_rounds,
-                    )
+                reactive_summary = run_repro_verification_loop(
+                    cfg,
+                    pr,
+                    payload,
+                    clean_body,
+                    repro_backend=backend_repro,
+                    worker_client=effective_worker,
+                    dyn_res=dyn_res,
+                    repo_url=repro_repo_url,
+                    base_sha=repro_base,
+                    head_sha=repro_head,
+                    patch_text=repro_patch,
+                    pr_number=repro_pr_number,
+                    changed_files=payload.changed_files,
+                    extra_secrets=extra_secrets,
+                    require_help_wanted=False,
                 )
+                reactive_ran = bool(reactive_summary.ran)
+                if (
+                    reactive_summary.writer_rounds > 0
+                    or reactive_summary.writer_usage.total > 0
+                    or reactive_summary.writer_elapsed_s > 0.0
+                    or reactive_summary.ran
+                    or not reactive_summary.writer_ok
+                ):
+                    repro_bcfg = cfg.backends.get(cfg.pipeline.repro_verifier)
+                    repro_model = (
+                        reactive_summary.writer_model
+                        or (
+                            repro_bcfg.model
+                            if (repro_bcfg is not None and repro_bcfg.model)
+                            else backend_repro.name
+                        )
+                    )
+                    if not reactive_summary.writer_model and repro_model:
+                        reactive_summary = replace(reactive_summary, writer_model=repro_model)
+                    stages.append(
+                        (
+                            "Repro Verifier",
+                            repro_model,
+                            reactive_summary.writer_usage,
+                            reactive_summary.writer_elapsed_s,
+                            reactive_summary.writer_rounds,
+                        )
+                    )
+                repro_summary = reactive_summary
+
+            breaker_summary: ReproVerificationSummary | None = None
+            if should_trigger_breaker:
+                try:
+                    backend_breaker = _resolve_backend(eff_breaker_name, cfg, backend_overrides)
+                    _log_pipeline(
+                        f"PR #{pr.number}: running Phase 3b Active Breaker ({eff_breaker_name})...",
+                        extra_secrets,
+                    )
+                    breaker_summary = run_active_breaker_loop(
+                        cfg,
+                        pr,
+                        payload,
+                        clean_body,
+                        breaker_backend=backend_breaker,
+                        breaker_backend_name=eff_breaker_name,
+                        worker_client=effective_worker,
+                        dyn_res=dyn_res,
+                        audit_a=audit_a,
+                        audit_b=audit_b,
+                        checklist_auditor=checklist_auditor,
+                        test_auditor=test_auditor,
+                        challenger=challenger,
+                        already_tested_results=(
+                            reactive_summary.results if reactive_summary is not None else ()
+                        ),
+                        repo_url=repro_repo_url,
+                        base_sha=repro_base,
+                        head_sha=repro_head,
+                        patch_text=repro_patch,
+                        pr_number=repro_pr_number,
+                        changed_files=payload.changed_files,
+                        extra_secrets=extra_secrets,
+                    )
+                    if (
+                        breaker_summary.breaker_rounds > 0
+                        or breaker_summary.breaker_usage.total > 0
+                        or breaker_summary.breaker_elapsed_s > 0.0
+                        or breaker_summary.breaker_ran
+                        or not breaker_summary.breaker_ok
+                    ):
+                        ab_bcfg = cfg.backends.get(eff_breaker_name)
+                        ab_model = (
+                            breaker_summary.breaker_model
+                            or (
+                                ab_bcfg.model
+                                if (ab_bcfg is not None and ab_bcfg.model)
+                                else backend_breaker.name
+                            )
+                        )
+                        if not breaker_summary.breaker_model and ab_model:
+                            breaker_summary = replace(breaker_summary, breaker_model=ab_model)
+                        stages.append(
+                            (
+                                "Active Breaker",
+                                ab_model,
+                                breaker_summary.breaker_usage,
+                                breaker_summary.breaker_elapsed_s,
+                                breaker_summary.breaker_rounds,
+                            )
+                        )
+                except Exception as ab_exc:
+                    err_ab = redact_secrets(str(ab_exc), extra_secrets)
+                    _log_pipeline(
+                        f"PR #{pr.number}: Phase 3b Active Breaker failed (fail-open): {err_ab}",
+                        extra_secrets,
+                    )
+                    cycle_events.append(f"active_breaker: error (fail-open: {err_ab})")
+                    breaker_summary = ReproVerificationSummary(
+                        ran=False,
+                        breaker_ran=True,
+                        breaker_ok=False,
+                        breaker_error=err_ab,
+                    )
+
+            repro_summary = merge_repro_and_breaker_summaries(reactive_summary, breaker_summary)
+            if repro_summary is None:
+                return None, clean_body, help_wanted, repro_confirmed_by_judge, hold_reasons_acc
+
             reconcile_ran_ok = False
-            if repro_summary.ran:
+            should_run_reconcile = bool(reactive_ran or (repro_summary.breaker_hits_count > 0))
+            if should_run_reconcile:
                 eff_pre_merge = (
                     is_pre_merge
                     if is_pre_merge is not None
@@ -1900,33 +2014,66 @@ def _run_phase3b_repro(
                         extra_secrets,
                     )
                     cycle_events.append("reconcile: failed (fail-open to Pass 1)")
-                    if repro_summary.disproved_count > 0:
+                    if repro_summary.disproved_count > 0 or repro_summary.breaker_hits_count > 0:
+                        detail_bits: list[str] = []
+                        if repro_summary.disproved_count > 0:
+                            detail_bits.append(
+                                f"disproved {repro_summary.disproved_count} finding(s)"
+                            )
+                        if repro_summary.breaker_hits_count > 0:
+                            detail_bits.append(
+                                f"Active Breaker found {repro_summary.breaker_hits_count} actionable hit(s)"
+                            )
                         banners.append(
-                            f"> ⚠️ **Warning** (reconciliation fallback): Phase 3b disproved "
-                            f"{repro_summary.disproved_count} finding(s), but Judge Pass 2 reconciliation failed; "
+                            f"> ⚠️ **Warning** (reconciliation fallback): Phase 3b "
+                            f"{' and '.join(detail_bits)}, but Judge Pass 2 reconciliation failed; "
                             "showing un-reconciled Pass 1 draft."
                         )
 
-            repro_confirmed_by_judge = (
-                not reconcile_ran_ok
-                or bool(
+            if reconcile_ran_ok:
+                repro_confirmed_by_judge = bool(
                     re.search(
-                        r"\brepro-verified\b",
+                        r"\*\(\s*repro-verified\s*\)\*",
                         strip_code_fences(strip_details_blocks(clean_body)),
                         re.IGNORECASE,
                     )
                 )
-            )
+            else:
+                repro_confirmed_by_judge = any(
+                    r.outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API")
+                    for r in repro_summary.results
+                )
             if repro_summary.verified_count > 0 and repro_confirmed_by_judge:
                 help_wanted = True
 
             if repro_summary.security_hold:
-                for item in repro_summary.security_hold_reasons:
-                    clean_r = redact_secrets(str(item or "").strip(), extra_secrets)
+                for hold_item in repro_summary.security_hold_reasons:
+                    clean_r = redact_secrets(str(hold_item or "").strip(), extra_secrets)
                     if clean_r and clean_r not in hold_reasons_acc:
                         hold_reasons_acc.append(clean_r)
                 if not hold_reasons_acc:
                     hold_reasons_acc.append("Security-sensitive repro detected in Phase 3b")
+
+            if repro_summary.breaker_ran:
+                ab_event_summary = (
+                    f"planned={repro_summary.breaker_probes_planned}, "
+                    f"executed={repro_summary.breaker_probes_executed}, "
+                    f"hits={repro_summary.breaker_hits_count}, "
+                    f"seeds_harvested={repro_summary.breaker_seeds_harvested}, "
+                    f"ok={str(repro_summary.breaker_ok).lower()}"
+                )
+                cycle_events.append(f"active_breaker: {ab_event_summary}")
+                ab_err_part = (
+                    f", error={repro_summary.breaker_error}"
+                    if repro_summary.breaker_error
+                    else ""
+                )
+                _log_pipeline(
+                    f"PR #{pr.number}: Phase 3b Active Breaker summary: {ab_event_summary} "
+                    f"(llm={repro_summary.breaker_elapsed_s:.1f}s{ab_err_part}).",
+                    extra_secrets,
+                )
+
             repro_event_summary = (
                 f"ran={str(repro_summary.ran).lower()}, "
                 f"verified={repro_summary.verified_count}, "
@@ -1953,13 +2100,18 @@ def _run_phase3b_repro(
                             if len(clean_reason) > 240:
                                 clean_reason = clean_reason[:237] + "..."
                             reason_suffix = f": {clean_reason}" if clean_reason else ""
+                        src_tag = (
+                            f"[breaker:{finding.probe_kind or 'probe'}] "
+                            if finding.source == "active_breaker"
+                            else ""
+                        )
                         _log_pipeline(
-                            f"PR #{pr.number}: Phase 3b finding {idx} [{finding.severity}] "
+                            f"PR #{pr.number}: Phase 3b finding {idx} {src_tag}[{finding.severity}] "
                             f"{finding.finding_title} -> {finding.outcome} "
                             f"(attempts={finding.attempts}, elapsed={finding.elapsed_s:.1f}s){reason_suffix}",
                             extra_secrets,
                         )
-            else:
+            elif should_trigger_repro:
                 _log_pipeline(
                     f"PR #{pr.number}: Phase 3b Repro Verifier skipped (0 executable candidate findings).",
                     extra_secrets,
@@ -1972,8 +2124,8 @@ def _run_phase3b_repro(
             )
             cycle_events.append(f"repro: error (fail-open to Pass 1: {err_3b})")
             if repro_summary is not None and repro_summary.security_hold:
-                for item in repro_summary.security_hold_reasons:
-                    clean_r = redact_secrets(str(item or "").strip(), extra_secrets)
+                for hold_err_item in repro_summary.security_hold_reasons:
+                    clean_r = redact_secrets(str(hold_err_item or "").strip(), extra_secrets)
                     if clean_r and clean_r not in hold_reasons_acc:
                         hold_reasons_acc.append(clean_r)
                 if not hold_reasons_acc:
@@ -2320,6 +2472,11 @@ def run_review_pipeline(
             banners=banners,
             allow_dynamic=allow_dynamic,
             is_pre_merge=is_pre_merge_audit,
+            audit_a=audit_a,
+            audit_b=audit_b,
+            checklist_auditor=checklist_res,
+            test_auditor=test_res,
+            challenger=challenger_res,
             repo_url=repo_url,
             worker_repo_url=worker_repo_url,
             worker_base_sha=worker_base_sha,

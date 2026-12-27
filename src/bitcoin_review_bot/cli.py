@@ -212,9 +212,14 @@ def _run_standalone_post_review(
                 result.judge,
                 result.challenger,
                 result.challenge_reconcile,
+                result.citation_repair,
             ):
                 if stage is not None:
                     usage_total.add(stage.usage)
+            if result.repro_result is not None:
+                usage_total.add(result.repro_result.writer_usage)
+                usage_total.add(result.repro_result.breaker_usage)
+                usage_total.add(result.repro_result.reconcile_usage)
             tokens_summary = ""
             if usage_total.total > 0:
                 if usage_total.api_calls > 0:
@@ -323,7 +328,12 @@ def _summarize_cli_hold_alert(
     chosen = sec_results or [
         r
         for r in repro.results
-        if r.outcome in ("REPRODUCED_REGRESSION", "REPRODUCED_NEW_API", "PRE_EXISTING")
+        if r.outcome in (
+            "REPRODUCED_REGRESSION",
+            "REPRODUCED_NEW_API",
+            "DIFFERENTIAL_DIVERGENCE",
+            "PRE_EXISTING",
+        )
     ] or list(repro.results)
     outcomes = list(dict.fromkeys(r.outcome for r in chosen if r.outcome))
     outcome_str = ", ".join(outcomes) if outcomes else "SECURITY_HOLD"
@@ -855,6 +865,13 @@ def _add_role_override_args(parser: argparse.ArgumentParser, *, default: object)
         metavar="BACKEND",
         help="Override [pipeline].challenger with a named backend from [backends.<name>] (or '' to disable).",
     )
+    parser.add_argument(
+        "--active-breaker",
+        dest="active_breaker",
+        default=default,
+        metavar="BACKEND",
+        help="Override [pipeline].active_breaker with a named backend from [backends.<name>] (or '' to fallback to repro_verifier).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1093,6 +1110,8 @@ def _validate_active_backend_kinds(cfg: BotConfig) -> None:
         role_entries.append(("post_review_auditor", cfg.pipeline.post_review_auditor))
     if cfg.pipeline.repro_verifier:
         role_entries.append(("repro_verifier", cfg.pipeline.repro_verifier))
+    if cfg.pipeline.active_breaker_enabled and cfg.pipeline.active_breaker:
+        role_entries.append(("active_breaker", cfg.pipeline.active_breaker))
     for role, bname in role_entries:
         kind = cfg.backends[bname].kind
         if kind not in SUPPORTED_BACKEND_KINDS:
@@ -1116,6 +1135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             judge=args.judge,
             checklist_auditor=args.checklist_auditor,
             challenger=args.challenger,
+            active_breaker=args.active_breaker,
         )
         _validate_active_backend_kinds(cfg)
     except ConfigError as exc:

@@ -880,6 +880,132 @@ class TestWorkerServer(unittest.TestCase):
         self.assertGreaterEqual(WorkerHTTPServer.request_queue_size, MAX_CONCURRENT_CONNECTIONS)
         self.assertGreaterEqual(WorkerHTTPServer.request_queue_size, 64)
 
+    def test_health_and_verify_repro_differential_and_harvest_forwarding(self) -> None:
+        from unittest import mock
+
+        fake_mod = _make_fake_mutant_rag()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, _pr_sha = _create_local_repo(root)
+            bugs_path = root / "bugs.jsonl"
+            _write_bugs_jsonl(bugs_path)
+
+            token_file = root / "credentials.json"
+            secret_token = "diff-repro-token-999"
+            token_file.write_text(json.dumps({"apiKey": secret_token}), encoding="utf-8")
+
+            cfg = WorkerConfig(
+                host="127.0.0.1",
+                port=0,
+                auth_mode="bearer",
+                token_file=token_file,
+                clone_dir=root / "clone",
+                rag_index_dir=root / "rag_index",
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                allow_local_repos=True,
+                dynamic_enabled=True,
+                repro_verify_enabled=True,
+            )
+            rag = RagEngine(
+                cfg.rag_index_dir,
+                bugs_jsonl_path=bugs_path,
+                embedder_name="hashing",
+                use_hashing_embedder=True,
+                mutant_rag_mod=fake_mod,
+            )
+            gm = GitCloneManager(cfg.clone_dir, allow_local_repos=True)
+            sa = _BlockingStaticAnalyzer(delay_s=0.01)
+            server = build_server(
+                cfg,
+                git_manager=gm,
+                static_analyzer=sa,
+                rag_engine=rag,
+                start_rag=False,
+            )
+            port = server.server_address[1]
+            stop = threading.Event()
+            t = threading.Thread(
+                target=serve_until_stopped,
+                args=(server,),
+                kwargs={"stop_event": stop, "install_signals": False},
+                daemon=True,
+            )
+            t.start()
+            try:
+                auth_hdr = {"Authorization": f"Bearer {secret_token}"}
+                code_reidx, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/reindex",
+                    headers=auth_hdr,
+                    body=json.dumps({"async": False}).encode("utf-8"),
+                )
+                self.assertEqual(code_reidx, 200)
+                code_h, body_h = _http_call(port, "GET", "/v1/health", headers=auth_hdr)
+                self.assertEqual(code_h, 200)
+                self.assertTrue(body_h.get("differential_repro_supported"))
+                self.assertIn("differential_repro", body_h.get("capabilities", []))
+                self.assertTrue(body_h["dynamic"].get("differential_repro_supported"))
+
+                # Reject differential=True on fuzz_input with 400
+                code_bad, _ = _http_call(
+                    port,
+                    "POST",
+                    "/v1/dynamic/verify-repro",
+                    headers=auth_hdr,
+                    body=json.dumps(
+                        {
+                            "repo_url": upstream.as_uri(),
+                            "base_sha": base_sha,
+                            "head_sha": head_sha,
+                            "mode": "fuzz_input",
+                            "fuzz_target": "strprintf",
+                            "input_b64": "YWJj",
+                            "differential": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(code_bad, 400)
+
+                # Forward differential=True and harvest_fuzz_seed=True to submit_repro_job
+                captured_kwargs: dict[str, object] = {}
+
+                def fake_submit(spec_dict: dict[str, object]) -> dict[str, object]:
+                    captured_kwargs.update(spec_dict)
+                    return {"job_id": "repro_fake_1", "status": "queued"}
+
+                with mock.patch.object(
+                    server.dynamic_manager,
+                    "submit_repro_job",
+                    side_effect=fake_submit,
+                ):
+                    code_ok, body_ok = _http_call(
+                        port,
+                        "POST",
+                        "/v1/dynamic/verify-repro",
+                        headers=auth_hdr,
+                        body=json.dumps(
+                            {
+                                "repo_url": upstream.as_uri(),
+                                "base_sha": base_sha,
+                                "head_sha": head_sha,
+                                "mode": "functional_py",
+                                "test_code": "print('DIFF_OUT:x=1')\n",
+                                "differential": True,
+                                "harvest_fuzz_seed": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                self.assertEqual(code_ok, 202)
+                self.assertEqual(body_ok["job_id"], "repro_fake_1")
+                self.assertTrue(captured_kwargs["differential"])
+                self.assertTrue(captured_kwargs["harvest_fuzz_seed"])
+            finally:
+                stop.set()
+                t.join(timeout=5.0)
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

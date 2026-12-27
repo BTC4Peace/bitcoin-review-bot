@@ -1924,8 +1924,20 @@ class TestFuzzInputReproMode(unittest.TestCase):
                 "fuzz_target": "tx_pool",
                 "input_b64": b64_ok,
                 "input_builder": "",
+                "differential": False,
+                "harvest_fuzz_seed": False,
             },
         )
+        # differential=True rejected on fuzz_input
+        with self.assertRaises(ValueError):
+            validate_repro_spec(
+                {
+                    "mode": "fuzz_input",
+                    "fuzz_target": "tx_pool",
+                    "input_b64": b64_ok,
+                    "differential": True,
+                }
+            )
 
         # test_code fallback alias for input_builder
         builder_code = "def build_input(fdp):\n    return b'z'\n"
@@ -2407,6 +2419,448 @@ class TestFuzzInputReproMode(unittest.TestCase):
                 self.assertEqual(tdir.parent, cfg.tmp_dir)
                 self.assertEqual(tdir.name, "repro_abcdef_r")
                 self.assertFalse(tdir.exists())
+
+
+class TestDifferentialAndSeedHarvesting(unittest.TestCase):
+    def test_differential_boost_equivalent_divergence_and_security_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            # 1. Identical DIFF_OUT on Head & Base -> DIFFERENTIAL_EQUIVALENT
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "DIFF_OUT:val=42\n*** No errors detected\n", False, 0.1),
+                        (0, "DIFF_OUT:val=42\n*** No errors detected\n", False, 0.1),
+                    ],
+                ),
+            ):
+                res_eq = run_repro_verification(
+                    job_id="repro_diff_eq_01",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="boost_unit",
+                    target_file="src/test/validation_tests.cpp",
+                    test_case_name="audit_repro_diff_eq",
+                    test_code='std::cout << "DIFF_OUT:val=42\\n";',
+                    changed_files=["src/util/strencodings.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_eq["status"], "completed")
+            self.assertTrue(res_eq["all_passed"])
+            rr_eq = res_eq["repro_result"]
+            self.assertEqual(rr_eq["outcome"], "DIFFERENTIAL_EQUIVALENT")
+            self.assertTrue(rr_eq["differential"])
+            self.assertFalse(rr_eq["deterministic_security_sensitive"])
+
+            # 2. Differing DIFF_OUT on src/util/ -> DIFFERENTIAL_DIVERGENCE, security floor False
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "DIFF_OUT:val=99\n*** No errors detected\n", False, 0.1),
+                        (0, "DIFF_OUT:val=42\n*** No errors detected\n", False, 0.1),
+                    ],
+                ),
+            ):
+                res_div_util = run_repro_verification(
+                    job_id="repro_diff_div_util",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="boost_unit",
+                    target_file="src/test/validation_tests.cpp",
+                    test_case_name="audit_repro_diff_div",
+                    test_code='std::cout << "DIFF_OUT:val=99\\n";',
+                    changed_files=["src/util/strencodings.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_div_util["status"], "completed")
+            self.assertFalse(res_div_util["all_passed"])
+            rr_util = res_div_util["repro_result"]
+            self.assertEqual(rr_util["outcome"], "DIFFERENTIAL_DIVERGENCE")
+            self.assertFalse(rr_util["deterministic_security_sensitive"])
+            self.assertIn("DIFF_OUT mismatch", rr_util["head_result"]["output_tail"])
+
+            # 3. Differing DIFF_OUT on consensus/script/crypto/secp256k1 -> security floor True
+            for crit_path in (
+                "src/consensus/tx_check.cpp",
+                "src/script/interpreter.cpp",
+                "src/crypto/sha256.cpp",
+                "src/secp256k1/src/secp256k1.c",
+            ):
+                sec_flag, sec_reason, _crash_sig = classify_repro_security_floor(
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    head_output="DIFF_OUT:ok=1\n",
+                    base_output="DIFF_OUT:ok=0\n",
+                    changed_files=[crit_path],
+                    target_file="src/test/script_tests.cpp",
+                )
+                self.assertTrue(sec_flag, msg=f"Expected security floor True for {crit_path}")
+                self.assertIn("consensus/script/crypto", sec_reason.lower())
+
+            # 4. Head passes + Base crashes (SIGABRT/ASan) -> DIFFERENTIAL_DIVERGENCE + security floor True
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "DIFF_OUT:val=1\n*** No errors detected\n", False, 0.1),
+                        (-6, "AddressSanitizer: heap-buffer-overflow\n", False, 0.1),
+                    ],
+                ),
+            ):
+                res_base_crash = run_repro_verification(
+                    job_id="repro_diff_base_crash",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="boost_unit",
+                    target_file="src/test/validation_tests.cpp",
+                    test_case_name="audit_repro_base_crash",
+                    test_code='std::cout << "DIFF_OUT:val=1\\n";',
+                    changed_files=["src/util/strencodings.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            rr_bc = res_base_crash["repro_result"]
+            self.assertEqual(rr_bc["outcome"], "DIFFERENTIAL_DIVERGENCE")
+            self.assertTrue(rr_bc["deterministic_security_sensitive"])
+            self.assertIn("crashed base", rr_bc["deterministic_security_reason"].lower())
+
+            # 5. Head passes with 0 DIFF_OUT lines -> INCONCLUSIVE without building Base
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[(True, False, False, "", 0.1)],
+                ) as mock_b5,
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[(0, "*** No errors detected\n", False, 0.1)],
+                ),
+            ):
+                res_no_diff = run_repro_verification(
+                    job_id="repro_diff_missing_lines",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="boost_unit",
+                    target_file="src/test/validation_tests.cpp",
+                    test_case_name="audit_repro_no_diff_out",
+                    test_code="BOOST_CHECK(true);",
+                    changed_files=["src/util/strencodings.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(mock_b5.call_count, 1)
+            rr_nd = res_no_diff["repro_result"]
+            self.assertEqual(rr_nd["outcome"], "INCONCLUSIVE")
+            self.assertIn("DIFF_OUT:", rr_nd["head_result"]["error_tail"])
+
+            # 6. Head passes + Base compile error (PR-added API) -> INCONCLUSIVE (NOT REPRODUCED_NEW_API)
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[
+                        (True, False, False, "", 0.1),
+                        (False, False, False, "error: 'NewHelper' was not declared", 0.1),
+                    ],
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[(0, "DIFF_OUT:val=1\n", False, 0.1)],
+                ),
+            ):
+                res_base_ce = run_repro_verification(
+                    job_id="repro_diff_base_ce",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="boost_unit",
+                    target_file="src/test/validation_tests.cpp",
+                    test_case_name="audit_repro_base_ce",
+                    test_code='std::cout << "DIFF_OUT:val=1\\n";',
+                    changed_files=["src/util/strencodings.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_base_ce["repro_result"]["outcome"], "INCONCLUSIVE")
+
+            # 7. functional_py differential: Head passes + Base Method not found -> INCONCLUSIVE
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "DIFF_OUT:rpc=ok\n", False, 0.1),
+                        (1, "JSONRPCException: Method not found (-32601)\n", False, 0.1),
+                    ],
+                ),
+            ):
+                res_py_new = run_repro_verification(
+                    job_id="repro_diff_py_newapi",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="functional_py",
+                    target_file="",
+                    test_case_name="",
+                    test_code="print('DIFF_OUT:rpc=ok')\n",
+                    changed_files=["src/rpc/misc.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_py_new["repro_result"]["outcome"], "INCONCLUSIVE")
+
+    def test_clean_fuzz_input_seed_harvest_and_fail_open(self) -> None:
+        b64_ok = base64.b64encode(b"\x11\x22\x33\x44").decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            fuzz_disc = root / "fuzz_discovered"
+            cfg = _make_config(
+                root,
+                fuzz_build_dir=root / "build-fuzz",
+                fuzz_discovered_dir=fuzz_disc,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            fuzz_bin = cfg.fuzz_build_dir / "bin" / ("fuzz.exe" if os.name == "nt" else "fuzz")
+            fuzz_bin.parent.mkdir(parents=True, exist_ok=True)
+            fuzz_bin.write_text("", encoding="utf-8")
+
+            # 1. Clean fuzz_input with harvest_fuzz_seed=True merges new seed into fuzz_discovered/<target>
+            merge_cmds: list[list[str]] = []
+
+            def fake_merge_exec(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                cmd_list = list(cmd)
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "strprintf\n", False, 0.01
+                if "-merge=1" in cmd_list:
+                    merge_cmds.append(cmd_list)
+                    # Simulate libFuzzer writing 1 new seed into destination corpus dir
+                    dest_dir = Path(cmd_list[-2])
+                    (dest_dir / "deadbeef01").write_bytes(b"\x11\x22\x33\x44")
+                    return 0, "MERGE-OUTER: 1 new files with 4 new features added\n", False, 0.1
+                return 0, "Executed repro_input.bin in 1 ms\n", False, 0.1
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=fake_merge_exec,
+                ),
+            ):
+                res_harvest = run_repro_verification(
+                    job_id="repro_fuzz_harvest_01",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="strprintf",
+                    input_b64=b64_ok,
+                    changed_files=["src/util/strencodings.cpp"],
+                    harvest_fuzz_seed=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            rr_h = res_harvest["repro_result"]
+            self.assertEqual(rr_h["outcome"], "NOT_REPRODUCED")
+            self.assertTrue(rr_h["seed_harvested"])
+            self.assertEqual(len(merge_cmds), 1)
+            self.assertIn("-set_cover_merge=1", merge_cmds[0])
+            self.assertTrue((fuzz_disc / "strprintf" / "deadbeef01").is_file())
+
+            # 2. Merge failure is strictly fail-open (outcome stays NOT_REPRODUCED, seed_harvested=False)
+            def fake_merge_fail(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, max_file_size_mb=None):
+                if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                    return 0, "strprintf\n", False, 0.01
+                if "-merge=1" in list(cmd):
+                    return 1, "libFuzzer merge failed\n", False, 0.1
+                return 0, "Executed repro_input.bin in 1 ms\n", False, 0.1
+
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_fuzz_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=fake_merge_fail,
+                ),
+            ):
+                res_failopen = run_repro_verification(
+                    job_id="repro_fuzz_harvest_02",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="fuzz_input",
+                    fuzz_target="strprintf",
+                    input_b64=b64_ok,
+                    changed_files=["src/util/strencodings.cpp"],
+                    harvest_fuzz_seed=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            rr_fo = res_failopen["repro_result"]
+            self.assertEqual(rr_fo["outcome"], "NOT_REPRODUCED")
+            self.assertFalse(rr_fo["seed_harvested"])
+
+    def test_differential_functional_skiptest_and_missing_diff_out_top_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            # 1. functional_py Base SkipTest (exit 77 without crash) -> INCONCLUSIVE (not DIFFERENTIAL_DIVERGENCE)
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    side_effect=[
+                        (0, "DIFF_OUT:rpc=ok\n", False, 0.1),
+                        (77, "Test Skipped: wallet not compiled\n", False, 0.1),
+                    ],
+                ),
+            ):
+                res_base_skip = run_repro_verification(
+                    job_id="repro_diff_py_baseskip",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="functional_py",
+                    target_file="",
+                    test_case_name="",
+                    test_code="print('DIFF_OUT:rpc=ok')\n",
+                    changed_files=["src/script/interpreter.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_base_skip["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertFalse(res_base_skip["repro_result"]["deterministic_security_sensitive"])
+            self.assertIn("SkipTest exit 77", res_base_skip["error"])
+
+            # 2. functional_py Head SkipTest (exit 77 without crash) -> INCONCLUSIVE (not reproduced)
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    return_value=(77, "Test Skipped: feature disabled\n", False, 0.1),
+                ),
+            ):
+                res_head_skip = run_repro_verification(
+                    job_id="repro_py_headskip",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="functional_py",
+                    target_file="",
+                    test_case_name="",
+                    test_code="print('DIFF_OUT:rpc=ok')\n",
+                    changed_files=["src/rpc/misc.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_head_skip["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertIn("SkipTest exit 77", res_head_skip["error"])
+
+            # 3. Differential Head exit 0 with 0 DIFF_OUT: lines -> sets both error_tail and top-level error
+            with (
+                _sandbox_safe_file_transport(upstream, pr_sha),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                    return_value=(True, False, False, "", 0.1),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.repro_runner._exec_subproc",
+                    return_value=(0, "*** No errors detected\n", False, 0.1),
+                ),
+            ):
+                res_no_diff = run_repro_verification(
+                    job_id="repro_diff_nodiff_err",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    mode="boost_unit",
+                    target_file="src/test/validation_tests.cpp",
+                    test_case_name="audit_repro_nodiff",
+                    test_code="BOOST_CHECK(true);",
+                    changed_files=["src/util/strencodings.cpp"],
+                    differential=True,
+                    config=cfg,
+                    git_manager=gm,
+                )
+            self.assertEqual(res_no_diff["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertIn("DIFF_OUT:", res_no_diff["repro_result"]["head_result"]["error_tail"])
+            self.assertIn("DIFF_OUT:", res_no_diff["error"])
+
+            # 4. Empty fuzz_discovered_dir fails open without touching CWD
+            from bitcoin_audit_worker.repro_runner import _harvest_clean_fuzz_seed
+
+            seed_file = root / "in.bin"
+            seed_file.write_bytes(b"\x01\x02")
+            empty_cfg = _make_config(root, fuzz_discovered_dir="")
+            self.assertFalse(
+                _harvest_clean_fuzz_seed(
+                    ftarget="strprintf",
+                    fuzz_bin=root / "fuzz",
+                    input_file=seed_file,
+                    wt=root,
+                    head_env={},
+                    job_tmp_dir=root / "tmp",
+                    config=empty_cfg,
+                    deadline=time.monotonic() + 60.0,
+                    rss_limit_mb=512,
+                )
+            )
 
 
 if __name__ == "__main__":

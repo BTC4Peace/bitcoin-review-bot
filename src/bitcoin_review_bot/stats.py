@@ -25,6 +25,7 @@ _CANONICAL_STAGE_ORDER: tuple[str, ...] = (
     "challenger",
     "challenge_reconcile",
     "repro_writer",
+    "active_breaker",
     "repro_reconcile",
     "citation_repair",
 )
@@ -189,6 +190,11 @@ def compute_review_stats(
     repro_security_hold = 0
     repro_worker_elapsed_vals: list[float] = []
     repro_outcomes: Counter[str] = Counter()
+    breaker_ran_count = 0
+    breaker_probes_planned = 0
+    breaker_probes_executed = 0
+    breaker_hits_count = 0
+    breaker_seeds_harvested = 0
 
     if post_reviews_dir.is_dir():
         for entry in sorted(post_reviews_dir.glob("*.json")):
@@ -330,22 +336,29 @@ def compute_review_stats(
                         fuzz_cov_vals.append(fcov)
 
                 repro = run_metrics.get("repro")
-                if isinstance(repro, Mapping) and bool(repro.get("ran", False)):
-                    repro_ran_count += 1
-                    repro_findings_total += _safe_int(repro.get("total", 0))
-                    repro_verified += _safe_int(repro.get("verified_count", 0))
-                    repro_disproved += _safe_int(repro.get("disproved_count", 0))
-                    repro_pre_existing += _safe_int(repro.get("pre_existing_count", 0))
-                    repro_inconclusive += _safe_int(repro.get("inconclusive_count", 0))
-                    if bool(repro.get("security_hold", False)):
-                        repro_security_hold += 1
-                    rw_el = _safe_float(repro.get("total_worker_elapsed_s"))
-                    if rw_el is not None and rw_el >= 0.0:
-                        repro_worker_elapsed_vals.append(rw_el)
-                    raw_outcomes = repro.get("outcomes")
-                    if isinstance(raw_outcomes, Mapping):
-                        for ok_key, ok_cnt in raw_outcomes.items():
-                            repro_outcomes[str(ok_key)] += _safe_int(ok_cnt, 0)
+                if isinstance(repro, Mapping):
+                    if bool(repro.get("ran", False)):
+                        repro_ran_count += 1
+                        repro_findings_total += _safe_int(repro.get("total", 0))
+                        repro_verified += _safe_int(repro.get("verified_count", 0))
+                        repro_disproved += _safe_int(repro.get("disproved_count", 0))
+                        repro_pre_existing += _safe_int(repro.get("pre_existing_count", 0))
+                        repro_inconclusive += _safe_int(repro.get("inconclusive_count", 0))
+                        if bool(repro.get("security_hold", False)):
+                            repro_security_hold += 1
+                        rw_el = _safe_float(repro.get("total_worker_elapsed_s"))
+                        if rw_el is not None and rw_el >= 0.0:
+                            repro_worker_elapsed_vals.append(rw_el)
+                        raw_outcomes = repro.get("outcomes")
+                        if isinstance(raw_outcomes, Mapping):
+                            for ok_key, ok_cnt in raw_outcomes.items():
+                                repro_outcomes[str(ok_key)] += _safe_int(ok_cnt, 0)
+                    if bool(repro.get("breaker_ran", False)):
+                        breaker_ran_count += 1
+                        breaker_probes_planned += _safe_int(repro.get("breaker_probes_planned", 0))
+                        breaker_probes_executed += _safe_int(repro.get("breaker_probes_executed", 0))
+                        breaker_hits_count += _safe_int(repro.get("breaker_hits_count", 0))
+                        breaker_seeds_harvested += _safe_int(repro.get("breaker_seeds_harvested", 0))
             else:
                 legacy_reports_count += 1
                 triage_val = _infer_legacy_triage(parsed)
@@ -464,6 +477,11 @@ def compute_review_stats(
             if repro_worker_elapsed_vals
             else 0.0,
             "outcomes": dict(repro_outcomes),
+            "breaker_ran_count": breaker_ran_count,
+            "breaker_probes_planned": breaker_probes_planned,
+            "breaker_probes_executed": breaker_probes_executed,
+            "breaker_hits_count": breaker_hits_count,
+            "breaker_seeds_harvested": breaker_seeds_harvested,
         },
     }
 
@@ -624,21 +642,25 @@ def format_stats_report(summary: Mapping[str, Any]) -> str:
             )
 
     repro = summary.get("repro") or {}
-    if _safe_int(repro.get("ran_count", 0)) > 0:
-        lines.extend(
-            [
-                "",
-                "Repro Verification:",
-                (
-                    f"  Runs: {repro['ran_count']} | findings={repro['findings_total']} | "
-                    f"verified={repro['verified_count']} | disproved={repro['disproved_count']} | "
-                    f"pre_existing={repro['pre_existing_count']} | "
-                    f"inconclusive={repro['inconclusive_count']} | "
-                    f"security_holds={repro['security_hold_count']} | "
-                    f"avg_worker_elapsed={_safe_float(repro.get('avg_worker_elapsed_s'), 0.0):.1f}s"
-                ),
-            ]
-        )
+    if _safe_int(repro.get("ran_count", 0)) > 0 or _safe_int(repro.get("breaker_ran_count", 0)) > 0:
+        lines.extend(["", "Repro Verification:"])
+        if _safe_int(repro.get("ran_count", 0)) > 0:
+            lines.append(
+                f"  Runs: {repro['ran_count']} | findings={repro['findings_total']} | "
+                f"verified={repro['verified_count']} | disproved={repro['disproved_count']} | "
+                f"pre_existing={repro['pre_existing_count']} | "
+                f"inconclusive={repro['inconclusive_count']} | "
+                f"security_holds={repro['security_hold_count']} | "
+                f"avg_worker_elapsed={_safe_float(repro.get('avg_worker_elapsed_s'), 0.0):.1f}s"
+            )
+        if _safe_int(repro.get("breaker_ran_count", 0)) > 0:
+            lines.append(
+                f"  Active Breaker: runs={_safe_int(repro.get('breaker_ran_count', 0))} | "
+                f"planned={_safe_int(repro.get('breaker_probes_planned', 0))} | "
+                f"executed={_safe_int(repro.get('breaker_probes_executed', 0))} | "
+                f"hits={_safe_int(repro.get('breaker_hits_count', 0))} | "
+                f"seeds_harvested={_safe_int(repro.get('breaker_seeds_harvested', 0))}"
+            )
 
     return "\n".join(lines) + "\n"
 

@@ -26,6 +26,7 @@ export function usesDeepseekBackend(
     store.conflictAuditor,
     store.postReviewAuditor,
     store.reproVerifier,
+    store.activeBreakerEnabled ? store.activeBreaker : 'disabled',
   ]
   return activeRoles.includes('deepseek_api')
 }
@@ -106,6 +107,22 @@ export function renderBotConfigToml(
   )
   const reproSoftS = Math.max(30, Number(store.reproSoftTimeoutS) || 450)
   const reproHardS = Math.max(reproSoftS, Number(store.reproHardTimeoutS) || 630)
+  const activeBreakerMaxProbes = Math.max(
+    1,
+    Math.trunc(store.activeBreakerMaxProbes || 2),
+  )
+  const activeBreakerHighRiskMaxProbes = Math.max(
+    activeBreakerMaxProbes,
+    Math.trunc(store.activeBreakerHighRiskMaxProbes || 3),
+  )
+  const activeBreakerSoftS = Math.max(
+    30,
+    Number(store.activeBreakerSoftTimeoutS) || 480,
+  )
+  const activeBreakerHardS = Math.max(
+    activeBreakerSoftS,
+    Number(store.activeBreakerHardTimeoutS) || 660,
+  )
   const hasWebhook = Boolean(
     store.webhookUrl.trim() || store.postReviewWebhookUrl.trim(),
   )
@@ -171,6 +188,15 @@ export function renderBotConfigToml(
     `repro_total_budget_s = ${Math.max(60, Number(store.reproTotalBudgetS) || 2400).toFixed(1)}`,
     `repro_single_run_timeout_s = ${Math.max(30, Number(store.reproSingleRunTimeoutS) || 180).toFixed(1)}`,
     `repro_reconcile_max_rounds = ${Math.max(1, Math.trunc(store.reproReconcileMaxRounds || 4))}`,
+    `active_breaker_enabled = ${store.activeBreakerEnabled ? 'true' : 'false'}`,
+    `active_breaker = ${tomlString(store.activeBreaker === 'default' ? '' : store.activeBreaker)}`,
+    `active_breaker_max_probes = ${activeBreakerMaxProbes}`,
+    `active_breaker_high_risk_max_probes = ${activeBreakerHighRiskMaxProbes}`,
+    `active_breaker_max_retries = ${Math.max(0, Math.trunc(store.activeBreakerMaxRetries ?? 1))}`,
+    `active_breaker_max_rounds = ${Math.max(1, Math.trunc(store.activeBreakerMaxRounds || 12))}`,
+    `active_breaker_soft_timeout_s = ${activeBreakerSoftS.toFixed(1)}`,
+    `active_breaker_hard_timeout_s = ${activeBreakerHardS.toFixed(1)}`,
+    `active_breaker_total_budget_s = ${Math.max(60, Number(store.activeBreakerTotalBudgetS) || 1800).toFixed(1)}`,
     '',
     '[backends.deepseek_api]',
     'kind = "deepseek_api"',

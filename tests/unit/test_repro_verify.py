@@ -1979,6 +1979,136 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertEqual(malformed.uncovered_lines_count, 0)
         self.assertEqual(malformed.summary_line, "")
 
+    def test_active_breaker_xml_omits_clean_probes_and_verified_details_filters_dismissed_divergence(self) -> None:
+        summary = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            breaker_ran=True,
+            breaker_probes_planned=2,
+            breaker_probes_executed=2,
+            breaker_hits_count=1,
+            breaker_seeds_harvested=1,
+            results=(
+                ReproFindingResult(
+                    finding_title="Clean fuzz gap probe",
+                    severity="Risk",
+                    mode="fuzz_input",
+                    fuzz_target="strprintf",
+                    outcome="NOT_REPRODUCED",
+                    source="active_breaker",
+                    probe_kind="fuzz_gap",
+                    seed_harvested=True,
+                ),
+                ReproFindingResult(
+                    finding_title="Differential split in ParseHex",
+                    severity="Risk",
+                    mode="boost_unit",
+                    target_file="src/test/util_tests.cpp",
+                    test_case_name="audit_repro_parsehex_diff",
+                    test_code='std::cout << "DIFF_OUT:ok=1\\n";',
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+            ),
+        )
+        xml = format_repro_xml_for_judge(summary)
+        self.assertIn("active_breaker_ran=true", xml)
+        self.assertIn("breaker_seeds_harvested=1", xml)
+        self.assertIn("Active Breaker clean/non-hit probes omitted: 1", xml)
+        self.assertNotIn("Clean fuzz gap probe", xml)
+        self.assertIn("[Proactive Active Breaker Probe]", xml)
+        self.assertIn("- Source: active_breaker", xml)
+        self.assertIn("- Probe kind: differential", xml)
+        self.assertIn("- Differential: true", xml)
+
+        # Confirmed in reconciled_body -> renders Verified Repro with Proactive Active Breaker label
+        confirmed_body = "- **`[Bug]`** *(repro-verified)* Differential split in `ParseHex`.\nTriage: help-wanted"
+        md_conf = format_verified_repro_details_markdown(summary, reconciled_body=confirmed_body)
+        self.assertIn("Verified Repro (1 finding)", md_conf)
+        self.assertIn("Proactive Active Breaker (`differential`)", md_conf)
+        self.assertIn("- **Differential:** `true`", md_conf)
+
+        # Dismissed in reconciled_body (no repro-verified) -> empty string (zero bloat!)
+        dismissed_body = (
+            "> **Risk:** Low | **Triage:** `routine`\n"
+            "<details><summary>Cross-Audit Reconciliation</summary>Intentional PR behavior.</details>\n"
+            "Triage: routine"
+        )
+        self.assertEqual(format_verified_repro_details_markdown(summary, reconciled_body=dismissed_body), "")
+
+        # Dismissed prose mentioning raw 'repro-verified' (without *(repro-verified)*) must NOT confirm!
+        prose_dismissed = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "## Summary\nThe differential divergence is intentional and NOT marked repro-verified.\n\n"
+            "Triage: routine"
+        )
+        self.assertEqual(format_verified_repro_details_markdown(summary, reconciled_body=prose_dismissed), "")
+
+    def test_sibling_differential_divergences_filter_dismissed_and_head_summary_keeps_diff_out_error(self) -> None:
+        from bitcoin_review_bot.models import WorkerReproResult
+        from bitcoin_review_bot.repro_verify import _summarize_head_result
+
+        two_div = ReproVerificationSummary(
+            ran=True,
+            verified_count=2,
+            breaker_ran=True,
+            breaker_hits_count=2,
+            results=(
+                ReproFindingResult(
+                    finding_title="Unintended regression in ParseHex",
+                    severity="Risk",
+                    mode="boost_unit",
+                    target_file="src/test/util_tests.cpp",
+                    test_case_name="audit_repro_parsehex_bug",
+                    test_code='std::cout << "DIFF_OUT:a=1\\n";',
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+                ReproFindingResult(
+                    finding_title="Intentional formatting change in FormatMoney",
+                    severity="Risk",
+                    mode="boost_unit",
+                    target_file="src/test/util_tests.cpp",
+                    test_case_name="audit_repro_formatmoney_ok",
+                    test_code='std::cout << "DIFF_OUT:b=2\\n";',
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+            ),
+        )
+        reconciled_one = (
+            "## Correctness\n"
+            "- **`[Bug]`** *(repro-verified)* Unintended regression in `ParseHex` (`src/util/strencodings.cpp:10`).\n\n"
+            "<details><summary>Cross-Audit Reconciliation</summary>\n"
+            "Dismissed FormatMoney divergence as intentional.\n"
+            "</details>\n\nTriage: help-wanted\n"
+        )
+        md = format_verified_repro_details_markdown(two_div, reconciled_body=reconciled_one)
+        self.assertIn("Verified Repro (1 finding)", md)
+        self.assertIn("ParseHex", md)
+        self.assertNotIn("FormatMoney", md)
+
+        w_nodiff = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="INCONCLUSIVE",
+            mode="boost_unit",
+            head_compile_ok=True,
+            head_passed=True,
+            head_output_tail="*** No errors detected",
+            head_error_tail="Differential probe exited 0 without emitting any DIFF_OUT: lines",
+            differential=True,
+        )
+        head_sum = _summarize_head_result(w_nodiff, ())
+        self.assertIn("DIFF_OUT:", head_sum)
+        self.assertTrue(head_sum.startswith("inconclusive:"))
+
 
 if __name__ == "__main__":
     unittest.main()

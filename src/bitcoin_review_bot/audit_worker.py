@@ -1262,6 +1262,7 @@ class AuditWorkerClient:
         self._suites_available: tuple[str, ...] | None = None
         self._capabilities: frozenset[str] | None = None
         self._repro_verify_enabled: bool | None = None
+        self._differential_repro_supported: bool | None = None
 
     def supports_analyze_patch(self) -> bool | None:
         """Return whether the worker advertised 'analyze_patch', or None if unknown."""
@@ -1274,6 +1275,11 @@ class AuditWorkerClient:
         """Return whether the worker advertised repro verification, or None if unknown."""
         with self._health_lock:
             return self._repro_verify_enabled
+
+    def differential_repro_supported(self) -> bool | None:
+        """Return whether the worker advertised differential repro / seed harvesting, or None if unknown."""
+        with self._health_lock:
+            return self._differential_repro_supported
 
     @staticmethod
     def _validate_token_value(tok: str) -> str:
@@ -1417,6 +1423,15 @@ class AuditWorkerClient:
             repro_enabled_val = True
         else:
             repro_enabled_val = None
+        raw_diff_supported = data.get("differential_repro_supported")
+        if not isinstance(raw_diff_supported, bool):
+            dyn_obj_diff = data.get("dynamic")
+            if isinstance(dyn_obj_diff, Mapping):
+                raw_diff_supported = dyn_obj_diff.get("differential_repro_supported")
+        if isinstance(raw_diff_supported, bool):
+            diff_supported_val: bool = raw_diff_supported
+        else:
+            diff_supported_val = "differential_repro" in caps_norm
         with self._health_lock:
             if suites_avail:
                 norm_avail = tuple(s.strip().lower() for s in suites_avail if s.strip())
@@ -1424,6 +1439,7 @@ class AuditWorkerClient:
                     self._suites_available = norm_avail
             self._capabilities = caps_norm
             self._repro_verify_enabled = repro_enabled_val
+            self._differential_repro_supported = diff_supported_val
 
         if ready:
             dyn_raw = data.get("dynamic")
@@ -2121,6 +2137,8 @@ class AuditWorkerClient:
             timed_out=(status == "timed_out"),
             worker_log_summary=worker_log_summary,
             telemetry_summary=telemetry_summary,
+            iwyu_fast_path=bool(job_data.get("iwyu_fast_path", False)),
+            comment_only_fast_path=bool(job_data.get("comment_only_fast_path", False)),
         )
 
     def run_repro_verification(
@@ -2142,6 +2160,8 @@ class AuditWorkerClient:
         changed_files: Sequence[str] | None = None,
         timeout_s: float = 180.0,
         budget_s: float | None = None,
+        differential: bool = False,
+        harvest_fuzz_seed: bool = False,
     ) -> WorkerReproResult:
         """Submit POST /v1/dynamic/verify-repro and poll GET /v1/dynamic/jobs/<job_id>."""
         extra_auth = getattr(self, "auth_token", "")
@@ -2231,6 +2251,11 @@ class AuditWorkerClient:
             "changed_files": list(changed_files) if changed_files is not None else [],
             "timeout_s": eff_timeout_s,
         }
+        diff_supported = self.differential_repro_supported()
+        if differential and diff_supported is not False:
+            payload["differential"] = True
+        if harvest_fuzz_seed and diff_supported is not False:
+            payload["harvest_fuzz_seed"] = True
 
         base_url = self.config.url.rstrip("/")
         submitted_at = time.monotonic()
@@ -2573,4 +2598,6 @@ class AuditWorkerClient:
             base_error_tail=redact_secrets(str(base_raw.get("error_tail") or "").strip(), secrets),
             elapsed_s=_safe_float(repro_raw.get("elapsed_s", job_data.get("elapsed_s", 0.0))),
             error=redact_secrets(str(job_data.get("error") or "").strip(), secrets),
+            differential=bool(repro_raw.get("differential", False)),
+            seed_harvested=bool(repro_raw.get("seed_harvested", False)),
         )

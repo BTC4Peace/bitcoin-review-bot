@@ -1334,6 +1334,21 @@ app_private_key_path = "{pem.as_posix()}"
             self.assertNotIn("ghp_tok", dyn_sum["worker_log_summary"])
             self.assertIn("[REDACTED]", dyn_sum["worker_log_summary"])
 
+    def test_cli_active_breaker_override_and_validation(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            ["--config", "c.toml", "check-credits", "--active-breaker", "agy_cli"]
+        )
+        self.assertEqual(args.active_breaker, "agy_cli")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = _write_test_config(Path(td))
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_bad = main(
+                    ["--config", str(cfg_path), "check-credits", "--active-breaker", "missing_backend"]
+                )
+            self.assertEqual(rc_bad, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

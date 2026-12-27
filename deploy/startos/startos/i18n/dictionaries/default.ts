@@ -220,6 +220,23 @@ const dict = {
   'Challenger Hard Timeout (seconds)': 188,
   'Judge Challenge Reconcile Max Rounds': 189,
   'Maximum agentic rounds for Judge Pass 1b when reconciling gaps reported by the Challenger (1 to 32).': 190,
+
+  // Phase 3b Active Breaker
+  'Same as Repro Verifier (default)': 191,
+  'Phase 3b Active Breaker Enabled': 192,
+  'Proactively write and execute adversarial C++/Python/fuzz probes on non-trivial production src/ C++ PRs even when static audits find zero bugs.': 193,
+  'Phase 3b Active Breaker Backend': 194,
+  'Optional dedicated backend for Phase 3b Active Breaker (defaults to Repro Verifier backend when left at default).': 195,
+  'Active Breaker Max Probes': 196,
+  'Maximum proactive probes executed per standard production src/ C++ PR (1 to 10).': 197,
+  'Active Breaker High-Risk Max Probes': 198,
+  'Maximum proactive probes executed per high-risk subsystem PR such as consensus, script, mempool, net, or wallet (1 to 10).': 199,
+  'Active Breaker Max Compile Retries': 200,
+  'Maximum compile/test fix retries per Active Breaker probe (0 to 5).': 201,
+  'Active Breaker Max Rounds': 202,
+  'Active Breaker Soft Timeout (seconds)': 203,
+  'Active Breaker Hard Timeout (seconds)': 204,
+  'Active Breaker Total Budget (seconds)': 205,
 } as const
 
 /**

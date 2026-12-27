@@ -10,6 +10,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from bitcoin_review_bot.audit_worker import AuditWorkerClient
@@ -109,6 +110,8 @@ def _make_cfg(clone_dir: Path, work_dir: Path, **pipe_kwargs) -> BotConfig:
         challenger_max_rounds=pipe_kwargs.get("challenger_max_rounds", 10),
         challenger_reconcile_max_rounds=pipe_kwargs.get("challenger_reconcile_max_rounds", 6),
         repro_verifier=pipe_kwargs.get("repro_verifier", ""),
+        active_breaker_enabled=pipe_kwargs.get("active_breaker_enabled", True),
+        active_breaker=pipe_kwargs.get("active_breaker", ""),
         fallback_on_failure=pipe_kwargs.get("fallback_on_failure", True),
         max_rounds_src=pipe_kwargs.get("max_rounds_src", 16),
         max_rounds_other=pipe_kwargs.get("max_rounds_other", 10),
@@ -2459,6 +2462,7 @@ class PipelineTests(unittest.TestCase):
                     repro_verifier="repro_backend",
                     repro_max_findings=2,
                     repro_max_retries=2,
+                    active_breaker_enabled=False,
                 ),
                 backends={
                     "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
@@ -2842,6 +2846,7 @@ class PipelineTests(unittest.TestCase):
                     repro_verifier="repro_backend",
                     repro_max_findings=1,
                     repro_max_retries=0,
+                    active_breaker_enabled=False,
                 ),
                 backends={
                     "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
@@ -3419,6 +3424,7 @@ class PipelineTests(unittest.TestCase):
                     repro_verifier="agy_cli",
                     repro_max_findings=2,
                     repro_max_retries=2,
+                    active_breaker_enabled=False,
                 ),
                 backends={
                     "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
@@ -3535,6 +3541,7 @@ class PipelineTests(unittest.TestCase):
                     judge="agy_cli",
                     repro_verifier="agy_cli",
                     fallback_on_failure=False,
+                    active_breaker_enabled=False,
                 ),
                 backends={
                     "deepseek_api": BackendConfig(name="deepseek_api", kind="deepseek_api", model="ds"),
@@ -3826,6 +3833,7 @@ class PipelineTests(unittest.TestCase):
                 checklist_auditor="agy_cli",
                 challenger="agy_cli",
                 repro_verifier="agy_cli",
+                active_breaker_enabled=False,
                 fallback_on_failure=False,
             )
             # Judge Pass 1 misses the bug (Triage: routine), so Phase 3b wouldn't run without Pass 1b!
@@ -4234,6 +4242,526 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("Pre-audit preflight check failed:", res_bad_cl.error)
             self.assertNotIn("Pre-audit credit/quota check failed:", res_bad_cl.error)
             self.assertIn("checklists_dir", res_bad_cl.error)
+
+    def test_phase3b_active_breaker_routine_pr_clean_skips_reconcile_and_zero_bloat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(
+                clone_dir,
+                {"src/util/strencodings.cpp": "int parse(int x) { return x; }\n"},
+                "init",
+            )
+            head_sha = _commit_files(
+                clone_dir,
+                {"src/util/strencodings.cpp": "int parse(int x) { return x + 1; }\n"},
+                "refactor parse",
+            )
+            pr = PullRequestInfo(
+                number=920,
+                title="util: small refactor",
+                body="Clean refactor",
+                url="https://github.com/o/r/pull/920",
+                base_ref="master",
+                head_ref="pr-920",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            # active_breaker="" falls back to repro_verifier="repro_backend"
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                repro_verifier="repro_backend",
+                active_breaker="",
+                active_breaker_enabled=True,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+                extra_backends={
+                    "repro_backend": BackendConfig(
+                        name="repro_backend", kind="agy_cli", model="gem-repro"
+                    )
+                },
+            )
+            judge_routine = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No blocking issues.\n\n"
+                "## Summary\nClean util refactor.\n\nTriage: routine"
+            )
+            breaker_plan = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Fuzz gap probe on strencodings",
+                            "probe_kind": "fuzz_gap",
+                            "mode": "fuzz_input",
+                            "fuzz_target": "strprintf",
+                            "input_builder": "payload = b'\\x01\\x02'",
+                        }
+                    ]
+                }
+            )
+
+            class _CleanBreakerWorker:
+                def __init__(self) -> None:
+                    self.repro_calls: list[dict[str, object]] = []
+                    self.dynamic_calls = 0
+
+                def analyze(self, *args: Any, **kwargs: Any) -> WorkerAnalysisResult:
+                    return WorkerAnalysisResult(ok=True, has_prod_cpp_changes=True)
+
+                def run_dynamic_job(self, *args: Any, **kwargs: Any) -> DynamicVerificationResult:
+                    self.dynamic_calls += 1
+                    return DynamicVerificationResult(
+                        ok=True, ran=True, all_passed=True, build_ok=True, summary_line="ctest 5/5"
+                    )
+
+                def repro_verify_supported(self) -> bool:
+                    return True
+
+                def differential_repro_supported(self) -> bool:
+                    return True
+
+                def run_repro_verification(self, *args: Any, **kwargs: Any) -> WorkerReproResult:
+                    self.repro_calls.append(dict(kwargs))
+                    return WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="NOT_REPRODUCED",
+                        mode="fuzz_input",
+                        fuzz_target="strprintf",
+                        head_passed=True,
+                        seed_harvested=True,
+                        elapsed_s=2.0,
+                    )
+
+            worker = _CleanBreakerWorker()
+            stub_a = _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")])
+            stub_b = _StubBackend(
+                "agy_cli",
+                [
+                    _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                    _stage_ok("Judge", "agy_cli", judge_routine),
+                ],
+            )
+            stub_repro = _StubBackend(
+                "repro_backend",
+                [_stage_ok("Active Breaker", "repro_backend", breaker_plan)],
+            )
+            res = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": stub_a,
+                    "agy_cli": stub_b,
+                    "repro_backend": stub_repro,
+                },
+                worker_client=worker,  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertFalse(res.help_wanted)
+            self.assertFalse(res.security_hold)
+            self.assertIsNotNone(res.repro_result)
+            assert res.repro_result is not None
+            self.assertTrue(res.repro_result.breaker_ran)
+            self.assertEqual(res.repro_result.breaker_probes_planned, 1)
+            self.assertEqual(res.repro_result.breaker_probes_executed, 1)
+            self.assertEqual(res.repro_result.breaker_hits_count, 0)
+            self.assertEqual(res.repro_result.breaker_seeds_harvested, 1)
+            # Zero-noise gate: Judge (Reconcile) NOT invoked and no Verified Repro <details> added
+            self.assertEqual([r.stage_name for r in stub_b.requests], ["Audit B", "Judge"])
+            self.assertEqual(worker.dynamic_calls, 1)
+            self.assertIsNotNone(res.dynamic_result)
+            assert res.dynamic_result is not None
+            self.assertTrue(res.dynamic_result.ran)
+            self.assertIn("ctest 5/5", res.final_markdown)
+            self.assertNotIn("Verified Repro", res.final_markdown)
+            self.assertIn("| Active Breaker |", res.final_markdown)
+            self.assertTrue(worker.repro_calls[0]["harvest_fuzz_seed"])
+
+    def test_phase3b_active_breaker_differential_hit_confirmed_vs_intentional_dismissed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(
+                clone_dir,
+                {"src/util/strencodings.cpp": "int parse(int x) { return x; }\n"},
+                "init",
+            )
+            head_sha = _commit_files(
+                clone_dir,
+                {"src/util/strencodings.cpp": "int parse(int x) { return x + 1; }\n"},
+                "change parse",
+            )
+            pr = PullRequestInfo(
+                number=921,
+                title="util: change parse",
+                body="Behavioral change",
+                url="https://github.com/o/r/pull/921",
+                base_ref="master",
+                head_ref="pr-921",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                repro_verifier="agy_cli",
+                active_breaker="breaker_xhigh",
+                active_breaker_enabled=True,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+                extra_backends={
+                    "breaker_xhigh": BackendConfig(
+                        name="breaker_xhigh", kind="agy_cli", model="gemini-4-neon-xhigh"
+                    )
+                },
+            )
+            judge_pass1 = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** None.\n\n"
+                "## Summary\nRefactor.\n\nTriage: routine"
+            )
+            breaker_plan = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Differential split in parse()",
+                            "probe_kind": "differential",
+                            "mode": "boost_unit",
+                            "target_file": "src/test/util_tests.cpp",
+                            "test_case_name": "audit_repro_parse_diff",
+                            "test_code": 'BOOST_AUTO_TEST_CASE(audit_repro_parse_diff){ std::cout << "DIFF_OUT:r=1\\n"; }',
+                            "differential": True,
+                            "security_sensitive": False,
+                        }
+                    ]
+                }
+            )
+
+            class _DiffHitWorker:
+                def __init__(self) -> None:
+                    self.dynamic_calls = 0
+
+                def analyze(self, *args: Any, **kwargs: Any) -> WorkerAnalysisResult:
+                    return WorkerAnalysisResult(ok=True, has_prod_cpp_changes=True)
+
+                def run_dynamic_job(self, *args: Any, **kwargs: Any) -> DynamicVerificationResult:
+                    self.dynamic_calls += 1
+                    return DynamicVerificationResult(
+                        ok=True, ran=True, all_passed=True, build_ok=True, summary_line="ctest 5/5"
+                    )
+
+                def repro_verify_supported(self) -> bool:
+                    return True
+
+                def differential_repro_supported(self) -> bool:
+                    return True
+
+                def run_repro_verification(self, *args: Any, **kwargs: Any) -> WorkerReproResult:
+                    return WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="DIFFERENTIAL_DIVERGENCE",
+                        mode="boost_unit",
+                        target_file="src/test/util_tests.cpp",
+                        test_case_name="audit_repro_parse_diff",
+                        head_passed=True,
+                        base_ran=True,
+                        base_passed=True,
+                        differential=True,
+                        deterministic_security_sensitive=False,
+                        head_output_tail="DIFF_OUT:r=2",
+                        base_output_tail="DIFF_OUT:r=1",
+                        elapsed_s=3.0,
+                    )
+
+            # Case A: Judge (Reconcile) dismisses DIFFERENTIAL_DIVERGENCE as intentional PR behavior -> routine & NO Verified Repro
+            judge_dismissed = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** None.\n\n"
+                "<details>\n"
+                "<summary>Cross-Audit Reconciliation</summary>\n\n"
+                "- Dismissed proactive differential probe: parse() return change is intentional per PR spec.\n"
+                "</details>\n\n"
+                "Triage: routine"
+            )
+            res_dismissed = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                            _stage_ok("Judge", "agy_cli", judge_pass1),
+                            _stage_ok("Judge (Reconcile)", "agy_cli", judge_dismissed),
+                        ],
+                    ),
+                    "breaker_xhigh": _StubBackend(
+                        "breaker_xhigh",
+                        [_stage_ok("Active Breaker", "breaker_xhigh", breaker_plan)],
+                    ),
+                },
+                worker_client=_DiffHitWorker(),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res_dismissed.ok)
+            self.assertIsNotNone(res_dismissed.dynamic_result)
+            assert res_dismissed.dynamic_result is not None
+            self.assertTrue(res_dismissed.dynamic_result.ran)
+            self.assertFalse(res_dismissed.help_wanted)
+            self.assertFalse(res_dismissed.security_hold)
+            self.assertNotIn("Verified Repro", res_dismissed.final_markdown)
+
+            # Case B: Judge (Reconcile) confirms DIFFERENTIAL_DIVERGENCE as unintended regression -> help_wanted & Verified Repro
+            judge_confirmed = (
+                "> **Risk:** Medium | **Triage:** `help-wanted`\n"
+                "> **Findings:** Unintended regression in `parse()`.\n\n"
+                "## Correctness\n"
+                "- **`[Bug]`** *(repro-verified)* Differential split in `parse()` (`src/util/strencodings.cpp:1`).\n\n"
+                "Triage: help-wanted"
+            )
+            res_confirmed = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                            _stage_ok("Judge", "agy_cli", judge_pass1),
+                            _stage_ok("Judge (Reconcile)", "agy_cli", judge_confirmed),
+                        ],
+                    ),
+                    "breaker_xhigh": _StubBackend(
+                        "breaker_xhigh",
+                        [_stage_ok("Active Breaker", "breaker_xhigh", breaker_plan)],
+                    ),
+                },
+                worker_client=_DiffHitWorker(),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res_confirmed.ok)
+            self.assertTrue(res_confirmed.help_wanted)
+            self.assertIn("*(repro-verified)*", res_confirmed.final_markdown)
+            self.assertIn("Verified Repro (1 finding)", res_confirmed.final_markdown)
+            self.assertIn("Proactive Active Breaker", res_confirmed.final_markdown)
+
+            # Also check preflight & credit report list dedicated Active Breaker backend
+            class _CreditStub(ReviewerBackend):
+                def __init__(self, bname: str) -> None:
+                    self._bname = bname
+
+                @property
+                def name(self) -> str:
+                    return self._bname
+
+                def run_stage(self, request: StageRequest) -> StageResult:
+                    raise NotImplementedError
+
+                def check_credits(self, *, force: bool = False) -> PreflightResult:
+                    return PreflightResult(backend_name=self._bname, ok=True, summary="ok")
+
+            pf_ok, pf_results = run_preflight_checks(
+                cfg,
+                backend_overrides={
+                    "deepseek_api": _CreditStub("deepseek_api"),
+                    "agy_cli": _CreditStub("agy_cli"),
+                    "breaker_xhigh": _CreditStub("breaker_xhigh"),
+                },
+                force=True,
+                worker_client=mock.Mock(
+                    check_health=lambda: PreflightResult(backend_name="audit_worker", ok=True, summary="ok")
+                ),
+            )
+            self.assertTrue(pf_ok)
+            self.assertIn("breaker_xhigh", [r.backend_name for r in pf_results])
+            credit_report = format_credit_report(cfg, pf_results, pf_ok)
+            self.assertIn("Active Breaker", credit_report)
+            self.assertIn("breaker_xhigh", credit_report)
+
+    def test_phase3b_active_breaker_reconcile_failure_banner_and_prose_dismissal_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(
+                clone_dir,
+                {"src/util/strencodings.cpp": "int parse(int x) { return x; }\n"},
+                "init",
+            )
+            head_sha = _commit_files(
+                clone_dir,
+                {"src/util/strencodings.cpp": "int parse(int x) { return x + 1; }\n"},
+                "change parse",
+            )
+            pr = PullRequestInfo(
+                number=922,
+                title="util: update parse",
+                body="Update parse",
+                url="https://github.com/o/r/pull/922",
+                base_ref="master",
+                head_ref="pr-922",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                repro_verifier="agy_cli",
+                active_breaker="breaker_xhigh",
+                active_breaker_enabled=True,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+                extra_backends={
+                    "breaker_xhigh": BackendConfig(
+                        name="breaker_xhigh", kind="agy_cli", model="gem-xhigh"
+                    )
+                },
+            )
+            judge_pass1 = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** Clean.\n\n## Summary\nLooks good.\n\nTriage: routine"
+            )
+            breaker_plan = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Differential split in parse()",
+                            "probe_kind": "differential",
+                            "mode": "boost_unit",
+                            "target_file": "src/test/util_tests.cpp",
+                            "test_case_name": "audit_repro_parse_split2",
+                            "test_code": 'std::cout << "DIFF_OUT:r=1\\n";',
+                            "differential": True,
+                            "security_sensitive": False,
+                        }
+                    ]
+                }
+            )
+
+            class _HitWorker:
+                def __init__(self, outcome: str) -> None:
+                    self._outcome = outcome
+                    self.repro_support_checks = 0
+
+                def analyze(self, *args: Any, **kwargs: Any) -> WorkerAnalysisResult:
+                    return WorkerAnalysisResult(ok=True, has_prod_cpp_changes=True)
+
+                def run_dynamic_job(self, *args: Any, **kwargs: Any) -> DynamicVerificationResult:
+                    return DynamicVerificationResult(ok=True, ran=True, build_ok=True, all_passed=True)
+
+                def repro_verify_supported(self) -> bool:
+                    self.repro_support_checks += 1
+                    return True
+
+                def differential_repro_supported(self) -> bool:
+                    return True
+
+                def run_repro_verification(self, *args: Any, **kwargs: Any) -> WorkerReproResult:
+                    return WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome=self._outcome,
+                        mode="boost_unit",
+                        target_file="src/test/util_tests.cpp",
+                        test_case_name="audit_repro_parse_split2",
+                        head_passed=(self._outcome == "DIFFERENTIAL_DIVERGENCE"),
+                        base_ran=True,
+                        base_passed=True,
+                        differential=True,
+                        elapsed_s=2.0,
+                    )
+
+            # 1. Active Breaker hit + Judge (Reconcile) failure emits reconciliation-fallback banner
+            reconcile_fail = StageResult(
+                stage_name="Judge (Reconcile)",
+                backend_name="agy_cli",
+                model="gem",
+                body="",
+                usage=TokenUsage(),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=False,
+                error="timeout",
+            )
+            hit_worker_fail = _HitWorker("REPRODUCED_REGRESSION")
+            res_rec_fail = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                            _stage_ok("Judge", "agy_cli", judge_pass1),
+                            reconcile_fail,
+                        ],
+                    ),
+                    "breaker_xhigh": _StubBackend(
+                        "breaker_xhigh",
+                        [_stage_ok("Active Breaker", "breaker_xhigh", breaker_plan)],
+                    ),
+                },
+                worker_client=hit_worker_fail,  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res_rec_fail.ok)
+            self.assertEqual(hit_worker_fail.repro_support_checks, 1)
+            self.assertIn("reconciliation fallback", res_rec_fail.banner)
+            self.assertIn("Active Breaker found 1 actionable hit(s)", res_rec_fail.banner)
+
+            # 2. Dismissed DIFFERENTIAL_DIVERGENCE with prose mentioning 'repro-verified' does NOT force help-wanted
+            judge_prose_dismissed = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No regressions.\n\n"
+                "## Summary\nThe divergence is intentional and therefore NOT marked repro-verified.\n\n"
+                "Triage: routine"
+            )
+            res_prose = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend("deepseek_api", [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")]),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                            _stage_ok("Judge", "agy_cli", judge_pass1),
+                            _stage_ok("Judge (Reconcile)", "agy_cli", judge_prose_dismissed),
+                        ],
+                    ),
+                    "breaker_xhigh": _StubBackend(
+                        "breaker_xhigh",
+                        [_stage_ok("Active Breaker", "breaker_xhigh", breaker_plan)],
+                    ),
+                },
+                worker_client=_HitWorker("DIFFERENTIAL_DIVERGENCE"),  # type: ignore[arg-type]
+                allow_dynamic=True,
+                sync_clone=False,
+                skip_preflight=True,
+            )
+            self.assertTrue(res_prose.ok)
+            self.assertFalse(res_prose.help_wanted)
+            self.assertNotIn("Verified Repro", res_prose.final_markdown)
 
 
 if __name__ == "__main__":

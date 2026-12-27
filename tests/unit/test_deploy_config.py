@@ -215,6 +215,23 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("reproSoftTimeoutS: z.number().catch(450)", store_ts)
         self.assertIn("reproHardTimeoutS: z.number().catch(630)", store_ts)
         self.assertIn("reproTotalBudgetS: z.number().catch(2400)", store_ts)
+        self.assertIn("activeBreakerEnabled: z.boolean().catch(true)", store_ts)
+        self.assertIn("activeBreakerMaxProbes: z.number().catch(2)", store_ts)
+        self.assertIn("activeBreakerHighRiskMaxProbes: z.number().catch(3)", store_ts)
+        self.assertIn("activeBreakerTotalBudgetS: z.number().catch(1800)", store_ts)
+        for ab_toml_key in (
+            "active_breaker_enabled",
+            "active_breaker =",
+            "active_breaker_max_probes",
+            "active_breaker_high_risk_max_probes",
+            "active_breaker_max_retries",
+            "active_breaker_max_rounds",
+            "active_breaker_soft_timeout_s",
+            "active_breaker_hard_timeout_s",
+            "active_breaker_total_budget_s",
+        ):
+            self.assertIn(ab_toml_key, builder_ts)
+        self.assertIn("store.activeBreakerEnabled ? store.activeBreaker : 'disabled'", builder_ts)
         self.assertIn("default: 3600", cfg_bot)
         self.assertIn("default: 600", cfg_bot)
         self.assertIn("default: 780", cfg_bot)

@@ -728,6 +728,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             "repro_verify_enabled",
             bool(self.server.config.repro_verify_enabled),
         )
+        dyn_status.setdefault("differential_repro_supported", True)
         suites_avail = list(SUPPORTED_SUITES)
         if dyn_status.get("enabled"):
             suites_avail.extend(DYNAMIC_SUITES)
@@ -737,6 +738,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         capabilities = ["analyze_patch", "worker_log_summary"]
         if repro_enabled:
             capabilities.append("verify_repro")
+            capabilities.append("differential_repro")
 
         payload = {
             "status": overall_status,
@@ -745,6 +747,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             "suites_available": suites_avail,
             "capabilities": capabilities,
             "repro_verify_enabled": repro_enabled,
+            "differential_repro_supported": True,
             "rag": rag_status,
             "clone": {
                 "present": self.server.git_manager.has_clone(),
@@ -1064,6 +1067,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "fuzz_target": validated_spec.get("fuzz_target", ""),
                     "input_b64": validated_spec.get("input_b64", ""),
                     "input_builder": validated_spec.get("input_builder", ""),
+                    "differential": bool(validated_spec.get("differential", False)),
+                    "harvest_fuzz_seed": bool(validated_spec.get("harvest_fuzz_seed", False)),
                 }
             )
         except DynamicDisabledError as exc:

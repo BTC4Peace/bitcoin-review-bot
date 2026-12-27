@@ -59,6 +59,17 @@ export const storeSchema = z.looseObject({
   reproTotalBudgetS: z.number().catch(2400),
   reproSingleRunTimeoutS: z.number().catch(180),
   reproReconcileMaxRounds: z.number().catch(4),
+  activeBreakerEnabled: z.boolean().catch(true),
+  activeBreaker: z
+    .enum(['default', 'agy_cli_xhigh', 'agy_cli', 'deepseek_api'])
+    .catch('default'),
+  activeBreakerMaxProbes: z.number().catch(2),
+  activeBreakerHighRiskMaxProbes: z.number().catch(3),
+  activeBreakerMaxRetries: z.number().catch(1),
+  activeBreakerMaxRounds: z.number().catch(12),
+  activeBreakerSoftTimeoutS: z.number().catch(480),
+  activeBreakerHardTimeoutS: z.number().catch(660),
+  activeBreakerTotalBudgetS: z.number().catch(1800),
   fallbackOnFailure: z.boolean().catch(false),
   deepseekModel: z.string().catch('deepseek-v4-pro'),
   agyModel: z.string().catch('gemini-4-neon-high'),

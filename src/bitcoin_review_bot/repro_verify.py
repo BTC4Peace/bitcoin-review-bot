@@ -169,9 +169,16 @@ _FAIL_ITEM_RE = re.compile(
 )
 
 _REPRODUCED_OUTCOMES = frozenset(
-    {"REPRODUCED_REGRESSION", "REPRODUCED_NEW_API", "PRE_EXISTING"}
+    {
+        "REPRODUCED_REGRESSION",
+        "REPRODUCED_NEW_API",
+        "DIFFERENTIAL_DIVERGENCE",
+        "PRE_EXISTING",
+    }
 )
-_VERIFIED_OUTCOMES = frozenset({"REPRODUCED_REGRESSION", "REPRODUCED_NEW_API"})
+_VERIFIED_OUTCOMES = frozenset(
+    {"REPRODUCED_REGRESSION", "REPRODUCED_NEW_API", "DIFFERENTIAL_DIVERGENCE"}
+)
 _RAND_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
@@ -998,6 +1005,18 @@ def _summarize_head_result(worker_res: WorkerReproResult, extra_secrets: Sequenc
         )
         return _format_runtime_summary("timed out", detail, 1000)
     if worker_res.head_passed:
+        if worker_res.head_error_tail or (worker_res.outcome == "INCONCLUSIVE" and worker_res.error):
+            detail = redact_secrets(
+                _first_nonblank(
+                    worker_res.head_error_tail,
+                    worker_res.error,
+                    worker_res.head_output_tail,
+                    "passed (rc=0)",
+                ),
+                extra_secrets,
+            )
+            label = "inconclusive" if worker_res.outcome == "INCONCLUSIVE" else "passed"
+            return _format_runtime_summary(label, detail, 1000)
         detail = redact_secrets(
             _first_nonblank(worker_res.head_output_tail, "passed (rc=0)"),
             extra_secrets,
@@ -1563,26 +1582,63 @@ def run_repro_verification_loop(
 
 def format_repro_xml_for_judge(summary: ReproVerificationSummary) -> str:
     """Format Phase 3b calibration outcomes as an untrusted <repro_verification> block."""
+    summary_line = (
+        f"Summary: ran={str(summary.ran).lower()}, "
+        f"verified={summary.verified_count}, "
+        f"disproved={summary.disproved_count}, "
+        f"pre_existing={summary.pre_existing_count}, "
+        f"inconclusive={summary.inconclusive_count}, "
+        f"security_hold={str(summary.security_hold).lower()}"
+    )
+    if summary.breaker_ran:
+        summary_line += (
+            f", active_breaker_ran=true"
+            f", breaker_probes_planned={summary.breaker_probes_planned}"
+            f", breaker_probes_executed={summary.breaker_probes_executed}"
+            f", breaker_hits={summary.breaker_hits_count}"
+            f", breaker_seeds_harvested={summary.breaker_seeds_harvested}"
+        )
     lines: list[str] = [
         "<repro_verification>",
-        (
-            f"Summary: ran={str(summary.ran).lower()}, "
-            f"verified={summary.verified_count}, "
-            f"disproved={summary.disproved_count}, "
-            f"pre_existing={summary.pre_existing_count}, "
-            f"inconclusive={summary.inconclusive_count}, "
-            f"security_hold={str(summary.security_hold).lower()}"
-        ),
+        summary_line,
     ]
     if summary.error:
         lines.append(f"Error: {escape_tags(summary.error)}")
+    if summary.breaker_error:
+        lines.append(f"Active Breaker error: {escape_tags(summary.breaker_error)}")
 
-    for idx, res in enumerate(summary.results, start=1):
+    emitted_results: list[ReproFindingResult] = []
+    omitted_clean_breaker = 0
+    for res in summary.results:
+        if res.source == "active_breaker":
+            is_actionable_breaker = res.outcome in _REPRODUCED_OUTCOMES or (
+                res.outcome == "TIMEOUT" and res.security_sensitive
+            )
+            if not is_actionable_breaker:
+                omitted_clean_breaker += 1
+                continue
+        emitted_results.append(res)
+
+    if omitted_clean_breaker > 0:
+        lines.append(f"Active Breaker clean/non-hit probes omitted: {omitted_clean_breaker}")
+
+    for idx, res in enumerate(emitted_results, start=1):
         lines.append("")
-        lines.append(
-            f"Finding {idx}: [{escape_tags(res.severity)}] {escape_tags(res.finding_title)}"
-        )
+        if res.source == "active_breaker":
+            lines.append(
+                f"Finding {idx} [Proactive Active Breaker Probe]: "
+                f"[{escape_tags(res.severity)}] {escape_tags(res.finding_title)}"
+            )
+            lines.append("- Source: active_breaker")
+            if res.probe_kind:
+                lines.append(f"- Probe kind: {escape_tags(res.probe_kind)}")
+        else:
+            lines.append(
+                f"Finding {idx}: [{escape_tags(res.severity)}] {escape_tags(res.finding_title)}"
+            )
         lines.append(f"- Outcome: {escape_tags(res.outcome)} (attempts={res.attempts})")
+        if res.differential:
+            lines.append("- Differential: true")
         if res.mode:
             lines.append(f"- Mode: {escape_tags(res.mode)}")
         if res.target_file:
@@ -1671,6 +1727,59 @@ def _resolve_appendix_severity(
     return raw_sev
 
 
+def _differential_divergence_confirmed_in_body(
+    res: ReproFindingResult,
+    reconciled_body: str,
+    *,
+    require_bullet_match: bool,
+) -> bool:
+    """Return True if a DIFFERENTIAL_DIVERGENCE finding was confirmed by Judge Pass 2."""
+    visible = strip_code_fences(strip_details_blocks(reconciled_body))
+    if not _REPRO_VERIFIED_TAG_RE.search(visible):
+        return False
+    if not require_bullet_match:
+        return True
+
+    bullets = _collect_top_level_candidate_bullets(
+        reconciled_body,
+        skip_since_previous_review=True,
+    )
+    verified_bullets: list[tuple[str, dict[str, Any]]] = []
+    for sev, rest, b_lines in bullets:
+        full_text = "\n".join(b_lines)
+        if not _REPRO_VERIFIED_TAG_RE.search(full_text):
+            continue
+        title = _clean_finding_title(rest, sev)
+        verified_bullets.append((full_text, _candidate_fingerprint(title, full_text)))
+    if not verified_bullets:
+        return False
+
+    res_context = " ".join(
+        part
+        for part in (res.finding_title, res.target_file, res.fuzz_target, res.repro_command)
+        if part
+    )
+    res_fp = _candidate_fingerprint(res.finding_title, res_context)
+    res_words: set[str] = res_fp["title_words"]
+    res_syms: set[str] = res_fp["symbols"]
+    for full_text, b_fp in verified_bullets:
+        if _is_duplicate_candidate(res_fp, b_fp):
+            return True
+        b_words: set[str] = b_fp["title_words"]
+        b_syms: set[str] = b_fp["symbols"]
+        word_score = (
+            len(res_words & b_words) / min(len(res_words), len(b_words))
+            if res_words and b_words
+            else 0.0
+        )
+        sym_bonus = 0.35 if (res_syms & b_syms) else 0.0
+        if (word_score + sym_bonus) >= 0.45:
+            return True
+        if res.test_case_name and res.test_case_name in full_text:
+            return True
+    return False
+
+
 def format_verified_repro_details_markdown(
     summary: ReproVerificationSummary,
     *,
@@ -1681,11 +1790,25 @@ def format_verified_repro_details_markdown(
 ) -> str:
     """Render collapsed <details> PoC snippets for verified non-security repros."""
     allowed_outcomes = _REPRODUCED_OUTCOMES if include_security_sensitive else _VERIFIED_OUTCOMES
-    qualifying = [
+    raw_qualifying = [
         r
         for r in summary.results
         if r.outcome in allowed_outcomes and (include_security_sensitive or not r.security_sensitive)
     ]
+    if not include_security_sensitive and reconciled_body:
+        require_bullet_match = len(raw_qualifying) > 1
+        qualifying = [
+            r
+            for r in raw_qualifying
+            if r.outcome != "DIFFERENTIAL_DIVERGENCE"
+            or _differential_divergence_confirmed_in_body(
+                r,
+                reconciled_body,
+                require_bullet_match=require_bullet_match,
+            )
+        ]
+    else:
+        qualifying = raw_qualifying
     if not qualifying:
         return ""
 
@@ -1721,6 +1844,14 @@ def format_verified_repro_details_markdown(
             f"### {idx}. [{safe_sev}] {safe_title}",
             f"- **Outcome:** {safe_outcome}",
         ]
+        if res.source == "active_breaker":
+            if res.probe_kind:
+                bounded_kind = _truncate_utf8(redact_secrets(res.probe_kind, extra_secrets), 64, suffix="...")
+                parts.append(f"- **Source:** Proactive Active Breaker ({_wrap_inline_code_safe(bounded_kind)})")
+            else:
+                parts.append("- **Source:** Proactive Active Breaker")
+        if res.differential:
+            parts.append("- **Differential:** `true`")
         if res.fuzz_target:
             bounded_tgt = _truncate_utf8(redact_secrets(res.fuzz_target, extra_secrets), 256, suffix="...")
             parts.append(f"- **Fuzz target:** {_wrap_inline_code_safe(bounded_tgt)}")
@@ -2011,6 +2142,10 @@ def persist_private_repro_bundle(
                     "security_sensitive": res.security_sensitive,
                     "security_reason": redact_secrets(res.security_reason, extra_secrets),
                     "elapsed_s": round(float(res.elapsed_s), 3),
+                    "source": redact_secrets(res.source, extra_secrets),
+                    "probe_kind": redact_secrets(res.probe_kind, extra_secrets),
+                    "differential": bool(res.differential),
+                    "seed_harvested": bool(res.seed_harvested),
                 }
             )
 
@@ -2100,6 +2235,12 @@ def persist_private_repro_bundle(
                     f"- **Outcome:** `{item['outcome']}` (attempts={item['attempts']}, security_sensitive={item['security_sensitive']})",
                 ]
             )
+            if item.get("source") == "active_breaker":
+                pk = item.get("probe_kind", "")
+                pk_part = f" (`{pk}`)" if pk else ""
+                md_lines.append(f"- **Source:** Proactive Active Breaker{pk_part}")
+            if item.get("differential"):
+                md_lines.append("- **Differential:** `true`")
             if item["fuzz_target"]:
                 md_lines.append(f"- **Fuzz Target:** `{item['fuzz_target']}`")
             if item["repro_command"]:

@@ -18,7 +18,7 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _REVIEWED_PR_REF_PREFIX = "refs/audit-reviewed/"
 _REVIEWED_PR_REF_RE = re.compile(r"^refs/audit-reviewed/pr-(\d+)(?:-base)?$")
 _ESCAPE_TAGS_RE = re.compile(
-    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|subsystem_checklists|checklist_audit|test_audit|judge_pass1|challenger_audit|repro_verification|target_finding|previous_repro_spec|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta|draft_review|citation_mismatches)\b)",
+    r"<\s*(/?\s*(?:commit_metadata|diff_stat|diff|audit_a|audit_b|subsystem_checklists|checklist_audit|test_audit|judge_pass1|challenger_audit|repro_verification|target_finding|previous_repro_spec|already_tested_findings|staged_context_files|static_analysis|historical_bugs|ci_status|conflict_resolution|overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|compile_error|upstream_commit|upstream_patch|conflict_hunks|hunk|posted_review|post_review_hygiene|worker_logs|bot_stats|previous_review_delta|draft_review|citation_mismatches)\b)",
     re.IGNORECASE,
 )
 _UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")

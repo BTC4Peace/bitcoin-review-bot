@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import unittest
 
 from bitcoin_review_bot.models import TokenUsage
@@ -12,6 +13,7 @@ from bitcoin_review_bot.post_review import (
     run_deterministic_review_checks,
 )
 from bitcoin_review_bot.prompt import (
+    ACTIVE_BREAKER_SYSTEM_PROMPT,
     BITCOIN_CPP_SEMANTICS_BASELINE,
     BOOST_REPRO_RECIPES,
     CHALLENGER_SYSTEM_PROMPT,
@@ -23,6 +25,7 @@ from bitcoin_review_bot.prompt import (
     MAX_GITHUB_COMMENT_CHARS,
     PRE_MERGE_CHALLENGER_SYSTEM_PROMPT,
     PRE_MERGE_CHECKLIST_AUDITOR_SYSTEM_PROMPT,
+    PRE_MERGE_JUDGE_RECONCILE_SYSTEM_PROMPT,
     PRE_MERGE_SYNTHESIZER_PROMPT,
     PRE_MERGE_SYSTEM_PROMPT,
     PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT,
@@ -893,6 +896,44 @@ class PromptTests(unittest.TestCase):
             self.assertIn("production-only diffs", test_p)
             self.assertIn("SetMockTime", test_p)
             self.assertIn("LIMITED_WHILE", test_p)
+
+    def test_active_breaker_and_reconcile_prompt_contracts_and_s608_guard(self) -> None:
+        self.assertEqual(
+            PRE_MERGE_JUDGE_RECONCILE_SYSTEM_PROMPT,
+            format_judge_reconcile_prompt(pre_merge=True),
+        )
+        for marker in (
+            "<already_tested_findings>",
+            "assumption_falsify",
+            "fuzz_gap",
+            "differential",
+            "boundary_exhaustive",
+            "DIFF_OUT:",
+            "SECURITY RULE:",
+            BITCOIN_CPP_SEMANTICS_BASELINE.strip(),
+            BOOST_REPRO_RECIPES.strip(),
+        ):
+            self.assertIn(marker, ACTIVE_BREAKER_SYSTEM_PROMPT)
+
+        # Match exact Ruff S608 SQL_REGEX (hardcoded_sql_expression.rs) so prompt f-strings stay lint-clean
+        ruff_sql_re = re.compile(
+            r"(?isx)\b("
+            r"select\s+.*\s+from\s"
+            r"|delete\s+from\s"
+            r"|(?:insert|replace)\s+.*\s+values\s"
+            r"|update\s+.*\s+set\s"
+            r")"
+        )
+        for reconcile_prompt in (JUDGE_RECONCILE_SYSTEM_PROMPT, PRE_MERGE_JUDGE_RECONCILE_SYSTEM_PROMPT):
+            self.assertIn("DIFFERENTIAL_DIVERGENCE", reconcile_prompt)
+            self.assertIn("<already_tested_findings>", reconcile_prompt)
+            self.assertIn('source="active_breaker"', reconcile_prompt)
+            self.assertIn("and ensure `Triage: help-wanted`", reconcile_prompt)
+            self.assertIsNone(ruff_sql_re.search(reconcile_prompt))
+        self.assertIsNone(ruff_sql_re.search(ACTIVE_BREAKER_SYSTEM_PROMPT))
+
+        cleaned = sanitize_markdown("Checked `&lt;already_tested_findings>` against `&lt;repro_verification>`.")
+        self.assertEqual(cleaned, "Checked `<already_tested_findings>` against `<repro_verification>`.")
 
 
 if __name__ == "__main__":

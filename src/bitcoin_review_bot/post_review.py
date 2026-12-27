@@ -68,7 +68,7 @@ Start with a standalone top line:
 
 Guidance on `Meta-Verdict`:
 - `GOOD`: Review claims and triage are sound, deterministic hygiene is clean (or only minor informational notes), and pipeline/worker health is normal.
-- `ATTENTION`: Review is broadly usable, but requires operator attention (e.g., degraded fallback, a per-stage token/round spike flagged in `<post_review_hygiene>`, worker/dynamic warning or timeout, Stage-2 mutation deadline exhaustion or unaddressed surviving mutants, `0/N` reachable fuzz targets, or borderline dropped finding). Do NOT downgrade `GOOD` to `ATTENTION` solely because all configured multi-pass stages (`Audit A`/`B`, `Checklist Auditor`, `Test Auditor`, `Judge`, `Challenger`) ran unconditionally on a small or test-only PR when `<post_review_hygiene>` reports zero per-stage token/round spikes, nor solely because mutation testing reported surviving mutants when Stage-2 did not hit its deadline and the published review already accurately surfaces or reconciles them.
+- `ATTENTION`: Review is broadly usable, but requires operator attention (e.g., degraded fallback, a per-stage token/round spike flagged in `<post_review_hygiene>`, worker/dynamic warning or timeout, Stage-2 mutation deadline exhaustion or unaddressed surviving mutants, `0/N` reachable fuzz targets, or borderline dropped finding). Do NOT downgrade `GOOD` to `ATTENTION` solely because all configured multi-pass stages (`Audit A`/`B`, `Checklist Auditor`, `Test Auditor`, `Judge`, `Challenger`, `Active Breaker`) ran unconditionally on a small or test-only PR or because Phase 3b Active Breaker ran cleanly with zero hits when `<post_review_hygiene>` reports zero per-stage token/round spikes, nor solely because mutation testing reported surviving mutants when Stage-2 did not hit its deadline and the published review already accurately surfaces or reconciles them.
 - `FLAW`: Material defect in the published review or run (e.g., hallucinated/out-of-bounds citation, false `[Bug]` + `Triage: routine` mismatch, missed verified `[Bug]` from `<audit_a>`/`<audit_b>`/`<checklist_audit>`/`<test_audit>`/`<challenger_audit>`, leaked internal staged filename/path, broken formatting/detached callout, or unflagged dynamic verification failure).
 
 Follow `Meta-Verdict:` with these four concise sections:
@@ -94,7 +94,7 @@ _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b\d{2}_(?:diff|ci_status|static_analysis|historical_bugs|conflict_resolution|"
         r"overlapping_open_prs|dynamic_verification|mutation_testing|fuzz_coverage|"
         r"subsystem_checklists|audit_a|audit_b|checklist_audit|test_audit|"
-        r"judge_pass1|challenger_audit|repro_verification|"
+        r"judge_pass1|challenger_audit|repro_verification|already_tested_findings|"
         r"draft_review|citation_mismatches|"
         r"posted_review|post_review_hygiene|worker_logs|bot_stats)"
         r"\.(?:txt|md)\b",
@@ -591,6 +591,7 @@ def run_deterministic_review_checks(
         if repro_res is not None:
             for label, rounds_used, usage in (
                 ("Repro Verifier", repro_res.writer_rounds, repro_res.writer_usage),
+                ("Active Breaker", repro_res.breaker_rounds, repro_res.breaker_usage),
                 ("Judge (Reconcile)", repro_res.reconcile_rounds, repro_res.reconcile_usage),
             ):
                 if rounds_used >= _TOKEN_SPIKE_ROUNDS or usage.prompt >= _TOKEN_SPIKE_PROMPT:
@@ -806,6 +807,21 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
                 usage=repro_res.writer_usage,
             )
         if (
+            repro_res.breaker_rounds > 0
+            or repro_res.breaker_usage.total > 0
+            or repro_res.breaker_elapsed_s > 0.0
+            or repro_res.breaker_ran
+            or not repro_res.breaker_ok
+            or bool(repro_res.breaker_error)
+        ):
+            stages["active_breaker"] = _stage_metrics_dict(
+                model=repro_res.breaker_model,
+                ok=bool(repro_res.breaker_ok) and not bool(repro_res.breaker_error),
+                rounds=repro_res.breaker_rounds,
+                elapsed_s=repro_res.breaker_elapsed_s,
+                usage=repro_res.breaker_usage,
+            )
+        if (
             repro_res.reconcile_rounds > 0
             or repro_res.reconcile_usage.total > 0
             or repro_res.reconcile_elapsed_s > 0.0
@@ -852,6 +868,11 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
             "security_hold": bool(repro_res.security_hold),
             "total_worker_elapsed_s": round(float(repro_res.total_worker_elapsed_s), 3),
             "outcomes": outcomes,
+            "breaker_ran": bool(repro_res.breaker_ran),
+            "breaker_probes_planned": int(repro_res.breaker_probes_planned),
+            "breaker_probes_executed": int(repro_res.breaker_probes_executed),
+            "breaker_hits_count": int(repro_res.breaker_hits_count),
+            "breaker_seeds_harvested": int(repro_res.breaker_seeds_harvested),
         }
     else:
         repro_dict = {
@@ -864,6 +885,11 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
             "security_hold": False,
             "total_worker_elapsed_s": 0.0,
             "outcomes": {},
+            "breaker_ran": False,
+            "breaker_probes_planned": 0,
+            "breaker_probes_executed": 0,
+            "breaker_hits_count": 0,
+            "breaker_seeds_harvested": 0,
         }
 
     ccache_hit_pct: float | None = None
@@ -1223,16 +1249,36 @@ def build_post_review_user_content(
         repro_res = pipeline_result.repro_result
         if repro_res is not None:
             writer_ok = bool(repro_res.writer_ok) and not bool(repro_res.error)
+            reactive_writer_ran = bool(
+                repro_res.writer_rounds > 0
+                or repro_res.writer_usage.total > 0
+                or repro_res.writer_elapsed_s > 0.0
+                or not writer_ok
+                or any(r.source != "active_breaker" for r in repro_res.results)
+            )
             stats_lines.append(
                 _format_repro_stage_stats_line(
                     "Repro Verifier",
-                    ran=repro_res.ran,
+                    ran=reactive_writer_ran,
                     rounds_used=repro_res.writer_rounds,
                     usage=repro_res.writer_usage,
                     elapsed_s=repro_res.writer_elapsed_s,
                     ok=writer_ok,
                     model=repro_res.writer_model,
                     error=repro_res.error if not writer_ok else "",
+                )
+            )
+            breaker_ok_flag = bool(repro_res.breaker_ok) and not bool(repro_res.breaker_error)
+            stats_lines.append(
+                _format_repro_stage_stats_line(
+                    "Active Breaker",
+                    ran=repro_res.breaker_ran,
+                    rounds_used=repro_res.breaker_rounds,
+                    usage=repro_res.breaker_usage,
+                    elapsed_s=repro_res.breaker_elapsed_s,
+                    ok=breaker_ok_flag,
+                    model=repro_res.breaker_model,
+                    error=repro_res.breaker_error if not breaker_ok_flag else "",
                 )
             )
             stats_lines.append(
@@ -1256,8 +1302,19 @@ def build_post_review_user_content(
                 f"inconclusive={repro_res.inconclusive_count} | security_hold={repro_res.security_hold} | "
                 f"worker_elapsed={repro_res.total_worker_elapsed_s:.1f}s"
             )
+            if repro_res.breaker_ran:
+                stats_lines.append(
+                    f"Active Breaker: ran={repro_res.breaker_ran} | "
+                    f"planned={repro_res.breaker_probes_planned} | "
+                    f"executed={repro_res.breaker_probes_executed} | "
+                    f"hits={repro_res.breaker_hits_count} | "
+                    f"seeds_harvested={repro_res.breaker_seeds_harvested} | "
+                    f"ok={breaker_ok_flag}"
+                )
             if repro_res.error:
                 stats_lines.append(f"Repro error: {repro_res.error}")
+            if repro_res.breaker_error:
+                stats_lines.append(f"Active Breaker error: {repro_res.breaker_error}")
             for item in repro_res.results:
                 detail_bits = [
                     f"outcome={item.outcome}",
@@ -1265,6 +1322,14 @@ def build_post_review_user_content(
                     f"mode={item.mode or 'none'}",
                     f"security_sensitive={item.security_sensitive}",
                 ]
+                if item.source == "active_breaker":
+                    detail_bits.append("source=active_breaker")
+                    if item.probe_kind:
+                        detail_bits.append(f"probe_kind={item.probe_kind}")
+                if item.differential:
+                    detail_bits.append("differential=True")
+                if item.seed_harvested:
+                    detail_bits.append("seed_harvested=True")
                 if not item.security_sensitive:
                     if item.repro_command:
                         detail_bits.append(f"command={item.repro_command}")

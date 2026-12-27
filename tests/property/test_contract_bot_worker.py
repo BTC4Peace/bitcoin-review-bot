@@ -637,6 +637,93 @@ class TestContractBotWorker(unittest.TestCase):
             finally:
                 self._stop_worker(ctx)
 
+    def test_contract_differential_repro_and_seed_harvest_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._start_worker(Path(tmp))
+            try:
+                client = self._make_client(ctx["port"], ctx["token_file"])
+                pf = client.check_health()
+                self.assertTrue(pf.ok, msg=pf.reason)
+                self.assertIs(client.differential_repro_supported(), True)
+
+                captured_calls: list[dict[str, Any]] = []
+
+                def fake_repro_run(**kwargs: Any) -> dict[str, Any]:
+                    captured_calls.append(dict(kwargs))
+                    is_diff = bool(kwargs.get("differential", False))
+                    want_harvest = bool(kwargs.get("harvest_fuzz_seed", False))
+                    return {
+                        "job_id": kwargs["job_id"],
+                        "job_type": "verify_repro",
+                        "priority": "high",
+                        "status": "completed",
+                        "all_passed": True,
+                        "failure_summary": "",
+                        "repo_url": kwargs["repo_url"],
+                        "base_sha": kwargs["base_sha"],
+                        "head_sha": kwargs["head_sha"],
+                        "patch_applied": False,
+                        "elapsed_s": 0.4,
+                        "error": "",
+                        "repro_result": {
+                            "mode": kwargs["mode"],
+                            "target_file": kwargs.get("target_file", ""),
+                            "test_case_name": kwargs.get("test_case_name", ""),
+                            "fuzz_target": kwargs.get("fuzz_target", ""),
+                            "outcome": "DIFFERENTIAL_EQUIVALENT" if is_diff else "NOT_REPRODUCED",
+                            "differential": is_diff,
+                            "seed_harvested": want_harvest,
+                            "repro_command": "python3 test/functional/audit_repro_tmp.py",
+                            "crash_signature": "",
+                            "deterministic_security_sensitive": False,
+                            "deterministic_security_reason": "",
+                            "head_result": {"compile_ok": True, "passed": True, "output_tail": "DIFF_OUT:x=1"},
+                            "base_result": {"ran": is_diff, "compile_ok": True, "passed": True, "output_tail": "DIFF_OUT:x=1"},
+                            "elapsed_s": 0.4,
+                        },
+                    }
+
+                with mock.patch(
+                    "bitcoin_audit_worker.repro_runner.run_repro_verification",
+                    side_effect=fake_repro_run,
+                ):
+                    res_diff = client.run_repro_verification(
+                        ctx["upstream"].as_uri(),
+                        ctx["base_sha"],
+                        ctx["head_sha"],
+                        mode="functional_py",
+                        test_code="print('DIFF_OUT:x=1')\n",
+                        changed_files=["src/validation.cpp"],
+                        differential=True,
+                        harvest_fuzz_seed=False,
+                    )
+                    res_fuzz = client.run_repro_verification(
+                        ctx["upstream"].as_uri(),
+                        ctx["base_sha"],
+                        ctx["head_sha"],
+                        mode="fuzz_input",
+                        fuzz_target="tx_pool",
+                        input_b64="YWJj",
+                        changed_files=["src/validation.cpp"],
+                        differential=False,
+                        harvest_fuzz_seed=True,
+                    )
+
+                self.assertEqual(len(captured_calls), 2)
+                self.assertTrue(captured_calls[0]["differential"])
+                self.assertFalse(captured_calls[0]["harvest_fuzz_seed"])
+                self.assertEqual(res_diff.outcome, "DIFFERENTIAL_EQUIVALENT")
+                self.assertTrue(res_diff.differential)
+                self.assertFalse(res_diff.seed_harvested)
+
+                self.assertFalse(captured_calls[1]["differential"])
+                self.assertTrue(captured_calls[1]["harvest_fuzz_seed"])
+                self.assertEqual(res_fuzz.outcome, "NOT_REPRODUCED")
+                self.assertFalse(res_fuzz.differential)
+                self.assertTrue(res_fuzz.seed_harvested)
+            finally:
+                self._stop_worker(ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

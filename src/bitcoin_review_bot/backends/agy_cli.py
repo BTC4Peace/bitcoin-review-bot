@@ -382,6 +382,7 @@ _OFFLOAD_SECTION_TAGS: tuple[str, ...] = (
     "judge_pass1",
     "challenger_audit",
     "repro_verification",
+    "already_tested_findings",
     "previous_review_delta",
     "draft_review",
     "citation_mismatches",
