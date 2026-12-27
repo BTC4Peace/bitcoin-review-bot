@@ -75,6 +75,8 @@ DEFAULT_CLONE_DIR = "/data/clone"
 DEFAULT_RAG_INDEX_DIR = "/data/rag_index"
 DEFAULT_REPO_URL = "https://github.com/bitcoin/bitcoin.git"
 DEFAULT_RAG_TOP_K = 5
+MIN_TIMEOUT_SCALE = 0.5
+MAX_TIMEOUT_SCALE = 5.0
 
 logger = logging.getLogger("bitcoin_audit_worker")
 
@@ -242,6 +244,7 @@ class WorkerConfig:
     functional_scope: str = "candidate"
     valgrind_new_seeds_only: bool = True
     dynamic_timeout_s: float = 3600.0
+    timeout_scale: float = 1.0
     mutation_enabled: bool = True
     tsan_enabled: bool = False
     tsan_ctest_jobs: int = 2
@@ -260,6 +263,10 @@ class WorkerConfig:
     allowed_repo_hosts: tuple[str, ...] = ()
 
     def to_dynamic_config(self) -> DynamicConfig:
+        scale = max(
+            MIN_TIMEOUT_SCALE,
+            min(MAX_TIMEOUT_SCALE, _finite_float_or(self.timeout_scale, 1.0)),
+        )
         return DynamicConfig(
             enabled=self.dynamic_enabled,
             worktree_dir=self.worktree_dir,
@@ -282,8 +289,11 @@ class WorkerConfig:
             build_jobs=self.build_jobs,
             link_jobs=self.link_jobs,
             ctest_jobs=self.ctest_jobs,
+            ctest_timeout_s=round(1200.0 * scale, 1),
             unit_runs=self.unit_runs,
+            unit_timeout_s=round(300.0 * scale, 1),
             functional_jobs=self.functional_jobs,
+            functional_timeout_factor=max(2, math.ceil(2 * scale)),
             functional_timeout_s=max(2700.0, float(self.dynamic_timeout_s) * 0.6),
             flake_runs=self.flake_runs,
             flake_jobs=(
@@ -291,12 +301,14 @@ class WorkerConfig:
                 if self.flake_jobs is not None
                 else max(1, min(2, self.functional_jobs))
             ),
+            flake_timeout_s=round(1200.0 * scale, 1),
             fuzz_enabled=self.fuzz_enabled,
             fuzz_jobs=self.fuzz_jobs,
             fuzz_rss_limit_mb=self.fuzz_rss_limit_mb,
             fuzz_seconds_per_target=self.fuzz_seconds,
             fuzz_deep_seconds=self.fuzz_deep_seconds,
             fuzz_pure_seconds_per_target=self.fuzz_deep_seconds,
+            fuzz_timeout_s=round(1200.0 * scale, 1),
             functional_scope=self.functional_scope,
             valgrind_new_seeds_only=self.valgrind_new_seeds_only,
             overall_timeout_s=self.dynamic_timeout_s,
@@ -311,6 +323,14 @@ class WorkerConfig:
             fuzz_coverage_enabled=self.fuzz_coverage_enabled,
             idle_fuzz_enabled=self.idle_fuzz_enabled,
             repro_verify_enabled=self.repro_verify_enabled,
+            tsan_timeout_s=round(1200.0 * scale, 1),
+            clang_tidy_timeout_s=round(120.0 * scale, 1),
+            compile_matrix_timeout_s=round(600.0 * scale, 1),
+            valgrind_timeout_s=round(900.0 * scale, 1),
+            mutation_timeout_s=round(1200.0 * scale, 1),
+            mutation_mutant_timeout_s=round(90.0 * scale, 1),
+            bench_sanity_timeout_s=round(600.0 * scale, 1),
+            lint_timeout_s=round(60.0 * scale, 1),
             max_worker_ram_gb=self.max_worker_ram_gb,
             min_host_free_ram_gb=self.min_host_free_ram_gb,
             startup_warmup_delay_s=self.startup_warmup_delay_s,
@@ -2107,6 +2127,11 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         default=_env_float("WORKER_DYNAMIC_TIMEOUT_S", 3600.0),
     )
     parser.add_argument(
+        "--timeout-scale",
+        type=float,
+        default=_env_float("WORKER_TIMEOUT_SCALE", 1.0),
+    )
+    parser.add_argument(
         "--mutation-enabled",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("WORKER_MUTATION_ENABLED", True),
@@ -2229,6 +2254,10 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         functional_scope=ns.functional_scope,
         valgrind_new_seeds_only=bool(ns.valgrind_new_seeds_only),
         dynamic_timeout_s=max(60.0, _finite_float_or(ns.dynamic_timeout_s, 3600.0)),
+        timeout_scale=max(
+            MIN_TIMEOUT_SCALE,
+            min(MAX_TIMEOUT_SCALE, _finite_float_or(ns.timeout_scale, 1.0)),
+        ),
         mutation_enabled=bool(ns.mutation_enabled),
         tsan_enabled=bool(ns.tsan_enabled),
         tsan_ctest_jobs=max(1, min(16, ns.tsan_ctest_jobs)),

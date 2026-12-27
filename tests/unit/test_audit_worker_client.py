@@ -2533,6 +2533,51 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertTrue(dyn_res.iwyu_fast_path)
         self.assertFalse(dyn_res.comment_only_fast_path)
 
+    def test_run_repro_verification_allows_270s_and_clamps_at_300s(self) -> None:
+        from bitcoin_review_bot.audit_worker import MAX_REPRO_SINGLE_RUN_TIMEOUT_S
+
+        self.assertEqual(MAX_REPRO_SINGLE_RUN_TIMEOUT_S, 300.0)
+        cfg = AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_poll_interval_s=0.01)
+        client = AuditWorkerClient(cfg)
+
+        sent_timeouts: list[float] = []
+
+        def fake_post(url: str, headers: dict[str, str], payload: dict[str, object], **kwargs: object) -> dict[str, object]:
+            raw_to = payload["timeout_s"]
+            assert isinstance(raw_to, (int, float))
+            sent_timeouts.append(float(raw_to))
+            return {"job_id": f"repro_to_{len(sent_timeouts)}", "status": "queued"}
+
+        with (
+            mock.patch.object(client, "differential_repro_supported", return_value=True),
+            mock.patch("bitcoin_review_bot.audit_worker.post_json", side_effect=fake_post),
+            mock.patch(
+                "bitcoin_review_bot.audit_worker.get_json",
+                return_value={"job_id": "repro_to_1", "status": "completed", "outcome": "NOT_REPRODUCED"},
+            ),
+        ):
+            client.run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="boost_unit",
+                target_file="src/test/util_tests.cpp",
+                test_case_name="audit_repro_270",
+                test_code="BOOST_CHECK(true);",
+                timeout_s=270.0,
+            )
+            client.run_repro_verification(
+                "https://github.com/bitcoin/bitcoin.git",
+                "1" * 40,
+                "2" * 40,
+                mode="boost_unit",
+                target_file="src/test/util_tests.cpp",
+                test_case_name="audit_repro_500",
+                test_code="BOOST_CHECK(true);",
+                timeout_s=500.0,
+            )
+        self.assertEqual(sent_timeouts, [270.0, 300.0])
+
 
 if __name__ == "__main__":
     unittest.main()

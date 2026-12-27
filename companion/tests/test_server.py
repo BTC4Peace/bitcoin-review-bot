@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bitcoin_audit_worker.git_sync import GitCloneManager
 from bitcoin_audit_worker.rag_engine import RagEngine
@@ -1005,6 +1007,64 @@ class TestWorkerServer(unittest.TestCase):
                 stop.set()
                 t.join(timeout=5.0)
                 server.server_close()
+
+    def test_timeout_scale_env_cli_clamping_and_dynamic_config_scaling(self) -> None:
+        from bitcoin_audit_worker.server import MAX_TIMEOUT_SCALE, MIN_TIMEOUT_SCALE
+
+        # Default (unset) keeps 1.0x across every internal sub-suite timeout
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg_def = parse_args([])
+        self.assertEqual(cfg_def.timeout_scale, 1.0)
+        dcfg_def = cfg_def.to_dynamic_config()
+        self.assertEqual(dcfg_def.ctest_timeout_s, 1200.0)
+        self.assertEqual(dcfg_def.unit_timeout_s, 300.0)
+        self.assertEqual(dcfg_def.flake_timeout_s, 1200.0)
+        self.assertEqual(dcfg_def.fuzz_timeout_s, 1200.0)
+        self.assertEqual(dcfg_def.tsan_timeout_s, 1200.0)
+        self.assertEqual(dcfg_def.clang_tidy_timeout_s, 120.0)
+        self.assertEqual(dcfg_def.compile_matrix_timeout_s, 600.0)
+        self.assertEqual(dcfg_def.valgrind_timeout_s, 900.0)
+        self.assertEqual(dcfg_def.mutation_timeout_s, 1200.0)
+        self.assertEqual(dcfg_def.mutation_mutant_timeout_s, 90.0)
+        self.assertEqual(dcfg_def.bench_sanity_timeout_s, 600.0)
+        self.assertEqual(dcfg_def.lint_timeout_s, 60.0)
+        self.assertEqual(dcfg_def.functional_timeout_factor, 2)
+
+        # WORKER_TIMEOUT_SCALE=1.5 scales internal sub-suite caps & timeout factor without
+        # double-scaling overall_timeout_s or functional_timeout_s
+        with mock.patch.dict(
+            os.environ,
+            {"WORKER_DYNAMIC_TIMEOUT_S": "13500", "WORKER_TIMEOUT_SCALE": "1.5"},
+            clear=True,
+        ):
+            cfg_scaled = parse_args([])
+        self.assertEqual(cfg_scaled.timeout_scale, 1.5)
+        dcfg = cfg_scaled.to_dynamic_config()
+        self.assertEqual(dcfg.overall_timeout_s, 13500.0)
+        self.assertEqual(dcfg.functional_timeout_s, 8100.0)
+        self.assertEqual(dcfg.ctest_timeout_s, 1800.0)
+        self.assertEqual(dcfg.unit_timeout_s, 450.0)
+        self.assertEqual(dcfg.flake_timeout_s, 1800.0)
+        self.assertEqual(dcfg.fuzz_timeout_s, 1800.0)
+        self.assertEqual(dcfg.tsan_timeout_s, 1800.0)
+        self.assertEqual(dcfg.clang_tidy_timeout_s, 180.0)
+        self.assertEqual(dcfg.compile_matrix_timeout_s, 900.0)
+        self.assertEqual(dcfg.valgrind_timeout_s, 1350.0)
+        self.assertEqual(dcfg.mutation_timeout_s, 1800.0)
+        self.assertEqual(dcfg.mutation_mutant_timeout_s, 135.0)
+        self.assertEqual(dcfg.bench_sanity_timeout_s, 900.0)
+        self.assertEqual(dcfg.lint_timeout_s, 90.0)
+        self.assertEqual(dcfg.functional_timeout_factor, 3)
+
+        # Clamping bounds (low, high, non-finite) and functional_timeout_factor floor (>= 2)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg_lo = parse_args(["--timeout-scale", "0.1"])
+            cfg_hi = parse_args(["--timeout-scale", "99.0"])
+            cfg_nan = parse_args(["--timeout-scale", "nan"])
+        self.assertEqual(cfg_lo.timeout_scale, MIN_TIMEOUT_SCALE)
+        self.assertEqual(cfg_lo.to_dynamic_config().functional_timeout_factor, 2)
+        self.assertEqual(cfg_hi.timeout_scale, MAX_TIMEOUT_SCALE)
+        self.assertEqual(cfg_nan.timeout_scale, 1.0)
 
 
 if __name__ == "__main__":

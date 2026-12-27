@@ -6157,6 +6157,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 self.assertEqual(seen_timeouts[0], 1200.0)
 
                 # Direct PR modification of feature_fee_estimation.py STILL stress-tests it
+                # with 2x base flake_timeout_s (2400s) so 10x ASan runs do not self-abort.
                 runner._run_flake_stress(
                     wt,
                     ["test/functional/feature_fee_estimation.py"],
@@ -6164,7 +6165,7 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                     time.monotonic() + 3000.0,
                 )
                 self.assertIn("feature_fee_estimation.py", seen_cmds[1])
-                self.assertEqual(seen_timeouts[1], 1200.0)
+                self.assertEqual(seen_timeouts[1], 2400.0)
 
     def test_host_memory_oom_classifier_dbcrash_solo_retry_unit_stress_and_300s_wait(self) -> None:
         from bitcoin_audit_worker import proc_utils
@@ -7878,6 +7879,91 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             )
             self.assertIn(wt / "src" / "test" / "fuzz" / "real_sub", reparse_scanned)
             self.assertNotIn("pruned_sym_sub", {p.name for p in reparse_scanned})
+
+    def test_flake_stress_slow_script_budget_high_scale_and_timeout_factor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            func_dir = wt / "test" / "functional"
+            func_dir.mkdir(parents=True)
+            all_names = [
+                "feature_fee_estimation.py",
+                "feature_pruning.py",
+                *(f"feature_fast_{i}.py" for i in range(8)),
+            ]
+            for name in all_names:
+                (func_dir / name).write_text("print('ok')\n", encoding="utf-8")
+            build = root / "build"
+            (build / "test" / "functional").mkdir(parents=True)
+            (build / "test" / "functional" / "test_runner.py").write_text("", encoding="utf-8")
+
+            seen_cmds: list[list[str]] = []
+            seen_timeouts: list[float] = []
+
+            def fake_pass(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                seen_timeouts.append(float(kwargs["timeout_s"]))
+                for arg in cmd:
+                    if isinstance(arg, str) and arg.startswith("--resultsfile="):
+                        csv_p = Path(arg.split("=", 1)[1])
+                        script_args = [a for a in cmd if isinstance(a, str) and a.endswith(".py") and "test_runner.py" not in a]
+                        rows = ["TEST,STATUS,DURATION\n"]
+                        for sc in script_args:
+                            rows.append(f"{sc},Passed,1\n")
+                        csv_p.write_text("".join(rows), encoding="utf-8")
+                return 0, "ALL PASSED", False, 1.0
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build,
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+                flake_runs=10,
+                flake_jobs=3,
+                flake_timeout_s=1800.0,
+                functional_timeout_factor=3,
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+
+            with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_pass):
+                # 1. Single directly-edited slow script gets 2x base flake_timeout_s (3600s) + --timeout-factor=3
+                res_slow1, to1 = runner._run_flake_stress(
+                    wt,
+                    ["test/functional/feature_fee_estimation.py"],
+                    "jobslow1",
+                    time.monotonic() + 10000.0,
+                )
+                # 2. Two directly-edited slow scripts cap at 3x base flake_timeout_s (5400s)
+                res_slow2, to2 = runner._run_flake_stress(
+                    wt,
+                    ["test/functional/feature_fee_estimation.py", "test/functional/feature_pruning.py"],
+                    "jobslow2",
+                    time.monotonic() + 10000.0,
+                )
+                # 3. 8 normal scripts with flake_timeout_s=1800.0 scale UP to 2700s (not shrunk to 1800s)
+                res_many, to3 = runner._run_flake_stress(
+                    wt,
+                    [f"test/functional/feature_fast_{i}.py" for i in range(8)],
+                    "jobmany",
+                    time.monotonic() + 10000.0,
+                )
+
+            self.assertFalse(to1)
+            self.assertTrue(res_slow1["ok"])
+            self.assertEqual(res_slow1["runs_per_file"], 10)
+            self.assertEqual(seen_timeouts[0], 3600.0)
+            self.assertIn("--timeout-factor=3", seen_cmds[0])
+            self.assertNotIn("--timeout-factor=2", seen_cmds[0])
+
+            self.assertFalse(to2)
+            self.assertTrue(res_slow2["ok"])
+            self.assertEqual(seen_timeouts[1], 5400.0)
+
+            self.assertFalse(to3)
+            self.assertTrue(res_many["ok"])
+            self.assertEqual(seen_timeouts[2], 2700.0)
 
 
 if __name__ == "__main__":

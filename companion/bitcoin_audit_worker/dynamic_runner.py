@@ -4351,14 +4351,28 @@ class DynamicRunner:
         # Round-robin across scripts so multi-script PRs don't stack identical copies
         # of the heaviest multi-node ASan test onto every worker slot simultaneously.
         repeated_scripts = [s for _ in range(runs_per_file) for s in scripts]
-        # Scale timeout proportionally when a PR modifies >3 scripts so full runs_per_file
-        # stress at conservative concurrency does not artificially hit the base flake_timeout_s cap.
-        per_script_budget_s = min(180.0, float(self.config.flake_timeout_s) / 3.0)
-        scaled_flake_timeout_s = (
-            min(1800.0, max(float(self.config.flake_timeout_s), float(len(scripts)) * per_script_budget_s))
-            if len(scripts) > 3
-            else float(self.config.flake_timeout_s)
+        # Scale timeout proportionally when a PR modifies >3 scripts or directly edits
+        # known slow functional tests so full runs_per_file stress at conservative
+        # concurrency does not artificially hit the base flake_timeout_s cap.
+        base_flake_s = float(self.config.flake_timeout_s)
+        slow_scripts_count = sum(
+            1
+            for s in scripts
+            if any(bad in s.lower() for bad in _SLOW_CANDIDATE_FUNC_SUBSTRINGS)
         )
+        per_script_budget_s = min(max(180.0, base_flake_s / 4.0), base_flake_s / 3.0)
+        multi_script_cap_s = max(base_flake_s * 1.5, 1800.0)
+        scaled_flake_timeout_s = (
+            min(multi_script_cap_s, max(base_flake_s, float(len(scripts)) * per_script_budget_s))
+            if len(scripts) > 3
+            else base_flake_s
+        )
+        if slow_scripts_count > 0:
+            slow_budget_s = base_flake_s * 2.0 * slow_scripts_count
+            scaled_flake_timeout_s = max(
+                scaled_flake_timeout_s,
+                min(slow_budget_s, base_flake_s * 3.0),
+            )
 
         def _parse_attempt_results(raw_out: str) -> dict[str, dict[str, Any]]:
             parsed: dict[str, dict[str, Any]] = {
@@ -4464,7 +4478,7 @@ class DynamicRunner:
                     sys.executable,
                     str(build_runner),
                     f"--jobs={attempt_jobs}",
-                    "--timeout-factor=2",
+                    f"--timeout-factor={max(1, int(self.config.functional_timeout_factor))}",
                     f"--tmpdirprefix={tmp_job_dir}",
                     "--combinedlogslen=25",
                     f"--resultsfile={csv_path}",

@@ -208,11 +208,24 @@ class TestValidateReproSpec(unittest.TestCase):
             self.assertEqual(norm_boost["mode"], "boost_unit")
             self.assertEqual(norm_boost["target_file"], "src/wallet/test/spend_tests.cpp")
             self.assertEqual(norm_boost["test_case_name"], "audit_repro_overflow_1")
+            self.assertEqual(MAX_REPRO_TIMEOUT_S, 300.0)
             self.assertEqual(norm_boost["timeout_s"], MAX_REPRO_TIMEOUT_S)
             self.assertEqual(
                 norm_boost["includes"],
                 ['#include "wallet/spend.h"', "#include <cstdint>"],
             )
+
+            norm_boost_270 = validate_repro_spec(
+                {
+                    "mode": "boost_unit",
+                    "target_file": "src/wallet/test/spend_tests.cpp",
+                    "test_case_name": "audit_repro_overflow_2",
+                    "test_code": "BOOST_CHECK_EQUAL(1, 1);",
+                    "timeout_s": 270.0,
+                },
+                worktree_dir=wt,
+            )
+            self.assertEqual(norm_boost_270["timeout_s"], 270.0)
 
         norm_func = validate_repro_spec(
             {

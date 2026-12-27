@@ -124,6 +124,7 @@ class DeployAndConfigTests(unittest.TestCase):
             'WORKER_TSAN_ENABLED: "${WORKER_TSAN_ENABLED:-false}"',
             'WORKER_COMPILE_MATRIX_ENABLED: "${WORKER_COMPILE_MATRIX_ENABLED:-false}"',
             'WORKER_REPRO_VERIFY_ENABLED: "${WORKER_REPRO_VERIFY_ENABLED:-true}"',
+            'WORKER_TIMEOUT_SCALE: "${WORKER_TIMEOUT_SCALE:-1.0}"',
         ):
             self.assertIn(compose_needle, docker_compose_txt)
         self.assertTrue((_PROJECT_ROOT / "deploy" / "docker" / "checklists" / "README.example.md").is_file())
@@ -140,6 +141,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_TSAN_ENABLED=false",
             "WORKER_COMPILE_MATRIX_ENABLED=false",
             "WORKER_REPRO_VERIFY_ENABLED=true",
+            "WORKER_TIMEOUT_SCALE=1.0",
         ):
             self.assertIn(env_needle, docker_env_example_txt)
 

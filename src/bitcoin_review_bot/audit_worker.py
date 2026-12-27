@@ -33,6 +33,7 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_CONSECUTIVE_TRANSIENT_POLL_ERRORS = 12
 _MAX_TRANSIENT_POLL_BACKOFF_S = 30.0
 _POLL_ERROR_LOG_INTERVAL_S = 60.0
+MAX_REPRO_SINGLE_RUN_TIMEOUT_S = 300.0
 _LEGACY_CRASH_TAIL_RE = re.compile(
     r"(?:AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer|MemorySanitizer|HWAddressSanitizer|"
     r"ERROR:\s*libFuzzer:|SEGV on unknown address|DEADLYSIGNAL|runtime error:|"
@@ -2232,7 +2233,7 @@ class AuditWorkerClient:
             eff_timeout_s = 180.0
         if not math.isfinite(eff_timeout_s) or eff_timeout_s <= 0.0:
             eff_timeout_s = 180.0
-        eff_timeout_s = min(eff_timeout_s, 180.0)
+        eff_timeout_s = min(eff_timeout_s, MAX_REPRO_SINGLE_RUN_TIMEOUT_S)
 
         payload: dict[str, Any] = {
             "repo_url": repo_url,
