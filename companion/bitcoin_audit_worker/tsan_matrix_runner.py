@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -39,8 +40,11 @@ MAX_TIDY_DIAGNOSTICS = 50
 _CLANG_TIDY_MEM_PER_WORKER_MB = 4608.0
 _CLANG_TIDY_HOST_SAFETY_BUFFER_MB = 512.0
 _CLANG_TIDY_WORKER_OVERHEAD_MB = 1024.0
+_CLANG_TIDY_DEFAULT_BASE_TIMEOUT_S = 120.0
 _CLANG_TIDY_MIN_SECONDS_PER_TU = 15.0
+_CLANG_TIDY_SECONDS_PER_BATCH = 30.0
 _CLANG_TIDY_MAX_SCALED_TIMEOUT_S = 360.0
+_CLANG_TIDY_MAX_SEQUENTIAL_TIMEOUT_S = 900.0
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
 
 _CTEST_SUMMARY_RE = re.compile(
@@ -1040,6 +1044,26 @@ def _default_clang_tidy_result() -> dict[str, Any]:
     }
 
 
+def _compute_clang_tidy_timeout_s(
+    base_tidy_timeout_s: float,
+    tu_count: int,
+    workers: int,
+) -> float:
+    """Compute clang-tidy wall-clock timeout accounting for WORKER_TIMEOUT_SCALE and workers=1."""
+    base_s = max(1.0, float(base_tidy_timeout_s))
+    eff_workers = max(1, int(workers))
+    eff_tus = max(1, int(tu_count))
+    scale = max(0.5, min(5.0, base_s / _CLANG_TIDY_DEFAULT_BASE_TIMEOUT_S))
+    batches = math.ceil(eff_tus / eff_workers)
+    per_batch_s = _CLANG_TIDY_SECONDS_PER_BATCH * scale
+    cap_s = (
+        min(_CLANG_TIDY_MAX_SEQUENTIAL_TIMEOUT_S, _CLANG_TIDY_MAX_SCALED_TIMEOUT_S * 2.0 * scale)
+        if eff_workers == 1
+        else _CLANG_TIDY_MAX_SCALED_TIMEOUT_S * scale
+    )
+    return max(base_s, min(cap_s, per_batch_s * batches))
+
+
 def _extract_diff_line_ranges(
     worktree_dir: Path,
     base_sha: str,
@@ -1223,14 +1247,14 @@ def run_clang_tidy(
         base_cmd.append(f"--header-filter=({'|'.join(basenames)})$")
 
     tidy_started = time.monotonic()
-    base_tidy_timeout = max(1.0, float(config.clang_tidy_timeout_s))
-    scaled_tidy_timeout = max(
-        base_tidy_timeout,
-        min(_CLANG_TIDY_MAX_SCALED_TIMEOUT_S, _CLANG_TIDY_MIN_SECONDS_PER_TU * len(tu_args)),
+    tidy_workers = _compute_clang_tidy_workers(config, len(tu_args))
+    scaled_tidy_timeout = _compute_clang_tidy_timeout_s(
+        float(config.clang_tidy_timeout_s),
+        len(tu_args),
+        tidy_workers,
     )
     tidy_deadline = min(deadline, tidy_started + scaled_tidy_timeout)
     tidy_env = _base_ccache_env(config)
-    tidy_workers = _compute_clang_tidy_workers(config, len(tu_args))
     stop_event = threading.Event()
     os_err_holder: list[OSError] = []
 

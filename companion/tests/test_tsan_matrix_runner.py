@@ -1438,6 +1438,82 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
                 ],
             )
 
+    def test_clang_tidy_timeout_scales_with_timeout_scale_and_sequential_workers(self) -> None:
+        from bitcoin_audit_worker.tsan_matrix_runner import _compute_clang_tidy_timeout_s
+
+        # Fast parallel host (scale=1.0, workers=2, 16 TUs -> 8 batches * 30s = 240s)
+        self.assertEqual(_compute_clang_tidy_timeout_s(120.0, 16, 2), 240.0)
+        # High-parallel host never drops below base timeout
+        self.assertEqual(_compute_clang_tidy_timeout_s(120.0, 16, 4), 120.0)
+        # Small PR on 1.5x sequential host stays at base 180s
+        self.assertEqual(_compute_clang_tidy_timeout_s(180.0, 3, 1), 180.0)
+        # 16 heavy TUs on 1.5x sequential host (workers=1): 16 * 45s = 720s (instead of 240s)
+        self.assertEqual(_compute_clang_tidy_timeout_s(180.0, 16, 1), 720.0)
+        # Huge PR on sequential host caps cleanly at 900s
+        self.assertEqual(_compute_clang_tidy_timeout_s(180.0, 30, 1), 900.0)
+        # Explicit base > cap is always respected as a floor
+        self.assertEqual(_compute_clang_tidy_timeout_s(1200.0, 2, 1), 1200.0)
+
+        # End-to-end check: run_clang_tidy wires workers=1 + 1.5x scale into subprocess timeout_s
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = root / "wt"
+            build_dir = root / "build"
+            (wt / "src").mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            entries = []
+            changed = []
+            for idx in range(16):
+                rel = f"src/mod_{idx}.cpp"
+                p = wt / rel
+                p.write_text(f"int fn_{idx}() {{ return {idx}; }}\n", encoding="utf-8")
+                entries.append(
+                    {
+                        "directory": str(build_dir),
+                        "command": f"clang++ -c {p}",
+                        "file": str(p),
+                    }
+                )
+                changed.append(rel)
+            (build_dir / "compile_commands.json").write_text(json.dumps(entries), encoding="utf-8")
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build_dir,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=6,
+                clang_tidy_timeout_s=180.0,
+                max_worker_ram_gb=9,
+                min_host_free_ram_gb=2,
+            )
+            seen_timeouts: list[float] = []
+
+            def fake_tidy(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True):
+                seen_timeouts.append(float(timeout_s))
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.read_host_memory_mb", return_value=(16384.0, 12000.0)),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges", return_value={rel: [[1, 1]] for rel in changed}),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_tidy),
+            ):
+                res, to = run_clang_tidy(
+                    wt,
+                    changed,
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 3600.0,
+                )
+            self.assertFalse(to)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["files_checked"], 16)
+            self.assertEqual(len(seen_timeouts), 16)
+            # First TU should receive ~720s (well above old 240s cap)
+            self.assertGreater(seen_timeouts[0], 700.0)
+            self.assertLessEqual(seen_timeouts[0], 720.5)
+
 
 if __name__ == "__main__":
     unittest.main()
