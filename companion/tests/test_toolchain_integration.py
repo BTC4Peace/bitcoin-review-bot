@@ -122,6 +122,24 @@ def _probe_clang_runtime(kind: str) -> str:
     elif kind == "profile":
         src = "int main() { return 0; }\n"
         flags = ["-O1", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", "-fuse-ld=lld"]
+    elif kind == "usdt":
+        err = ""
+        try:
+            proc = subprocess.run(
+                ["clang++", "-std=c++20", "-fsyntax-only", "-x", "c++", "-"],
+                input=alt_macro_probe._USDT_PROBE_SOURCE,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:300]
+        except (OSError, subprocess.SubprocessError) as exc:
+            err = str(exc)
+        with _RUNTIME_PROBE_LOCK:
+            _RUNTIME_PROBE_CACHE[kind] = err
+        return err
     else:
         return f"unknown runtime probe kind: {kind}"
 
@@ -1844,7 +1862,7 @@ class TestAltMacroProbeToolchainIntegration(_ToolchainTestMixin):
         self.addCleanup(alt_macro_probe.reset_usdt_probe_cache)
 
     def test_real_usdt_header_probe_and_strict_clang_compile(self) -> None:
-        _require_native_toolchain(self, tools=("clang++",))
+        _require_native_toolchain(self, tools=("clang++",), clang_runtimes=("usdt",))
         ok, reason = alt_macro_probe.probe_usdt_headers_available("clang++")
         self.assertTrue(ok, f"Expected real <sys/sdt.h> + STAP_PROBEV support: {reason}")
 
@@ -1893,7 +1911,7 @@ class TestAltMacroProbeToolchainIntegration(_ToolchainTestMixin):
             )
 
     def test_real_alt_macro_probes_afl_diff_and_usdt_config_override(self) -> None:
-        _require_native_toolchain(self, tools=("clang++", "git"))
+        _require_native_toolchain(self, tools=("clang++", "git"), clang_runtimes=("usdt",))
 
         with tempfile.TemporaryDirectory(prefix="worker_alt_macro_") as tmp:
             root = Path(tmp).resolve()
