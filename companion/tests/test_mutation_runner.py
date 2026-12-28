@@ -1135,14 +1135,20 @@ class TestMutationRunner(unittest.TestCase):
             "src/zmq/zmqpublishnotifier.cpp",
             "src/ipc/capnp/init.cpp",
             "src/bench/ccoins_caching.cpp",
+            "src/bitcoin-chainstate.cpp",
             "src/bitcoin-tx.cpp",
             "src/bitcoin-util.cpp",
             "src/bitcoin-wallet.cpp",
             "src/bitcoin.cpp",
+            "src/kernel/bitcoinkernel.cpp",
+            "src/kernel/bitcoinkernel.h",
+            "src/kernel/bitcoinkernel_wrapper.h",
         ):
             self.assertTrue(_is_unbuilt_mutation_path(unbuilt), msg=unbuilt)
         self.assertFalse(_is_unbuilt_mutation_path("src/validation.cpp"))
         self.assertFalse(_is_unbuilt_mutation_path("src/rpc/blockchain.cpp"))
+        self.assertFalse(_is_unbuilt_mutation_path("src/kernel/chain.cpp"))
+        self.assertFalse(_is_unbuilt_mutation_path("src/kernel/cs_main.cpp"))
         self.assertTrue(is_production_cpp_path("src/qt/sendcoinsdialog.cpp"))
         self.assertTrue(is_high_risk_cpp_path("src/ipc/capnp/init.cpp"))
 

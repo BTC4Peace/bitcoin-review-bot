@@ -125,6 +125,7 @@ _ZERO_REACHABLE_FUZZ_RE = re.compile(
 )
 _STANDALONE_CLI_CPP_FILES: frozenset[str] = frozenset(
     {
+        "src/bitcoin-chainstate.cpp",
         "src/bitcoin-tx.cpp",
         "src/bitcoin-cli.cpp",
         "src/bitcoin-cli-stdin.cpp",
@@ -589,12 +590,29 @@ def run_deterministic_review_checks(
                 )
         repro_res = pipeline_result.repro_result
         if repro_res is not None:
-            for label, rounds_used, usage in (
-                ("Repro Verifier", repro_res.writer_rounds, repro_res.writer_usage),
-                ("Active Breaker", repro_res.breaker_rounds, repro_res.breaker_usage),
-                ("Judge (Reconcile)", repro_res.reconcile_rounds, repro_res.reconcile_usage),
+            reactive_findings = sum(
+                1 for r in repro_res.results if r.source != "active_breaker"
+            )
+            repro_mult = max(1, min(4, reactive_findings))
+            breaker_extra_calls = sum(
+                max(0, int(r.attempts) - 1)
+                for r in repro_res.results
+                if r.source == "active_breaker"
+            )
+            breaker_mult = (
+                max(2, min(4, 1 + breaker_extra_calls))
+                if (repro_res.breaker_probes_executed >= 2 or breaker_extra_calls >= 1)
+                else 1
+            )
+            for label, rounds_used, usage, mult in (
+                ("Repro Verifier", repro_res.writer_rounds, repro_res.writer_usage, repro_mult),
+                ("Active Breaker", repro_res.breaker_rounds, repro_res.breaker_usage, breaker_mult),
+                ("Judge (Reconcile)", repro_res.reconcile_rounds, repro_res.reconcile_usage, 1),
             ):
-                if rounds_used >= _TOKEN_SPIKE_ROUNDS or usage.prompt >= _TOKEN_SPIKE_PROMPT:
+                if (
+                    rounds_used >= _TOKEN_SPIKE_ROUNDS * mult
+                    or usage.prompt >= _TOKEN_SPIKE_PROMPT * mult
+                ):
                     findings.append(
                         f"Token/round spike on {label}: "
                         f"rounds={rounds_used}, prompt_tokens={usage.prompt:,}."

@@ -1628,6 +1628,7 @@ class PostReviewTests(unittest.TestCase):
 
         # 1. Every standalone CLI binary (alone or with tests/docs/data files) suppresses warning
         for cli_file in (
+            "src/bitcoin-chainstate.cpp",
             "src/bitcoin-tx.cpp",
             "src/bitcoin-cli.cpp",
             "src/bitcoin-cli-stdin.cpp",
@@ -1768,6 +1769,67 @@ class PostReviewTests(unittest.TestCase):
             self.assertIn("uncovered_lines=9", user_xml)
 
     def test_active_breaker_metrics_spike_leak_and_bot_stats(self) -> None:
+        # 1. Normal multi-probe Active Breaker run (3 probes + 1 compile-fix retry -> mult=2,
+        #    threshold 60 rounds / 10M prompt) must NOT trigger a false spike alert.
+        normal_breaker = ReproVerificationSummary(
+            ran=True,
+            breaker_ran=True,
+            breaker_probes_planned=3,
+            breaker_probes_executed=3,
+            breaker_usage=TokenUsage(prompt=7_851_006, completion=94_152, total=7_945_158),
+            breaker_elapsed_s=748.3,
+            breaker_rounds=42,
+            breaker_model="gemini-4-neon-xhigh",
+            breaker_ok=True,
+            results=(
+                ReproFindingResult(
+                    finding_title="Fuzz gap",
+                    severity="Risk",
+                    mode="fuzz_input",
+                    outcome="NOT_REPRODUCED",
+                    attempts=1,
+                    source="active_breaker",
+                    probe_kind="fuzz_gap",
+                ),
+                ReproFindingResult(
+                    finding_title="Diff 1",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="DIFFERENTIAL_EQUIVALENT",
+                    attempts=2,
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+                ReproFindingResult(
+                    finding_title="Diff 2",
+                    severity="Risk",
+                    mode="boost_unit",
+                    outcome="DIFFERENTIAL_EQUIVALENT",
+                    attempts=1,
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+            ),
+        )
+        clean_pipe = PipelineResult(
+            pr_number=298,
+            repro_result=normal_breaker,
+            final_markdown="> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine\n",
+            help_wanted=False,
+        )
+        clean_flags = run_deterministic_review_checks(
+            clean_pipe.final_markdown,
+            pipeline_result=clean_pipe,
+        )
+        self.assertFalse(
+            any("Token/round spike on Active Breaker" in f for f in clean_flags),
+            f"Unexpected false spike on normal 3-probe Active Breaker run: {clean_flags}",
+        )
+
+        # 2. Genuine runaway Active Breaker run (exceeds multi-call threshold 60 rounds / 10M prompt)
+        #    MUST still trigger the spike alert alongside leak detection & metrics.
         repro_sum = ReproVerificationSummary(
             ran=True,
             verified_count=1,
@@ -1776,9 +1838,9 @@ class PostReviewTests(unittest.TestCase):
             breaker_probes_executed=2,
             breaker_hits_count=1,
             breaker_seeds_harvested=1,
-            breaker_usage=TokenUsage(prompt=5_500_000, completion=1_000, total=5_501_000),
+            breaker_usage=TokenUsage(prompt=10_500_000, completion=1_000, total=10_501_000),
             breaker_elapsed_s=22.0,
-            breaker_rounds=31,
+            breaker_rounds=61,
             breaker_model="gemini-4-neon-xhigh",
             breaker_ok=True,
             results=(

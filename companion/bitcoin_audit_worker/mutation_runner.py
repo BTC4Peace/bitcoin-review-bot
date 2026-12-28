@@ -62,10 +62,16 @@ _UNBUILT_MUTATION_PREFIXES = (
 )
 _UNBUILT_MUTATION_EXACT = frozenset(
     {
+        "src/bitcoin-chainstate.cpp",
         "src/bitcoin-tx.cpp",
         "src/bitcoin-util.cpp",
         "src/bitcoin-wallet.cpp",
         "src/bitcoin.cpp",
+        # libbitcoinkernel API surface (BUILD_KERNEL_LIB defaults OFF in mutation builds;
+        # shared kernel modules like src/kernel/chain.cpp remain compiled into test_bitcoin).
+        "src/kernel/bitcoinkernel.cpp",
+        "src/kernel/bitcoinkernel.h",
+        "src/kernel/bitcoinkernel_wrapper.h",
     }
 )
 _UNBUILT_MUTATION_FUNC_SCRIPTS = frozenset(
