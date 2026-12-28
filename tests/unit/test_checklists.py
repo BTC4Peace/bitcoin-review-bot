@@ -434,6 +434,44 @@ class ChecklistsTests(unittest.TestCase):
             self.assertNotIn("Wrong Case Unvalidated", loaded_gen)
             self.assertEqual(loaded_gen, load_checklist_text("general"))
 
+    def test_extract_static_analysis_paths_ignores_build_flag_blast_radius_subsection(self) -> None:
+        sa = (
+            "Summary: analysis_complete=true; has_prod_cpp_changes=false\n\n"
+            "### Uncompiled #ifdef Guards\n"
+            "- `src/test/fuzz/fuzz.cpp:43-45` [diff_inside] (`#ifdef __AFL_FUZZ_INIT`)\n\n"
+            "### Build-Flag Blast Radius\n"
+            "- CMake files: `CMakeLists.txt`\n"
+            "- Added flags: `-Wextra-semi`\n"
+            "- Uncompiled guard footprint in `src/`: `windows` (42 files; e.g. `src/validation.cpp`, `src/wallet/spend.cpp`, `src/qt/notificator.cpp`)\n"
+            "- Flag-targeted heuristic leads (verify via `read_file`):\n"
+            "  - `src/net_processing.cpp:99` (`-Wextra-semi`): `TRACEPOINT_SEMAPHORE(net, ev);`\n\n"
+            "### Changed Functions\n"
+            "- `src/util/check.cpp:10-20` `CheckFunc`\n"
+        )
+        paths = extract_static_analysis_paths(sa)
+        # Mode A (changed-file guards) and Changed Functions ARE preserved
+        self.assertIn("src/test/fuzz/fuzz.cpp", paths)
+        self.assertIn("src/util/check.cpp", paths)
+        # Untouched blast-radius files are excluded so Audit C doesn't activate unrelated checklists
+        for excluded in (
+            "src/validation.cpp",
+            "src/wallet/spend.cpp",
+            "src/qt/notificator.cpp",
+            "src/net_processing.cpp",
+        ):
+            self.assertNotIn(excluded, paths)
+
+        # CMake-only PR still routes strictly to build_ci_guix, not consensus/wallet/qt/p2p
+        cmake_only = _payload(
+            changed_files=("CMakeLists.txt",),
+            static_analysis=(
+                "Summary: analysis_complete=true; has_prod_cpp_changes=false\n\n"
+                "### Build-Flag Blast Radius\n"
+                "- Uncompiled guard footprint in `src/`: `windows` (`src/validation.cpp`, `src/wallet/spend.cpp`, `src/qt/notificator.cpp`)\n"
+            ),
+        )
+        self.assertEqual(match_subsystem_checklists(cmake_only), ("build_ci_guix",))
+
 
 if __name__ == "__main__":
     unittest.main()

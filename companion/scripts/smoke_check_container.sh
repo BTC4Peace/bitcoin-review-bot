@@ -30,6 +30,7 @@ import faiss
 import sentence_transformers
 import tree_sitter_cpp
 import zmq
+import bitcoin_audit_worker.alt_macro_probe
 import bitcoin_audit_worker.dynamic_runner
 import bitcoin_audit_worker.rag_engine
 import bitcoin_audit_worker.server
@@ -37,7 +38,7 @@ import bitcoin_audit_worker.webhook
 print("bitcoin_audit_worker imports OK")
 PY
 
-echo "==> Running C++20 live compile & link smoke tests (ASan/UBSan, TSan+libc++, GCC)..."
+echo "==> Running C++20 live compile & link smoke tests (ASan/UBSan, TSan+libc++, GCC, USDT)..."
 TMP_SMOKE="$(mktemp -d /tmp/audit-worker-smoke.XXXXXX)"
 trap 'rm -rf "$TMP_SMOKE"' EXIT
 
@@ -65,5 +66,26 @@ test -x "$TMP_SMOKE/smoke_tsan"
 
 g++ -std=c++20 -O1 "$TMP_SMOKE/smoke.cpp" -o "$TMP_SMOKE/smoke_gcc"
 "$TMP_SMOKE/smoke_gcc"
+
+cat > "$TMP_SMOKE/smoke_usdt.cpp" <<'EOF'
+#define SDT_USE_VARIADIC 1
+#define _SDT_HAS_SEMAPHORES 1
+#include <sys/sdt.h>
+
+extern "C" {
+unsigned short smoke_ev0_semaphore __attribute__((unused)) = 0;
+unsigned short smoke_ev1_semaphore __attribute__((unused)) = 0;
+unsigned short smoke_ev12_semaphore __attribute__((unused)) = 0;
+}
+
+void smoke_usdt_probe(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k, int l) {
+    STAP_PROBEV(smoke, ev0);
+    STAP_PROBEV(smoke, ev1, a);
+    STAP_PROBEV(smoke, ev12, a, b, c, d, e, f, g, h, i, j, k, l);
+}
+EOF
+
+clang++ -std=c++20 -Wall -Wextra -Wgnu -Wextra-semi -Wunused-macros \
+    -Wunreachable-code-aggressive -Werror -fsyntax-only "$TMP_SMOKE/smoke_usdt.cpp"
 
 echo "==> bitcoin-audit-worker container toolchain & compile smoke check PASSED."

@@ -218,6 +218,13 @@ const inputSpec = InputSpec.of({
     ),
     default: true,
   }),
+  altMacroProbesEnabled: Value.toggle({
+    name: i18n('Enable Alternate-Macro Syntax Probes'),
+    description: i18n(
+      'Run advisory single-TU Clang -fsyntax-only probes across alternate macro configurations (AFL++, debug-off, no-ZMQ, USDT, no-wallet, no-DBus, no-QR) with lazy Head-vs-Base diffing.',
+    ),
+    default: true,
+  }),
   compileMatrixEnabled: Value.toggle({
     name: i18n('Enable Secondary Compile Matrix (No-Wallet & GCC)'),
     description: i18n(
@@ -350,6 +357,7 @@ export const configureWorker = sdk.Action.withInput(
       tsanCtestJobs: s.tsanCtestJobs,
       tsanFunctionalJobs: s.tsanFunctionalJobs,
       clangTidyEnabled: s.clangTidyEnabled,
+      altMacroProbesEnabled: s.altMacroProbesEnabled,
       compileMatrixEnabled: s.compileMatrixEnabled,
       valgrindFuzzEnabled: s.valgrindFuzzEnabled,
       valgrindNewSeedsOnly: s.valgrindNewSeedsOnly,
@@ -452,6 +460,7 @@ export const configureWorker = sdk.Action.withInput(
       tsanCtestJobs,
       tsanFunctionalJobs,
       clangTidyEnabled: input.clangTidyEnabled,
+      altMacroProbesEnabled: input.altMacroProbesEnabled,
       compileMatrixEnabled: input.compileMatrixEnabled,
       valgrindFuzzEnabled: input.valgrindFuzzEnabled,
       valgrindNewSeedsOnly: input.valgrindNewSeedsOnly,

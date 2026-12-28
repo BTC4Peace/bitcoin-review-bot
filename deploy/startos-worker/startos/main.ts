@@ -126,6 +126,9 @@ export const main = sdk.setupMain(async ({ effects }) => {
         WORKER_TSAN_CTEST_JOBS: String(tsanCtestJobs),
         WORKER_TSAN_FUNCTIONAL_JOBS: String(tsanFunctionalJobs),
         WORKER_CLANG_TIDY_ENABLED: store.clangTidyEnabled ? 'true' : 'false',
+        WORKER_ALT_MACRO_PROBES_ENABLED: store.altMacroProbesEnabled
+          ? 'true'
+          : 'false',
         WORKER_COMPILE_MATRIX_ENABLED: store.compileMatrixEnabled
           ? 'true'
           : 'false',

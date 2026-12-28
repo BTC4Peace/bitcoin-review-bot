@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner
+from bitcoin_audit_worker import alt_macro_probe, fuzz_deep_runner, mutation_runner
 from bitcoin_audit_worker.dynamic_runner import (
     DEFAULT_LLVM_SYMBOLIZER,
     DynamicConfig,
@@ -325,6 +325,8 @@ class TestWorkerDebugFlagContract(unittest.TestCase):
             # Verify _extract_cmake_defines preserves '=' inside flag values.
             primary_defines = _extract_cmake_defines(builders["primary"])
             self.assertEqual(primary_defines["CMAKE_COMPILE_WARNING_AS_ERROR"], "ON")
+            fuzz_defines = _extract_cmake_defines(builders["fuzz"])
+            self.assertEqual(fuzz_defines["CMAKE_COMPILE_WARNING_AS_ERROR"], "ON")
             self.assertEqual(primary_defines["CMAKE_CXX_FLAGS"], "-ftrivial-auto-var-init=pattern")
             self.assertEqual(primary_defines["CMAKE_EXE_LINKER_FLAGS"], "-fuse-ld=lld")
             self.assertEqual(
@@ -457,6 +459,7 @@ class TestWorkerDebugFlagContract(unittest.TestCase):
             "test_toolchain_integration.py",
             "libc6-dbg",
             "libclang-rt-${CLANG_MAJOR}-dev",
+            "systemtap-sdt-dev",
             "valgrind",
             "llvm-profdata --version",
             "llvm-cov --version",
@@ -1830,6 +1833,250 @@ class TestHealthScaleAndConcurrency(unittest.TestCase):
                 stop.set()
                 srv_thread.join(timeout=10.0)
                 _wait_for_refresh_idle()
+
+
+class TestAltMacroProbeToolchainIntegration(_ToolchainTestMixin):
+    """Real-toolchain USDT header probe and alternate-macro Clang -fsyntax-only tests."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        alt_macro_probe.reset_usdt_probe_cache()
+        self.addCleanup(alt_macro_probe.reset_usdt_probe_cache)
+
+    def test_real_usdt_header_probe_and_strict_clang_compile(self) -> None:
+        _require_native_toolchain(self, tools=("clang++",))
+        ok, reason = alt_macro_probe.probe_usdt_headers_available("clang++")
+        self.assertTrue(ok, f"Expected real <sys/sdt.h> + STAP_PROBEV support: {reason}")
+
+        with tempfile.TemporaryDirectory(prefix="worker_usdt_strict_") as tmp:
+            cpp = Path(tmp) / "usdt_strict.cpp"
+            cpp.write_text(
+                "\n".join(
+                    [
+                        "#define SDT_USE_VARIADIC 1",
+                        "#define _SDT_HAS_SEMAPHORES 1",
+                        "#include <sys/sdt.h>",
+                        'extern "C" unsigned short ctx_ev0_semaphore;',
+                        'extern "C" unsigned short ctx_ev1_semaphore;',
+                        "void test_sdt(int a) {",
+                        "    STAP_PROBEV(ctx, ev0);",
+                        "    STAP_PROBEV(ctx, ev1, a);",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    "clang++",
+                    "-std=c++20",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wgnu",
+                    "-Wextra-semi",
+                    "-Wunused-macros",
+                    "-Wunreachable-code-aggressive",
+                    "-Werror",
+                    "-fsyntax-only",
+                    str(cpp),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Strict Clang USDT syntax check failed:\n{proc.stdout}\n{proc.stderr}",
+            )
+
+    def test_real_alt_macro_probes_afl_diff_and_usdt_config_override(self) -> None:
+        _require_native_toolchain(self, tools=("clang++", "git"))
+
+        with tempfile.TemporaryDirectory(prefix="worker_alt_macro_") as tmp:
+            root = Path(tmp).resolve()
+            clone_dir = root / "clone"
+            (clone_dir / "src" / "test" / "fuzz").mkdir(parents=True)
+            (clone_dir / "src").mkdir(parents=True, exist_ok=True)
+
+            # BASE commit: pre-existing unused static function under __AFL_LOOP, NO extra-semi bug yet
+            (clone_dir / "src" / "test" / "fuzz" / "fuzz.cpp").write_text(
+                "\n".join(
+                    [
+                        "#include <cstddef>",
+                        "#ifdef __AFL_FUZZ_INIT",
+                        "__AFL_FUZZ_INIT()",
+                        "#endif",
+                        "static void read_stdin() {}",
+                        "int main() {",
+                        "#ifdef __AFL_LOOP",
+                        "    while (__AFL_LOOP(1000)) {",
+                        "        (void)__AFL_FUZZ_TESTCASE_BUF;",
+                        "        (void)__AFL_FUZZ_TESTCASE_LEN;",
+                        "    }",
+                        "#else",
+                        "    read_stdin();",
+                        "#endif",
+                        "    return 0;",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (clone_dir / "src" / "coins.cpp").write_text(
+                "\n".join(
+                    [
+                        "#include <bitcoin-build-config.h>",
+                        "#ifdef ENABLE_TRACING",
+                        "#define SDT_USE_VARIADIC 1",
+                        "#define _SDT_HAS_SEMAPHORES 1",
+                        "#include <sys/sdt.h>",
+                        'extern "C" unsigned short utxocache_flush_semaphore;',
+                        "void trace_flush(int n) { STAP_PROBEV(utxocache, flush, n); }",
+                        "#endif",
+                        "int coins_ok() { return 0; }",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            _run_git_cmd(clone_dir, ["init"])
+            _run_git_cmd(clone_dir, ["config", "user.name", "CI"])
+            _run_git_cmd(clone_dir, ["config", "user.email", "ci@example.invalid"])
+            _run_git_cmd(clone_dir, ["config", "commit.gpgsign", "false"])
+            _run_git_cmd(clone_dir, ["add", "."])
+            _run_git_cmd(clone_dir, ["commit", "-m", "base"])
+            base_sha = _run_git_cmd(clone_dir, ["rev-parse", "HEAD"])
+
+            # HEAD commit: introduces PR #148 trailing ';' on __AFL_FUZZ_INIT(); AND shifts lines
+            (clone_dir / "src" / "test" / "fuzz" / "fuzz.cpp").write_text(
+                "\n".join(
+                    [
+                        "// shifted line 1",
+                        "#include <cstddef>",
+                        "#ifdef __AFL_FUZZ_INIT",
+                        "__AFL_FUZZ_INIT();",
+                        "#endif",
+                        "static void read_stdin() {}",
+                        "int main() {",
+                        "#ifdef __AFL_LOOP",
+                        "    while (__AFL_LOOP(1000)) {",
+                        "        (void)__AFL_FUZZ_TESTCASE_BUF;",
+                        "        (void)__AFL_FUZZ_TESTCASE_LEN;",
+                        "    }",
+                        "#else",
+                        "    read_stdin();",
+                        "#endif",
+                        "    return 0;",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (clone_dir / "src" / "coins.cpp").write_text(
+                "\n".join(
+                    [
+                        "// touched coins.cpp",
+                        "#include <bitcoin-build-config.h>",
+                        "#ifdef ENABLE_TRACING",
+                        "#define SDT_USE_VARIADIC 1",
+                        "#define _SDT_HAS_SEMAPHORES 1",
+                        "#include <sys/sdt.h>",
+                        'extern "C" unsigned short utxocache_flush_semaphore;',
+                        "void trace_flush(int n) { STAP_PROBEV(utxocache, flush, n); }",
+                        "#endif",
+                        "int coins_ok() { return 1; }",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            _run_git_cmd(clone_dir, ["add", "."])
+            _run_git_cmd(clone_dir, ["commit", "-m", "head"])
+            head_sha = _run_git_cmd(clone_dir, ["rev-parse", "HEAD"])
+
+            gm = GitCloneManager(clone_dir)
+            cfg = _make_base_dynamic_config(root)
+            wt = cfg.worktree_dir
+            _run_git_cmd(clone_dir, ["worktree", "add", "--detach", str(wt), head_sha])
+
+            (cfg.build_dir / "src").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "src" / "bitcoin-build-config.h").write_text(
+                "/* #undef ENABLE_TRACING */\n",
+                encoding="utf-8",
+            )
+            (cfg.build_dir / "compile_commands.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "directory": str(cfg.build_dir),
+                            "file": str(wt / "src" / "test" / "fuzz" / "fuzz.cpp"),
+                            "arguments": [
+                                "clang++",
+                                "-std=c++20",
+                                "-Wall",
+                                "-Wextra",
+                                "-Wextra-semi",
+                                "-Werror",
+                                "-DPROVIDE_FUZZ_MAIN_FUNCTION",
+                                "-c",
+                                str(wt / "src" / "test" / "fuzz" / "fuzz.cpp"),
+                                "-o",
+                                str(cfg.build_dir / "fuzz.cpp.o"),
+                            ],
+                        },
+                        {
+                            "directory": str(cfg.build_dir),
+                            "file": str(wt / "src" / "coins.cpp"),
+                            "arguments": [
+                                "clang++",
+                                "-std=c++20",
+                                "-Wall",
+                                "-Wextra",
+                                "-Wextra-semi",
+                                "-Werror",
+                                f"-I{cfg.build_dir / 'src'}",
+                                "-c",
+                                str(wt / "src" / "coins.cpp"),
+                                "-o",
+                                str(cfg.build_dir / "coins.cpp.o"),
+                            ],
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            res = alt_macro_probe.run_alt_macro_probes(
+                wt,
+                ["src/test/fuzz/fuzz.cpp", "src/coins.cpp"],
+                base_sha=base_sha,
+                head_sha=head_sha,
+                config=cfg,
+                git_manager=gm,
+                job_id="realprobe",
+                deadline=time.monotonic() + 120.0,
+            )
+
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["base_diff_ran"])
+            self.assertIn("afl_persistent", res["profiles_run"])
+            self.assertIn("usdt_tracing", res["profiles_run"])
+            # Pre-existing read_stdin (-Wunused-function) in BASE is subtracted out;
+            # ONLY the new-in-HEAD extra ';' on __AFL_FUZZ_INIT(); remains!
+            self.assertEqual(res["preexisting_count"], 1)
+            self.assertEqual(len(res["new_diagnostics"]), 1)
+            new_d = res["new_diagnostics"][0]
+            self.assertEqual(new_d["profile"], "afl_persistent")
+            self.assertEqual(new_d["file"], "src/test/fuzz/fuzz.cpp")
+            self.assertEqual(new_d["line"], 4)
+            self.assertIn("extra-semi", new_d["flag"])
+            self.assertFalse(new_d["unattributed"])
 
 
 if __name__ == "__main__":

@@ -250,6 +250,7 @@ class WorkerConfig:
     tsan_ctest_jobs: int = 2
     tsan_functional_jobs: int = 1
     clang_tidy_enabled: bool = True
+    alt_macro_probes_enabled: bool = True
     compile_matrix_enabled: bool = False
     valgrind_fuzz_enabled: bool = True
     fuzz_coverage_enabled: bool = True
@@ -318,6 +319,7 @@ class WorkerConfig:
             tsan_ctest_jobs=self.tsan_ctest_jobs,
             tsan_functional_jobs=self.tsan_functional_jobs,
             clang_tidy_enabled=self.clang_tidy_enabled,
+            alt_macro_probes_enabled=self.alt_macro_probes_enabled,
             compile_matrix_enabled=self.compile_matrix_enabled,
             valgrind_fuzz_enabled=self.valgrind_fuzz_enabled,
             fuzz_coverage_enabled=self.fuzz_coverage_enabled,
@@ -325,6 +327,7 @@ class WorkerConfig:
             repro_verify_enabled=self.repro_verify_enabled,
             tsan_timeout_s=round(1200.0 * scale, 1),
             clang_tidy_timeout_s=round(120.0 * scale, 1),
+            alt_macro_probe_timeout_s=round(300.0 * scale, 1),
             compile_matrix_timeout_s=round(600.0 * scale, 1),
             valgrind_timeout_s=round(900.0 * scale, 1),
             mutation_timeout_s=round(1200.0 * scale, 1),
@@ -2157,6 +2160,11 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         default=_env_bool("WORKER_CLANG_TIDY_ENABLED", True),
     )
     parser.add_argument(
+        "--alt-macro-probes-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("WORKER_ALT_MACRO_PROBES_ENABLED", True),
+    )
+    parser.add_argument(
         "--compile-matrix-enabled",
         action=argparse.BooleanOptionalAction,
         default=_env_bool("WORKER_COMPILE_MATRIX_ENABLED", False),
@@ -2263,6 +2271,7 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         tsan_ctest_jobs=max(1, min(16, ns.tsan_ctest_jobs)),
         tsan_functional_jobs=max(1, min(8, ns.tsan_functional_jobs)),
         clang_tidy_enabled=bool(ns.clang_tidy_enabled),
+        alt_macro_probes_enabled=bool(ns.alt_macro_probes_enabled),
         compile_matrix_enabled=bool(ns.compile_matrix_enabled),
         valgrind_fuzz_enabled=bool(ns.valgrind_fuzz_enabled),
         fuzz_coverage_enabled=bool(ns.fuzz_coverage_enabled),

@@ -122,6 +122,7 @@ class DeployAndConfigTests(unittest.TestCase):
             'WORKER_FUNCTIONAL_SCOPE: "${WORKER_FUNCTIONAL_SCOPE:-candidate}"',
             'WORKER_VALGRIND_NEW_SEEDS_ONLY: "${WORKER_VALGRIND_NEW_SEEDS_ONLY:-true}"',
             'WORKER_TSAN_ENABLED: "${WORKER_TSAN_ENABLED:-false}"',
+            'WORKER_ALT_MACRO_PROBES_ENABLED: "${WORKER_ALT_MACRO_PROBES_ENABLED:-true}"',
             'WORKER_COMPILE_MATRIX_ENABLED: "${WORKER_COMPILE_MATRIX_ENABLED:-false}"',
             'WORKER_REPRO_VERIFY_ENABLED: "${WORKER_REPRO_VERIFY_ENABLED:-true}"',
             'WORKER_TIMEOUT_SCALE: "${WORKER_TIMEOUT_SCALE:-1.0}"',
@@ -139,6 +140,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_FUNCTIONAL_SCOPE=candidate",
             "WORKER_VALGRIND_NEW_SEEDS_ONLY=true",
             "WORKER_TSAN_ENABLED=false",
+            "WORKER_ALT_MACRO_PROBES_ENABLED=true",
             "WORKER_COMPILE_MATRIX_ENABLED=false",
             "WORKER_REPRO_VERIFY_ENABLED=true",
             "WORKER_TIMEOUT_SCALE=1.0",
@@ -247,6 +249,7 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("|| 450", builder_ts)
         self.assertIn("|| 630", builder_ts)
         self.assertIn("|| 2400", builder_ts)
+        self.assertIn("max_static_bytes = 28000", builder_ts)
         self.assertIn("max_dynamic_bytes = 20000", builder_ts)
         self.assertIn("max_mutation_bytes = 12000", builder_ts)
         self.assertIn("max_coverage_bytes = 8000", builder_ts)
@@ -263,6 +266,7 @@ class DeployAndConfigTests(unittest.TestCase):
             self.assertNotIn(suite, builder_suites)
 
         config_example_txt = (_PROJECT_ROOT / "config.example.toml").read_text(encoding="utf-8")
+        self.assertIn("max_static_bytes = 28000", config_example_txt)
         self.assertIn("dynamic_timeout_s = 3600.0", config_example_txt)
         self.assertIn("max_dynamic_bytes = 20000", config_example_txt)
         self.assertIn("max_mutation_bytes = 12000", config_example_txt)
@@ -338,6 +342,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "mutationEnabled",
             "tsanEnabled",
             "clangTidyEnabled",
+            "altMacroProbesEnabled",
             "compileMatrixEnabled",
             "valgrindFuzzEnabled",
             "valgrindNewSeedsOnly",
@@ -383,6 +388,7 @@ class DeployAndConfigTests(unittest.TestCase):
             "WORKER_MUTATION_ENABLED",
             "WORKER_TSAN_ENABLED",
             "WORKER_CLANG_TIDY_ENABLED",
+            "WORKER_ALT_MACRO_PROBES_ENABLED",
             "WORKER_COMPILE_MATRIX_ENABLED",
             "WORKER_VALGRIND_FUZZ_ENABLED",
             "WORKER_VALGRIND_NEW_SEEDS_ONLY",
@@ -838,6 +844,25 @@ class DeployAndConfigTests(unittest.TestCase):
         root_block = text.split('if [ "$(id -u)" = "0" ]; then', 1)[1].split("exec gosu worker bitcoin-audit-worker", 1)[0]
         root_outside_gosu = root_block.replace(gosu_block, "")
         self.assertNotIn("find /tmp", root_outside_gosu)
+
+    def test_worker_dockerfiles_systemtap_sdt_and_smoke_check_parity(self) -> None:
+        docker_df = (_PROJECT_ROOT / "deploy" / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
+        startos_df = (_PROJECT_ROOT / "deploy" / "startos-worker" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("systemtap-sdt-dev", docker_df)
+        self.assertIn("systemtap-sdt-dev", startos_df)
+        notices = (_PROJECT_ROOT / "deploy" / "startos-worker" / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("systemtap-sdt-dev", notices)
+
+        smoke_raw = (_PROJECT_ROOT / "companion" / "scripts" / "smoke_check_container.sh").read_bytes()
+        self.assertNotIn(b"\r\n", smoke_raw, "companion/scripts/smoke_check_container.sh must use LF line endings")
+        smoke_txt = smoke_raw.decode("utf-8")
+        self.assertIn("bitcoin_audit_worker.alt_macro_probe", smoke_txt)
+        self.assertIn("STAP_PROBEV", smoke_txt)
+        self.assertIn("<sys/sdt.h>", smoke_txt)
+
+        docker_cfg_example = (_PROJECT_ROOT / "deploy" / "docker" / "config.example.toml").read_text(encoding="utf-8")
+        self.assertIn("max_static_bytes = 28000", docker_cfg_example)
+        self.assertEqual(load_config(_PROJECT_ROOT / "deploy" / "docker" / "config.example.toml").audit_worker.max_static_bytes, 28_000)
 
 
 if __name__ == "__main__":

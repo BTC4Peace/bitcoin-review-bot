@@ -1438,7 +1438,10 @@ def _run_compile_matrix_tree(
     *,
     label: str,
     deadline: float,
+    changed_files: Sequence[str] = (),
 ) -> tuple[dict[str, Any], bool]:
+    from bitcoin_audit_worker import dynamic_runner
+
     started = time.monotonic()
     build_dir.mkdir(parents=True, exist_ok=True)
     Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
@@ -1454,6 +1457,7 @@ def _run_compile_matrix_tree(
                 "oom_guarded": False,
                 "elapsed_s": 0.0,
                 "ccache_hit_rate": "",
+                "diff_warnings": [],
                 "error_tail": f"overall timeout exceeded before {label} configure",
             },
             True,
@@ -1466,6 +1470,12 @@ def _run_compile_matrix_tree(
         timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem)),
         low_priority=True,
     )
+    cfg_warnings = dynamic_runner.extract_diff_warnings(
+        cfg_out,
+        changed_files,
+        worktree_dir=worktree_dir,
+        build_dir=build_dir,
+    )
     if timed_out or rc != 0:
         cfg_oom = is_oom_guarded_result(rc, cfg_out, timed_out=timed_out)
         return (
@@ -1476,6 +1486,7 @@ def _run_compile_matrix_tree(
                 "oom_guarded": cfg_oom,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
+                "diff_warnings": cfg_warnings,
                 "error_tail": _tail_utf8(cfg_out or f"{label} cmake configure failed", MAX_TAIL_BYTES),
             },
             timed_out,
@@ -1491,6 +1502,7 @@ def _run_compile_matrix_tree(
                 "oom_guarded": False,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
+                "diff_warnings": cfg_warnings,
                 "error_tail": f"overall timeout exceeded before {label} build",
             },
             True,
@@ -1511,6 +1523,13 @@ def _run_compile_matrix_tree(
         timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem)),
         low_priority=True,
     )
+    build_warnings = dynamic_runner.extract_diff_warnings(
+        build_out,
+        changed_files,
+        worktree_dir=worktree_dir,
+        build_dir=build_dir,
+    )
+    diff_warnings = list(dict.fromkeys([*cfg_warnings, *build_warnings]))[: dynamic_runner.MAX_DIFF_WARNINGS]
     build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
     if (
         build_oom
@@ -1531,7 +1550,7 @@ def _run_compile_matrix_tree(
         )
         rem_retry = deadline - time.monotonic()
         if mem_ok and rem_retry > 5.0:
-            rc, build_out, timed_out, _ = _exec_subproc(
+            rc, retry_out, timed_out, _ = _exec_subproc(
                 [
                     "cmake",
                     "--build",
@@ -1544,6 +1563,16 @@ def _run_compile_matrix_tree(
                 timeout_s=min(float(config.compile_matrix_timeout_s), max(1.0, rem_retry)),
                 low_priority=True,
             )
+            retry_warnings = dynamic_runner.extract_diff_warnings(
+                retry_out,
+                changed_files,
+                worktree_dir=worktree_dir,
+                build_dir=build_dir,
+            )
+            diff_warnings = list(dict.fromkeys([*diff_warnings, *retry_warnings]))[
+                : dynamic_runner.MAX_DIFF_WARNINGS
+            ]
+            build_out = retry_out
             build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
     ok = (not timed_out) and (rc == 0)
     return (
@@ -1554,6 +1583,7 @@ def _run_compile_matrix_tree(
             "oom_guarded": bool(build_oom and not ok),
             "elapsed_s": round(time.monotonic() - started, 3),
             "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
+            "diff_warnings": diff_warnings,
             "error_tail": "" if ok else _tail_utf8(build_out or f"{label} build failed", MAX_TAIL_BYTES),
         },
         timed_out,
@@ -1566,6 +1596,7 @@ def run_nowallet_compile(
     *,
     deadline: float,
     run_qt_tests: bool = False,
+    changed_files: Sequence[str] = (),
 ) -> tuple[dict[str, Any], bool]:
     """Configure and build /data/build-nowallet (-DENABLE_WALLET=OFF), optionally running test_bitcoin-qt."""
     started = time.monotonic()
@@ -1578,6 +1609,7 @@ def run_nowallet_compile(
         config,
         label="nowallet_compile",
         deadline=deadline,
+        changed_files=changed_files,
     )
     if not run_qt_tests or timed_out or not res.get("ok"):
         return res, timed_out
@@ -1706,6 +1738,7 @@ def run_gcc_compile(
     config: Any,
     *,
     deadline: float,
+    changed_files: Sequence[str] = (),
 ) -> tuple[dict[str, Any], bool]:
     """Configure and build /data/build-gcc (gcc/g++ native linker)."""
     gcc_dir = Path(config.gcc_build_dir)
@@ -1717,4 +1750,5 @@ def run_gcc_compile(
         config,
         label="gcc_compile",
         deadline=deadline,
+        changed_files=changed_files,
     )

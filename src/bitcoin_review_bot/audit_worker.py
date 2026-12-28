@@ -178,7 +178,156 @@ def _fence_for_text(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 24_000) -> str:
+def _single_line_text(text: str) -> str:
+    """Collapse newlines and control characters to single spaces for safe Markdown list items."""
+    return " ".join(re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(text or "")).split())
+
+
+def _inline_code(text: str) -> str:
+    """CommonMark-safe inline code span with newlines/control chars collapsed."""
+    clean = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    if not clean:
+        return "``"
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", clean)), default=0)
+    fence = "`" * (longest + 1)
+    if clean.startswith("`") or clean.endswith("`") or (clean.startswith(" ") and clean.endswith(" ")):
+        return f"{fence} {clean} {fence}"
+    return f"{fence}{clean}{fence}"
+
+
+def _format_guards_and_blast_radius(data: Mapping[str, Any], budget_bytes: int) -> str:
+    """Format Mode A (uncompiled #ifdef guards) and Mode B (CMake blast radius) within budget_bytes."""
+    if budget_bytes <= 0:
+        return ""
+    mode_a_lines: list[str] = []
+    mode_b_lines: list[str] = []
+
+    raw_guards = data.get("uncompiled_guards")
+    if (
+        isinstance(raw_guards, Sequence)
+        and not isinstance(raw_guards, (str, bytes, bytearray))
+        and raw_guards
+    ):
+        guard_items = [g for g in raw_guards if isinstance(g, Mapping)]
+        if guard_items:
+            mode_a_lines.append("### Uncompiled #ifdef Guards")
+            for guard in guard_items[:15]:
+                g_file = str(guard.get("file") or "").strip()
+                g_start = _safe_int(guard.get("start_line", 0))
+                g_end = _safe_int(guard.get("end_line", 0))
+                g_cond = str(guard.get("condition") or "").strip()
+                g_rel = _single_line_text(str(guard.get("relation") or ""))
+                g_chg_raw = guard.get("changed_lines")
+                loc = (
+                    _inline_code(f"{g_file}:{g_start}-{g_end}")
+                    if g_file and g_end > g_start
+                    else (_inline_code(f"{g_file}:{g_start}") if g_file else f"line {g_start}")
+                )
+                rel_tag = f" [{g_rel}]" if g_rel else ""
+                cond_part = f" ({_inline_code(g_cond)})" if g_cond else ""
+                chg_part = ""
+                if (
+                    isinstance(g_chg_raw, Sequence)
+                    and not isinstance(g_chg_raw, (str, bytes, bytearray))
+                    and g_chg_raw
+                ):
+                    chg_strs = [str(_safe_int(ln)) for ln in list(g_chg_raw)[:8]]
+                    chg_part = f" changed_lines=[{', '.join(chg_strs)}]"
+                mode_a_lines.append(f"- {loc}{rel_tag}{cond_part}{chg_part}")
+
+    blast = _as_opt_mapping(data.get("cmake_blast_radius"))
+    if blast:
+        b_files = _as_str_list(blast.get("cmake_files"))
+        b_flags = _as_str_list(blast.get("added_flags"))
+        b_triggers = _as_str_list(blast.get("config_triggers"))
+        b_cmakedefs = _as_str_list(blast.get("cmakedefine_changes"))
+        raw_cats = blast.get("uncompiled_guard_categories")
+        b_cats = (
+            [c for c in raw_cats if isinstance(c, Mapping)]
+            if isinstance(raw_cats, Sequence) and not isinstance(raw_cats, (str, bytes, bytearray))
+            else []
+        )
+        raw_leads = blast.get("heuristic_leads")
+        b_leads = (
+            [ld for ld in raw_leads if isinstance(ld, Mapping)]
+            if isinstance(raw_leads, Sequence) and not isinstance(raw_leads, (str, bytes, bytearray))
+            else []
+        )
+        if b_flags or b_triggers or b_cmakedefs or b_cats or b_leads:
+            mode_b_lines.append("### Build-Flag Blast Radius")
+            if b_files:
+                mode_b_lines.append("- CMake files: " + ", ".join(_inline_code(p) for p in b_files[:10]))
+            if b_flags:
+                mode_b_lines.append("- Added flags: " + ", ".join(_inline_code(f) for f in b_flags[:20]))
+            if b_triggers:
+                mode_b_lines.append(
+                    "- Config triggers: " + ", ".join(_inline_code(t) for t in b_triggers[:10])
+                )
+            if b_cmakedefs:
+                mode_b_lines.append(
+                    "- `#cmakedefine` changes: " + ", ".join(_inline_code(m) for m in b_cmakedefs[:15])
+                )
+            if b_cats:
+                cat_bits: list[str] = []
+                for cat in b_cats[:8]:
+                    cname = str(cat.get("category") or "").strip()
+                    ccount = _safe_int(cat.get("file_count", 0))
+                    samples = _as_str_list(cat.get("sample_files"))
+                    if not cname or ccount <= 0:
+                        continue
+                    sample_note = (
+                        f"; e.g. {', '.join(_inline_code(s) for s in samples[:3])}"
+                        if samples
+                        else ""
+                    )
+                    cat_bits.append(f"{_inline_code(cname)} ({ccount} files{sample_note})")
+                if cat_bits:
+                    mode_b_lines.append("- Uncompiled guard footprint in `src/`: " + "; ".join(cat_bits))
+            if b_leads:
+                mode_b_lines.append("- Flag-targeted heuristic leads (verify via `read_file`):")
+                for lead in b_leads[:10]:
+                    l_file = str(lead.get("file") or "").strip()
+                    l_line = _safe_int(lead.get("line", 0))
+                    l_flag = str(lead.get("flag") or "").strip()
+                    l_guard = str(lead.get("guard") or "").strip()
+                    l_snip = str(lead.get("snippet") or "").strip()
+                    l_loc = _inline_code(f"{l_file}:{l_line}") if l_file else f"line {l_line}"
+                    meta_bits: list[str] = []
+                    if l_flag:
+                        meta_bits.append(_inline_code(l_flag))
+                    if l_guard:
+                        meta_bits.append(f"guard {_inline_code(l_guard)}")
+                    meta_s = f" ({', '.join(meta_bits)})" if meta_bits else ""
+                    snip_s = f": {_inline_code(l_snip)}" if l_snip else ""
+                    mode_b_lines.append(f"  - {l_loc}{meta_s}{snip_s}")
+
+    if not mode_a_lines and not mode_b_lines:
+        return ""
+    mode_a_text = "\n".join(mode_a_lines).strip()
+    mode_b_text = "\n".join(mode_b_lines).strip()
+    if mode_a_text and not mode_b_text:
+        return _truncate_utf8(mode_a_text, budget_bytes)
+    if mode_b_text and not mode_a_text:
+        return _truncate_utf8(mode_b_text, budget_bytes)
+
+    # Both sections present: reserve up to half of budget_bytes for Mode B so large Mode A
+    # outputs cannot starve Build-Flag Blast Radius on mixed CMake + C++ PRs.
+    combined = f"{mode_a_text}\n\n{mode_b_text}"
+    if len(combined.encode("utf-8")) <= budget_bytes:
+        return combined
+    sep_bytes = 2
+    if budget_bytes <= sep_bytes + 40:
+        return _truncate_utf8(combined, budget_bytes)
+    b_len = len(mode_b_text.encode("utf-8"))
+    reserved_b = min(b_len, max(1, (budget_bytes - sep_bytes) // 2))
+    a_budget = max(1, budget_bytes - sep_bytes - reserved_b)
+    a_trunc = _truncate_utf8(mode_a_text, a_budget)
+    b_budget = max(1, budget_bytes - sep_bytes - len(a_trunc.encode("utf-8")))
+    b_trunc = _truncate_utf8(mode_b_text, b_budget)
+    return _truncate_utf8(f"{a_trunc}\n\n{b_trunc}", budget_bytes)
+
+
+def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 28_000) -> str:
     """Deterministically format worker static AST & test-mapping output within max_bytes UTF-8."""
     if data is None or not isinstance(data, Mapping) or max_bytes <= 0:
         return ""
@@ -212,6 +361,12 @@ def format_static_analysis(data: Mapping[str, Any] | None, max_bytes: int = 24_0
     affected_classes = _as_str_list(data.get("affected_classes"))
     if affected_classes:
         lines.append("Affected classes/scopes: " + ", ".join(f"`{c}`" for c in affected_classes))
+
+    guard_budget = min(3072, max_bytes // 2)
+    guard_block = _format_guards_and_blast_radius(data, guard_budget)
+    if guard_block:
+        lines.append("")
+        lines.append(guard_block)
 
     changed_fns = data.get("changed_functions")
     if isinstance(changed_fns, Sequence) and not isinstance(changed_fns, (str, bytes, bytearray)) and changed_fns:
@@ -458,6 +613,7 @@ def format_dynamic_verification(
     build_ok = bool(build_map.get("ok", True))
     skipped_no_cpp = bool(build_map.get("skipped_no_cpp_changes", False))
     build_diff_warnings_count = 0
+    alt_macro_new_count = 0
     if build_ran:
         sanitizers = str(build_map.get("sanitizers") or "")
         targets = _as_str_list(build_map.get("targets"))
@@ -475,7 +631,61 @@ def format_dynamic_verification(
         if diff_warnings:
             lines.append(f"  - Diff compiler warnings ({len(diff_warnings)}):")
             for warn in diff_warnings[:50]:
-                lines.append(f"    - `{warn}`")
+                lines.append(f"    - {_inline_code(warn)}")
+        alt_probes = _as_opt_mapping(build_map.get("alt_macro_probes"))
+        if alt_probes and bool(alt_probes.get("ran", False)):
+            amp_to = bool(alt_probes.get("timed_out", False))
+            amp_oom = bool(alt_probes.get("oom_guarded", False))
+            amp_ok = bool(alt_probes.get("ok", True))
+            amp_tag = (
+                "TIMED_OUT"
+                if amp_to
+                else ("OOM-GUARD" if amp_oom else ("PASS" if amp_ok else "ERROR"))
+            )
+            amp_probed = _safe_int(alt_probes.get("probed_count", 0))
+            amp_profiles = [_single_line_text(p) for p in _as_str_list(alt_probes.get("profiles_run"))]
+            amp_profiles = [p for p in amp_profiles if p]
+            amp_elapsed = _safe_float(alt_probes.get("elapsed_s", 0.0))
+            amp_pre = _safe_int(alt_probes.get("preexisting_count", 0))
+            amp_skip_reason = _single_line_text(str(alt_probes.get("base_diff_skipped_reason") or ""))
+            prof_part = (
+                f"profiles={','.join(amp_profiles)}" if amp_profiles else "profiles=none"
+            )
+            pre_part = f", Pre-existing in BASE: {amp_pre}" if amp_pre > 0 else ""
+            lines.append(
+                f"  - **Alternate-macro probes** (advisory): `{amp_tag}` "
+                f"({amp_probed} probe(s), {prof_part}, {amp_elapsed:.1f}s{pre_part})"
+            )
+            if amp_skip_reason:
+                lines.append(f"    - Base diff note: {amp_skip_reason} (diagnostics shown un-diffed)")
+            raw_skipped = alt_probes.get("skipped_profiles")
+            if isinstance(raw_skipped, Mapping) and raw_skipped:
+                skip_bits = [
+                    f"{_inline_code(str(sk))} ({_single_line_text(str(sv))})"
+                    for sk, sv in sorted(raw_skipped.items(), key=lambda kv: str(kv[0]))
+                    if str(sk).strip()
+                ]
+                if skip_bits:
+                    lines.append("    - Skipped profiles: " + ", ".join(skip_bits))
+            raw_amp_diags = alt_probes.get("new_diagnostics")
+            amp_diags = (
+                [ad for ad in raw_amp_diags if isinstance(ad, Mapping)]
+                if isinstance(raw_amp_diags, Sequence)
+                and not isinstance(raw_amp_diags, (str, bytes, bytearray))
+                else []
+            )
+            if amp_diags:
+                alt_macro_new_count = len(amp_diags)
+                lines.append(f"    - Alternate-macro new diagnostics ({alt_macro_new_count}):")
+                for ad in amp_diags[:30]:
+                    ad_prof = _single_line_text(str(ad.get("profile") or "unknown")) or "unknown"
+                    ad_tu = str(ad.get("tu") or ad.get("file") or "").strip()
+                    ad_text = str(ad.get("text") or "").strip()
+                    ad_unattr = " [un-diffed]" if bool(ad.get("unattributed", False)) else ""
+                    tu_part = f" {_inline_code(ad_tu)}" if ad_tu else ""
+                    lines.append(
+                        f"      - [{ad_prof}]{tu_part}{ad_unattr}: {_inline_code(ad_text)}"
+                    )
         if not build_ok:
             _append_tail("Compile error tail", build_map.get("error_tail"))
     elif skipped_no_cpp:
@@ -485,10 +695,17 @@ def format_dynamic_verification(
         _append_tail("Error tail", build_map.get("error_tail"))
 
     fuzz_build_map = _as_mapping(data.get("fuzz_build"))
+    fb_diff_warnings_count = 0
     if bool(fuzz_build_map.get("ran", False)):
         fb_ok = bool(fuzz_build_map.get("ok", False))
         fb_elapsed = _safe_float(fuzz_build_map.get("elapsed_s", 0.0))
+        fb_warnings = _as_str_list(fuzz_build_map.get("diff_warnings"))
+        fb_diff_warnings_count = len(fb_warnings)
         lines.append(f"- **Fuzz Build**: `{'PASS' if fb_ok else 'FAIL'}` ({fb_elapsed:.1f}s)")
+        if fb_warnings:
+            lines.append(f"  - Diff compiler warnings ({fb_diff_warnings_count}):")
+            for fwarn in fb_warnings[:50]:
+                lines.append(f"    - {_inline_code(fwarn)}")
         if not fb_ok:
             _append_tail("Fuzz build error tail", fuzz_build_map.get("error_tail"))
 
@@ -496,6 +713,10 @@ def format_dynamic_verification(
     summary_bits: list[str] = []
     if build_diff_warnings_count > 0:
         summary_bits.append(f"build {build_diff_warnings_count} warn")
+    if alt_macro_new_count > 0:
+        summary_bits.append(f"alt-macro {alt_macro_new_count} new")
+    if fb_diff_warnings_count > 0:
+        summary_bits.append(f"fuzz-build {fb_diff_warnings_count} warn")
 
     ctest = _as_opt_mapping(suites_map.get("ctest_all"))
     if ctest and bool(ctest.get("ran", False)):
@@ -792,18 +1013,24 @@ def format_dynamic_verification(
             )
             qt_note = f", qt_test={qt_tag}"
         lines.append(f"- **nowallet_compile**: `{nw_tag}` ({nw_elapsed:.1f}s{ccache_note}{qt_note})")
+        nw_warnings = _as_str_list(nw.get("diff_warnings"))
+        if nw_warnings:
+            lines.append(f"  - Diff compiler warnings ({len(nw_warnings)}):")
+            for nwarn in nw_warnings[:50]:
+                lines.append(f"    - {_inline_code(nwarn)}")
         if not nw_ok or nw_to:
             _append_tail("nowallet_compile error tail", nw.get("error_tail"))
         nw_sum_status = "TIMEOUT" if nw_to else ("ok" if nw_ok else ("OOM-GUARD" if nw_oom else "FAIL"))
+        nw_warn_note = f", {len(nw_warnings)} warn" if nw_warnings else ""
         if nw_qt_ran:
             qt_sum = (
                 "ok"
                 if nw_qt_ok
                 else ("TIMEOUT" if nw_to else ("OOM-GUARD" if nw_oom else "FAIL"))
             )
-            summary_bits.append(f"nowallet {nw_sum_status} (qt test {qt_sum})")
+            summary_bits.append(f"nowallet {nw_sum_status}{nw_warn_note} (qt test {qt_sum})")
         else:
-            summary_bits.append(f"nowallet {nw_sum_status}")
+            summary_bits.append(f"nowallet {nw_sum_status}{nw_warn_note}")
 
     gc = _as_opt_mapping(suites_map.get("gcc_compile"))
     if gc and bool(gc.get("ran", False)):
@@ -814,9 +1041,15 @@ def format_dynamic_verification(
         gc_tag = "TIMED_OUT" if gc_to else ("PASS" if gc_ok else "FAIL")
         ccache_note = f", ccache_hit={gc_ccache}" if gc_ccache else ""
         lines.append(f"- **gcc_compile**: `{gc_tag}` ({gc_elapsed:.1f}s{ccache_note})")
+        gc_warnings = _as_str_list(gc.get("diff_warnings"))
+        if gc_warnings:
+            lines.append(f"  - Diff compiler warnings ({len(gc_warnings)}):")
+            for gwarn in gc_warnings[:50]:
+                lines.append(f"    - {_inline_code(gwarn)}")
         if not gc_ok or gc_to:
             _append_tail("gcc_compile error tail", gc.get("error_tail"))
-        summary_bits.append(f"gcc {'TIMEOUT' if gc_to else ('ok' if gc_ok else 'FAIL')}")
+        gc_warn_note = f" ({len(gc_warnings)} warn)" if gc_warnings else ""
+        summary_bits.append(f"gcc {'TIMEOUT' if gc_to else ('ok' if gc_ok else 'FAIL')}{gc_warn_note}")
 
     vg = _as_opt_mapping(suites_map.get("valgrind_fuzz"))
     if vg and bool(vg.get("ran", False)):

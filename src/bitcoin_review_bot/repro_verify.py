@@ -288,10 +288,11 @@ def _extract_phase3a_failure_markers(
 
 
 def _has_phase3a_warning_signal(dyn_res: DynamicVerificationResult | None) -> bool:
-    """Return True when Phase 3a build completed with diff compiler warnings."""
+    """Return True when Phase 3a build completed with diff compiler warnings or new alt-macro diagnostics."""
     if dyn_res is None or not dyn_res.ran:
         return False
-    return "Diff compiler warnings (" in (dyn_res.markdown or "")
+    md = dyn_res.markdown or ""
+    return "Diff compiler warnings (" in md or "Alternate-macro new diagnostics (" in md
 
 
 def _matches_phase3a_failure(

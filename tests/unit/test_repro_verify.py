@@ -2167,6 +2167,46 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertNotIn("Unrelated clean probe", xml)
         self.assertIn("Active Breaker clean/non-hit probes omitted: 1", xml)
 
+    def test_phase3a_warning_signal_recognizes_alt_macro_new_diagnostics(self) -> None:
+        from bitcoin_review_bot.repro_verify import _has_phase3a_warning_signal
+
+        dyn_clean = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            markdown="- **Build**: `PASS`",
+        )
+        self.assertFalse(_has_phase3a_warning_signal(dyn_clean))
+
+        dyn_diff_warn = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            markdown="- **Build**: `PASS`\n  - Diff compiler warnings (1):\n    - `src/a.cpp:1: warning: ...`",
+        )
+        self.assertTrue(_has_phase3a_warning_signal(dyn_diff_warn))
+
+        dyn_alt_macro = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            markdown=(
+                "- **Build**: `PASS`\n"
+                "  - **Alternate-macro probes** (advisory): `PASS`\n"
+                "    - Alternate-macro new diagnostics (1):\n"
+                "      - [afl_persistent] `src/test/fuzz/fuzz.cpp`: `src/test/fuzz/fuzz.cpp:44: warning: extra ';'`"
+            ),
+        )
+        self.assertTrue(_has_phase3a_warning_signal(dyn_alt_macro))
+
+        # Dynamic-repro tagged finding should be skipped by Phase 3b when Phase 3a already proved it via alt-macro probes
+        cands = extract_candidate_repro_findings(
+            "- **`[Bug]`** *(dynamic-repro)* AFL++ `-Wextra-semi` error at `src/test/fuzz/fuzz.cpp:44`.\n",
+            dyn_res=dyn_alt_macro,
+            max_findings=4,
+        )
+        self.assertEqual(cands, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,7 +92,8 @@ MODULE_TEST_MAP: dict[str, list[str]] = {
         "tests/unit/test_providers.py",
         "tests/unit/test_credit_preflight.py",
     ],
-    # companion/bitcoin_audit_worker/ (13 modules)
+    # companion/bitcoin_audit_worker/ (14 modules)
+    "companion/bitcoin_audit_worker/alt_macro_probe.py": ["companion/tests/test_alt_macro_probe.py"],
     "companion/bitcoin_audit_worker/dynamic_runner.py": ["companion/tests/test_dynamic_runner.py"],
     "companion/bitcoin_audit_worker/fuzz_deep_runner.py": ["companion/tests/test_fuzz_deep_runner.py"],
     "companion/bitcoin_audit_worker/git_sync.py": ["companion/tests/test_git_sync.py"],

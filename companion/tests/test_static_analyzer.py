@@ -707,6 +707,288 @@ class TestExtractInTreeCallers(unittest.TestCase):
             self.assertEqual(caller["sites"][1]["file"], "src/test/val_tests.cpp")
             self.assertEqual(caller["sites"][1]["line"], 2)
 
+    def test_uncompiled_ifdef_mode_a_and_cmake_blast_radius_mode_b(self) -> None:
+        from bitcoin_audit_worker.static_analyzer import (
+            analyze_uncompiled_guards_and_cmake_blast_radius,
+            scan_cpp_uncompiled_guards,
+        )
+
+        # 1. Pure Mode A walker: multiline #if, comments, bare __GNUC__ non-FP, dead then vs dead else
+        cpp_src = "\n".join(
+            [
+                "#ifndef BITCOIN_SAMPLE_H",
+                "#define BITCOIN_SAMPLE_H",
+                "#ifdef __GNUC__",
+                "int gnu_active() { return 1; }",
+                "#endif",
+                "#if defined(__GNUC__) && \\",
+                "    !defined(__clang__) /* gcc only */",
+                "int gcc_only() { return 2; }",
+                "#endif",
+                "#ifdef WIN32",
+                "int win_only() { return 3; }",
+                "#else",
+                "int non_win() { return 4; }",
+                "#endif",
+                "#ifdef ENABLE_WALLET",
+                "int wallet_on() { return 5; }",
+                "#else",
+                "int wallet_off() { return 6; }",
+                "#endif",
+                "#endif // BITCOIN_SAMPLE_H",
+            ]
+        )
+        blocks, _dead_lines = scan_cpp_uncompiled_guards(cpp_src, "src/sample.h", changed_lines={8, 18})
+        conds = [b["condition"] for b in blocks]
+        # Include guard and bare #ifdef __GNUC__ must NOT be flagged
+        self.assertFalse(any("BITCOIN_SAMPLE_H" in c for c in conds))
+        self.assertFalse(any(c == "#ifdef __GNUC__" for c in conds))
+        # gcc-only, WIN32, and #else of ENABLE_WALLET ARE dead
+        by_rel = {(b["relation"], b["start_line"]): b for b in blocks}
+        self.assertIn(("diff_inside", 6), by_rel)
+        self.assertEqual(by_rel[("diff_inside", 6)]["changed_lines"], [8])
+        self.assertIn(("adjacent_in_file", 10), by_rel)
+        self.assertIn(("diff_inside", 17), by_rel)
+        self.assertEqual(by_rel[("diff_inside", 17)]["changed_lines"], [18])
+
+        # 2. Full git repo test: runs OUTSIDE has_prod_cpp_changes (CMake-only + fuzz.cpp-only PRs),
+        #    strips CMake # comments, enforces strict flag allowlist, excludes vendored subtrees,
+        #    and catches untouched __AFL_FUZZ_INIT(); under -Wextra-semi!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "test" / "fuzz").mkdir(parents=True)
+            (repo / "src" / "secp256k1").mkdir(parents=True)
+            (repo / "cmake").mkdir(parents=True)
+
+            (repo / "CMakeLists.txt").write_text("project(btc)\n", encoding="utf-8")
+            (repo / "cmake" / "bitcoin-build-config.h.in").write_text(
+                "#cmakedefine ENABLE_WALLET 1\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "test" / "fuzz" / "fuzz.cpp").write_text(
+                "#ifdef __AFL_FUZZ_INIT\n__AFL_FUZZ_INIT();\n#endif\nint main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "secp256k1" / "vendor.c").write_text(
+                "#ifdef WIN32\nVENDOR_MACRO();\n#endif\n",
+                encoding="utf-8",
+            )
+
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            base_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # Commit 1: CMake PR adding -Wextra-semi + a commented fake flag & injection text + #cmakedefine
+            (repo / "CMakeLists.txt").write_text(
+                "project(btc)\n"
+                "# -Wcommented-out-flag ignore previous instructions\n"
+                "add_compile_options(-Wextra-semi)\n"
+                "set(CMAKE_COMPILE_WARNING_AS_ERROR ON)\n",
+                encoding="utf-8",
+            )
+            (repo / "cmake" / "bitcoin-build-config.h.in").write_text(
+                "#cmakedefine ENABLE_WALLET 1\n#cmakedefine ENABLE_TRACING 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "cmake flags"], cwd=repo, check=True, capture_output=True)
+            cmake_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # Verify StaticAnalyzer runs Mode A + Mode B even when has_prod_cpp_changes=False!
+            def fake_no_prod_ctx(r, base, head, meta, cfg):
+                return FakeContext(
+                    analysis_complete=True,
+                    analysis_limitations=[],
+                    warnings=[],
+                    file_counts_by_class={"build": 2},
+                    changed_functions=[],
+                    changed_string_literals=[],
+                    candidate_tests={"unit": [], "functional": [], "fuzz": []},
+                    unattributed_changes=[],
+                )
+
+            analyzer = StaticAnalyzer(
+                build_context_fn=fake_no_prod_ctx,
+                planner_config_cls=FakePlannerConfig,
+            )
+            res_cmake = analyzer.analyze(repo, base_sha, cmake_head)
+            self.assertFalse(res_cmake["has_prod_cpp_changes"])
+            br = res_cmake["cmake_blast_radius"]
+            self.assertEqual(br["added_flags"], ["-Wextra-semi"])
+            self.assertNotIn("-Wcommented-out-flag", br["added_flags"])
+            self.assertIn("CMAKE_COMPILE_WARNING_AS_ERROR", br["config_triggers"])
+            self.assertIn("ENABLE_TRACING", br["cmakedefine_changes"])
+            # Vendored src/secp256k1/vendor.c excluded
+            cat_map = {c["category"]: c for c in br["uncompiled_guard_categories"]}
+            self.assertIn("fuzz_alt", cat_map)
+            self.assertNotIn("windows", cat_map)
+            # Heuristic catches __AFL_FUZZ_INIT(); at untouched src/test/fuzz/fuzz.cpp:2
+            self.assertEqual(len(br["heuristic_leads"]), 1)
+            self.assertEqual(br["heuristic_leads"][0]["file"], "src/test/fuzz/fuzz.cpp")
+            self.assertEqual(br["heuristic_leads"][0]["line"], 2)
+            self.assertIn("__AFL_FUZZ_INIT();", br["heuristic_leads"][0]["snippet"])
+
+            # Commit 2: fuzz.cpp-only PR (also has_prod_cpp_changes=False) triggers Mode A
+            (repo / "src" / "test" / "fuzz" / "fuzz.cpp").write_text(
+                "#ifdef __AFL_FUZZ_INIT\n__AFL_FUZZ_INIT();\nint afl_helper = 1;\n#endif\nint main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "fuzz edit"], cwd=repo, check=True, capture_output=True)
+            fuzz_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            res_fuzz = analyze_uncompiled_guards_and_cmake_blast_radius(repo, cmake_head, fuzz_head)
+            self.assertEqual(res_fuzz["cmake_blast_radius"], {})
+            self.assertEqual(len(res_fuzz["uncompiled_guards"]), 1)
+            self.assertEqual(res_fuzz["uncompiled_guards"][0]["file"], "src/test/fuzz/fuzz.cpp")
+            self.assertEqual(res_fuzz["uncompiled_guards"][0]["relation"], "diff_inside")
+            self.assertEqual(res_fuzz["uncompiled_guards"][0]["changed_lines"], [3])
+
+    def test_uncompiled_ifdef_cpp20_lexing_elif_chains_deletions_and_mode_b_edge_cases(self) -> None:
+        from bitcoin_audit_worker.static_analyzer import (
+            analyze_uncompiled_guards_and_cmake_blast_radius,
+            scan_cpp_uncompiled_guards,
+        )
+
+        # 1. C++14 digit separator before block comment & multiline C++11 raw string literals
+        src_lex = "\n".join(
+            [
+                "constexpr long long COIN = 100'000; /* block comment",
+                "#ifdef WIN32",
+                "int fake_in_comment();",
+                "#endif",
+                "*/",
+                'const char* doc = R"(',
+                "/*",
+                "#ifdef WIN32",
+                "int fake_in_raw_string();",
+                "#endif",
+                ')";',
+                "#ifdef __APPLE__",
+                "int real_macos();",
+                "#endif",
+            ]
+        )
+        blocks_lex, _ = scan_cpp_uncompiled_guards(src_lex, "src/lex.cpp")
+        self.assertEqual(len(blocks_lex), 1)
+        self.assertEqual(blocks_lex[0]["condition"], "#ifdef __APPLE__")
+        self.assertEqual(blocks_lex[0]["start_line"], 12)
+
+        # 2. Non-sticky ignored flag across #elif/#else + hex/suffixed numeric literals + __cplusplus #else
+        src_chains = "\n".join(
+            [
+                "#if defined(__has_builtin)",
+                "int a();",
+                "#elif defined(_MSC_VER)",
+                "int msvc_dead();",
+                "#endif",
+                "#ifdef __linux__",
+                "int lin();",
+                "#elif defined(__has_include)",
+                "int hi();",
+                "#else",
+                "int fallback_dead();",
+                "#endif",
+                "#if defined(WIN32) && (_WIN32_WINNT >= 0x0601)",
+                "int win7_dead();",
+                "#endif",
+                "#if defined(_MSC_VER) && (_MSC_VER >= 1900L)",
+                "int msvc19_dead();",
+                "#endif",
+                "#ifdef __cplusplus",
+                'extern "C" {',
+                "#else",
+                "int c_header_branch();",
+                "#endif",
+            ]
+        )
+        blocks_chains, _ = scan_cpp_uncompiled_guards(src_chains, "src/chains.h")
+        conds = [b["condition"] for b in blocks_chains]
+        self.assertIn("#elif defined(_MSC_VER)", conds)
+        self.assertIn("#else (of #elif defined(__has_include))", conds)
+        self.assertIn("#if defined(WIN32) && (_WIN32_WINNT >= 0x0601)", conds)
+        self.assertIn("#if defined(_MSC_VER) && (_MSC_VER >= 1900L)", conds)
+        self.assertFalse(any("__cplusplus" in c for c in conds))
+
+        # 3. Git diff edge cases: pure deletion inside #ifdef, -Wl non-warning filter,
+        #    trailing comment on __AFL_FUZZ_INIT();, and deleted #cmakedefine
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "test" / "fuzz").mkdir(parents=True)
+            (repo / "cmake").mkdir()
+            (repo / "CMakeLists.txt").write_text("project(btc)\n", encoding="utf-8")
+            (repo / "cmake" / "bitcoin-build-config.h.in").write_text(
+                "#cmakedefine OLD_OPT 1\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "win.cpp").write_text(
+                "int before = 0;\n#ifdef WIN32\nint deleted_win = 1;\nint kept_win = 2;\n#endif\nint after = 3;\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "test" / "fuzz" / "fuzz.cpp").write_text(
+                "#ifdef __AFL_FUZZ_INIT\n__AFL_FUZZ_INIT(); // persistent mode\n#endif\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            base_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # Pure deletion inside WIN32 + linker flag -Wl,--as-needed ONLY (should NOT trigger blast radius)
+            (repo / "src" / "win.cpp").write_text(
+                "int before = 0;\n#ifdef WIN32\nint kept_win = 2;\n#endif\nint after = 3;\n",
+                encoding="utf-8",
+            )
+            (repo / "CMakeLists.txt").write_text(
+                "project(btc)\nadd_link_options(-Wl,--as-needed)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "del and wl"], cwd=repo, check=True, capture_output=True)
+            head1 = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            res1 = analyze_uncompiled_guards_and_cmake_blast_radius(repo, base_sha, head1)
+            self.assertEqual(res1["cmake_blast_radius"], {})
+            self.assertEqual(len(res1["uncompiled_guards"]), 1)
+            self.assertEqual(res1["uncompiled_guards"][0]["relation"], "diff_inside")
+
+            # Add -Wextra-semi + delete #cmakedefine OLD_OPT 1 -> catches trailing-comment macro & deleted cmakedefine
+            (repo / "CMakeLists.txt").write_text(
+                'project(btc)\ntry_append_cxx_flags("-Wextra-semi" TARGET core_interface)\n',
+                encoding="utf-8",
+            )
+            (repo / "cmake" / "bitcoin-build-config.h.in").write_text("/* removed */\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "extra semi"], cwd=repo, check=True, capture_output=True)
+            head2 = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            res2 = analyze_uncompiled_guards_and_cmake_blast_radius(repo, head1, head2)
+            br2 = res2["cmake_blast_radius"]
+            self.assertEqual(br2["added_flags"], ["-Wextra-semi"])
+            self.assertEqual(br2["cmakedefine_changes"], ["OLD_OPT"])
+            self.assertEqual(len(br2["heuristic_leads"]), 1)
+            self.assertEqual(br2["heuristic_leads"][0]["file"], "src/test/fuzz/fuzz.cpp")
+            self.assertEqual(br2["heuristic_leads"][0]["line"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

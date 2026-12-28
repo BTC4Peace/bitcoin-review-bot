@@ -37,6 +37,10 @@ _STATIC_ANALYSIS_PATH_RE = re.compile(
     r")"
     r"(?=[:\s`\",)\]'>]|$)"
 )
+_BLAST_RADIUS_SECTION_RE = re.compile(
+    r"(?i)^###[ \t]+Build-Flag Blast Radius\b.*?(?=^#{1,3}[ \t]+|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
 
 
 class ChecklistLoadError(ValueError):
@@ -197,12 +201,17 @@ def _matches_domain(domain_id: str, norm_path: str) -> bool:
 
 
 def extract_static_analysis_paths(static_analysis: str) -> tuple[str, ...]:
-    """Extract normalized repo-relative paths referenced in companion worker static_analysis Markdown."""
+    """Extract normalized repo-relative paths referenced in companion worker static_analysis Markdown.
+
+    Excludes the ``### Build-Flag Blast Radius`` subsection so untouched blast-radius leads on
+    CMake PRs do not falsely activate unrelated domain checklists.
+    """
     if not static_analysis:
         return ()
+    filtered = _BLAST_RADIUS_SECTION_RE.sub("", static_analysis)
     seen: list[str] = []
     seen_set: set[str] = set()
-    for match in _STATIC_ANALYSIS_PATH_RE.finditer(static_analysis):
+    for match in _STATIC_ANALYSIS_PATH_RE.finditer(filtered):
         raw = match.group(1)
         norm = _normalize_path(raw)
         if not norm or ".." in norm.split("/"):

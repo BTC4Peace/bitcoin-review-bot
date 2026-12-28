@@ -156,6 +156,10 @@ const dict = {
   // Phase 3b PoC repro verification
   'Enable Phase 3b PoC Repro Verification': 128,
   'Allow the companion worker to compile and execute bounded base-vs-head PoC reproductions via /v1/dynamic/repro.': 129,
+
+  // Alternate-macro syntax probes
+  'Enable Alternate-Macro Syntax Probes': 130,
+  'Run advisory single-TU Clang -fsyntax-only probes across alternate macro configurations (AFL++, debug-off, no-ZMQ, USDT, no-wallet, no-DBus, no-QR) with lazy Head-vs-Base diffing.': 131,
 } as const
 
 /**

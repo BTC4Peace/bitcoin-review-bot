@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from bitcoin_audit_worker import fuzz_deep_runner, mutation_runner, proc_utils, repro_runner, tsan_matrix_runner
+from bitcoin_audit_worker import alt_macro_probe, fuzz_deep_runner, mutation_runner, proc_utils, repro_runner, tsan_matrix_runner
 from bitcoin_audit_worker.git_sync import (
     GitCloneManager,
     _remove_tree,
@@ -111,7 +111,10 @@ _CTEST_SUMMARY_RE = re.compile(
     r"(\d+)%\s+tests\s+passed,\s+(\d+)\s+tests\s+failed\s+out\s+of\s+(\d+)"
 )
 _CTEST_FAILED_LINE_RE = re.compile(r"^\s*\d+\s*-\s*([^\s(]+)")
-_DIAG_LINE_RE = re.compile(r"^(.*?):(\d+):(?:\d+:)?\s*warning:\s*(.*)$", re.IGNORECASE)
+_DIAG_LINE_RE = re.compile(
+    r"^(.*?):(\d+):(?:\d+:)?\s*(warning:|error:.*\[[^\]]*-Werror[^\]]*\])\s*(.*)$",
+    re.IGNORECASE,
+)
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")
 _PURE_FUZZ_CPP_RE = re.compile(r"^src/(?:[^/]+/)*test/fuzz/[^/]+\.cpp$")
@@ -239,6 +242,7 @@ class DynamicConfig:
     tsan_ctest_jobs: int = 2
     tsan_functional_jobs: int = 1
     clang_tidy_enabled: bool = True
+    alt_macro_probes_enabled: bool = True
     compile_matrix_enabled: bool = False
     valgrind_fuzz_enabled: bool = True
     fuzz_coverage_enabled: bool = True
@@ -247,6 +251,7 @@ class DynamicConfig:
     repro_verify_enabled: bool = True
     tsan_timeout_s: float = 1200.0
     clang_tidy_timeout_s: float = 120.0
+    alt_macro_probe_timeout_s: float = 300.0
     compile_matrix_timeout_s: float = 600.0
     valgrind_timeout_s: float = 900.0
     mutation_timeout_s: float = 1200.0
@@ -1592,6 +1597,7 @@ def build_fuzz_cmake_configure_cmd(
         # match qualified ClassName::MethodName frames on inlined methods.
         "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
         "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -fno-omit-frame-pointer",
+        "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
         "-DBUILD_FOR_FUZZING=ON",
         "-DSANITIZERS=fuzzer,address,undefined,float-divide-by-zero,integer",
         "-DAPPEND_CPPFLAGS=-DARENA_DEBUG -DDEBUG_LOCKORDER -DABORT_ON_FAILED_ASSUME",
@@ -1601,28 +1607,150 @@ def build_fuzz_cmake_configure_cmd(
     ]
 
 
-def extract_diff_warnings(output: str, changed_files: Sequence[str]) -> list[str]:
-    """Filter Clang/Ninja warning lines strictly matching paths in changed_files."""
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _touches_cmake_build_files(changed_files: Sequence[str] | None) -> bool:
+    """Return True if changed_files touches CMakeLists.txt, */CMakeLists.txt, or cmake/**."""
+    for raw in changed_files or ():
+        norm = _normalize_rel_path(raw).lower()
+        if not norm:
+            continue
+        if norm == "cmakelists.txt" or norm.endswith("/cmakelists.txt") or norm.startswith("cmake/"):
+            return True
+    return False
+
+
+def _resolve_in_tree_diag_path(
+    raw_path: str,
+    worktree_dir: Path,
+    wt_resolved: Path,
+    *,
+    build_dir: Path | None = None,
+) -> str | None:
+    """Validate strict worktree_dir containment BEFORE normalizing to a repo-relative POSIX path."""
+    cleaned = (raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    p_norm = cleaned.replace("\\", "/")
+    wt_norm = str(worktree_dir).replace("\\", "/").rstrip("/")
+    wt_res_norm = str(wt_resolved).replace("\\", "/").rstrip("/")
+
+    for prefix in (wt_norm + "/", wt_res_norm + "/"):
+        if prefix != "/" and p_norm.startswith(prefix):
+            rel_part = p_norm[len(prefix) :]
+            if ".." in PurePosixPath(rel_part).parts:
+                return None
+            try:
+                cand = (wt_resolved / rel_part).resolve()
+                if not cand.is_relative_to(wt_resolved):
+                    return None
+            except OSError:
+                return None
+            return _normalize_rel_path(rel_part)
+
+    is_abs_like = p_norm.startswith("/") or bool(_DRIVE_PATH_RE.match(p_norm))
+    if is_abs_like:
+        p_obj = Path(cleaned)
+        if p_obj.is_absolute():
+            try:
+                resolved = p_obj.resolve()
+                if resolved.is_relative_to(wt_resolved):
+                    rel = resolved.relative_to(wt_resolved).as_posix()
+                    if ".." not in PurePosixPath(rel).parts:
+                        return _normalize_rel_path(rel)
+            except OSError:
+                return None
+        return None
+
+    # Relative path emitted from build_dir (e.g. ../worktrees/dynamic/src/net.cpp)
+    if build_dir is not None:
+        try:
+            cand_from_build = (build_dir / cleaned).resolve()
+            if cand_from_build.is_relative_to(wt_resolved):
+                rel = cand_from_build.relative_to(wt_resolved).as_posix()
+                if ".." not in PurePosixPath(rel).parts:
+                    return _normalize_rel_path(rel)
+        except OSError:
+            pass
+
+    if ".." in PurePosixPath(p_norm).parts:
+        return None
+    try:
+        cand = (wt_resolved / p_norm).resolve()
+        if not cand.is_relative_to(wt_resolved):
+            return None
+        if build_dir is not None:
+            cand_build = (build_dir / p_norm).resolve()
+            if cand_build.is_file() and not cand.is_file():
+                return None
+    except OSError:
+        return None
+    return _normalize_rel_path(p_norm)
+
+
+def extract_diff_warnings(
+    output: str,
+    changed_files: Sequence[str],
+    *,
+    worktree_dir: Path | None = None,
+    build_dir: Path | None = None,
+) -> list[str]:
+    """Filter Clang/GCC/Ninja warning and -Werror lines matching changed_files (or all in-tree files on CMake PRs)."""
     norm_changed = [_normalize_rel_path(p) for p in changed_files if _normalize_rel_path(p)]
     if not output or not norm_changed:
         return []
+    all_in_tree = _touches_cmake_build_files(norm_changed)
+    wt_resolved = worktree_dir.resolve() if worktree_dir is not None else None
     out: list[str] = []
     seen: set[str] = set()
     for raw_line in output.splitlines():
         line = raw_line.strip()
-        if not line or "warning:" not in line.lower():
+        if not line:
+            continue
+        low_line = line.lower()
+        if "warning:" not in low_line and "-werror" not in low_line:
             continue
         norm_line = line.replace("\\", "/")
         match = _DIAG_LINE_RE.match(norm_line)
         if not match:
             continue
-        diag_path = _normalize_rel_path(match.group(1))
-        if any(diag_path == cf or diag_path.endswith("/" + cf) for cf in norm_changed):
-            if line not in seen:
-                seen.add(line)
-                out.append(line)
-                if len(out) >= MAX_DIFF_WARNINGS:
-                    break
+        raw_path = match.group(1).strip()
+        if worktree_dir is not None and wt_resolved is not None:
+            rel_path = _resolve_in_tree_diag_path(
+                raw_path,
+                worktree_dir,
+                wt_resolved,
+                build_dir=build_dir,
+            )
+            if not rel_path:
+                continue
+            if not all_in_tree and not any(
+                rel_path == cf or rel_path.endswith("/" + cf) for cf in norm_changed
+            ):
+                continue
+            emitted_line = rel_path + norm_line[match.end(1) :]
+        else:
+            p_norm = raw_path.replace("\\", "/")
+            if ".." in PurePosixPath(p_norm).parts:
+                continue
+            if all_in_tree:
+                if p_norm.startswith("/") or bool(_DRIVE_PATH_RE.match(p_norm)):
+                    continue
+                rel_path = _normalize_rel_path(p_norm)
+                if not rel_path:
+                    continue
+                emitted_line = rel_path + norm_line[match.end(1) :]
+            else:
+                diag_path = _normalize_rel_path(p_norm)
+                if not any(diag_path == cf or diag_path.endswith("/" + cf) for cf in norm_changed):
+                    continue
+                emitted_line = line
+        if emitted_line not in seen:
+            seen.add(emitted_line)
+            out.append(emitted_line)
+            if len(out) >= MAX_DIFF_WARNINGS:
+                break
     return out
 
 
@@ -2102,6 +2230,7 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "timed_out": False,
             "elapsed_s": 0.0,
             "ccache_hit_rate": "",
+            "diff_warnings": [],
             "error_tail": "",
         },
         "gcc_compile": {
@@ -2110,6 +2239,7 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "timed_out": False,
             "elapsed_s": 0.0,
             "ccache_hit_rate": "",
+            "diff_warnings": [],
             "error_tail": "",
         },
         "valgrind_fuzz": {
@@ -2417,6 +2547,12 @@ class DynamicRunner:
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
+        cfg_warnings = extract_diff_warnings(
+            cfg_out,
+            changed_files,
+            worktree_dir=worktree_dir,
+            build_dir=Path(self.config.build_dir),
+        )
         if timed_out or rc != 0:
             return (
                 {
@@ -2428,7 +2564,7 @@ class DynamicRunner:
                     "targets": list(targets),
                     "elapsed_s": round(time.monotonic() - started, 3),
                     "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
-                    "diff_warnings": extract_diff_warnings(cfg_out, changed_files),
+                    "diff_warnings": cfg_warnings,
                     "error_tail": _tail_utf8(cfg_out, MAX_TAIL_BYTES),
                 },
                 timed_out,
@@ -2446,7 +2582,7 @@ class DynamicRunner:
                     "targets": list(targets),
                     "elapsed_s": round(time.monotonic() - started, 3),
                     "ccache_hit_rate": _query_ccache_hit_rate(env, worktree_dir),
-                    "diff_warnings": [],
+                    "diff_warnings": cfg_warnings,
                     "error_tail": "overall timeout exceeded before primary build",
                 },
                 True,
@@ -2470,7 +2606,13 @@ class DynamicRunner:
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
-        diff_warnings = extract_diff_warnings(build_out, changed_files)
+        build_warnings = extract_diff_warnings(
+            build_out,
+            changed_files,
+            worktree_dir=worktree_dir,
+            build_dir=Path(self.config.build_dir),
+        )
+        diff_warnings = list(dict.fromkeys([*cfg_warnings, *build_warnings]))[:MAX_DIFF_WARNINGS]
         is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
         if (
             is_oom
@@ -2505,7 +2647,12 @@ class DynamicRunner:
                     timeout_s=max(1.0, rem_retry),
                     low_priority=True,
                 )
-                retry_warnings = extract_diff_warnings(retry_out, changed_files)
+                retry_warnings = extract_diff_warnings(
+                    retry_out,
+                    changed_files,
+                    worktree_dir=worktree_dir,
+                    build_dir=Path(self.config.build_dir),
+                )
                 diff_warnings = list(dict.fromkeys([*diff_warnings, *retry_warnings]))[:MAX_DIFF_WARNINGS]
                 build_out = retry_out
                 is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
@@ -2537,6 +2684,7 @@ class DynamicRunner:
         worktree_dir: Path,
         *,
         deadline: float,
+        changed_files: Sequence[str] = (),
     ) -> tuple[dict[str, Any], bool]:
         started = time.monotonic()
         env = build_sanitizer_env(worktree_dir, self.config)
@@ -2551,6 +2699,7 @@ class DynamicRunner:
                     "ok": False,
                     "oom_guarded": False,
                     "elapsed_s": 0.0,
+                    "diff_warnings": [],
                     "error_tail": "overall timeout exceeded before fuzz configure",
                 },
                 True,
@@ -2564,6 +2713,12 @@ class DynamicRunner:
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
+        cfg_warnings = extract_diff_warnings(
+            cfg_out,
+            changed_files,
+            worktree_dir=worktree_dir,
+            build_dir=Path(self.config.fuzz_build_dir),
+        )
         if timed_out or rc != 0:
             return (
                 {
@@ -2571,6 +2726,7 @@ class DynamicRunner:
                     "ok": False,
                     "oom_guarded": is_oom_guarded_result(rc, cfg_out, timed_out=timed_out),
                     "elapsed_s": round(time.monotonic() - started, 3),
+                    "diff_warnings": cfg_warnings,
                     "error_tail": _tail_utf8(cfg_out, MAX_TAIL_BYTES),
                 },
                 timed_out,
@@ -2584,6 +2740,7 @@ class DynamicRunner:
                     "ok": False,
                     "oom_guarded": False,
                     "elapsed_s": round(time.monotonic() - started, 3),
+                    "diff_warnings": cfg_warnings,
                     "error_tail": "overall timeout exceeded before fuzz build",
                 },
                 True,
@@ -2604,6 +2761,13 @@ class DynamicRunner:
             timeout_s=max(1.0, rem),
             low_priority=True,
         )
+        build_warnings = extract_diff_warnings(
+            build_out,
+            changed_files,
+            worktree_dir=worktree_dir,
+            build_dir=Path(self.config.fuzz_build_dir),
+        )
+        diff_warnings = list(dict.fromkeys([*cfg_warnings, *build_warnings]))[:MAX_DIFF_WARNINGS]
         is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
         if (
             is_oom
@@ -2622,7 +2786,7 @@ class DynamicRunner:
             )
             rem_retry = self._remaining_s(deadline)
             if mem_ok and rem_retry > 5.0:
-                rc, build_out, timed_out, _ = _run_subprocess(
+                rc, retry_out, timed_out, _ = _run_subprocess(
                     [
                         "cmake",
                         "--build",
@@ -2635,6 +2799,14 @@ class DynamicRunner:
                     timeout_s=max(1.0, rem_retry),
                     low_priority=True,
                 )
+                retry_warnings = extract_diff_warnings(
+                    retry_out,
+                    changed_files,
+                    worktree_dir=worktree_dir,
+                    build_dir=Path(self.config.fuzz_build_dir),
+                )
+                diff_warnings = list(dict.fromkeys([*diff_warnings, *retry_warnings]))[:MAX_DIFF_WARNINGS]
+                build_out = retry_out
                 is_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
 
         ok = (not timed_out) and (rc == 0)
@@ -2657,6 +2829,7 @@ class DynamicRunner:
                 "ok": ok,
                 "oom_guarded": bool(is_oom and not ok),
                 "elapsed_s": round(time.monotonic() - started, 3),
+                "diff_warnings": diff_warnings,
                 "error_tail": "" if ok else _tail_utf8(build_out, MAX_TAIL_BYTES),
             },
             timed_out,
@@ -2774,7 +2947,11 @@ class DynamicRunner:
 
     def warm_stage_fuzz(self) -> None:
         deadline = time.monotonic() + self.config.overall_timeout_s
-        fuzz_res, timed_out = self._run_fuzz_build(self.config.worktree_dir, deadline=deadline)
+        fuzz_res, timed_out = self._run_fuzz_build(
+            self.config.worktree_dir,
+            deadline=deadline,
+            changed_files=(),
+        )
         if timed_out or not fuzz_res["ok"]:
             raise RuntimeError(fuzz_res.get("error_tail") or "Fuzz warm-up build failed")
 
@@ -4610,7 +4787,7 @@ class DynamicRunner:
     ) -> tuple[dict[str, Any], dict[str, Any], bool, list[str]]:
         if not self.config.fuzz_enabled or not targets:
             return (
-                {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""},
+                {"ran": False, "ok": True, "elapsed_s": 0.0, "diff_warnings": [], "error_tail": ""},
                 {
                     "ran": False,
                     "ok": True,
@@ -4625,7 +4802,11 @@ class DynamicRunner:
                 [],
             )
 
-        fuzz_build, build_timed_out = self._run_fuzz_build(worktree_dir, deadline=deadline)
+        fuzz_build, build_timed_out = self._run_fuzz_build(
+            worktree_dir,
+            deadline=deadline,
+            changed_files=changed_files or (),
+        )
         if build_timed_out or not fuzz_build["ok"]:
             return (
                 fuzz_build,
@@ -4895,6 +5076,7 @@ class DynamicRunner:
             "elapsed_s": 0.0,
             "ccache_hit_rate": "",
             "diff_warnings": [],
+            "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
             "error_tail": "",
         }
         fuzz_build: dict[str, Any] = {
@@ -4902,6 +5084,7 @@ class DynamicRunner:
             "ok": True,
             "oom_guarded": False,
             "elapsed_s": 0.0,
+            "diff_warnings": [],
             "error_tail": "",
         }
         suite_results = _default_suites_payload(self.config)
@@ -5302,6 +5485,7 @@ class DynamicRunner:
                 self.config,
                 deadline=deadline,
                 run_qt_tests=run_nw_qt,
+                changed_files=norm_changed,
             )
             suite_results["nowallet_compile"] = nw_res
             nw_qt_status = (
@@ -5326,11 +5510,87 @@ class DynamicRunner:
         gcc_to = False
         if want_gcc and not any_timeout:
             _notify("suite_start", "gcc_compile", "building with GCC")
-            gcc_res, gcc_to = tsan_matrix_runner.run_gcc_compile(wt, self.config, deadline=deadline)
+            gcc_res, gcc_to = tsan_matrix_runner.run_gcc_compile(
+                wt,
+                self.config,
+                deadline=deadline,
+                changed_files=norm_changed,
+            )
             suite_results["gcc_compile"] = gcc_res
             _log_suite_done("gcc_compile", gcc_res)
             if gcc_to:
                 any_timeout = True
+
+        # 2b. Single-TU alternate-macro -fsyntax-only probes (advisory; attached to build["alt_macro_probes"])
+        want_alt_macro = (
+            not is_draft_compile
+            and not is_pure_comment_only_pr
+            and build.get("ran")
+            and build.get("ok")
+            and self.config.alt_macro_probes_enabled
+            and not any_timeout
+            and self._remaining_s(deadline) > 5.0
+        )
+        if want_alt_macro:
+            _notify("suite_start", "alt_macro_probes", "probing alternate macro builds")
+            amp_res = alt_macro_probe.run_alt_macro_probes(
+                wt,
+                norm_changed,
+                base_sha=base_sha,
+                head_sha=effective_head,
+                config=self.config,
+                git_manager=self.git_manager,
+                job_id=job_id,
+                deadline=deadline,
+                nowallet_ran=(
+                    bool(suite_results["nowallet_compile"].get("ran"))
+                    and not bool(suite_results["nowallet_compile"].get("oom_guarded"))
+                ),
+            )
+            build["alt_macro_probes"] = amp_res
+            if amp_res.get("ran"):
+                amp_new_n = len(amp_res.get("new_diagnostics") or [])
+                amp_pre_n = int(amp_res.get("preexisting_count", 0) or 0)
+                amp_detail = (
+                    f"{amp_res.get('probed_count', 0)} probe(s), "
+                    f"{amp_new_n} new diag(s), {amp_pre_n} pre-existing"
+                )
+                amp_el = float(amp_res.get("elapsed_s", 0.0) or 0.0)
+                if amp_res.get("timed_out"):
+                    logger.warning(
+                        "[job %s] alt_macro_probes -> TIMEOUT (%.1fs; %s)",
+                        job_tag,
+                        amp_el,
+                        amp_detail,
+                    )
+                elif amp_res.get("oom_guarded"):
+                    logger.warning(
+                        "[job %s] alt_macro_probes -> OOM-GUARD (%.1fs; %s)",
+                        job_tag,
+                        amp_el,
+                        amp_detail,
+                    )
+                else:
+                    logger.info(
+                        "[job %s] alt_macro_probes -> OK (%.1fs; %s)",
+                        job_tag,
+                        amp_el,
+                        amp_detail,
+                    )
+                _notify(
+                    "suite_done",
+                    "alt_macro_probes",
+                    amp_detail,
+                    {
+                        "status": (
+                            "timed_out"
+                            if amp_res.get("timed_out")
+                            else ("oom_guarded" if amp_res.get("oom_guarded") else "pass")
+                        ),
+                        "elapsed_s": round(amp_el, 1),
+                        "detail": amp_detail,
+                    },
+                )
 
         if is_draft_compile:
             draft_compile_failures: list[str] = []
@@ -5947,7 +6207,7 @@ class DynamicRunner:
                 suite_name="fuzz_smoke",
             )
             if not mem_ok:
-                fb_res = {"ran": False, "ok": True, "elapsed_s": 0.0, "error_tail": ""}
+                fb_res = {"ran": False, "ok": True, "elapsed_s": 0.0, "diff_warnings": [], "error_tail": ""}
                 fs_res = {
                     "ran": True,
                     "ok": False,
@@ -6774,12 +7034,14 @@ class DynamicJobManager:
                     "elapsed_s": 0.0,
                     "ccache_hit_rate": "",
                     "diff_warnings": [],
+                    "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
                     "error_tail": "",
                 },
                 "fuzz_build": {
                     "ran": False,
                     "ok": True,
                     "elapsed_s": 0.0,
+                    "diff_warnings": [],
                     "error_tail": "",
                 },
                 "suites": _default_suites_payload(self.config),
@@ -6880,12 +7142,14 @@ class DynamicJobManager:
                     "elapsed_s": 0.0,
                     "ccache_hit_rate": "",
                     "diff_warnings": [],
+                    "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
                     "error_tail": "",
                 },
                 "fuzz_build": {
                     "ran": False,
                     "ok": True,
                     "elapsed_s": 0.0,
+                    "diff_warnings": [],
                     "error_tail": "",
                 },
                 "suites": _default_suites_payload(self.config),
@@ -7409,12 +7673,14 @@ class DynamicJobManager:
                         "elapsed_s": 0.0,
                         "ccache_hit_rate": "",
                         "diff_warnings": [],
+                        "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
                         "error_tail": "",
                     })
                     result.setdefault("fuzz_build", {
                         "ran": False,
                         "ok": True,
                         "elapsed_s": 0.0,
+                        "diff_warnings": [],
                         "error_tail": "",
                     })
                     result.setdefault("suites", _default_suites_payload(self.config))
@@ -7440,12 +7706,14 @@ class DynamicJobManager:
                         "elapsed_s": 0.0,
                         "ccache_hit_rate": "",
                         "diff_warnings": [],
+                        "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
                         "error_tail": "",
                     })
                     result.setdefault("fuzz_build", {
                         "ran": False,
                         "ok": True,
                         "elapsed_s": 0.0,
+                        "diff_warnings": [],
                         "error_tail": "",
                     })
                     result.setdefault("suites", _default_suites_payload(self.config))
@@ -7479,12 +7747,14 @@ class DynamicJobManager:
                         "elapsed_s": 0.0,
                         "ccache_hit_rate": "",
                         "diff_warnings": [],
+                        "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
                         "error_tail": _tail_utf8(str(exc), MAX_TAIL_BYTES),
                     },
                     "fuzz_build": {
                         "ran": False,
                         "ok": True,
                         "elapsed_s": 0.0,
+                        "diff_warnings": [],
                         "error_tail": "",
                     },
                     "suites": _default_suites_payload(self.config),

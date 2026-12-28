@@ -100,6 +100,7 @@ RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update \
         qt6-base-dev \
         qt6-l10n-tools \
         qt6-tools-dev \
+        systemtap-sdt-dev \
         util-linux \
         valgrind \
     && rm -rf /var/lib/apt/lists/* \

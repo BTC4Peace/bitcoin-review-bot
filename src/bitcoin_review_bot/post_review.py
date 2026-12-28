@@ -897,6 +897,7 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
     max_load_1m: float | None = None
     samples_above_85c: int | None = None
     diff_warnings_count = 0
+    alt_macro_new_diagnostics_count = 0
     mutation_killed_unit: int | None = None
     mutation_killed_func: int | None = None
     mutation_survived: int | None = None
@@ -944,21 +945,35 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
         if m_temp:
             samples_above_85c = int(m_temp.group(1))
 
-        m_warn = re.search(
+        warn_matches = re.findall(
             r"Diff compiler warnings\s*\((\d+)\)",
             dyn.markdown or "",
             re.IGNORECASE,
         )
-        if not m_warn:
+        if warn_matches:
+            diff_warnings_count = sum(int(m) for m in warn_matches)
+        else:
             m_warn = re.search(r"\bbuild\s+(\d+)\s+warn\b", dyn.summary_line or "", re.IGNORECASE)
-        if not m_warn:
-            m_warn = re.search(
-                r"\bdiff_warnings(?:_count)?\s*[=:]\s*(\d+)",
-                combined,
-                re.IGNORECASE,
-            )
-        if m_warn:
-            diff_warnings_count = int(m_warn.group(1))
+            if not m_warn:
+                m_warn = re.search(
+                    r"\bdiff_warnings(?:_count)?\s*[=:]\s*(\d+)",
+                    combined,
+                    re.IGNORECASE,
+                )
+            if m_warn:
+                diff_warnings_count = int(m_warn.group(1))
+
+        alt_macro_matches = re.findall(
+            r"Alternate-macro new diagnostics\s*\((\d+)\)",
+            dyn.markdown or "",
+            re.IGNORECASE,
+        )
+        if alt_macro_matches:
+            alt_macro_new_diagnostics_count = sum(int(m) for m in alt_macro_matches)
+        else:
+            m_alt = re.search(r"\balt-macro\s+(\d+)\s+new\b", dyn.summary_line or "", re.IGNORECASE)
+            if m_alt:
+                alt_macro_new_diagnostics_count = int(m_alt.group(1))
 
         mut_text = "\n".join(
             s
@@ -1013,6 +1028,7 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
         "max_load_1m": max_load_1m,
         "samples_above_85c": samples_above_85c,
         "diff_warnings_count": diff_warnings_count,
+        "alt_macro_new_diagnostics_count": alt_macro_new_diagnostics_count,
         "mutation_killed_unit": mutation_killed_unit,
         "mutation_killed_func": mutation_killed_func,
         "mutation_survived": mutation_survived,

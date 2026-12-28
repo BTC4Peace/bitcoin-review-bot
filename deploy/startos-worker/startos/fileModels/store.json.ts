@@ -24,6 +24,7 @@ export const storeSchema = z.looseObject({
   tsanCtestJobs: z.number().catch(2),
   tsanFunctionalJobs: z.number().catch(1),
   clangTidyEnabled: z.boolean().catch(true),
+  altMacroProbesEnabled: z.boolean().catch(true),
   compileMatrixEnabled: z.boolean().catch(false),
   valgrindFuzzEnabled: z.boolean().catch(true),
   valgrindNewSeedsOnly: z.boolean().catch(true),

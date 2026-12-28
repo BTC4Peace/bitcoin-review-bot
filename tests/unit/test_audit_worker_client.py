@@ -2578,6 +2578,220 @@ class AuditWorkerClientTests(unittest.TestCase):
             )
         self.assertEqual(sent_timeouts, [270.0, 300.0])
 
+    def test_format_static_analysis_guards_and_blast_radius_before_changed_functions_and_cap(self) -> None:
+        # 1. Default max_static_bytes is 28_000 and empty guards emit 0 extra bytes
+        self.assertEqual(AuditWorkerConfig().max_static_bytes, 28_000)
+        base_payload = {
+            "analysis_complete": True,
+            "has_prod_cpp_changes": True,
+            "changed_prod_functions_count": 1,
+            "affected_classes": ["CChainState"],
+            "changed_functions": [
+                {
+                    "file": "src/validation.cpp",
+                    "name": "ConnectBlock",
+                    "start_line": 10,
+                    "end_line": 50,
+                    "changed_lines": [12],
+                    "snippet": "int x = 1;\n" * 300,
+                }
+            ],
+        }
+        empty_md = format_static_analysis(base_payload)
+        self.assertNotIn("### Uncompiled #ifdef Guards", empty_md)
+        self.assertNotIn("### Build-Flag Blast Radius", empty_md)
+        self.assertEqual(
+            empty_md,
+            format_static_analysis({**base_payload, "uncompiled_guards": [], "cmake_blast_radius": {}}),
+        )
+
+        # 2. Mode A + Mode B render BEFORE ### Changed Functions, survive large Changed Functions,
+        #    use CommonMark-safe backtick fencing, and stay capped <= 3 KiB
+        rich_payload = {
+            **base_payload,
+            "uncompiled_guards": [
+                {
+                    "file": "src/test/fuzz/fuzz.cpp",
+                    "start_line": 43,
+                    "end_line": 45,
+                    "condition": "#ifdef __AFL_FUZZ_INIT\n`injected`",
+                    "relation": "diff_inside",
+                    "changed_lines": [44],
+                }
+            ],
+            "cmake_blast_radius": {
+                "cmake_files": ["CMakeLists.txt"],
+                "added_flags": ["-Wextra-semi"],
+                "config_triggers": ["CMAKE_COMPILE_WARNING_AS_ERROR"],
+                "cmakedefine_changes": ["ENABLE_TRACING"],
+                "uncompiled_guard_categories": [
+                    {"category": "fuzz_alt", "file_count": 2, "sample_files": ["src/test/fuzz/fuzz.cpp"]}
+                ],
+                "heuristic_leads": [
+                    {
+                        "flag": "-Wextra-semi",
+                        "file": "src/test/fuzz/fuzz.cpp",
+                        "line": 44,
+                        "guard": "#ifdef __AFL_FUZZ_INIT",
+                        "snippet": "__AFL_FUZZ_INIT();",
+                    }
+                ],
+            },
+        }
+        md = format_static_analysis(rich_payload, max_bytes=28_000)
+        idx_guards = md.index("### Uncompiled #ifdef Guards")
+        idx_blast = md.index("### Build-Flag Blast Radius")
+        idx_fns = md.index("### Changed Functions")
+        self.assertLess(idx_guards, idx_blast)
+        self.assertLess(idx_blast, idx_fns)
+        self.assertIn("`` #ifdef __AFL_FUZZ_INIT `injected` ``", md)
+        self.assertIn("__AFL_FUZZ_INIT();", md)
+        guard_slice = md[idx_guards:idx_fns]
+        self.assertLessEqual(len(guard_slice.encode("utf-8")), 3100)
+
+        # 3. Tight cap (max_bytes=180) still strictly honored
+        tight = format_static_analysis(rich_payload, max_bytes=180)
+        self.assertLessEqual(len(tight.encode("utf-8")), 180)
+
+    def test_format_dynamic_verification_renders_alt_macro_probes_and_multi_build_warnings(self) -> None:
+        payload = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 50.0,
+            "build": {
+                "ran": True,
+                "ok": True,
+                "targets": ["all"],
+                "elapsed_s": 20.0,
+                "diff_warnings": ["src/a.cpp:10:5: warning: primary warn [-Wunused]"],
+                "alt_macro_probes": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "oom_guarded": False,
+                    "elapsed_s": 12.4,
+                    "probed_count": 2,
+                    "profiles_run": ["afl_persistent", "no_zmq"],
+                    "skipped_profiles": {"no_wallet": "covered by nowallet_compile"},
+                    "base_diff_ran": True,
+                    "base_diff_skipped_reason": "",
+                    "new_diagnostics": [
+                        {
+                            "profile": "afl_persistent",
+                            "tu": "src/test/fuzz/fuzz.cpp",
+                            "file": "src/test/fuzz/fuzz.cpp",
+                            "line": 44,
+                            "severity": "warning",
+                            "flag": "-Wc++98-compat-extra-semi",
+                            "text": "src/test/fuzz/fuzz.cpp:44: warning: extra ';' [-Wc++98-compat-extra-semi]",
+                            "unattributed": False,
+                        }
+                    ],
+                    "preexisting_count": 1,
+                },
+            },
+            "fuzz_build": {
+                "ran": True,
+                "ok": True,
+                "elapsed_s": 10.0,
+                "diff_warnings": ["src/test/fuzz/fuzz.cpp:12:3: warning: fuzz warn [-Wunused]"],
+            },
+            "suites": {
+                "nowallet_compile": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 8.0,
+                    "diff_warnings": ["src/qt/bitcoingui.cpp:30:1: warning: nw warn [-Wunused]"],
+                },
+                "gcc_compile": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 12.0,
+                    "diff_warnings": [
+                        "src/net.cpp:50:9: warning: duplicated branch [-Wduplicated-branches]",
+                        "src/net.cpp:60:9: warning: logical op [-Wlogical-op]",
+                    ],
+                },
+            },
+        }
+        md, summary = format_dynamic_verification(payload, max_bytes=20_000)
+        self.assertIn("**Alternate-macro probes** (advisory): `PASS`", md)
+        self.assertIn("Pre-existing in BASE: 1", md)
+        self.assertIn("Skipped profiles: `no_wallet` (covered by nowallet_compile)", md)
+        self.assertIn("Alternate-macro new diagnostics (1):", md)
+        self.assertIn("[afl_persistent] `src/test/fuzz/fuzz.cpp`:", md)
+        self.assertIn("Diff compiler warnings (1):", md)
+        self.assertIn("Diff compiler warnings (2):", md)
+        self.assertIn("build 1 warn", summary)
+        self.assertIn("alt-macro 1 new", summary)
+        self.assertIn("fuzz-build 1 warn", summary)
+        self.assertIn("gcc ok (2 warn)", summary)
+
+        # Large Mode A guards must NOT starve Mode B Build-Flag Blast Radius under 3 KiB cap
+        many_guards = [
+            {
+                "file": f"src/very/long/path/module_{i:02d}/component_impl.cpp",
+                "start_line": 100 + i,
+                "end_line": 200 + i,
+                "condition": "#if defined(WIN32) || defined(_MSC_VER) || defined(__MINGW32__) " + "X" * 40,
+                "relation": "diff_inside",
+                "changed_lines": [101, 102, 103, 104],
+            }
+            for i in range(15)
+        ]
+        mixed_md = format_static_analysis(
+            {
+                "analysis_complete": True,
+                "has_prod_cpp_changes": True,
+                "uncompiled_guards": many_guards,
+                "cmake_blast_radius": {
+                    "cmake_files": ["CMakeLists.txt"],
+                    "added_flags": ["-Wextra-semi"],
+                    "heuristic_leads": [
+                        {
+                            "flag": "-Wextra-semi",
+                            "file": "src/test/fuzz/fuzz.cpp",
+                            "line": 44,
+                            "guard": "#ifdef __AFL_FUZZ_INIT",
+                            "snippet": "__AFL_FUZZ_INIT();",
+                        }
+                    ],
+                },
+                "changed_functions": [],
+            },
+            max_bytes=28_000,
+        )
+        self.assertIn("### Uncompiled #ifdef Guards", mixed_md)
+        self.assertIn("### Build-Flag Blast Radius", mixed_md)
+        self.assertIn("__AFL_FUZZ_INIT();", mixed_md)
+
+        # Dynamic renderer sanitizes newlines in skip reasons and shows ERROR when alt_macro_probes.ok is False
+        err_md, _ = format_dynamic_verification(
+            {
+                "status": "completed",
+                "all_passed": True,
+                "build": {
+                    "ran": True,
+                    "ok": True,
+                    "alt_macro_probes": {
+                        "ran": True,
+                        "ok": False,
+                        "timed_out": False,
+                        "oom_guarded": False,
+                        "probed_count": 0,
+                        "profiles_run": [],
+                        "base_diff_skipped_reason": "git failed\n- injected bullet",
+                        "skipped_profiles": {"usdt_tracing": "err line\n- injected skip"},
+                        "new_diagnostics": [],
+                    },
+                },
+            }
+        )
+        self.assertIn("**Alternate-macro probes** (advisory): `ERROR`", err_md)
+        self.assertNotIn("\n- injected", err_md)
+
 
 if __name__ == "__main__":
     unittest.main()

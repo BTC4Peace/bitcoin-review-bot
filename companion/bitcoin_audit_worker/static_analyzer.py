@@ -715,6 +715,13 @@ class StaticAnalyzer:
             )
         else:
             payload["in_tree_callers"] = []
+        guard_info = analyze_uncompiled_guards_and_cmake_blast_radius(
+            Path(repo_path),
+            base_sha,
+            head_sha,
+        )
+        payload["uncompiled_guards"] = guard_info["uncompiled_guards"]
+        payload["cmake_blast_radius"] = guard_info["cmake_blast_radius"]
         return payload
 
 
@@ -960,3 +967,932 @@ def extract_in_tree_callers(
             )
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Mode A: Changed-file uncompiled #ifdef guard walker
+# Mode B: CMake warning-flag & build-config blast-radius scanner
+# ---------------------------------------------------------------------------
+
+MAX_IFDEF_SCAN_FILES = 30
+MAX_UNCOMPILED_GUARDS = 15
+MAX_BLAST_RADIUS_HEURISTIC_LEADS = 10
+MAX_BLAST_RADIUS_HEURISTIC_FILES = 60
+MAX_IFDEF_FILE_BYTES = 2 * 1024 * 1024
+
+_VENDORED_SUBTREES: tuple[str, ...] = (
+    "src/secp256k1/",
+    "src/leveldb/",
+    "src/crc32c/",
+    "src/minisketch/",
+    "src/univalue/",
+    "src/ipc/libmultiprocess/",
+)
+
+# Primary Linux/Clang ASan+UBSan worker build macro truth table.
+_PRIMARY_DEFINED_MACROS: frozenset[str] = frozenset(
+    {
+        "ENABLE_WALLET",
+        "ENABLE_ZMQ",
+        "USE_DBUS",
+        "USE_QRCODE",
+        "ENABLE_EXTERNAL_SIGNER",
+        "ENABLE_EMBEDDED_ASMAP",
+        "ARENA_DEBUG",
+        "DEBUG_LOCKORDER",
+        "DEBUG_LOCKCONTENTION",
+        "RPC_DOC_CHECK",
+        "ABORT_ON_FAILED_ASSUME",
+        "__linux__",
+        "__clang__",
+        "__GNUC__",
+        "HAVE_IFADDRS",
+        "HAVE_SOCKADDR_UN",
+        "HAVE_GETRANDOM",
+        "PROVIDE_FUZZ_MAIN_FUNCTION",
+    }
+)
+
+_PRIMARY_UNDEFINED_MACROS: frozenset[str] = frozenset(
+    {
+        "WIN32",
+        "_WIN32",
+        "WIN64",
+        "_WIN64",
+        "_MSC_VER",
+        "Q_OS_WIN",
+        "__MINGW32__",
+        "__MINGW64__",
+        "__APPLE__",
+        "Q_OS_MACOS",
+        "MAC_OSX",
+        "__FreeBSD__",
+        "__OpenBSD__",
+        "__NetBSD__",
+        "__DragonFly__",
+        "__illumos__",
+        "__AFL_LOOP",
+        "__AFL_FUZZ_INIT",
+        "__AFL_COMPILER",
+        "HF_ITER",
+        "ENABLE_TRACING",
+        "FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION",
+        "__arm__",
+        "__i386__",
+        "ENABLE_ARM_SHANI",
+        "DISABLE_OPTIMIZED_SHA256",
+        "NDEBUG",
+        "PRINT_SIGHASH_JSON",
+        "UPDATE_JSON_TESTS",
+    }
+)
+
+_IGNORED_GUARD_TOKENS: frozenset[str] = frozenset(
+    {
+        "__cplusplus",
+        "RC_INVOKED",
+    }
+)
+_INCLUDE_GUARD_NAME_RE = re.compile(r"^(?:BITCOIN_[A-Z0-9_]+_H|H_[A-Z0-9_]+|[A-Z0-9_]+_H(?:PP)?)$")
+_RAW_STRING_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(')
+_PP_DIRECTIVE_RE = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)$")
+_PP_TOKEN_RE = re.compile(
+    r"defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)"
+    r"|defined\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(&&|\|\||==|!=|<=|>=|[!()<>])"
+    r"|([A-Za-z_][A-Za-z0-9_]*)"
+    r"|((?:0[xX][0-9A-Fa-f']+|0[bB][01']+|\d[\d']*)[uUlL]*)"
+)
+_DIFF_HUNK_HDR_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_SAFE_COMPILER_FLAG_RE = re.compile(
+    r"^(?:-W(?!(?:l|a|p)$)[A-Za-z0-9_+=-]+|/W[0-4]|-std=[A-Za-z0-9_+]+)$"
+)
+_CMAKE_TRIGGER_TOKENS: tuple[str, ...] = (
+    "CMAKE_COMPILE_WARNING_AS_ERROR",
+    "APPEND_CPPFLAGS",
+    "target_compile_definitions",
+    "add_compile_options",
+)
+_CMAKEDEFINE_RE = re.compile(r"^\s*#\s*cmakedefine(?:01)?\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_EXTRA_SEMI_FLAGS: frozenset[str] = frozenset(
+    {
+        "-Wextra-semi",
+        "-Wextra-semi-stmt",
+        "-Werror=extra-semi",
+        "-Werror=extra-semi-stmt",
+    }
+)
+_TRAILING_SEMI_MACRO_RE = re.compile(r"^([A-Z_][A-Z0-9_]{3,})\s*\([^;]*\)\s*;\s*$")
+_TRAILING_SEMI_SPECIAL_PREFIXES: tuple[str, ...] = (
+    "__AFL_",
+    "TRACEPOINT_SEMAPHORE",
+    "Q_IMPORT_",
+    "Q_DECLARE_",
+    "BOOST_",
+    "DECLARE_",
+    "DEFINE_",
+    "REGISTER_",
+)
+_TRAILING_SEMI_EXCLUDED_MACROS: frozenset[str] = frozenset(
+    {
+        "ASSERT",
+        "ASSUME",
+        "CHECK",
+        "CHECK_NONFATAL",
+        "LOCK",
+        "LOCK2",
+        "WAIT_LOCK",
+        "TRY_LOCK",
+        "WITH_LOCK",
+        "REVERSE_LOCK",
+        "EXCLUSIVE_LOCKS_REQUIRED",
+        "LOCKS_EXCLUDED",
+    }
+)
+
+_BLAST_RADIUS_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("fuzz_alt", r"__AFL_LOOP|__AFL_FUZZ_INIT|__AFL_COMPILER|HF_ITER"),
+    ("usdt_tracing", r"ENABLE_TRACING"),
+    ("windows", r"WIN32|_WIN32|_MSC_VER|Q_OS_WIN|__MINGW32__"),
+    ("macos", r"__APPLE__|Q_OS_MACOS|MAC_OSX"),
+    ("bsd", r"__FreeBSD__|__OpenBSD__|__NetBSD__|__DragonFly__|__illumos__"),
+    ("optional_features", r"ENABLE_WALLET|ENABLE_ZMQ|USE_DBUS|USE_QRCODE"),
+)
+
+
+def _normalize_repo_path(path_str: str) -> str:
+    norm = (path_str or "").replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _is_vendored_path(rel_path: str) -> bool:
+    norm = _normalize_repo_path(rel_path).lower()
+    return any(norm.startswith(pref) for pref in _VENDORED_SUBTREES)
+
+
+def _is_cmake_build_file(rel_path: str) -> bool:
+    norm = _normalize_repo_path(rel_path).lower()
+    if not norm:
+        return False
+    return norm == "cmakelists.txt" or norm.endswith("/cmakelists.txt") or norm.startswith("cmake/")
+
+
+def _sanitize_single_line(text: str, *, limit: int = 120) -> str:
+    cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", text or "")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3] + "..."
+    return cleaned
+
+
+def _splice_and_strip_cpp_comments(source: str) -> list[tuple[int, int, str, str]]:
+    """Return logical lines as (start_line, end_line, raw_spliced, comment_stripped)."""
+    normalized = (source or "").replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = normalized.split("\n")
+
+    # ISO C++ Phase 2: join trailing backslash continuations.
+    spliced: list[tuple[int, int, str]] = []
+    idx = 0
+    n_lines = len(raw_lines)
+    while idx < n_lines:
+        start_ln = idx + 1
+        buf = raw_lines[idx]
+        end_ln = start_ln
+        while buf.endswith("\\") and idx + 1 < n_lines:
+            idx += 1
+            end_ln = idx + 1
+            buf = buf[:-1] + raw_lines[idx]
+        spliced.append((start_ln, end_ln, buf))
+        idx += 1
+
+    # ISO C++ Phase 3: strip /* ... */ and // comments outside string/char/raw-string literals,
+    # handling C++14 numeric digit separators (e.g. 100'000) and multiline R"delim(...)delim".
+    out: list[tuple[int, int, str, str]] = []
+    in_block = False
+    raw_delim: str | None = None
+    for start_ln, end_ln, line in spliced:
+        chars: list[str] = []
+        i = 0
+        ln_len = len(line)
+        in_str: str | None = None
+        in_num = False
+        while i < ln_len:
+            if raw_delim is not None:
+                end_seq = f"){raw_delim}\""
+                pos = line.find(end_seq, i)
+                if pos == -1:
+                    break
+                chars.append('"')
+                raw_delim = None
+                i = pos + len(end_seq)
+                continue
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < ln_len else ""
+            if in_block:
+                if ch == "*" and nxt == "/":
+                    in_block = False
+                    chars.append(" ")
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_str is not None:
+                chars.append(ch)
+                if ch == "\\" and i + 1 < ln_len:
+                    chars.append(nxt)
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block = True
+                in_num = False
+                chars.append(" ")
+                i += 2
+                continue
+            if not in_num and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                rm = _RAW_STRING_START_RE.match(line, i)
+                if rm is not None:
+                    raw_delim = rm.group(1)
+                    chars.append('"')
+                    i = rm.end()
+                    continue
+            if ch == "'" and in_num:
+                chars.append(ch)
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                in_num = False
+                chars.append(ch)
+                i += 1
+                continue
+            if not in_num:
+                if ch.isdigit() and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                    in_num = True
+            else:
+                if not (ch.isalnum() or ch in ("_", ".")):
+                    in_num = False
+            chars.append(ch)
+            i += 1
+        out.append((start_ln, end_ln, line, "".join(chars)))
+    return out
+
+
+def _kleene_not(val: bool | None) -> bool | None:
+    if val is None:
+        return None
+    return not val
+
+
+def _kleene_and(lhs: bool | None, rhs: bool | None) -> bool | None:
+    if lhs is False or rhs is False:
+        return False
+    if lhs is True and rhs is True:
+        return True
+    return None
+
+
+def _kleene_or(lhs: bool | None, rhs: bool | None) -> bool | None:
+    if lhs is True or rhs is True:
+        return True
+    if lhs is False and rhs is False:
+        return False
+    return None
+
+
+def _lookup_macro_truth(name: str) -> bool | None:
+    if name in _PRIMARY_DEFINED_MACROS:
+        return True
+    if name in _PRIMARY_UNDEFINED_MACROS:
+        return False
+    return None
+
+
+def _is_ignored_guard(
+    directive: str,
+    expr: str,
+    *,
+    rel_path: str,
+    line_no: int,
+) -> bool:
+    expr_s = expr.strip()
+    if not expr_s:
+        return True
+    if "__has_" in expr_s:
+        return True
+    idents = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr_s)
+    non_kw = [tok for tok in idents if tok != "defined"]
+    if not non_kw:
+        return False
+    if all(tok in _IGNORED_GUARD_TOKENS for tok in non_kw):
+        return True
+    if (
+        directive == "ifndef"
+        and line_no <= 15
+        and rel_path.lower().endswith((".h", ".hpp", ".hh"))
+        and len(non_kw) == 1
+        and _INCLUDE_GUARD_NAME_RE.fullmatch(non_kw[0]) is not None
+    ):
+        return True
+    return False
+
+
+def _eval_pp_condition(directive: str, expr: str) -> bool | None:
+    """Evaluate a C/C++ preprocessor condition under the primary Linux/Clang build truth table.
+
+    Returns True (compiled), False (uncompiled/dead), or None (unknown).
+    """
+    cleaned = expr.strip()
+    if not cleaned:
+        return None
+    if directive in ("ifdef", "elifdef"):
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
+        return _lookup_macro_truth(m.group(1)) if m else None
+    if directive in ("ifndef", "elifndef"):
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
+        return _kleene_not(_lookup_macro_truth(m.group(1))) if m else None
+
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(cleaned):
+        if cleaned[pos].isspace():
+            pos += 1
+            continue
+        m = _PP_TOKEN_RE.match(cleaned, pos)
+        if not m:
+            return None
+        pos = m.end()
+        if m.group(1):
+            tokens.append(("DEFINED", m.group(1)))
+        elif m.group(2):
+            tokens.append(("DEFINED", m.group(2)))
+        elif m.group(3):
+            tokens.append(("OP", m.group(3)))
+        elif m.group(4):
+            tokens.append(("IDENT", m.group(4)))
+        elif m.group(5):
+            tokens.append(("NUM", m.group(5)))
+
+    if not tokens:
+        return None
+
+    cursor = 0
+
+    def _peek() -> tuple[str, str] | None:
+        return tokens[cursor] if cursor < len(tokens) else None
+
+    def _parse_or() -> bool | None:
+        nonlocal cursor
+        val = _parse_and()
+        while (tok := _peek()) is not None and tok == ("OP", "||"):
+            cursor += 1
+            rhs = _parse_and()
+            val = _kleene_or(val, rhs)
+        return val
+
+    def _parse_and() -> bool | None:
+        nonlocal cursor
+        val = _parse_unary()
+        while (tok := _peek()) is not None and tok == ("OP", "&&"):
+            cursor += 1
+            rhs = _parse_unary()
+            val = _kleene_and(val, rhs)
+        return val
+
+    def _parse_unary() -> bool | None:
+        nonlocal cursor
+        tok = _peek()
+        if tok == ("OP", "!"):
+            cursor += 1
+            return _kleene_not(_parse_unary())
+        return _parse_cmp()
+
+    def _parse_cmp() -> bool | None:
+        nonlocal cursor
+        lhs_val, lhs_is_num = _parse_atom()
+        tok = _peek()
+        if tok is not None and tok[0] == "OP" and tok[1] in ("==", "!=", "<", ">", "<=", ">="):
+            cursor += 1
+            _rhs_val, _rhs_is_num = _parse_atom()
+            # Conservatively treat numeric/version comparisons (e.g. __GNUC__ >= 10) as unknown
+            return None
+        _ = lhs_is_num
+        return lhs_val
+
+    def _parse_atom() -> tuple[bool | None, bool]:
+        nonlocal cursor
+        tok = _peek()
+        if tok is None:
+            return None, False
+        if tok == ("OP", "("):
+            cursor += 1
+            inner = _parse_or()
+            if _peek() == ("OP", ")"):
+                cursor += 1
+            return inner, False
+        if tok[0] == "DEFINED":
+            cursor += 1
+            return _lookup_macro_truth(tok[1]), False
+        if tok[0] == "IDENT":
+            cursor += 1
+            return _lookup_macro_truth(tok[1]), False
+        if tok[0] == "NUM":
+            cursor += 1
+            num_s = tok[1].replace("'", "").rstrip("uUlL")
+            try:
+                return (int(num_s, 0) != 0), True
+            except ValueError:
+                return None, True
+        cursor += 1
+        return None, False
+
+    res = _parse_or()
+    if cursor != len(tokens):
+        return None
+    return res
+
+
+def scan_cpp_uncompiled_guards(
+    source: str,
+    rel_path: str,
+    changed_lines: set[int] | None = None,
+    *,
+    deleted_after_lines: set[int] | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[int, str, str]]]:
+    """Walk preprocessor stack in a C/C++ file.
+
+    Returns:
+      - dead_blocks: list of uncompiled branch dicts (relation = diff_inside | adjacent_in_file)
+      - dead_source_lines: list of (line_no, guard_cond, clean_line) for lines inside dead branches
+    """
+    logical = _splice_and_strip_cpp_comments(source)
+    # Stack frames: [branch_start, cond_label, branch_state, had_active, all_prior_dead, ignored]
+    stack: list[list[Any]] = []
+    dead_blocks: list[dict[str, Any]] = []
+    dead_source_lines: list[tuple[int, str, str]] = []
+    chg = changed_lines or set()
+    del_after = deleted_after_lines or set()
+
+    def _enclosing_dead_cond(depth_limit: int | None = None) -> str | None:
+        frames = stack if depth_limit is None else stack[:depth_limit]
+        for frame in frames:
+            if frame[2] == "dead" and not frame[5]:
+                return str(frame[1])
+        return None
+
+    def _close_frame_branch(frame: list[Any], end_line: int, outer_dead: bool) -> None:
+        if outer_dead or frame[5] or frame[2] != "dead":
+            return
+        start_ln = int(frame[0])
+        if end_line < start_ln:
+            end_line = start_ln
+        overlap = sorted(ln for ln in chg if start_ln <= ln <= end_line)
+        del_overlap = sorted(ln for ln in del_after if start_ln <= ln < end_line)
+        reported = sorted(set(overlap) | set(del_overlap))
+        dead_blocks.append(
+            {
+                "file": rel_path,
+                "start_line": start_ln,
+                "end_line": end_line,
+                "condition": _sanitize_single_line(str(frame[1]), limit=120),
+                "relation": "diff_inside" if reported else "adjacent_in_file",
+                "changed_lines": reported[:10],
+            }
+        )
+
+    last_line = 0
+    for start_ln, end_ln, _raw_line, clean_line in logical:
+        last_line = max(last_line, end_ln)
+        m = _PP_DIRECTIVE_RE.match(clean_line)
+        if m:
+            directive = m.group(1)
+            expr = m.group(2).strip()
+            if directive in ("if", "ifdef", "ifndef"):
+                ignored = _is_ignored_guard(directive, expr, rel_path=rel_path, line_no=start_ln)
+                val = None if ignored else _eval_pp_condition(directive, expr)
+                state = "active" if val is True else ("dead" if val is False else "unknown")
+                cond_label = f"#{directive} {expr}".strip()
+                stack.append(
+                    [
+                        start_ln,
+                        cond_label,
+                        state,
+                        val is True,
+                        val is False,
+                        ignored,
+                    ]
+                )
+            elif directive in ("elif", "elifdef", "elifndef"):
+                if stack:
+                    outer_dead = _enclosing_dead_cond(len(stack) - 1) is not None
+                    frame = stack[-1]
+                    _close_frame_branch(frame, max(frame[0], start_ln - 1), outer_dead)
+                    branch_ignored = _is_ignored_guard(
+                        directive, expr, rel_path=rel_path, line_no=start_ln
+                    )
+                    if frame[3]:
+                        state = "dead"
+                        val = False
+                    else:
+                        val = None if branch_ignored else _eval_pp_condition(directive, expr)
+                        state = "active" if val is True else ("dead" if val is False else "unknown")
+                    frame[0] = start_ln
+                    frame[1] = f"#{directive} {expr}".strip()
+                    frame[2] = state
+                    frame[3] = bool(frame[3]) or (val is True)
+                    frame[4] = bool(frame[4]) and (val is False)
+                    frame[5] = branch_ignored
+            elif directive == "else":
+                if stack:
+                    outer_dead = _enclosing_dead_cond(len(stack) - 1) is not None
+                    frame = stack[-1]
+                    _close_frame_branch(frame, max(frame[0], start_ln - 1), outer_dead)
+                    prior_cond = str(frame[1])
+                    if frame[3]:
+                        state = "dead"
+                    elif frame[4]:
+                        state = "active"
+                    else:
+                        state = "unknown"
+                    frame[0] = start_ln
+                    frame[1] = f"#else (of {prior_cond})"
+                    frame[2] = state
+                    frame[5] = False
+            elif directive == "endif":
+                if stack:
+                    outer_dead = _enclosing_dead_cond(len(stack) - 1) is not None
+                    frame = stack.pop()
+                    _close_frame_branch(frame, end_ln, outer_dead)
+            continue
+
+        dead_cond = _enclosing_dead_cond()
+        if dead_cond is not None and clean_line.strip():
+            dead_source_lines.append((start_ln, dead_cond, clean_line))
+
+    while stack:
+        outer_dead = _enclosing_dead_cond(len(stack) - 1) is not None
+        frame = stack.pop()
+        _close_frame_branch(frame, last_line, outer_dead)
+
+    return dead_blocks, dead_source_lines
+
+
+def _strip_cmake_comment(line: str) -> str:
+    """Strip unquoted CMake # comments from a single diff line."""
+    in_quote = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and in_quote and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            i += 1
+            continue
+        if ch == "#" and not in_quote:
+            return line[:i]
+        i += 1
+    return line
+
+
+def _extract_diff_changed_lines_map(
+    repo_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    files: Sequence[str],
+) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
+    if not files:
+        return {}, {}
+    try:
+        proc = run_git(
+            ["-c", "core.quotePath=false", "diff", "-U0", f"{base_sha}..{head_sha}", "--", *files],
+            cwd=repo_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, GitSyncError):
+        return {}, {}
+    if proc.returncode != 0 or not proc.stdout:
+        return {}, {}
+    changed: dict[str, set[int]] = {}
+    deleted_after: dict[str, set[int]] = {}
+    current_file: str | None = None
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            current_file = _normalize_repo_path(target)
+            continue
+        if current_file is None:
+            continue
+        m = _DIFF_HUNK_HDR_RE.match(raw_line)
+        if not m:
+            continue
+        start = int(m.group(1))
+        count = int(m.group(2)) if m.group(2) is not None else 1
+        if count <= 0:
+            if start > 0:
+                deleted_after.setdefault(current_file, set()).add(start)
+            continue
+        changed.setdefault(current_file, set()).update(range(start, start + count))
+    return changed, deleted_after
+
+
+def _git_show_text(repo_dir: Path, sha: str, rel_path: str) -> str | None:
+    try:
+        proc = run_git(
+            ["show", f"{sha}:{rel_path}"],
+            cwd=repo_dir,
+            timeout_s=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, GitSyncError):
+        return None
+    if proc.returncode != 0 or proc.stdout is None:
+        return None
+    if len(proc.stdout.encode("utf-8", errors="replace")) > MAX_IFDEF_FILE_BYTES:
+        return None
+    return proc.stdout
+
+
+def _scan_cmake_blast_radius(
+    repo_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    cmake_files: Sequence[str],
+) -> dict[str, Any]:
+    if not cmake_files:
+        return {}
+    try:
+        proc = run_git(
+            ["-c", "core.quotePath=false", "diff", "-U0", f"{base_sha}..{head_sha}", "--", *cmake_files],
+            cwd=repo_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, GitSyncError):
+        return {}
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+
+    added_flags: list[str] = []
+    seen_flags: set[str] = set()
+    config_triggers: list[str] = []
+    seen_triggers: set[str] = set()
+    cmakedefine_changes: list[str] = []
+    seen_cmakedefines: set[str] = set()
+
+    current_file = ""
+    for raw_line in proc.stdout.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            if target.startswith("b/"):
+                target = target[2:]
+            current_file = "" if target == "/dev/null" else _normalize_repo_path(target)
+            continue
+        if not current_file:
+            continue
+
+        if current_file.lower().endswith(".h.in"):
+            if (raw_line.startswith("+") and not raw_line.startswith("+++")) or (
+                raw_line.startswith("-") and not raw_line.startswith("---")
+            ):
+                cm = _CMAKEDEFINE_RE.match(raw_line[1:])
+                if cm:
+                    macro = cm.group(1)
+                    if macro not in seen_cmakedefines:
+                        seen_cmakedefines.add(macro)
+                        cmakedefine_changes.append(macro)
+            continue
+
+        if not raw_line.startswith("+") or raw_line.startswith("+++"):
+            continue
+        added_line = raw_line[1:]
+
+        # Strip CMake # comments BEFORE parsing flags/triggers to prevent comment/injection noise.
+        code_part = _strip_cmake_comment(added_line)
+        if not code_part.strip():
+            continue
+
+        for trig in _CMAKE_TRIGGER_TOKENS:
+            if trig in code_part and trig not in seen_triggers:
+                seen_triggers.add(trig)
+                config_triggers.append(trig)
+
+        for tok in re.split(r'[\s"\'();,]+', code_part):
+            if not tok:
+                continue
+            if _SAFE_COMPILER_FLAG_RE.fullmatch(tok) and tok not in seen_flags:
+                seen_flags.add(tok)
+                added_flags.append(tok)
+
+    if not added_flags and not config_triggers and not cmakedefine_changes:
+        return {}
+
+    categories_summary: list[dict[str, Any]] = []
+    files_by_category: dict[str, list[str]] = {}
+
+    for cat_name, macro_alt in _BLAST_RADIUS_CATEGORIES:
+        pattern = (
+            rf"^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif|elifdef|elifndef)"
+            rf"([^A-Za-z0-9_].*)?([^A-Za-z0-9_])({macro_alt})([^A-Za-z0-9_]|$)"
+        )
+        try:
+            gproc = run_git(
+                ["grep", "-n", "-E", pattern, head_sha, "--", "src/"],
+                cwd=repo_dir,
+                timeout_s=10.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired, GitSyncError):
+            continue
+        if gproc.returncode != 0 or not gproc.stdout:
+            continue
+        cat_files: list[str] = []
+        seen_cat_files: set[str] = set()
+        for gline in gproc.stdout.splitlines():
+            parsed = _parse_git_grep_line(gline, head_sha)
+            if parsed is None:
+                continue
+            mfile, _ln, _txt = parsed
+            if _is_vendored_path(mfile):
+                continue
+            if mfile not in seen_cat_files:
+                seen_cat_files.add(mfile)
+                cat_files.append(mfile)
+        if cat_files:
+            files_by_category[cat_name] = cat_files
+            categories_summary.append(
+                {
+                    "category": cat_name,
+                    "file_count": len(cat_files),
+                    "sample_files": cat_files[:3],
+                }
+            )
+
+    heuristic_leads: list[dict[str, Any]] = []
+    extra_semi_hit = next((f for f in added_flags if f in _EXTRA_SEMI_FLAGS), "")
+    if extra_semi_hit:
+        scan_queue: list[str] = []
+        seen_scan: set[str] = set()
+        for priority_cat in ("fuzz_alt", "usdt_tracing", "windows", "macos", "bsd", "optional_features"):
+            for fpath in files_by_category.get(priority_cat, ()):
+                if fpath not in seen_scan:
+                    seen_scan.add(fpath)
+                    scan_queue.append(fpath)
+                if len(scan_queue) >= MAX_BLAST_RADIUS_HEURISTIC_FILES:
+                    break
+            if len(scan_queue) >= MAX_BLAST_RADIUS_HEURISTIC_FILES:
+                break
+
+        for rel_file in scan_queue:
+            if len(heuristic_leads) >= MAX_BLAST_RADIUS_HEURISTIC_LEADS:
+                break
+            src_text = _git_show_text(repo_dir, head_sha, rel_file)
+            if not src_text:
+                continue
+            _blocks, dead_lines = scan_cpp_uncompiled_guards(src_text, rel_file)
+            for ln_no, guard_cond, raw_ln in dead_lines:
+                stripped = raw_ln.strip()
+                mm = _TRAILING_SEMI_MACRO_RE.match(stripped)
+                if not mm:
+                    continue
+                macro_name = mm.group(1)
+                if macro_name in _TRAILING_SEMI_EXCLUDED_MACROS:
+                    continue
+                is_top_level = not raw_ln[:1].isspace()
+                is_special = macro_name.startswith(_TRAILING_SEMI_SPECIAL_PREFIXES)
+                if not (is_top_level or is_special):
+                    continue
+                heuristic_leads.append(
+                    {
+                        "flag": extra_semi_hit,
+                        "file": rel_file,
+                        "line": ln_no,
+                        "guard": _sanitize_single_line(guard_cond, limit=100),
+                        "snippet": _sanitize_single_line(stripped, limit=100),
+                    }
+                )
+                if len(heuristic_leads) >= MAX_BLAST_RADIUS_HEURISTIC_LEADS:
+                    break
+
+    return {
+        "cmake_files": list(cmake_files[:10]),
+        "added_flags": added_flags[:20],
+        "config_triggers": config_triggers[:10],
+        "cmakedefine_changes": cmakedefine_changes[:15],
+        "uncompiled_guard_categories": categories_summary,
+        "heuristic_leads": heuristic_leads,
+    }
+
+
+def analyze_uncompiled_guards_and_cmake_blast_radius(
+    repo_path: Path | str,
+    base_sha: str,
+    head_sha: str,
+) -> dict[str, Any]:
+    """Run Mode A (changed-file #ifdef walker) and Mode B (CMake blast-radius scan).
+
+    Runs independently of has_prod_cpp_changes so CMake-only and fuzz/test-only PRs are covered.
+    """
+    empty: dict[str, Any] = {"uncompiled_guards": [], "cmake_blast_radius": {}}
+    if not repo_path:
+        return empty
+    repo_dir = Path(repo_path)
+    if not repo_dir.is_dir() or not (repo_dir / ".git").exists():
+        return empty
+    b_sha = str(base_sha or "").strip()
+    h_sha = str(head_sha or "").strip()
+    if (
+        not b_sha
+        or not h_sha
+        or b_sha == h_sha
+        or b_sha.startswith("-")
+        or h_sha.startswith("-")
+        or any(ch.isspace() for ch in b_sha)
+        or any(ch.isspace() for ch in h_sha)
+    ):
+        return empty
+
+    try:
+        name_proc = run_git(
+            ["-c", "core.quotePath=false", "diff", "--name-only", f"{b_sha}..{h_sha}"],
+            cwd=repo_dir,
+            timeout_s=30.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, GitSyncError):
+        return empty
+    if name_proc.returncode != 0 or not name_proc.stdout:
+        return empty
+
+    changed_files = [
+        _normalize_repo_path(line)
+        for line in name_proc.stdout.splitlines()
+        if _normalize_repo_path(line)
+    ]
+    if not changed_files:
+        return empty
+
+    relevant = any(
+        p.startswith(("src/", "test/")) or _is_cmake_build_file(p)
+        for p in changed_files
+    )
+    if not relevant:
+        return empty
+
+    # Mode A: changed C/C++ files under src/ or test/ (excluding vendored subtrees, <= 30 files)
+    cpp_targets = [
+        p
+        for p in changed_files
+        if p.startswith(("src/", "test/"))
+        and p.lower().endswith(_CPP_EXTENSIONS)
+        and not _is_vendored_path(p)
+    ][:MAX_IFDEF_SCAN_FILES]
+
+    all_guards: list[dict[str, Any]] = []
+    if cpp_targets:
+        changed_lines_map, deleted_after_map = _extract_diff_changed_lines_map(
+            repo_dir, b_sha, h_sha, cpp_targets
+        )
+        for rel_file in cpp_targets:
+            src_text = _git_show_text(repo_dir, h_sha, rel_file)
+            if not src_text:
+                continue
+            blocks, _dead_lines = scan_cpp_uncompiled_guards(
+                src_text,
+                rel_file,
+                changed_lines_map.get(rel_file, set()),
+                deleted_after_lines=deleted_after_map.get(rel_file, set()),
+            )
+            all_guards.extend(blocks)
+
+    all_guards.sort(
+        key=lambda g: (
+            0 if g.get("relation") == "diff_inside" else 1,
+            str(g.get("file") or ""),
+            int(g.get("start_line") or 0),
+        )
+    )
+
+    # Mode B: CMake warning-flag & build-config blast-radius scan
+    cmake_files = [p for p in changed_files if _is_cmake_build_file(p)]
+    blast_radius = _scan_cmake_blast_radius(repo_dir, b_sha, h_sha, cmake_files) if cmake_files else {}
+
+    return {
+        "uncompiled_guards": all_guards[:MAX_UNCOMPILED_GUARDS],
+        "cmake_blast_radius": blast_radius,
+    }

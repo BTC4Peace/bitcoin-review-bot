@@ -7965,6 +7965,115 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertTrue(res_many["ok"])
             self.assertEqual(seen_timeouts[2], 2700.0)
 
+    def test_extract_diff_warnings_cmake_all_files_werror_and_fuzz_build_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = root / "wt"
+            (wt / "src" / "test" / "fuzz").mkdir(parents=True)
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+            )
+
+            # 1. build_fuzz enables -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+            fuzz_cmd = build_fuzz_cmake_configure_cmd(wt, cfg.fuzz_build_dir, cfg)
+            self.assertIn("-DCMAKE_COMPILE_WARNING_AS_ERROR=ON", fuzz_cmd)
+
+            # 2. CMake PR captures warnings & -Werror errors across ALL in-tree files,
+            #    normalizes away worktree prefix, and rejects system/build/traversal paths
+            out = "\n".join(
+                [
+                    "/usr/include/stdio.h:10:5: warning: system header warn [-Wunused]",
+                    f"{cfg.build_dir}/src/bitcoin-build-config.h:3:1: warning: generated warn [-Wunused-macros]",
+                    f"{wt}/../escape.cpp:1:1: warning: outside worktree [-Wunused]",
+                    "../escape_rel.cpp:2:1: warning: relative traversal [-Wunused]",
+                    f"{wt}/src/test/fuzz/fuzz.cpp:44:18: error: extra ';' outside of a function [-Werror,-Wc++98-compat-extra-semi]",
+                    f"{wt}/src/net.cpp:120:5: warning: unused variable 'x' [-Wunused-variable]",
+                    f"{wt}/src/bad.cpp:10:1: error: use of undeclared identifier 'nope'",
+                ]
+            )
+            diags = extract_diff_warnings(out, ["CMakeLists.txt"], worktree_dir=wt)
+            self.assertEqual(
+                diags,
+                [
+                    "src/test/fuzz/fuzz.cpp:44:18: error: extra ';' outside of a function [-Werror,-Wc++98-compat-extra-semi]",
+                    "src/net.cpp:120:5: warning: unused variable 'x' [-Wunused-variable]",
+                ],
+            )
+
+            # Non-CMake PR captures only changed files (including -Werror errors)
+            diags_non_cmake = extract_diff_warnings(out, ["src/test/fuzz/fuzz.cpp"], worktree_dir=wt)
+            self.assertEqual(
+                diags_non_cmake,
+                [
+                    "src/test/fuzz/fuzz.cpp:44:18: error: extra ';' outside of a function [-Werror,-Wc++98-compat-extra-semi]",
+                ],
+            )
+
+            # Relative paths emitted from build_dir: ../wt/src/net.cpp resolves in-tree while
+            # relative generated build-dir headers (existing only in build_dir) are rejected.
+            (wt / "src" / "net.cpp").write_text("int x = 0;\n", encoding="utf-8")
+            (cfg.build_dir / "src").mkdir(parents=True, exist_ok=True)
+            (cfg.build_dir / "src" / "bitcoin-build-config.h").write_text("#define X 1\n", encoding="utf-8")
+            rel_out = (
+                "../wt/src/net.cpp:10:5: warning: real rel warn [-Wunused]\n"
+                "src/bitcoin-build-config.h:1:1: warning: gen header warn [-Wunused-macros]\n"
+            )
+            diags_rel = extract_diff_warnings(
+                rel_out,
+                ["CMakeLists.txt"],
+                worktree_dir=wt,
+                build_dir=cfg.build_dir,
+            )
+            self.assertEqual(diags_rel, ["src/net.cpp:10:5: warning: real rel warn [-Wunused]"])
+
+            # 3. _run_fuzz_build collects & merges diff_warnings across configure + build + OOM retry
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone"))
+            build_calls = 0
+
+            def fake_fuzz_build_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal build_calls
+                if list(cmd)[:2] == ["cmake", "--build"]:
+                    build_calls += 1
+                    if build_calls == 1:
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            f"{wt}/src/validation.cpp:10:5: warning: fuzz warn 1 [-Wunused]\n"
+                            "[OOM-GUARD] Terminated subprocess group\n",
+                            False,
+                            0.2,
+                        )
+                    return (
+                        0,
+                        f"{wt}/src/validation.cpp:20:5: warning: fuzz warn 2 [-Wsign-compare]\n",
+                        False,
+                        0.2,
+                    )
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fuzz_build_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                fb_res, fb_to = runner._run_fuzz_build(
+                    wt,
+                    deadline=time.monotonic() + 300.0,
+                    changed_files=["src/validation.cpp"],
+                )
+            self.assertFalse(fb_to)
+            self.assertTrue(fb_res["ok"])
+            self.assertEqual(
+                fb_res["diff_warnings"],
+                [
+                    "src/validation.cpp:10:5: warning: fuzz warn 1 [-Wunused]",
+                    "src/validation.cpp:20:5: warning: fuzz warn 2 [-Wsign-compare]",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

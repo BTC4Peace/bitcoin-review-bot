@@ -338,7 +338,7 @@ class AuditWorkerConfig:
     timeout_s: float = 120.0
     health_timeout_s: float = 10.0
     fail_open: bool = False
-    max_static_bytes: int = 24_000
+    max_static_bytes: int = 28_000
     max_rag_bytes: int = 16_000
     rag_top_k: int = 5
     suites: tuple[str, ...] = ("static", "rag")
@@ -1386,7 +1386,7 @@ def load_config(path: Path) -> BotConfig:
             "audit_worker.fail_open",
         )
         max_static_bytes = _as_positive_int(
-            aw_tbl.get("max_static_bytes", 24_000),
+            aw_tbl.get("max_static_bytes", 28_000),
             "audit_worker.max_static_bytes",
         )
         max_rag_bytes = _as_positive_int(

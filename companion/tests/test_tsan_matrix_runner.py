@@ -1373,6 +1373,71 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertTrue(qt_tmpdir.name.endswith("_nw"))
             self.assertFalse(qt_tmpdir.exists())
 
+    def test_gcc_compile_keeps_non_werror_and_extracts_diff_warnings_across_retry(self) -> None:
+        from bitcoin_audit_worker.proc_utils import OOM_GUARD_RETURN_CODE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = root / "wt"
+            (wt / "src").mkdir(parents=True)
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                nowallet_build_dir=root / "build-nowallet",
+                gcc_build_dir=root / "build-gcc",
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+            )
+
+            # GCC builder intentionally stays non--Werror to avoid Debian GCC 14 false positives
+            gcc_cmd = build_gcc_cmake_configure_cmd(wt, cfg.gcc_build_dir, cfg)
+            self.assertFalse(any("CMAKE_COMPILE_WARNING_AS_ERROR" in arg for arg in gcc_cmd))
+
+            calls = 0
+
+            def fake_gcc_oom_then_ok(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True):
+                nonlocal calls
+                if list(cmd)[:2] == ["cmake", "--build"]:
+                    calls += 1
+                    if calls == 1:
+                        return (
+                            OOM_GUARD_RETURN_CODE,
+                            f"{wt}/src/net.cpp:50:9: warning: duplicated branch [-Wduplicated-branches]\n"
+                            "[OOM-GUARD] Terminated subprocess group\n",
+                            False,
+                            0.2,
+                        )
+                    return (
+                        0,
+                        f"{wt}/src/net.cpp:62:9: warning: logical 'or' of equal expressions [-Wlogical-op]\n"
+                        "/usr/include/c++/14/bits/stl_algo.h:10:1: warning: system warn [-Wmaybe-uninitialized]\n",
+                        False,
+                        0.2,
+                    )
+                return 0, "", False, 0.1
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_gcc_oom_then_ok),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._query_ccache_hit_rate", return_value="85.0%"),
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "")),
+            ):
+                gc_res, gc_to = run_gcc_compile(
+                    wt,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                    changed_files=["CMakeLists.txt"],
+                )
+            self.assertFalse(gc_to)
+            self.assertTrue(gc_res["ok"])
+            self.assertEqual(
+                gc_res["diff_warnings"],
+                [
+                    "src/net.cpp:50:9: warning: duplicated branch [-Wduplicated-branches]",
+                    "src/net.cpp:62:9: warning: logical 'or' of equal expressions [-Wlogical-op]",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

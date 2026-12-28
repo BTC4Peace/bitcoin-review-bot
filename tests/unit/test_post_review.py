@@ -1828,6 +1828,46 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("source=active_breaker", user_xml)
         self.assertIn("differential=True", user_xml)
 
+    def test_post_review_sums_multi_block_diff_warnings_and_tracks_alt_macro_diagnostics(self) -> None:
+        from bitcoin_review_bot.post_review import _WORKER_LOG_ANOMALY_RE
+
+        dyn = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            elapsed_s=60.0,
+            summary_line="build 1 warn, alt-macro 2 new, fuzz-build 2 warn, gcc ok (3 warn) in 60.0s",
+            markdown=(
+                "- **Build**: `PASS` (targets=all; elapsed=20.0s)\n"
+                "  - Diff compiler warnings (1):\n"
+                "    - `src/a.cpp:1: warning: primary`\n"
+                "  - **Alternate-macro probes** (advisory): `PASS` (3 probe(s), 10.0s)\n"
+                "    - Alternate-macro new diagnostics (2):\n"
+                "      - [afl_persistent] `src/test/fuzz/fuzz.cpp`: `warn1`\n"
+                "      - [no_zmq] `src/init.cpp`: `warn2`\n"
+                "- **Fuzz Build**: `PASS` (10.0s)\n"
+                "  - Diff compiler warnings (2):\n"
+                "    - `src/b.cpp:2: warning: fuzz1`\n"
+                "    - `src/b.cpp:3: warning: fuzz2`\n"
+                "- **gcc_compile**: `PASS` (20.0s)\n"
+                "  - Diff compiler warnings (3):\n"
+                "    - `src/c.cpp:4: warning: gcc1`\n"
+                "    - `src/c.cpp:5: warning: gcc2`\n"
+                "    - `src/c.cpp:6: warning: gcc3`\n"
+            ),
+            worker_log_summary="2026-12-28 [INFO] bitcoin_audit_worker.dynamic: [job x] alt_macro_probes -> OK (10.0s; 3 probe(s), 2 new diag(s), 1 pre-existing)",
+        )
+        pipe = PipelineResult(
+            pr_number=315,
+            dynamic_result=dyn,
+            final_markdown="> **Risk:** Medium | **Triage:** `help-wanted`\n\nTriage: help-wanted\n",
+            help_wanted=True,
+        )
+        metrics = _extract_run_metrics(pipe)
+        self.assertEqual(metrics["dynamic"]["diff_warnings_count"], 6)
+        self.assertEqual(metrics["dynamic"]["alt_macro_new_diagnostics_count"], 2)
+        self.assertIsNone(_WORKER_LOG_ANOMALY_RE.search(dyn.worker_log_summary))
+
 
 if __name__ == "__main__":
     unittest.main()

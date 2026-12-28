@@ -32,6 +32,10 @@ The `bitcoin-audit-worker` container image installs and uses the following upstr
 - **Repository:** https://valgrind.org/
 - **License:** GPL-2.0-or-later
 
+## SystemTap SDT Headers (`systemtap-sdt-dev`)
+- **Repository:** https://sourceware.org/systemtap/
+- **License:** Public Domain (`sys/sdt.h` headers); SystemTap project GPL-2.0-or-later
+
 ## `tree-sitter` & `tree-sitter-cpp`
 - **Repository:** https://github.com/tree-sitter/tree-sitter-cpp
 - **License:** MIT License

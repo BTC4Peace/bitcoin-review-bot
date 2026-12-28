@@ -259,7 +259,7 @@ export function renderBotConfigToml(
           `timeout_s = ${Math.max(10, Number(store.workerTimeoutS) || 120).toFixed(1)}`,
           'health_timeout_s = 10.0',
           `fail_open = ${store.workerFailOpen ? 'true' : 'false'}`,
-          'max_static_bytes = 24000',
+          'max_static_bytes = 28000',
           'max_rag_bytes = 16000',
           'rag_top_k = 5',
           'suites = ["static", "rag"]',
