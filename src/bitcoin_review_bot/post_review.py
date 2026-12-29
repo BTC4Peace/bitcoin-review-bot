@@ -39,6 +39,7 @@ from bitcoin_review_bot.prompt import (
     _DYNAMIC_CALLOUT_LINE_RE,
     _TRIAGE_RE,
     _VERDICT_RISK_LINE_RE,
+    strip_since_previous_review_addressed,
 )
 from bitcoin_review_bot.repro_verify import collect_security_hold_reasons
 from bitcoin_review_bot.version import format_build_info
@@ -511,15 +512,19 @@ def run_deterministic_review_checks(
                 + "."
             )
 
-        # 3. Triage line & [Bug] + Triage: routine mismatch (outside <details>)
-        triage_matches = _TRIAGE_RE.findall(body_outside_details)
+        # 3. Triage line & [Bug] + Triage: routine mismatch (outside <details> and code fences)
+        visible_prose = strip_code_fences(body_outside_details)
+        triage_matches = _TRIAGE_RE.findall(visible_prose)
         if not triage_matches:
             findings.append(
                 "Missing explicit standalone `Triage: routine` or `Triage: help-wanted` line outside `<details>`."
             )
         else:
             triage_val = triage_matches[-1].lower()
-            if triage_val == "routine" and _BUG_TAG_RE.search(body_outside_details):
+            active_prose = strip_code_fences(
+                strip_since_previous_review_addressed(body_outside_details)
+            )
+            if triage_val == "routine" and _BUG_TAG_RE.search(active_prose):
                 findings.append(
                     "Severity mismatch: `[Bug]` finding outside `<details>` paired with `Triage: routine` (expected `Triage: help-wanted`)."
                 )

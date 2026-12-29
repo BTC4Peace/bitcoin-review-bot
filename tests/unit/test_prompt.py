@@ -51,6 +51,7 @@ from bitcoin_review_bot.prompt import (
     sanitize_markdown,
     strip_leading_review_preamble,
     strip_provenance_tags,
+    strip_since_previous_review_addressed,
 )
 
 
@@ -981,6 +982,321 @@ class PromptTests(unittest.TestCase):
 
         cleaned = sanitize_markdown("Checked `&lt;already_tested_findings>` against `&lt;repro_verification>`.")
         self.assertEqual(cleaned, "Checked `<already_tested_findings>` against `<repro_verification>`.")
+
+    def test_strip_since_previous_review_addressed_and_detect_help_wanted(self) -> None:
+        # 1. No Triage line + `[Bug]` ONLY inside `## Since Previous Review` -> `Addressed` => False
+        for variant_name, delta_block in (
+            (
+                "inline_bullet",
+                "- **Addressed:** Fixed prior `[Bug]` in `src/validation.cpp:10`.\n"
+                "- **Still Open:** None.\n"
+                "- **New in Latest Push:** None.\n",
+            ),
+            (
+                "nested_bullets",
+                "- **Addressed:**\n"
+                "  - **`[Bug]`** Prior crash fixed.\n"
+                "  - **`[Bug]`** Second prior bug fixed.\n"
+                "- **Still Open:** None.\n"
+                "- **New in Latest Push:** None.\n",
+            ),
+            (
+                "nested_with_blank_line",
+                "- **Addressed:**\n\n"
+                "  - **`[Bug]`** Prior crash fixed.\n\n"
+                "- **Still Open:** None.\n",
+            ),
+            (
+                "subheading",
+                "### Addressed\n"
+                "- **`[Bug]`** Prior crash fixed.\n\n"
+                "### Still Open\n"
+                "None.\n",
+            ),
+            (
+                "subheading_with_nested_h4",
+                "### Addressed (1)\n"
+                "#### Details\n"
+                "- **`[Bug]`** Prior crash fixed.\n\n"
+                "### New in Latest Push\n"
+                "None.\n",
+            ),
+            (
+                "standalone_label_block",
+                "**Addressed:**\n"
+                "- **`[Bug]`** Prior crash fixed.\n\n"
+                "**Still Open:**\n"
+                "- None.\n",
+            ),
+            (
+                "standalone_label_inline",
+                "**Addressed:** Prior `[Bug]` fixed\n"
+                "across a wrapped continuation line.\n"
+                "**Still Open:** None.\n",
+            ),
+            (
+                "addressed_items_and_dash_variants",
+                "- **Addressed items:** Fixed prior `[Bug]` A.\n"
+                "- **Addressed (2 items):** Fixed prior `[Bug]` B.\n"
+                "- **Addressed** — Fixed prior `[Bug]` C.\n"
+                "- **Addressed** - Fixed prior `[Bug]` D.\n"
+                "- **Still Open:** None.\n",
+            ),
+            (
+                "bold_finding_title_with_colon_inside_addressed",
+                "### Addressed\n"
+                "- **Null dereference (`src/validation.cpp:10`):** Fixed prior `[Bug]`.\n"
+                "- **Regression:** Fixed prior `[Bug]` regression.\n\n"
+                "### Still Open\n"
+                "None.\n",
+            ),
+            (
+                "indented_code_fence_inside_addressed_list",
+                "- **Addressed:**\n"
+                "  - Fixed `[Bug]` A:\n"
+                "    ```cpp\n"
+                "    if (ok) return;\n"
+                "    ```\n"
+                "  - Fixed `[Bug]` B.\n"
+                "- **Still Open:** None.\n",
+            ),
+            (
+                "loose_list_under_standalone_addressed",
+                "**Addressed:**\n\n"
+                "- **`[Bug]`** Fixed A.\n\n"
+                "- **`[Bug]`** Fixed B.\n\n"
+                "**Still Open:** None.\n",
+            ),
+            (
+                "prose_followed_immediately_by_hr",
+                "### Addressed\n"
+                "Fixed prior `[Bug]`.\n"
+                "---\n",
+            ),
+            (
+                "crlf_and_tab_indented_nested",
+                "- **Addressed:**\r\n"
+                "\t- **`[Bug]`** Fixed.\r\n"
+                "- **Still Open:** None.\r\n",
+            ),
+        ):
+            review = f"## Since Previous Review\n{delta_block}\n## Summary\n- All clean.\n"
+            self.assertFalse(
+                detect_help_wanted(review),
+                f"{variant_name}: expected detect_help_wanted=False for Addressed-only [Bug]",
+            )
+
+        # Setext H2 heading for `Since Previous Review` itself also works
+        setext_delta_clean = (
+            "Since Previous Review\n"
+            "---------------------\n"
+            "- **Addressed:** Fixed prior `[Bug]`.\n"
+            "- **Still Open:** None.\n"
+        )
+        self.assertFalse(detect_help_wanted(setext_delta_clean))
+
+        # 2. No Triage line + `[Bug]` in `Still Open`, `New in Latest Push`, `Not Addressed`,
+        #    a subsequent `## Summary`, or `- **Addressed:**` outside `## Since Previous Review` => True
+        for variant_name, review in (
+            (
+                "still_open_inline",
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed `[Bug]` A.\n"
+                "- **Still Open:** `[Bug]` B remains.\n"
+                "- **New in Latest Push:** None.\n",
+            ),
+            (
+                "still_open_nested",
+                "## Since Previous Review\n"
+                "- **Addressed:**\n"
+                "  - **`[Bug]`** Fixed A.\n"
+                "- **Still Open:**\n"
+                "  - **`[Bug]`** Open B.\n",
+            ),
+            (
+                "still_open_nested_addressed_subbullet",
+                "## Since Previous Review\n"
+                "- **Still Open:**\n"
+                "  - **Addressed:** partially, `[Bug]` still reproduces.\n",
+            ),
+            (
+                "new_in_latest_push_inline",
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed `[Bug]` A.\n"
+                "- **Still Open:** None.\n"
+                "- **New in Latest Push:** Introduced `[Bug]` C.\n",
+            ),
+            (
+                "new_in_latest_push_nested",
+                "## Since Previous Review\n"
+                "- **Addressed:** None.\n"
+                "- **New in Latest Push:**\n"
+                "  - **`[Bug]`** New C.\n",
+            ),
+            (
+                "subheading_still_open",
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Fixed A.\n"
+                "### Still Open\n"
+                "- **`[Bug]`** Open B.\n",
+            ),
+            (
+                "subheading_not_addressed",
+                "## Since Previous Review\n"
+                "### Not Addressed\n"
+                "- **`[Bug]`** Still open.\n",
+            ),
+            (
+                "mixed_subheading_and_bold_label",
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Fixed A.\n\n"
+                "**Still Open:**\n"
+                "- **`[Bug]`** Open B.\n",
+            ),
+            (
+                "nonstandard_sibling_labels_terminate_addressed",
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Fixed A.\n\n"
+                "**Partially Addressed:**\n"
+                "- **`[Bug]`** Still broken B.\n",
+            ),
+            (
+                "unlisted_standalone_bold_header_terminates_label_block",
+                "## Since Previous Review\n"
+                "**Addressed:**\n"
+                "- **`[Bug]`** Fixed A.\n"
+                "**Follow-up Needed:**\n"
+                "- **`[Bug]`** Active bug B.\n",
+            ),
+            (
+                "bullet_partially_addressed_after_label_block",
+                "## Since Previous Review\n"
+                "**Addressed:**\n"
+                "- **`[Bug]`** Fixed A.\n\n"
+                "- **Partially Addressed:** **`[Bug]`** Still broken B.\n",
+            ),
+            (
+                "none_then_blank_then_bullet_in_label_block",
+                "## Since Previous Review\n"
+                "**Addressed:**\n"
+                "None.\n\n"
+                "- **`[Bug]`** Active uncategorized bug.\n",
+            ),
+            (
+                "unindented_fence_after_addressed_list_preserves_following_bug",
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed prior `[Bug]`:\n"
+                "```cpp\n"
+                "if (x > 0) return;\n"
+                "```\n"
+                "**`[Bug]`** Active crash immediately after code fence.\n",
+            ),
+            (
+                "unindented_fence_after_label_block_preserves_following_bug",
+                "## Since Previous Review\n"
+                "**Addressed:**\n"
+                "- Fixed prior `[Bug]`.\n"
+                "```cpp\n"
+                "foo();\n"
+                "```\n"
+                "**`[Bug]`** Active crash immediately after code fence.\n",
+            ),
+            (
+                "setext_h1_exits_addressed_heading",
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Fixed A.\n\n"
+                "Summary\n"
+                "=======\n"
+                "- **`[Bug]`** Active bug in Setext H1 section.\n",
+            ),
+            (
+                "setext_h2_exits_since_previous_review",
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed A.\n\n"
+                "Summary\n"
+                "-------\n"
+                "- **Addressed:** `[Bug]` Active bug inside Setext H2 Summary.\n",
+            ),
+            (
+                "bug_in_following_summary",
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed `[Bug]` A.\n\n"
+                "## Summary\n"
+                "- **`[Bug]`** Real bug in summary.\n",
+            ),
+            (
+                "addressed_outside_delta_section",
+                "## Summary\n"
+                "- **Addressed:** `[Bug]` outside Since Previous Review.\n",
+            ),
+            (
+                "unindented_paragraph_after_blank_in_list_mode",
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed prior `[Bug]`.\n\n"
+                "**`[Bug]`** Active unheaded finding after blank line.\n",
+            ),
+            (
+                "thematic_break_terminates_addressed_subheading",
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Fixed prior bug.\n\n"
+                "---\n"
+                "- **`[Bug]`** Active finding after horizontal rule.\n",
+            ),
+        ):
+            self.assertTrue(
+                detect_help_wanted(review),
+                f"{variant_name}: expected detect_help_wanted=True",
+            )
+
+        # 3. Direct helper edge cases: empty string, Triage preservation, direct fenced-code awareness
+        self.assertEqual(strip_since_previous_review_addressed(""), "")
+        direct_triage = (
+            "## Since Previous Review\n"
+            "### Addressed\n"
+            "- **`[Bug]`** Fixed.\n"
+            "Triage: routine\n"
+        )
+        stripped_triage = strip_since_previous_review_addressed(direct_triage)
+        self.assertIn("Triage: routine", stripped_triage)
+        self.assertNotIn("[Bug]", stripped_triage)
+
+        direct_fenced = (
+            "```md\n"
+            "## Since Previous Review\n"
+            "```\n"
+            "- **Addressed:** `[Bug]` must stay because fenced heading did not enter delta section.\n"
+        )
+        self.assertIn("[Bug]", strip_since_previous_review_addressed(direct_fenced))
+
+        direct_fence_after_label_block = (
+            "## Since Previous Review\n"
+            "**Addressed:**\n"
+            "- Fixed `[Bug]` A.\n\n"
+            "```text\n"
+            "preserved fence content\n"
+            "```\n"
+        )
+        self.assertIn(
+            "preserved fence content",
+            strip_since_previous_review_addressed(direct_fence_after_label_block),
+        )
+
+        direct_bq_fence = (
+            "## Since Previous Review\n"
+            "- **Addressed:** Fixed `[Bug]` A.\n"
+            "> ```text\n"
+            "> preserved quote fence\n"
+            "> ```\n"
+        )
+        self.assertIn(
+            "preserved quote fence",
+            strip_since_previous_review_addressed(direct_bq_fence),
+        )
 
 
 if __name__ == "__main__":

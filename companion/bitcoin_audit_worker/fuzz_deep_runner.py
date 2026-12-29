@@ -6,6 +6,7 @@ import base64
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -66,6 +67,7 @@ NONDET_REPLAY_TIMEOUT_S = 120.0
 NONDET_STAGE_B_SPEED_FACTOR = 6.0
 NONDET_COV_SPEED_FACTOR = 15.0
 _LLVM_COV_EXPORT_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S = 300.0
 _SAFE_FUZZ_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _EVAL_TARGET_RE = _SAFE_FUZZ_TARGET_RE
 _EVAL_CRASH_MARKER_RE = re.compile(
@@ -2486,6 +2488,36 @@ def _count_covered_lines_in_files(
     return total_hits, has_file_table
 
 
+def _effective_fuzz_coverage_timeouts(config: Any) -> tuple[float, float, float]:
+    """Return (target_timeout_s, per_target_helper_timeout_s, merged_helper_timeout_s).
+
+    Per-target replay honors `config.fuzz_coverage_target_timeout_s` (default 300.0s),
+    while `llvm-profdata` / `llvm-cov` helper timeouts scale upward via
+    `max(1.0, target_timeout_s / 300.0)` so sub-1x scale never shrinks helper budgets.
+    """
+    raw = getattr(
+        config,
+        "fuzz_coverage_target_timeout_s",
+        DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S,
+    )
+    if isinstance(raw, bool):
+        parsed = DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S
+    else:
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            parsed = DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        parsed = DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S
+    target_timeout_s = max(1.0, parsed)
+    helper_scale = max(1.0, target_timeout_s / DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S)
+    return (
+        target_timeout_s,
+        round(30.0 * helper_scale, 1),
+        round(60.0 * helper_scale, 1),
+    )
+
+
 def run_fuzz_coverage(
     worktree_dir: Path,
     targets: Sequence[str],
@@ -2688,6 +2720,9 @@ def run_fuzz_coverage(
         profraw_files: list[Path] = []
         any_timeout = False
 
+        target_timeout_s, per_target_helper_timeout_s, merged_helper_timeout_s = (
+            _effective_fuzz_coverage_timeouts(config)
+        )
         cov_workers = min(max(1, int(getattr(config, "fuzz_jobs", 1))), len(valid_targets))
         cov_stop = threading.Event()
 
@@ -2733,18 +2768,24 @@ def run_fuzz_coverage(
             t_env = dict(env)
             t_env["FUZZ"] = target
             t_env["LLVM_PROFILE_FILE"] = str(profraw)
+            target_cap_s = min(target_timeout_s, max(1.0, rem))
             try:
                 f_rc, f_out, t_to, f_elapsed = _exec_subproc(
                     [str(cov_fuzz_bin), *corpus_dirs],
                     cwd=worktree_dir,
                     env=t_env,
-                    timeout_s=min(300.0, max(1.0, rem)),
+                    timeout_s=target_cap_s,
                 )
             except OSError:
                 cov_stop.set()
                 return target, [], False, True, 0.0, False, False
             if t_to:
-                logger.warning("[job %s] fuzz_coverage target %s timed out; continuing with remaining targets", job_tag, target)
+                logger.warning(
+                    "[job %s] fuzz_coverage target %s timed out (cap=%.0fs); continuing with remaining targets",
+                    job_tag,
+                    target,
+                    target_cap_s,
+                )
                 if deadline - time.monotonic() <= 5.0:
                     cov_stop.set()
                 return target, [], True, False, round(float(f_elapsed), 2), False, False
@@ -2786,7 +2827,7 @@ def run_fuzz_coverage(
                     ["llvm-profdata", "merge", "-sparse", *[str(p) for p in t_profraws], "-o", str(t_profdata)],
                     cwd=worktree_dir,
                     env=env,
-                    timeout_s=min(30.0, max(1.0, rem_t)),
+                    timeout_s=min(per_target_helper_timeout_s, max(1.0, rem_t)),
                 )
             except OSError:
                 return target, None
@@ -2808,7 +2849,7 @@ def run_fuzz_coverage(
                     ],
                     cwd=worktree_dir,
                     env=env,
-                    timeout_s=min(30.0, max(1.0, rem_t)),
+                    timeout_s=min(per_target_helper_timeout_s, max(1.0, rem_t)),
                     max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
                 )
             except OSError:
@@ -2951,7 +2992,7 @@ def run_fuzz_coverage(
                 ["llvm-profdata", "merge", "-sparse", *[str(p) for p in profraw_files], "-o", str(merged_profdata)],
                 cwd=worktree_dir,
                 env=env,
-                timeout_s=min(60.0, max(1.0, rem)),
+                timeout_s=min(merged_helper_timeout_s, max(1.0, rem)),
             )
         except OSError as exc:
             logger.warning("[job %s] fuzz_coverage aborted: llvm-profdata unavailable or failed to launch: %s", job_tag, exc)
@@ -3008,7 +3049,7 @@ def run_fuzz_coverage(
                 export_cmd,
                 cwd=worktree_dir,
                 env=env,
-                timeout_s=min(60.0, max(1.0, rem)),
+                timeout_s=min(merged_helper_timeout_s, max(1.0, rem)),
                 max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
             )
             if export_sources and not e_to and e_rc != 0:
@@ -3019,7 +3060,7 @@ def run_fuzz_coverage(
                         base_export_cmd,
                         cwd=worktree_dir,
                         env=env,
-                        timeout_s=min(60.0, max(1.0, rem_fb)),
+                        timeout_s=min(merged_helper_timeout_s, max(1.0, rem_fb)),
                         max_capture_bytes=_LLVM_COV_EXPORT_MAX_BYTES,
                     )
         except OSError as exc:

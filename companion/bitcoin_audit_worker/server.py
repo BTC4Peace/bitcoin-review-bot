@@ -336,6 +336,7 @@ class WorkerConfig:
             alt_macro_probe_timeout_s=round(300.0 * scale, 1),
             compile_matrix_timeout_s=round(600.0 * scale, 1),
             valgrind_timeout_s=round(900.0 * scale, 1),
+            fuzz_coverage_target_timeout_s=round(300.0 * scale, 1),
             mutation_timeout_s=round(1200.0 * scale, 1),
             mutation_mutant_timeout_s=round(90.0 * scale, 1),
             bench_sanity_timeout_s=round(600.0 * scale, 1),

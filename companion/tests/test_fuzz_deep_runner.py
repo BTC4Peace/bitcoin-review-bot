@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from bitcoin_audit_worker.dynamic_runner import DynamicConfig
@@ -3548,6 +3549,176 @@ class TestFuzzDeepRunner(unittest.TestCase):
                 )
             self.assertEqual(ev_err_res["status"], "failed")
             self.assertFalse(expected_ev_err_tmp.exists())
+
+    def test_fuzz_coverage_scales_per_target_and_helper_timeouts_keeping_1000_seeds(self) -> None:
+        from types import SimpleNamespace
+
+        from bitcoin_audit_worker.fuzz_deep_runner import (
+            MAX_INLINE_CORPUS_SEEDS,
+            MAX_INLINE_DISCOVERED_SEEDS,
+            _effective_fuzz_coverage_timeouts,
+        )
+
+        # Invariants: default is 300.0s and 1000 inline seeds remain intact
+        self.assertEqual(DynamicConfig().fuzz_coverage_target_timeout_s, 300.0)
+        self.assertEqual(MAX_INLINE_CORPUS_SEEDS, 1000)
+        self.assertEqual(MAX_INLINE_DISCOVERED_SEEDS, 1000)
+
+        # Invalid/missing fuzz_coverage_target_timeout_s (including bool) falls back cleanly to (300.0, 30.0, 60.0)
+        for bad_val in (None, True, False, 0.0, -10.0, float("nan"), float("inf"), "bad"):
+            self.assertEqual(
+                _effective_fuzz_coverage_timeouts(SimpleNamespace(fuzz_coverage_target_timeout_s=bad_val)),
+                (300.0, 30.0, 60.0),
+                msg=f"bad_val={bad_val!r}",
+            )
+        self.assertEqual(_effective_fuzz_coverage_timeouts(SimpleNamespace()), (300.0, 30.0, 60.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            src_file = wt / "src" / "txmempool.cpp"
+            src_file.parent.mkdir(parents=True, exist_ok=True)
+            src_file.write_text("int f() {\n    return 1;\n}\n", encoding="utf-8")
+
+            corpora_dir = root / "fuzz_corpora"
+            seed_dir = corpora_dir / "fuzz_corpora" / "tx_pool"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            (corpora_dir / "fuzz_dicts").mkdir(parents=True, exist_ok=True)
+            # Create >1000 seeds to prove all 1000 inline seeds remain staged intact
+            for idx in range(1005):
+                (seed_dir / f"s{idx:04d}").write_bytes(b"a")
+
+            def _run_case(
+                target_timeout_s: float,
+                *,
+                deadline_offset_s: float = 5000.0,
+                fail_first_merged_export: bool = False,
+            ) -> tuple[dict[str, Any], dict[str, list[float]], int]:
+                cfg = DynamicConfig(
+                    worktree_dir=wt,
+                    build_dir=root / "build",
+                    fuzz_build_dir=root / "build-fuzz",
+                    cov_build_dir=root / "build-cov",
+                    ccache_dir=root / "ccache",
+                    fuzz_corpora_dir=corpora_dir,
+                    fuzz_discovered_dir=root / "fuzz_discovered",
+                    tmp_dir=root / "tmp",
+                    fuzz_coverage_target_timeout_s=target_timeout_s,
+                )
+                recorded: dict[str, list[float]] = {
+                    "target_replay": [],
+                    "per_target_profdata": [],
+                    "per_target_cov": [],
+                    "merged_profdata": [],
+                    "merged_cov": [],
+                }
+                staged_seed_count = 0
+                merged_export_attempts = 0
+
+                def fake_cov(
+                    cmd,
+                    *,
+                    cwd,
+                    env=None,
+                    timeout_s=600.0,
+                    low_priority=False,
+                    max_capture_bytes=None,
+                ):
+                    nonlocal staged_seed_count, merged_export_attempts
+                    cmd_list = list(cmd)
+                    if env and env.get("PRINT_ALL_FUZZ_TARGETS_AND_ABORT") == "1":
+                        return 0, "tx_pool\n", False, 0.01
+                    if env and env.get("LLVM_PROFILE_FILE"):
+                        recorded["target_replay"].append(float(timeout_s))
+                        if len(cmd_list) >= 2 and Path(cmd_list[1]).is_dir():
+                            staged_seed_count = sum(1 for p in Path(cmd_list[1]).iterdir() if p.is_file())
+                        Path(env["LLVM_PROFILE_FILE"]).write_bytes(b"profraw")
+                        return 0, "", False, 0.05
+                    if cmd_list[:2] == ["llvm-profdata", "merge"]:
+                        out_path = Path(cmd_list[cmd_list.index("-o") + 1])
+                        out_path.write_bytes(b"profdata")
+                        if out_path.name == "merged.profdata":
+                            recorded["merged_profdata"].append(float(timeout_s))
+                        else:
+                            recorded["per_target_profdata"].append(float(timeout_s))
+                        return 0, "", False, 0.02
+                    if cmd_list[:2] == ["llvm-cov", "export"]:
+                        if "-summary-only" in cmd_list:
+                            recorded["per_target_cov"].append(float(timeout_s))
+                            summary_payload = {
+                                "data": [
+                                    {
+                                        "files": [
+                                            {
+                                                "filename": f"{wt}/src/txmempool.cpp",
+                                                "summary": {"lines": {"covered": 2}},
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                            return 0, json.dumps(summary_payload), False, 0.02
+                        recorded["merged_cov"].append(float(timeout_s))
+                        merged_export_attempts += 1
+                        if fail_first_merged_export and merged_export_attempts == 1:
+                            return 1, "unmapped file", False, 0.02
+                        cov_payload = {
+                            "data": [
+                                {
+                                    "files": [
+                                        {
+                                            "filename": f"{wt}/src/txmempool.cpp",
+                                            "segments": [[2, 1, 1, True, True, False]],
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                        return 0, json.dumps(cov_payload), False, 0.02
+                    return 0, "", False, 0.01
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cov):
+                    res, _cov_map, timed_out = run_fuzz_coverage(
+                        wt,
+                        ["tx_pool"],
+                        {"src/txmempool.cpp": {2}},
+                        cfg,
+                        job_id=f"cov_scale_{int(target_timeout_s)}",
+                        deadline=time.monotonic() + deadline_offset_s,
+                        corpora_lock=threading.Lock(),
+                        reachability_files=["src/txmempool.cpp"],
+                        skip_build=True,
+                    )
+                self.assertFalse(timed_out)
+                self.assertTrue(res["ran"])
+                self.assertTrue(res["ok"])
+                return res, recorded, staged_seed_count
+
+            # 1. Scale 1.5x (450.0s target): per-target replay = 450.0s, per-target helpers = 45.0s,
+            #    merged helpers (including unfiltered llvm-cov fallback) = 90.0s, 1000 inline seeds intact
+            _res_hi, rec_hi, staged_hi = _run_case(450.0, fail_first_merged_export=True)
+            self.assertEqual(rec_hi["target_replay"], [450.0])
+            self.assertEqual(rec_hi["per_target_profdata"], [45.0])
+            self.assertEqual(rec_hi["per_target_cov"], [45.0])
+            self.assertEqual(rec_hi["merged_profdata"], [90.0])
+            self.assertEqual(rec_hi["merged_cov"], [90.0, 90.0])
+            self.assertEqual(staged_hi, MAX_INLINE_CORPUS_SEEDS)
+
+            # 2. Scale 0.5x (150.0s target): per-target replay = 150.0s, while helpers do NOT shrink below 30s/60s
+            _res_lo, rec_lo, staged_lo = _run_case(150.0)
+            self.assertEqual(rec_lo["target_replay"], [150.0])
+            self.assertEqual(rec_lo["per_target_profdata"], [30.0])
+            self.assertEqual(rec_lo["per_target_cov"], [30.0])
+            self.assertEqual(rec_lo["merged_profdata"], [60.0])
+            self.assertEqual(rec_lo["merged_cov"], [60.0])
+            self.assertEqual(staged_lo, MAX_INLINE_CORPUS_SEEDS)
+
+            # 3. Tight remaining overall deadline still bounds both replay and helper timeouts
+            _res_tight, rec_tight, _ = _run_case(600.0, deadline_offset_s=20.0)
+            self.assertEqual(len(rec_tight["target_replay"]), 1)
+            self.assertLessEqual(rec_tight["target_replay"][0], 20.0)
+            self.assertLessEqual(rec_tight["per_target_profdata"][0], 20.0)
+            self.assertLessEqual(rec_tight["merged_cov"][0], 20.0)
 
 
 if __name__ == "__main__":

@@ -1354,13 +1354,410 @@ def sanitize_markdown(text: str, *, repo_root: Path | str | None = None) -> str:
     return text
 
 
+_DELTA_MD_HEADING_RE = re.compile(r"^[ \t]*(#{1,6})[ \t]+(.+?)[ \t#]*$")
+_DELTA_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]*(={2,}|-{2,})[ \t]*$")
+_DELTA_THEMATIC_BREAK_RE = re.compile(
+    r"^[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+)
+_DELTA_LIST_ITEM_RE = re.compile(r"^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$")
+_DELTA_ADDRESSED_HEADING_RE = re.compile(
+    r"^addressed"
+    r"(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"(?:[ \t]*\(\d+(?:[ \t]+(?:items?|findings?|issues?))?\))?"
+    r"(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"[ \t]*:?$",
+    re.IGNORECASE,
+)
+_DELTA_ADDRESSED_LABEL_RE = re.compile(
+    r"^[*_`]{0,4}addressed"
+    r"(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"[*_`]{0,4}"
+    r"(?:[ \t]*\(\d+(?:[ \t]+(?:items?|findings?|issues?))?\)[*_`]{0,4})?"
+    r"(?:[ \t]+(?:items?|findings?|issues?)[*_`]{0,4})?"
+    r"(?:(?:[ \t]*[:—–]|[ \t]+-[ \t])[ \t]*[*_`]{0,4}(.*)|[ \t]*)$",
+    re.IGNORECASE,
+)
+_DELTA_OTHER_LABEL_RE = re.compile(
+    r"^[*_`]{0,4}(?:"
+    r"still[ \t]+open"
+    r"|new[ \t]+in[ \t]+latest[ \t]+push"
+    r"|not[ \t]+addressed"
+    r"|unaddressed"
+    r"|unresolved"
+    r"|partially[ \t]+addressed"
+    r"|remaining(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"|open(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"|new(?:[ \t]+(?:items?|findings?|issues?|regressions?))?"
+    r"|deferred(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"|pending(?:[ \t]+(?:items?|findings?|issues?))?"
+    r"|no[ \t]+issues?[ \t]+found[ \t]+in"
+    r")[*_`]{0,4}"
+    r"(?:[ \t]*\(\d+(?:[ \t]+(?:items?|findings?|issues?))?\)[*_`]{0,4})?"
+    r"(?:[ \t]*[:—–]|[ \t]+-[ \t]|[ \t]*$)",
+    re.IGNORECASE,
+)
+_DELTA_STANDALONE_BOLD_LABEL_RE = re.compile(
+    r"^(?:\*{1,3}|_{1,3})(?!\[)[^*_`\r\n]{1,60}(?::(?:\*{1,3}|_{1,3})|(?:\*{1,3}|_{1,3})[ \t]*:)[ \t]*$"
+)
+
+
+def _leading_indent(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def _is_non_addressed_label(text: str) -> bool:
+    """Return True if `text` starts a sibling/non-Addressed category label."""
+    if not text:
+        return False
+    if _DELTA_OTHER_LABEL_RE.match(text):
+        return True
+    return bool(
+        _DELTA_STANDALONE_BOLD_LABEL_RE.match(text)
+        and not _DELTA_ADDRESSED_LABEL_RE.match(text)
+    )
+
+
+def _is_setext_heading_candidate(
+    line_no_nl: str,
+    underline_char: str,
+    *,
+    in_addressed: bool,
+    addressed_saw_blank: bool,
+) -> bool:
+    """Return True if `line_no_nl` can serve as the title line of a Setext heading."""
+    stripped = line_no_nl.strip()
+    if (
+        not stripped
+        or stripped.startswith(">")
+        or _DELTA_MD_HEADING_RE.match(line_no_nl)
+        or _DELTA_LIST_ITEM_RE.match(line_no_nl)
+        or _DELTA_THEMATIC_BREAK_RE.match(line_no_nl)
+        or _TRIAGE_RE.match(line_no_nl)
+    ):
+        return False
+    if underline_char == "=":
+        return True
+    # For `---` underlines, avoid misclassifying prose sentences (e.g. `Fixed [Bug].\n---`)
+    # inside an Addressed block as a Setext H2 heading.
+    if in_addressed and not addressed_saw_blank:
+        return False
+    if len(stripped) > 80 or stripped.endswith((".", "!", "?")) or _BUG_TAG_RE.search(stripped):
+        return False
+    return True
+
+
+def strip_since_previous_review_addressed(text: str) -> str:
+    """Remove only the `Addressed` sub-block inside `## Since Previous Review`.
+
+    Keeps `Still Open`, `New in Latest Push`, and every other section intact so
+    historical resolved `[Bug]` mentions under `Addressed` do not trigger false
+    active-bug / triage-mismatch checks while open/new bugs remain strictly enforced.
+    """
+    if not text:
+        return ""
+
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_quote_depth = 0
+
+    in_since_prev = False
+    since_prev_level = 0
+    other_list_indent: int | None = None
+
+    # addressed_mode: "", "heading", "list", "label_block", "label_inline"
+    addressed_mode = ""
+    addressed_heading_level = 0
+    addressed_indent = 0
+    addressed_saw_blank = False
+    addressed_seen_content = False
+    addressed_seen_list = False
+
+    def _clear_addressed() -> None:
+        nonlocal addressed_mode, addressed_heading_level, addressed_indent
+        nonlocal addressed_saw_blank, addressed_seen_content, addressed_seen_list
+        addressed_mode = ""
+        addressed_heading_level = 0
+        addressed_indent = 0
+        addressed_saw_blank = False
+        addressed_seen_content = False
+        addressed_seen_list = False
+
+    lines = text.splitlines(keepends=True)
+    n_lines = len(lines)
+    skip_next_setext = False
+
+    for idx, line in enumerate(lines):
+        if skip_next_setext:
+            skip_next_setext = False
+            continue
+
+        if in_fence:
+            if fence_quote_depth > 0:
+                leading_quotes = re.match(r"^[ \t]*(?:>[ \t]?)*", line)
+                cur_depth = leading_quotes.group(0).count(">") if leading_quotes else 0
+                if cur_depth < fence_quote_depth:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_quote_depth = 0
+            if in_fence:
+                m_close = _BLOCKQUOTE_FENCE_RE.match(line)
+                if (
+                    m_close
+                    and m_close.group(1).count(">") == fence_quote_depth
+                    and m_close.group(2)[0] == fence_char
+                    and len(m_close.group(2)) >= fence_len
+                    and line[m_close.end() :].strip() == ""
+                ):
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_quote_depth = 0
+                if not addressed_mode:
+                    out_lines.append(line)
+                continue
+
+        m_open = _BLOCKQUOTE_FENCE_RE.match(line)
+        if m_open:
+            marker = m_open.group(2)
+            trailing = line[m_open.end() :]
+            if not (marker[0] == "`" and "`" in trailing):
+                line_no_nl_fence = line.rstrip("\r\n")
+                fence_quotes = m_open.group(1).count(">")
+                fence_indent = _leading_indent(line_no_nl_fence)
+                if addressed_mode == "label_inline" or (
+                    addressed_mode == "list"
+                    and (fence_quotes > 0 or fence_indent <= addressed_indent)
+                ) or (
+                    addressed_mode == "label_block"
+                    and (
+                        fence_quotes > 0
+                        or (fence_indent == 0 and addressed_seen_content)
+                    )
+                ):
+                    _clear_addressed()
+                elif addressed_mode == "label_block":
+                    addressed_seen_content = True
+                    addressed_saw_blank = True
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_quote_depth = fence_quotes
+                if not addressed_mode:
+                    out_lines.append(line)
+                continue
+
+        line_no_nl = line.rstrip("\r\n")
+        stripped = line_no_nl.strip()
+
+        heading_level = 0
+        heading_raw = ""
+        heading_lines: tuple[str, ...] = ()
+
+        hm = _DELTA_MD_HEADING_RE.match(line_no_nl)
+        if hm:
+            heading_level = len(hm.group(1))
+            heading_raw = hm.group(2)
+            heading_lines = (line,)
+        elif idx + 1 < n_lines:
+            next_no_nl = lines[idx + 1].rstrip("\r\n")
+            sm = _DELTA_SETEXT_UNDERLINE_RE.match(next_no_nl)
+            if sm and _is_setext_heading_candidate(
+                line_no_nl,
+                sm.group(1)[0],
+                in_addressed=bool(addressed_mode),
+                addressed_saw_blank=addressed_saw_blank,
+            ):
+                heading_level = 1 if sm.group(1)[0] == "=" else 2
+                heading_raw = stripped
+                heading_lines = (line, lines[idx + 1])
+                skip_next_setext = True
+
+        if heading_level > 0:
+            heading_norm = re.sub(r"[*_`]+", "", heading_raw).strip().lower()
+            if "since previous review" in heading_norm:
+                _clear_addressed()
+                other_list_indent = None
+                in_since_prev = True
+                since_prev_level = heading_level
+                out_lines.extend(heading_lines)
+                continue
+            if in_since_prev:
+                other_list_indent = None
+                if heading_level <= since_prev_level:
+                    _clear_addressed()
+                    in_since_prev = False
+                    since_prev_level = 0
+                    out_lines.extend(heading_lines)
+                    continue
+                if addressed_mode == "heading":
+                    if heading_level > addressed_heading_level:
+                        continue
+                    _clear_addressed()
+                elif addressed_mode:
+                    _clear_addressed()
+                if _DELTA_ADDRESSED_HEADING_RE.match(heading_norm):
+                    addressed_mode = "heading"
+                    addressed_heading_level = heading_level
+                    addressed_saw_blank = False
+                    continue
+            out_lines.extend(heading_lines)
+            continue
+
+        if not in_since_prev:
+            out_lines.append(line)
+            continue
+
+        if _DELTA_THEMATIC_BREAK_RE.match(line_no_nl) or _TRIAGE_RE.match(line_no_nl):
+            _clear_addressed()
+            other_list_indent = None
+            out_lines.append(line)
+            continue
+
+        if addressed_mode == "heading":
+            if not stripped:
+                addressed_saw_blank = True
+                continue
+            lm_h = _DELTA_LIST_ITEM_RE.match(line_no_nl)
+            if (lm_h and _DELTA_OTHER_LABEL_RE.match(lm_h.group(2).strip())) or (
+                _is_non_addressed_label(stripped)
+            ):
+                _clear_addressed()
+            else:
+                addressed_saw_blank = False
+                continue
+
+        elif addressed_mode == "list":
+            if not stripped:
+                addressed_saw_blank = True
+                out_lines.append(line)
+                continue
+            cur_indent = _leading_indent(line_no_nl)
+            lm = _DELTA_LIST_ITEM_RE.match(line_no_nl)
+            if lm:
+                if cur_indent > addressed_indent and not _DELTA_OTHER_LABEL_RE.match(
+                    lm.group(2).strip()
+                ):
+                    addressed_saw_blank = False
+                    continue
+                _clear_addressed()
+            elif cur_indent > addressed_indent:
+                if _is_non_addressed_label(stripped):
+                    _clear_addressed()
+                else:
+                    addressed_saw_blank = False
+                    continue
+            elif (
+                addressed_saw_blank
+                or stripped.startswith(">")
+                or _is_non_addressed_label(stripped)
+            ):
+                _clear_addressed()
+            else:
+                continue
+
+        elif addressed_mode == "label_inline":
+            if (
+                not stripped
+                or stripped.startswith(">")
+                or _DELTA_LIST_ITEM_RE.match(line_no_nl)
+                or _DELTA_ADDRESSED_LABEL_RE.match(stripped)
+                or _is_non_addressed_label(stripped)
+            ):
+                _clear_addressed()
+                if not stripped:
+                    out_lines.append(line)
+                    continue
+            else:
+                continue
+
+        elif addressed_mode == "label_block":
+            if not stripped:
+                addressed_saw_blank = True
+                out_lines.append(line)
+                continue
+            lm = _DELTA_LIST_ITEM_RE.match(line_no_nl)
+            if lm:
+                if _DELTA_OTHER_LABEL_RE.match(lm.group(2).strip()) or (
+                    addressed_saw_blank
+                    and addressed_seen_content
+                    and not addressed_seen_list
+                ):
+                    _clear_addressed()
+                else:
+                    addressed_saw_blank = False
+                    addressed_seen_content = True
+                    addressed_seen_list = True
+                    continue
+            elif _is_non_addressed_label(stripped) or stripped.startswith(">"):
+                _clear_addressed()
+            elif _leading_indent(line_no_nl) > 0:
+                addressed_saw_blank = False
+                addressed_seen_content = True
+                continue
+            elif addressed_saw_blank and addressed_seen_content:
+                _clear_addressed()
+            elif _DELTA_ADDRESSED_LABEL_RE.match(stripped):
+                _clear_addressed()
+            else:
+                addressed_saw_blank = False
+                addressed_seen_content = True
+                continue
+
+        if not stripped:
+            out_lines.append(line)
+            continue
+
+        if other_list_indent is not None:
+            if _leading_indent(line_no_nl) > other_list_indent:
+                out_lines.append(line)
+                continue
+            other_list_indent = None
+
+        lm = _DELTA_LIST_ITEM_RE.match(line_no_nl)
+        if lm:
+            lm_body = lm.group(2).strip()
+            if _DELTA_ADDRESSED_LABEL_RE.match(lm_body):
+                addressed_mode = "list"
+                addressed_indent = _leading_indent(line_no_nl)
+                addressed_saw_blank = False
+                continue
+            if _DELTA_OTHER_LABEL_RE.match(lm_body):
+                other_list_indent = _leading_indent(line_no_nl)
+            out_lines.append(line)
+            continue
+
+        am = _DELTA_ADDRESSED_LABEL_RE.match(stripped)
+        if am:
+            inline_rest = (am.group(1) or "").strip()
+            if not inline_rest or inline_rest.endswith(":"):
+                addressed_mode = "label_block"
+                addressed_saw_blank = False
+                addressed_seen_content = False
+                addressed_seen_list = False
+            else:
+                addressed_mode = "label_inline"
+            continue
+
+        out_lines.append(line)
+
+    return "".join(out_lines)
+
+
 def detect_help_wanted(text: str) -> bool:
-    """Return True if the audit flagged Triage: help-wanted (or [Bug] as fallback) outside <details>/fences."""
-    visible = strip_code_fences(strip_details_blocks(text or ""))
+    """Return True if the audit flagged Triage: help-wanted (or active [Bug] as fallback) outside <details>/fences."""
+    outside_details = strip_details_blocks(text or "")
+    visible = strip_code_fences(outside_details)
     matches = _TRIAGE_RE.findall(visible)
     if matches:
         return matches[-1].lower() == "help-wanted"
-    return bool(_BUG_TAG_RE.search(visible))
+    active_visible = strip_code_fences(
+        strip_since_previous_review_addressed(outside_details)
+    )
+    return bool(_BUG_TAG_RE.search(active_visible))
 
 
 def _safe_label(val: str, pattern: str) -> str:

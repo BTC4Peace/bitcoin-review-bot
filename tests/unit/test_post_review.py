@@ -1985,6 +1985,237 @@ class PostReviewTests(unittest.TestCase):
             self.assertIn(f"- **bot_build:** {expected_bot_build}", md_no_w)
             self.assertNotIn("worker_build", md_no_w)
 
+    def test_deterministic_checks_since_previous_review_addressed_and_code_fences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            sha1, _ = _init_repo_with_two_commits(repo)
+
+            # 1. Inline `- **Addressed:**` mentioning `[Bug]` + `Triage: routine` -> clean
+            inline_addressed = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No actionable bugs or regressions found.\n\n"
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed prior `[Bug]` in `src/val.cpp:1` by adding bounds check.\n"
+                "- **Still Open:** None.\n"
+                "- **New in Latest Push:** None.\n\n"
+                "## Summary\n"
+                "- Hardened `src/val.cpp`.\n\n"
+                "Triage: routine\n"
+            )
+            self.assertEqual(
+                run_deterministic_review_checks(inline_addressed, repo_root=repo, head_sha=sha1),
+                [],
+            )
+
+            # 2. Nested bullets under `- **Addressed:**` with valid citation -> clean,
+            #    while out-of-bounds citation inside `Addressed` is STILL checked!
+            nested_addressed_ok = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No actionable bugs or regressions found.\n\n"
+                "## Since Previous Review\n"
+                "- **Addressed:**\n"
+                "  - **`[Bug]`** Prior overflow in `src/val.cpp:1` fixed.\n"
+                "- **Still Open:** None.\n"
+                "- **New in Latest Push:** None.\n\n"
+                "## Summary\n"
+                "- Fixed overflow.\n\n"
+                "Triage: routine\n"
+            )
+            self.assertEqual(
+                run_deterministic_review_checks(nested_addressed_ok, repo_root=repo, head_sha=sha1),
+                [],
+            )
+
+            nested_addressed_bad_cite = nested_addressed_ok.replace("src/val.cpp:1", "src/val.cpp:9999")
+            flags_bad_cite = run_deterministic_review_checks(
+                nested_addressed_bad_cite,
+                repo_root=repo,
+                head_sha=sha1,
+            )
+            self.assertFalse(any("severity mismatch" in f.lower() for f in flags_bad_cite), flags_bad_cite)
+            self.assertTrue(any("cited line out of bounds" in f.lower() for f in flags_bad_cite), flags_bad_cite)
+
+            # 3. Subheading `### Addressed` and standalone `**Addressed:**` block + `Triage: routine` -> clean
+            subheading_addressed = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No actionable bugs or regressions found.\n\n"
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Prior bug in `src/val.cpp:1` resolved.\n\n"
+                "### Still Open\n"
+                "None.\n\n"
+                "### New in Latest Push\n"
+                "None.\n\n"
+                "## Summary\n- Clean.\n\n"
+                "Triage: routine\n"
+            )
+            self.assertEqual(
+                run_deterministic_review_checks(subheading_addressed, repo_root=repo, head_sha=sha1),
+                [],
+            )
+
+            standalone_label_addressed = (
+                "> **Risk:** Low | **Triage:** `routine`\n"
+                "> **Findings:** No actionable bugs or regressions found.\n\n"
+                "## Since Previous Review\n"
+                "**Addressed:**\n"
+                "- **`[Bug]`** Prior bug in `src/val.cpp:1` resolved.\n\n"
+                "**Still Open:** None.\n"
+                "**New in Latest Push:** None.\n\n"
+                "## Summary\n- Clean.\n\n"
+                "Triage: routine\n"
+            )
+            self.assertEqual(
+                run_deterministic_review_checks(standalone_label_addressed, repo_root=repo, head_sha=sha1),
+                [],
+            )
+
+            # 4. `- **Still Open:**` and `- **New in Latest Push:**` with `[Bug]` + `Triage: routine`
+            #    MUST STILL trigger Severity mismatch (both inline and nested)
+            for label, body_lines in (
+                (
+                    "still_open_inline",
+                    "- **Addressed:** Fixed prior `[Bug]`.\n- **Still Open:** Prior `[Bug]` remains.\n- **New in Latest Push:** None.",
+                ),
+                (
+                    "still_open_nested",
+                    "- **Addressed:**\n  - **`[Bug]`** Fixed.\n- **Still Open:**\n  - **`[Bug]`** Still open.\n- **New in Latest Push:** None.",
+                ),
+                (
+                    "new_in_push_inline",
+                    "- **Addressed:** Fixed prior `[Bug]`.\n- **Still Open:** None.\n- **New in Latest Push:** New `[Bug]` introduced.",
+                ),
+                (
+                    "new_in_push_nested",
+                    "- **Addressed:** None.\n- **Still Open:** None.\n- **New in Latest Push:**\n  - **`[Bug]`** Newly introduced bug.",
+                ),
+                (
+                    "mixed_heading_to_label",
+                    "### Addressed\n- **`[Bug]`** Fixed.\n\n**Still Open:**\n- **`[Bug]`** Still open.",
+                ),
+                (
+                    "not_addressed_subheading",
+                    "### Not Addressed\n- **`[Bug]`** Still open.",
+                ),
+            ):
+                review_mismatch = (
+                    "> **Risk:** Low | **Triage:** `routine`\n\n"
+                    "## Since Previous Review\n"
+                    f"{body_lines}\n\n"
+                    "## Summary\n- Summary.\n\n"
+                    "Triage: routine\n"
+                )
+                flags = run_deterministic_review_checks(review_mismatch, repo_root=repo, head_sha=sha1)
+                self.assertTrue(
+                    any("severity mismatch" in f.lower() for f in flags),
+                    f"{label}: expected severity mismatch, got {flags}",
+                )
+
+            # 5. `- **Addressed:**` OUTSIDE `## Since Previous Review` (e.g. under `## Summary`) MUST STILL flag
+            outside_delta_addressed = (
+                "> **Risk:** Low | **Triage:** `routine`\n\n"
+                "## Summary\n"
+                "- **Addressed:** Unresolved `[Bug]` mentioned in summary.\n\n"
+                "Triage: routine\n"
+            )
+            flags_outside = run_deterministic_review_checks(outside_delta_addressed)
+            self.assertTrue(
+                any("severity mismatch" in f.lower() for f in flags_outside),
+                flags_outside,
+            )
+
+            # 6. Fenced code blocks are stripped before checking `_TRIAGE_RE` and `_BUG_TAG_RE`
+            fenced_bug_only = (
+                "> **Risk:** Low | **Triage:** `routine`\n\n"
+                "## Summary\n"
+                "Updated diagnostic formatting:\n"
+                "```cpp\n"
+                'LogPrintf("[Bug] sample diagnostic string\\n");\n'
+                "```\n\n"
+                "~~~text\n"
+                "[Bug] tilde fenced example\n"
+                "~~~\n\n"
+                "Triage: routine\n"
+            )
+            self.assertEqual(run_deterministic_review_checks(fenced_bug_only), [])
+
+            fenced_triage_only = (
+                "> **Risk:** Low | **Triage:** `routine`\n\n"
+                "## Summary\n"
+                "Example output:\n"
+                "```text\n"
+                "Triage: routine\n"
+                "```\n"
+            )
+            flags_fenced_triage = run_deterministic_review_checks(fenced_triage_only)
+            self.assertTrue(
+                any("missing explicit standalone" in f.lower() for f in flags_fenced_triage),
+                flags_fenced_triage,
+            )
+
+            # A fenced `Triage: help-wanted` MUST NOT mask a real `Triage: routine` + `[Bug]` mismatch
+            fenced_triage_mask_attempt = (
+                "> **Risk:** High | **Triage:** `routine`\n\n"
+                "## Security, P2P & DoS\n"
+                "- **`[Bug]`** Real crash in `src/val.cpp:1`.\n\n"
+                "Triage: routine\n\n"
+                "```text\n"
+                "Triage: help-wanted\n"
+                "```\n"
+            )
+            flags_mask = run_deterministic_review_checks(
+                fenced_triage_mask_attempt,
+                repo_root=repo,
+                head_sha=sha1,
+            )
+            self.assertTrue(
+                any("severity mismatch" in f.lower() for f in flags_mask),
+                flags_mask,
+            )
+
+            # 7. Unindented code fence right after `- **Addressed:**` MUST NOT fuse and swallow
+            #    an active `[Bug]` line immediately following the closing fence
+            fence_after_addressed_then_bug = (
+                "> **Risk:** High | **Triage:** `routine`\n\n"
+                "## Since Previous Review\n"
+                "- **Addressed:** Fixed prior `[Bug]` in `src/val.cpp:1`:\n"
+                "```cpp\n"
+                "if (x > 0) return;\n"
+                "```\n"
+                "**`[Bug]`** Active crash immediately after code block.\n\n"
+                "Triage: routine\n"
+            )
+            flags_fence_bug = run_deterministic_review_checks(
+                fence_after_addressed_then_bug,
+                repo_root=repo,
+                head_sha=sha1,
+            )
+            self.assertTrue(
+                any("severity mismatch" in f.lower() for f in flags_fence_bug),
+                flags_fence_bug,
+            )
+
+            # 8. Non-standard sibling category labels (`Partially Addressed`, `Unresolved`)
+            #    after `Addressed` MUST still trigger Severity mismatch with `Triage: routine`
+            partially_addressed_mismatch = (
+                "> **Risk:** Medium | **Triage:** `routine`\n\n"
+                "## Since Previous Review\n"
+                "### Addressed\n"
+                "- **`[Bug]`** Prior bug in `src/val.cpp:1` fixed.\n\n"
+                "**Partially Addressed:**\n"
+                "- **`[Bug]`** Remaining crash in `src/val.cpp:2`.\n\n"
+                "Triage: routine\n"
+            )
+            flags_partial = run_deterministic_review_checks(
+                partially_addressed_mismatch,
+                repo_root=repo,
+                head_sha=sha1,
+            )
+            self.assertTrue(
+                any("severity mismatch" in f.lower() for f in flags_partial),
+                flags_partial,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

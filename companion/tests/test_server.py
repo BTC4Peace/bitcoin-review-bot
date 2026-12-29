@@ -1032,6 +1032,7 @@ class TestWorkerServer(unittest.TestCase):
         self.assertEqual(dcfg_def.clang_tidy_timeout_s, 120.0)
         self.assertEqual(dcfg_def.compile_matrix_timeout_s, 600.0)
         self.assertEqual(dcfg_def.valgrind_timeout_s, 900.0)
+        self.assertEqual(dcfg_def.fuzz_coverage_target_timeout_s, 300.0)
         self.assertEqual(dcfg_def.mutation_timeout_s, 1200.0)
         self.assertEqual(dcfg_def.mutation_mutant_timeout_s, 90.0)
         self.assertEqual(dcfg_def.bench_sanity_timeout_s, 600.0)
@@ -1058,6 +1059,7 @@ class TestWorkerServer(unittest.TestCase):
         self.assertEqual(dcfg.clang_tidy_timeout_s, 180.0)
         self.assertEqual(dcfg.compile_matrix_timeout_s, 900.0)
         self.assertEqual(dcfg.valgrind_timeout_s, 1350.0)
+        self.assertEqual(dcfg.fuzz_coverage_target_timeout_s, 450.0)
         self.assertEqual(dcfg.mutation_timeout_s, 1800.0)
         self.assertEqual(dcfg.mutation_mutant_timeout_s, 135.0)
         self.assertEqual(dcfg.bench_sanity_timeout_s, 900.0)
@@ -1071,8 +1073,11 @@ class TestWorkerServer(unittest.TestCase):
             cfg_nan = parse_args(["--timeout-scale", "nan"])
         self.assertEqual(cfg_lo.timeout_scale, MIN_TIMEOUT_SCALE)
         self.assertEqual(cfg_lo.to_dynamic_config().functional_timeout_factor, 2)
+        self.assertEqual(cfg_lo.to_dynamic_config().fuzz_coverage_target_timeout_s, 150.0)
         self.assertEqual(cfg_hi.timeout_scale, MAX_TIMEOUT_SCALE)
+        self.assertEqual(cfg_hi.to_dynamic_config().fuzz_coverage_target_timeout_s, 1500.0)
         self.assertEqual(cfg_nan.timeout_scale, 1.0)
+        self.assertEqual(cfg_nan.to_dynamic_config().fuzz_coverage_target_timeout_s, 300.0)
 
     def test_version_cli_flag_and_startup_log_include_build_info(self) -> None:
         import io
