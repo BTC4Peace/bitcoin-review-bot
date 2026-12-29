@@ -104,6 +104,14 @@ class PromptTests(unittest.TestCase):
             ):
                 self.assertIn(tag, judge_prompt)
             self.assertIn("never add `*(code-reading)*`", judge_prompt)
+            self.assertIn("pre-existing missing fuzz harnesses", judge_prompt)
+            self.assertIn("prior issues or `[Nit]` suggestions fixed or resolved", judge_prompt)
+
+        self.assertIn("inside `Cross-Audit Reconciliation`", SYNTHESIZER_PROMPT)
+        self.assertIn("inside `Cross-Review Reconciliation`", PRE_MERGE_SYNTHESIZER_PROMPT)
+        self.assertNotIn("Cross-Audit Reconciliation", PRE_MERGE_SYNTHESIZER_PROMPT)
+        self.assertIn("2–6 logical non-merge commits", PRE_MERGE_SYNTHESIZER_PROMPT)
+        self.assertNotIn("2–6 logical non-merge commits", SYNTHESIZER_PROMPT)
 
         for test_prompt in (TEST_HARNESS_SYSTEM_PROMPT, PRE_MERGE_TEST_HARNESS_SYSTEM_PROMPT):
             self.assertIn("MAX_NODES", test_prompt)
@@ -111,6 +119,9 @@ class PromptTests(unittest.TestCase):
             self.assertIn("next_port()", test_prompt)
             self.assertIn("cumulative", test_prompt)
             self.assertIn("wait_until", test_prompt)
+            self.assertIn("mental-mutation and throw-path reordering check", test_prompt)
+            self.assertIn("observable side effects/state transitions", test_prompt)
+            self.assertIn("pre-existing missing fuzz harnesses", test_prompt)
             self.assertIn("[Bug]", test_prompt)
             self.assertIn("[Risk]", test_prompt)
             self.assertIn("[Follow-up]", test_prompt)
