@@ -52,7 +52,8 @@ _MAX_REPRO_CODE_BYTES = 32_768
 _MAX_REPRO_INCLUDES = 16
 _MAX_FUZZ_INPUT_BYTES = 65_536
 _MAX_FUZZ_BUILDER_BYTES = 8_192
-_MAX_VERIFIED_SNIPPET_BYTES = 4096
+_MAX_VERIFIED_SNIPPET_BYTES = 8_192
+_MAX_VERIFIED_APPENDIX_BYTES = 24_000
 _MAX_BUNDLE_WORKER_LOG_BYTES = 16_384
 
 _DETAILS_TAG_RE = re.compile(r"<(/?)details(?=[ \t\r\n>])[^>]*>", re.IGNORECASE)
@@ -1797,6 +1798,44 @@ def _differential_divergence_confirmed_in_body(
     return False
 
 
+def _allocate_verified_entry_budgets(
+    natural_bytes: Sequence[int],
+    total_budget: int,
+    max_entry_bytes: int,
+) -> list[int]:
+    """Allocate per-entry UTF-8 byte budgets via water-filling within total_budget.
+
+    Short entries keep their full natural size (up to max_entry_bytes); only oversized
+    entries are trimmed evenly when the combined appendix would exceed total_budget.
+    """
+    if not natural_bytes:
+        return []
+    if total_budget <= 0 or max_entry_bytes <= 0:
+        return [0] * len(natural_bytes)
+
+    clamped = [max(0, min(max_entry_bytes, int(sz))) for sz in natural_bytes]
+    if sum(clamped) <= total_budget:
+        return clamped
+
+    n = len(clamped)
+    allocated = [0] * n
+    order = sorted(range(n), key=lambda i: (clamped[i], i))
+    remaining = total_budget
+    for pos, idx in enumerate(order):
+        rem_count = n - pos
+        fair_share = remaining // rem_count
+        if clamped[idx] <= fair_share:
+            allocated[idx] = clamped[idx]
+            remaining -= clamped[idx]
+        else:
+            base = remaining // rem_count
+            extra = remaining % rem_count
+            for offset, rem_idx in enumerate(order[pos:]):
+                allocated[rem_idx] = base + (1 if offset < extra else 0)
+            break
+    return allocated
+
+
 def format_verified_repro_details_markdown(
     summary: ReproVerificationSummary,
     *,
@@ -1805,14 +1844,19 @@ def format_verified_repro_details_markdown(
     extra_secrets: Sequence[str] = (),
     reconciled_body: str = "",
 ) -> str:
-    """Render collapsed <details> PoC snippets for verified non-security repros."""
-    allowed_outcomes = _REPRODUCED_OUTCOMES if include_security_sensitive else _VERIFIED_OUTCOMES
+    """Render collapsed <details> PoC snippets for verified PR-introduced repros.
+
+    PRE_EXISTING findings are always excluded from the public Verified Repro appendix
+    (even when include_security_sensitive=True) so held-review releases cannot leak
+    pre-existing base-branch PoCs or attach downgraded pre-existing nits; full PoCs
+    remain archived in the private hold bundle.
+    """
     raw_qualifying = [
         r
         for r in summary.results
-        if r.outcome in allowed_outcomes and (include_security_sensitive or not r.security_sensitive)
+        if r.outcome in _VERIFIED_OUTCOMES and (include_security_sensitive or not r.security_sensitive)
     ]
-    if not include_security_sensitive and reconciled_body:
+    if reconciled_body:
         require_bullet_match = len(raw_qualifying) > 1
         qualifying = [
             r
@@ -1829,7 +1873,8 @@ def format_verified_repro_details_markdown(
     if not qualifying:
         return ""
 
-    blocks: list[str] = []
+    # Pass 1: sanitize each entry's header and code and measure natural UTF-8 byte sizes.
+    prepared: list[tuple[str, str, str, int]] = []
     for idx, res in enumerate(qualifying, start=1):
         if res.mode == "fuzz_input":
             if (res.input_builder or "").strip():
@@ -1882,6 +1927,7 @@ def format_verified_repro_details_markdown(
         header_md = redact_secrets(sanitize_markdown("\n".join(parts), repo_root=repo_root), extra_secrets)
         header_md = _neutralize_details_tags(header_md)
 
+        sanitized_code = ""
         raw_code = redact_secrets((raw_code_src or "").strip(), extra_secrets)
         if raw_code:
             safe_raw_code = _neutralize_details_tags(raw_code)
@@ -1890,49 +1936,76 @@ def format_verified_repro_details_markdown(
             sanitized_tmp = sanitize_markdown(fenced_tmp, repo_root=repo_root)
             if "\n" in sanitized_tmp:
                 sanitized_code = sanitized_tmp.split("\n", 1)[1].rsplit("\n", 1)[0]
-            else:
-                sanitized_code = ""
             sanitized_code = _neutralize_details_tags(sanitized_code).strip("\n")
 
-            if sanitized_code:
-                max_header_bytes = _MAX_VERIFIED_SNIPPET_BYTES - 512
-                if len(header_md.encode("utf-8", errors="replace")) > max_header_bytes:
-                    header_md = _neutralize_details_tags(_truncate_utf8(header_md, max_header_bytes))
-
-                header_bytes = len(header_md.encode("utf-8", errors="replace"))
-                max_fence = _fence_for_text(sanitized_code)
-                wrapper_bytes = len(f"\n{max_fence}{lang}\n\n{max_fence}".encode("utf-8"))
-                code_budget = _MAX_VERIFIED_SNIPPET_BYTES - header_bytes - wrapper_bytes
-                if code_budget > 0:
-                    trunc_suffix = "\n# ... [truncated]" if lang == "python" else "\n// ... [truncated]"
-                    bounded_code = _truncate_utf8(sanitized_code, code_budget, suffix=trunc_suffix)
-                    bounded_code = _neutralize_details_tags(bounded_code)
-                    fence = _fence_for_text(bounded_code)
-                    entry_md = f"{header_md}\n{fence}{lang}\n{bounded_code}\n{fence}"
-                else:
-                    entry_md = _neutralize_details_tags(
-                        _truncate_utf8(header_md, _MAX_VERIFIED_SNIPPET_BYTES)
-                    )
-            else:
-                entry_md = _neutralize_details_tags(
-                    _truncate_utf8(header_md, _MAX_VERIFIED_SNIPPET_BYTES)
-                )
+        if sanitized_code:
+            nat_fence = _fence_for_text(sanitized_code)
+            nat_entry = f"{header_md}\n{nat_fence}{lang}\n{sanitized_code}\n{nat_fence}"
+            nat_bytes = len(nat_entry.encode("utf-8", errors="replace"))
         else:
-            entry_md = _neutralize_details_tags(
-                _truncate_utf8(header_md, _MAX_VERIFIED_SNIPPET_BYTES)
-            )
+            nat_bytes = len(header_md.encode("utf-8", errors="replace"))
 
-        blocks.append(entry_md)
+        prepared.append((header_md, sanitized_code, lang, nat_bytes))
 
     count = len(qualifying)
     noun = "finding" if count == 1 else "findings"
-    inner = "\n\n".join(blocks)
-    return (
-        "<details>\n"
-        f"<summary>Verified Repro ({count} {noun})</summary>\n\n"
-        f"{inner}\n"
-        "</details>"
+    outer_prefix = f"<details>\n<summary>Verified Repro ({count} {noun})</summary>\n\n"
+    outer_suffix = "\n</details>"
+    outer_overhead = (
+        len(outer_prefix.encode("utf-8"))
+        + len(outer_suffix.encode("utf-8"))
+        + max(0, count - 1) * 2
     )
+    total_entry_budget = max(0, _MAX_VERIFIED_APPENDIX_BYTES - outer_overhead)
+    entry_budgets = _allocate_verified_entry_budgets(
+        [item[3] for item in prepared],
+        total_entry_budget,
+        _MAX_VERIFIED_SNIPPET_BYTES,
+    )
+
+    # Pass 2: render each entry strictly within its water-filled budget.
+    blocks: list[str] = []
+    for (entry_header, entry_code, entry_lang, _nat_bytes), entry_budget in zip(
+        prepared, entry_budgets, strict=True
+    ):
+        bounded_header = entry_header
+        if entry_code and entry_budget > 0:
+            max_header_bytes = (
+                entry_budget - 512 if entry_budget > 512 else entry_budget
+            )
+            if len(bounded_header.encode("utf-8", errors="replace")) > max_header_bytes:
+                bounded_header = _neutralize_details_tags(
+                    _truncate_utf8(bounded_header, max_header_bytes)
+                )
+
+            header_bytes = len(bounded_header.encode("utf-8", errors="replace"))
+            max_fence = _fence_for_text(entry_code)
+            wrapper_bytes = len(f"\n{max_fence}{entry_lang}\n\n{max_fence}".encode("utf-8"))
+            code_budget = entry_budget - header_bytes - wrapper_bytes
+            trunc_suffix = (
+                "\n# ... [truncated]" if entry_lang == "python" else "\n// ... [truncated]"
+            )
+            code_bytes = len(entry_code.encode("utf-8", errors="replace"))
+            if code_budget > 0 and (
+                code_bytes <= code_budget
+                or code_budget >= len(trunc_suffix.encode("utf-8")) + 16
+            ):
+                bounded_code = _truncate_utf8(entry_code, code_budget, suffix=trunc_suffix)
+                bounded_code = _neutralize_details_tags(bounded_code)
+                fence = _fence_for_text(bounded_code)
+                entry_md = f"{bounded_header}\n{fence}{entry_lang}\n{bounded_code}\n{fence}"
+            else:
+                entry_md = _neutralize_details_tags(
+                    _truncate_utf8(bounded_header, entry_budget)
+                )
+        else:
+            entry_md = _neutralize_details_tags(
+                _truncate_utf8(bounded_header, entry_budget)
+            )
+        blocks.append(entry_md)
+
+    inner = "\n\n".join(blocks)
+    return f"{outer_prefix}{inner}{outer_suffix}"
 
 
 def collect_security_hold_reasons(result: PipelineResult) -> list[str]:

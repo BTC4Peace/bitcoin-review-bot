@@ -5249,26 +5249,66 @@ class DirectSyncTests(unittest.TestCase):
     def test_compose_held_publish_markdown_preserves_balanced_details_and_fence_on_truncation(self) -> None:
         from bitcoin_review_bot.direct_sync import _compose_held_publish_markdown
 
-        audit_body = (
-            "## Summary\n"
-            + ("A" * 1900)
-            + "\n\n---\n<details>\n<summary>📊 Token Usage & Review Stats</summary>\n\n| Stage | Model |\n</details>"
+        stats_footer = (
+            "\n\n---\n<details>\n<summary>📊 Token Usage & Review Stats</summary>\n\n"
+            "| Stage | Model |\n</details>"
         )
+        audit_prefix = "## Summary\n" + ("A" * 1850) + "\n\nTriage: help-wanted"
+        audit_body = f"{audit_prefix}{stats_footer}"
         repro_block = (
             "<details>\n<summary>Verified Repro (1 finding)</summary>\n\n"
             "```cpp\n"
-            + ("x = 1;\n" * 50)
+            + ("int x = 1;\n" * 60)
             + "```\n</details>"
         )
-        composed = _compose_held_publish_markdown(
+
+        # Case 1: review + stats fits, but leftover space for repro < 256 -> keep 100% of review
+        # and stats intact and cleanly omit repro_block rather than truncating review findings.
+        composed_omit = _compose_held_publish_markdown(
             audit_body,
             repro_block,
             include_repro=True,
             max_comment_chars=2100,
         )
-        self.assertLessEqual(len(composed), 2100)
-        self.assertEqual(composed.lower().count("<details>"), composed.lower().count("</details>"))
-        self.assertEqual(composed.count("```") % 2, 0)
+        self.assertLessEqual(len(composed_omit), 2100)
+        self.assertIn(audit_prefix, composed_omit)
+        self.assertIn("Triage: help-wanted", composed_omit)
+        self.assertIn("Token Usage & Review Stats", composed_omit)
+        self.assertIn("verified repro omitted", composed_omit)
+        self.assertEqual(composed_omit.lower().count("<details>"), composed_omit.lower().count("</details>"))
+        self.assertEqual(composed_omit.count("```") % 2, 0)
+
+        # Case 2: review + stats fits with >= 256 chars left for repro -> keep 100% of review
+        # and stats intact while balanced-trimming repro_block.
+        composed_trim = _compose_held_publish_markdown(
+            audit_body,
+            repro_block,
+            include_repro=True,
+            max_comment_chars=2400,
+        )
+        self.assertLessEqual(len(composed_trim), 2400)
+        self.assertIn(audit_prefix, composed_trim)
+        self.assertIn("Triage: help-wanted", composed_trim)
+        self.assertIn("Token Usage & Review Stats", composed_trim)
+        self.assertIn("<summary>Verified Repro (1 finding)</summary>", composed_trim)
+        self.assertIn("verified repro truncated", composed_trim)
+        self.assertEqual(composed_trim.lower().count("<details>"), composed_trim.lower().count("</details>"))
+        self.assertEqual(composed_trim.count("```") % 2, 0)
+
+        # Case 3: even review + stats alone exceeds max_comment_chars -> omit repro, keep stats
+        # footer intact, and balanced-truncate review body.
+        composed_small = _compose_held_publish_markdown(
+            audit_body,
+            repro_block,
+            include_repro=True,
+            max_comment_chars=1000,
+        )
+        self.assertLessEqual(len(composed_small), 1000)
+        self.assertIn("Token Usage & Review Stats", composed_small)
+        self.assertIn("verified repro omitted", composed_small)
+        self.assertNotIn("Verified Repro (1 finding)", composed_small)
+        self.assertEqual(composed_small.lower().count("<details>"), composed_small.lower().count("</details>"))
+        self.assertEqual(composed_small.count("```") % 2, 0)
 
     def test_refresh_open_pr_files_cache_upstream_sha_and_legacy_backfill(self) -> None:
         from bitcoin_review_bot.direct_sync import _refresh_open_pr_files_cache

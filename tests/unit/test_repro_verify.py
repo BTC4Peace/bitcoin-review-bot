@@ -449,7 +449,7 @@ class ReproVerifyTests(unittest.TestCase):
                     mode="boost_unit",
                     target_file="src/test/foo_tests.cpp",
                     test_case_name="audit_repro_overflow",
-                    test_code="// C:/repo/src/foo.cpp\n" + ("int a = 1;\n" * 600),
+                    test_code="// C:/repo/src/foo.cpp\n" + ("int a = 1;\n" * 1000),
                     repro_command="bin/test_bitcoin --run_test=foo_tests/audit_repro_overflow",
                     outcome="REPRODUCED_REGRESSION",
                     attempts=1,
@@ -487,9 +487,10 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertNotIn("Secret crash", details_md)
         self.assertNotIn("Pre-existing bug", details_md)
         self.assertNotIn("C:/repo/", details_md)
-        # Inner entry capped at 4096 bytes
+        # Inner entry capped at _MAX_VERIFIED_SNIPPET_BYTES (8192 bytes)
         inner = details_md.split("<summary>Verified Repro (1 finding)</summary>\n\n", 1)[1].rsplit("\n</details>", 1)[0]
-        self.assertLessEqual(len(inner.encode("utf-8")), 4096)
+        self.assertLessEqual(len(inner.encode("utf-8")), 8192)
+        self.assertIn("// ... [truncated]", inner)
 
     def test_generate_persist_and_load_private_repro_bundle(self) -> None:
         hold_pr = generate_hold_id(pr_number=123, head_sha="abcdef1234567890")
@@ -600,7 +601,7 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertEqual(md_inj.lower().count("</details>"), 1)
 
         # Expansion inside sanitize_markdown (<img -> &lt;img) must not chop off the closing fence
-        expanding_code = ("<img " * 800) + "\n</details>"
+        expanding_code = ("<img " * 2000) + "\n</details>"
         summary_trunc = ReproVerificationSummary(
             ran=True,
             verified_count=1,
@@ -2206,6 +2207,239 @@ class ReproVerifyTests(unittest.TestCase):
             max_findings=4,
         )
         self.assertEqual(cands, [])
+
+    def test_verified_repro_water_filling_preserves_4x_5kb_and_caps_appendix_at_24kb(self) -> None:
+        from bitcoin_review_bot.repro_verify import (
+            _MAX_VERIFIED_APPENDIX_BYTES,
+            _MAX_VERIFIED_SNIPPET_BYTES,
+            _allocate_verified_entry_budgets,
+        )
+
+        self.assertEqual(_allocate_verified_entry_budgets([], 24_000, 8_192), [])
+        self.assertEqual(_allocate_verified_entry_budgets([100, 200], 0, 8_192), [0, 0])
+        self.assertEqual(_allocate_verified_entry_budgets([4_500, 4_800, 4_200, 4_400], 23_900, 8_192), [4_500, 4_800, 4_200, 4_400])
+        mixed_alloc = _allocate_verified_entry_budgets([1_500, 9_000, 9_000, 9_000, 9_000], 23_900, 8_192)
+        self.assertEqual(mixed_alloc[0], 1_500)
+        self.assertEqual(mixed_alloc[1:], [5_600, 5_600, 5_600, 5_600])
+        self.assertLessEqual(sum(mixed_alloc), 23_900)
+
+        # 4 real-sized ~4.6 KB C++ Boost.Test PoCs (like PR #130) must ALL stay 100% untruncated.
+        four_results = tuple(
+            ReproFindingResult(
+                finding_title=f"Wallet bug #{idx}",
+                severity="Bug",
+                mode="boost_unit",
+                target_file="src/wallet/test/walletload_tests.cpp",
+                test_case_name=f"audit_repro_case_{idx}",
+                test_code=(f"// setup line {idx}\n" * 240) + f"BOOST_CHECK_MESSAGE(false, \"END_MARKER_{idx}\");\n",
+                repro_command=f"bin/test_bitcoin --run_test=walletload_tests/audit_repro_case_{idx}",
+                outcome="REPRODUCED_NEW_API",
+                security_sensitive=False,
+            )
+            for idx in range(1, 5)
+        )
+        md_four = format_verified_repro_details_markdown(
+            ReproVerificationSummary(ran=True, verified_count=4, results=four_results)
+        )
+        self.assertIn("<summary>Verified Repro (4 findings)</summary>", md_four)
+        self.assertNotIn("// ... [truncated]", md_four)
+        for idx in range(1, 5):
+            self.assertIn(f"END_MARKER_{idx}", md_four)
+        self.assertLessEqual(len(md_four.encode("utf-8")), _MAX_VERIFIED_APPENDIX_BYTES)
+        self.assertEqual(md_four.count("```") % 2, 0)
+        self.assertTrue(md_four.endswith("\n</details>"))
+
+        # Water-filling: 1 short PoC (~1.2 KB) + 4 huge PoCs (~9.5 KB each) keeps the short PoC
+        # 100% untruncated while evenly trimming the 4 huge ones within the 24 KB overall cap.
+        short_entry = ReproFindingResult(
+            finding_title="Short concise bug",
+            severity="Bug",
+            mode="boost_unit",
+            test_code=("int x = 1;\n" * 80) + 'BOOST_CHECK_MESSAGE(false, "SHORT_END_MARKER");\n',
+            repro_command="bin/test_bitcoin --run_test=wallet_tests/audit_repro_short",
+            outcome="REPRODUCED_REGRESSION",
+            security_sensitive=False,
+        )
+        huge_entries = tuple(
+            ReproFindingResult(
+                finding_title=f"Huge repro #{idx}",
+                severity="Bug",
+                mode="boost_unit",
+                test_code=(f"// verbose setup {idx}\n" * 450) + f'BOOST_CHECK_MESSAGE(false, "HUGE_END_{idx}");\n',
+                repro_command=f"bin/test_bitcoin --run_test=wallet_tests/audit_repro_huge_{idx}",
+                outcome="REPRODUCED_NEW_API",
+                security_sensitive=False,
+            )
+            for idx in range(1, 5)
+        )
+        md_water = format_verified_repro_details_markdown(
+            ReproVerificationSummary(
+                ran=True,
+                verified_count=5,
+                results=(short_entry, *huge_entries),
+            )
+        )
+        self.assertIn("<summary>Verified Repro (5 findings)</summary>", md_water)
+        self.assertIn("SHORT_END_MARKER", md_water)
+        self.assertIn("// ... [truncated]", md_water)
+        self.assertLessEqual(len(md_water.encode("utf-8")), _MAX_VERIFIED_APPENDIX_BYTES)
+        self.assertLessEqual(_MAX_VERIFIED_SNIPPET_BYTES, _MAX_VERIFIED_APPENDIX_BYTES)
+        self.assertEqual(md_water.count("```") % 2, 0)
+        self.assertEqual(md_water.lower().count("<details>"), 1)
+        self.assertEqual(md_water.lower().count("</details>"), 1)
+
+    def test_verified_repro_excludes_pre_existing_even_on_security_held_bundles(self) -> None:
+        summary = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            pre_existing_count=2,
+            security_hold=True,
+            security_hold_reasons=("PRE_EXISTING crash on base",),
+            results=(
+                ReproFindingResult(
+                    finding_title="PR-introduced UAF in new RPC",
+                    severity="Bug",
+                    mode="boost_unit",
+                    test_code='BOOST_CHECK_MESSAGE(false, "PR_NEW_BUG_POC");',
+                    repro_command="bin/test_bitcoin --run_test=rpc_tests/audit_repro_pr_uaf",
+                    outcome="REPRODUCED_NEW_API",
+                    security_sensitive=True,
+                    security_reason="ASan UAF on new PR RPC",
+                ),
+                ReproFindingResult(
+                    finding_title="Pre-existing master crash",
+                    severity="Bug",
+                    mode="boost_unit",
+                    test_code='BOOST_CHECK_MESSAGE(false, "LIVE_MASTER_EXPLOIT_POC");',
+                    repro_command="bin/test_bitcoin --run_test=net_tests/audit_repro_master_crash",
+                    outcome="PRE_EXISTING",
+                    head_summary="failed: crash on head",
+                    base_summary="failed: crash on base",
+                    security_sensitive=True,
+                    security_reason="PRE_EXISTING crash on base",
+                ),
+                ReproFindingResult(
+                    finding_title="Pre-existing err_string reuse nit",
+                    severity="Risk",
+                    mode="boost_unit",
+                    test_code='BOOST_CHECK_MESSAGE(false, "PRE_EXISTING_NIT_POC");',
+                    repro_command="bin/test_bitcoin --run_test=wallet_tests/audit_repro_err_string",
+                    outcome="PRE_EXISTING",
+                    head_summary="failed: err_string retained",
+                    base_summary="failed: err_string retained on base",
+                    security_sensitive=False,
+                ),
+            ),
+        )
+
+        # Even with include_security_sensitive=True, PRE_EXISTING must NEVER appear in Verified Repro.
+        md_sec = format_verified_repro_details_markdown(
+            summary,
+            include_security_sensitive=True,
+            reconciled_body="- **`[Bug]`** *(repro-verified)* PR-introduced UAF in new RPC.\nTriage: help-wanted\n",
+        )
+        self.assertIn("<summary>Verified Repro (1 finding)</summary>", md_sec)
+        self.assertIn("PR_NEW_BUG_POC", md_sec)
+        self.assertNotIn("LIVE_MASTER_EXPLOIT_POC", md_sec)
+        self.assertNotIn("PRE_EXISTING_NIT_POC", md_sec)
+        self.assertNotIn("Pre-existing", md_sec)
+
+        # A hold containing ONLY PRE_EXISTING results yields an empty Verified Repro appendix,
+        # while persist_private_repro_bundle still archives full PRE_EXISTING PoCs privately.
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
+            hold_id = generate_hold_id(pr_number=130, head_sha="09aeab50023e")
+            md_path = persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_id,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=130,
+                head_sha="09aeab50023e" + "0" * 28,
+                base_sha="1e0b31245155" + "0" * 28,
+                title="Test held bundle",
+                url="https://github.com/owner/repo/pull/130",
+                audit_markdown="- **`[Bug]`** *(repro-verified)* PR-introduced UAF in new RPC.\nTriage: help-wanted\n",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=("PRE_EXISTING crash on base",),
+                repro_summary=summary,
+                publish_metadata={"pr_number": 130},
+            )
+            loaded = load_private_repro_bundle(work_dir, hold_id)
+            self.assertIn("PR_NEW_BUG_POC", loaded["verified_repro_markdown"])
+            self.assertNotIn("LIVE_MASTER_EXPLOIT_POC", loaded["verified_repro_markdown"])
+            self.assertNotIn("PRE_EXISTING_NIT_POC", loaded["verified_repro_markdown"])
+            # Private archive still retains full PRE_EXISTING PoCs for responsible disclosure.
+            private_md = md_path.read_text(encoding="utf-8")
+            self.assertIn("LIVE_MASTER_EXPLOIT_POC", private_md)
+            self.assertIn("PRE_EXISTING_NIT_POC", private_md)
+            self.assertEqual(len(loaded["repro_results"]), 3)
+            self.assertTrue(any("LIVE_MASTER_EXPLOIT_POC" in r["test_code"] for r in loaded["repro_results"]))
+
+    def test_verified_repro_filters_dismissed_differential_divergence_even_when_security_sensitive(self) -> None:
+        summary = ReproVerificationSummary(
+            ran=True,
+            verified_count=2,
+            security_hold=True,
+            results=(
+                ReproFindingResult(
+                    finding_title="Confirmed regression in ParseHex",
+                    severity="Risk",
+                    mode="boost_unit",
+                    test_case_name="audit_repro_parsehex_div",
+                    test_code='std::cout << "DIFF_OUT:confirm=1\\n";',
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    security_sensitive=True,
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+                ReproFindingResult(
+                    finding_title="Intentional FormatMoney change",
+                    severity="Risk",
+                    mode="boost_unit",
+                    test_case_name="audit_repro_formatmoney_div",
+                    test_code='std::cout << "DIFF_OUT:dismiss=2\\n";',
+                    outcome="DIFFERENTIAL_DIVERGENCE",
+                    security_sensitive=True,
+                    source="active_breaker",
+                    probe_kind="differential",
+                    differential=True,
+                ),
+            ),
+        )
+        reconciled_one = (
+            "## Correctness\n"
+            "- **`[Bug]`** *(repro-verified)* Confirmed regression in `ParseHex` (`src/util/strencodings.cpp:10`).\n\n"
+            "<details><summary>Cross-Review Reconciliation</summary>\n"
+            "Dismissed Intentional FormatMoney change.\n"
+            "</details>\n\nTriage: help-wanted\n"
+        )
+        md_one = format_verified_repro_details_markdown(
+            summary,
+            include_security_sensitive=True,
+            reconciled_body=reconciled_one,
+        )
+        self.assertIn("<summary>Verified Repro (1 finding)</summary>", md_one)
+        self.assertIn("DIFF_OUT:confirm=1", md_one)
+        self.assertNotIn("DIFF_OUT:dismiss=2", md_one)
+
+        reconciled_none = (
+            "> **Risk:** Low | **Triage:** `routine`\n\n"
+            "<details><summary>Cross-Review Reconciliation</summary>\n"
+            "Both divergences are intentional.\n"
+            "</details>\n\nTriage: routine\n"
+        )
+        self.assertEqual(
+            format_verified_repro_details_markdown(
+                summary,
+                include_security_sensitive=True,
+                reconciled_body=reconciled_none,
+            ),
+            "",
+        )
 
 
 if __name__ == "__main__":

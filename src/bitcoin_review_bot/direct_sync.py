@@ -4755,29 +4755,56 @@ def _compose_held_publish_markdown(
     if len(full) <= max_comment_chars:
         return full
 
-    # Reserve space for repro_block + stats footer intact first, truncating audit body prefix cleanly.
-    tail = (f"\n\n{repro_block}" if prefix.strip() else repro_block) + suffix
-    if prefix.strip() and len(tail) + len(notice) < max_comment_chars:
-        trimmed_prefix = _truncate_markdown_balanced(
-            prefix, max_comment_chars - len(tail), notice=notice
-        )
-        if trimmed_prefix:
-            candidate = f"{trimmed_prefix}{tail}"
-            if len(candidate) <= max_comment_chars:
-                return candidate
+    # Keep the human review body (prefix) and stats footer (suffix) 100% intact first;
+    # trim or omit repro_block cleanly before ever truncating review findings or Triage.
+    clean_prefix = prefix.rstrip()
+    if clean_prefix:
+        core_len = len(clean_prefix) + len(suffix)
+        if core_len <= max_comment_chars:
+            repro_budget = max_comment_chars - core_len - 2
+            if repro_budget >= 256:
+                repro_trunc_note = "\n\n... [verified repro truncated to fit GitHub comment limit]"
+                trimmed_repro = _truncate_markdown_balanced(
+                    repro_block,
+                    repro_budget,
+                    notice=repro_trunc_note,
+                )
+                trimmed_low = trimmed_repro.lower()
+                if (
+                    trimmed_repro
+                    and "<summary>" in trimmed_low
+                    and "</details>" in trimmed_low
+                    and len(re.findall(r"<details\b", trimmed_low))
+                    == trimmed_low.count("</details>")
+                ):
+                    candidate = f"{clean_prefix}\n\n{trimmed_repro}{suffix}"
+                    if len(candidate) <= max_comment_chars:
+                        return candidate
+            repro_omit_note = "\n\n... [verified repro omitted to fit GitHub comment limit]"
+            if core_len + len(repro_omit_note) <= max_comment_chars:
+                return f"{clean_prefix}{repro_omit_note}{suffix}"
+            return f"{clean_prefix}{suffix}"
 
-    # If repro_block + footer leaves no room for the audit prefix (or exceeds max_comment_chars),
-    # keep the stats footer intact and fit balanced prefix (omitting repro_block) or balanced repro_block.
-    if suffix and len(suffix) < max_comment_chars:
-        rem_budget = max_comment_chars - len(suffix)
-        if prefix.strip():
-            omit_note = "\n\n... [review truncated; verified repro omitted to fit GitHub comment limit]"
-            if len(omit_note) >= rem_budget:
-                omit_note = notice
-            trimmed_prefix = _truncate_markdown_balanced(prefix, rem_budget, notice=omit_note)
+        # Even prefix + suffix alone exceeds max_comment_chars: omit repro_block, keep
+        # the stats footer intact when possible, and balanced-truncate the review body.
+        omit_note = "\n\n... [review truncated; verified repro omitted to fit GitHub comment limit]"
+        if suffix and len(suffix) < max_comment_chars:
+            rem_budget = max_comment_chars - len(suffix)
+            eff_omit = omit_note if len(omit_note) < rem_budget else notice
+            trimmed_prefix = _truncate_markdown_balanced(clean_prefix, rem_budget, notice=eff_omit)
             candidate = f"{trimmed_prefix}{suffix}"
             if len(candidate) <= max_comment_chars:
                 return candidate
+        eff_omit = omit_note if len(omit_note) < max_comment_chars else notice
+        return _truncate_markdown_balanced(
+            f"{clean_prefix}{suffix}",
+            max_comment_chars,
+            notice=eff_omit,
+        )
+
+    # Prefix is empty: keep the stats footer intact and balanced-truncate repro_block.
+    if suffix and len(suffix) < max_comment_chars:
+        rem_budget = max_comment_chars - len(suffix)
         trimmed_repro = _truncate_markdown_balanced(repro_block, rem_budget, notice=notice)
         candidate = f"{trimmed_repro}{suffix}"
         if len(candidate) <= max_comment_chars:
