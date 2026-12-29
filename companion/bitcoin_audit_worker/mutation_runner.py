@@ -854,14 +854,131 @@ def run_mutation_test(
 
         env = _mutation_env(config)
         env["TMPDIR"] = str(mut_tmpdir)
-        mutation_build_dir.mkdir(parents=True, exist_ok=True)
         Path(config.ccache_dir).mkdir(parents=True, exist_ok=True)
 
+        # Step 1: Mutate changed files BEFORE CMake configure / baseline build.
+        # `bcore-mutation mutate` inspects only source files + diff LCOV in the worktree,
+        # so zero-mutant diffs (e.g., comments, stray semicolons, preprocessor pragmas)
+        # short-circuit without paying for CMake configure or test_bitcoin/bitcoind build.
+        any_timeout = False
+        for rel in ordered_files:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                any_timeout = True
+                break
+            mutate_cmd = [
+                "bcore-mutation",
+                "mutate",
+                "--sqlite",
+                str(tmp_db),
+                "--file",
+                rel,
+                "--cov",
+                str(lcov_path),
+            ]
+            if not is_high_risk_cpp_path(rel):
+                mutate_cmd.append("--one-mutant")
+            try:
+                m_rc, m_out, m_to, _ = _exec_subproc(
+                    mutate_cmd,
+                    cwd=mutation_wt,
+                    env=env,
+                    timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
+                    low_priority=True,
+                )
+            except FileNotFoundError:
+                logger.warning("mutation_test skipped: bcore-mutation binary not found on PATH")
+                res = _default_mutation_result(coverage_guided=coverage_guided)
+                res["elapsed_s"] = round(time.monotonic() - started, 3)
+                return res, False
+            except OSError as exc:
+                logger.warning("mutation_test bcore-mutation unavailable: %s", exc)
+                res = _default_mutation_result(coverage_guided=coverage_guided)
+                res["elapsed_s"] = round(time.monotonic() - started, 3)
+                res["error"] = f"bcore-mutation unavailable: {exc}"
+                return res, False
+
+            if m_to:
+                any_timeout = True
+                break
+            if m_rc != 0:
+                logger.warning(
+                    "bcore-mutation mutate exited %d for %s: %s",
+                    m_rc,
+                    rel,
+                    (m_out or "").strip()[-400:],
+                )
+
+        if any_timeout:
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["timed_out"] = True
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            res["error"] = "mutation generation timed out"
+            return res, True
+
+        if not tmp_db.exists():
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            return res, False
+
+        # Step 2: Enforce deterministic mutant cap in SQLite and short-circuit on 0 mutants
+        run_ids: list[int] = []
+        try:
+            conn = sqlite3.connect(str(tmp_db))
+            try:
+                has_table = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='mutants'"
+                ).fetchone()
+                if not has_table:
+                    res = _default_mutation_result(coverage_guided=coverage_guided)
+                    res["elapsed_s"] = round(time.monotonic() - started, 3)
+                    return res, False
+
+                run_rows = conn.execute(
+                    "SELECT DISTINCT run_id FROM mutants WHERE status != 'skipped' ORDER BY run_id"
+                ).fetchall()
+                run_ids = [int(r[0]) for r in run_rows if r[0] is not None]
+                if not run_ids:
+                    logger.info("mutation_test: 0 eligible mutants generated; skipping configure and baseline build")
+                    res = _default_mutation_result(coverage_guided=coverage_guided)
+                    res["ran"] = True
+                    res["ok"] = True
+                    res["elapsed_s"] = round(time.monotonic() - started, 3)
+                    return res, False
+
+                for rid in run_ids:
+                    file_rows = conn.execute(
+                        "SELECT DISTINCT file_path FROM mutants WHERE run_id = ?",
+                        (rid,),
+                    ).fetchall()
+                    high_risk = any(is_high_risk_cpp_path(str(fr[0] or "")) for fr in file_rows)
+                    cap = int(config.mutation_max_high_risk if high_risk else config.mutation_max_normal)
+                    if unmapped:
+                        cap = min(cap, MAX_UNMAPPED_MUTANTS)
+                    conn.execute(
+                        "UPDATE mutants SET status = 'skipped' "
+                        "WHERE run_id = ? AND id NOT IN "
+                        "(SELECT id FROM mutants WHERE run_id = ? AND status != 'skipped' ORDER BY id LIMIT ?)",
+                        (rid, rid, max(1, cap)),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning("Mutation SQLite unavailable/incompatible: %s", exc)
+            res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
+            return res, False
+
+        # Step 3: Configure and build baseline mutation targets (only when >=1 mutant exists)
+        mutation_build_dir.mkdir(parents=True, exist_ok=True)
         rem = deadline - time.monotonic()
         if rem <= 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
             res["timed_out"] = True
+            res["elapsed_s"] = round(time.monotonic() - started, 3)
             res["error"] = "overall timeout exceeded before mutation build"
             return res, True
 
@@ -1012,104 +1129,7 @@ def run_mutation_test(
                     f"timeout --kill-after=5 {safety_timeout_s} {test_cmd_str})"
                 )
 
-        # Step 1: Mutate changed files
-        any_timeout = False
-        for rel in ordered_files:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                any_timeout = True
-                break
-            mutate_cmd = [
-                "bcore-mutation",
-                "mutate",
-                "--sqlite",
-                str(tmp_db),
-                "--file",
-                rel,
-                "--cov",
-                str(lcov_path),
-            ]
-            if not is_high_risk_cpp_path(rel):
-                mutate_cmd.append("--one-mutant")
-            try:
-                m_rc, m_out, m_to, _ = _exec_subproc(
-                    mutate_cmd,
-                    cwd=mutation_wt,
-                    env=env,
-                    timeout_s=min(float(config.mutation_timeout_s), max(1.0, rem)),
-                    low_priority=True,
-                )
-            except FileNotFoundError:
-                logger.warning("mutation_test skipped: bcore-mutation binary not found on PATH")
-                res = _default_mutation_result(coverage_guided=coverage_guided)
-                res["elapsed_s"] = round(time.monotonic() - started, 3)
-                return res, False
-            except OSError as exc:
-                logger.warning("mutation_test bcore-mutation unavailable: %s", exc)
-                res = _default_mutation_result(coverage_guided=coverage_guided)
-                res["elapsed_s"] = round(time.monotonic() - started, 3)
-                res["error"] = f"bcore-mutation unavailable: {exc}"
-                return res, False
-
-            if m_to:
-                any_timeout = True
-                break
-            if m_rc != 0:
-                logger.warning(
-                    "bcore-mutation mutate exited %d for %s: %s",
-                    m_rc,
-                    rel,
-                    (m_out or "").strip()[-400:],
-                )
-
-        if not tmp_db.exists():
-            res = _default_mutation_result(coverage_guided=coverage_guided)
-            res["elapsed_s"] = round(time.monotonic() - started, 3)
-            if any_timeout:
-                res["ran"] = True
-                res["timed_out"] = True
-            return res, any_timeout
-
-        # Step 2: Enforce deterministic mutant cap in SQLite
-        run_ids: list[int] = []
-        try:
-            conn = sqlite3.connect(str(tmp_db))
-            try:
-                has_table = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='mutants'"
-                ).fetchone()
-                if not has_table:
-                    res = _default_mutation_result(coverage_guided=coverage_guided)
-                    res["elapsed_s"] = round(time.monotonic() - started, 3)
-                    return res, any_timeout
-
-                run_rows = conn.execute("SELECT DISTINCT run_id FROM mutants ORDER BY run_id").fetchall()
-                run_ids = [int(r[0]) for r in run_rows if r[0] is not None]
-                for rid in run_ids:
-                    file_rows = conn.execute(
-                        "SELECT DISTINCT file_path FROM mutants WHERE run_id = ?",
-                        (rid,),
-                    ).fetchall()
-                    high_risk = any(is_high_risk_cpp_path(str(fr[0] or "")) for fr in file_rows)
-                    cap = int(config.mutation_max_high_risk if high_risk else config.mutation_max_normal)
-                    if unmapped:
-                        cap = min(cap, MAX_UNMAPPED_MUTANTS)
-                    conn.execute(
-                        "UPDATE mutants SET status = 'skipped' "
-                        "WHERE run_id = ? AND id NOT IN "
-                        "(SELECT id FROM mutants WHERE run_id = ? ORDER BY id LIMIT ?)",
-                        (rid, rid, max(1, cap)),
-                    )
-                conn.commit()
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            logger.warning("Mutation SQLite unavailable/incompatible: %s", exc)
-            res = _default_mutation_result(coverage_guided=coverage_guided)
-            res["elapsed_s"] = round(time.monotonic() - started, 3)
-            return res, any_timeout
-
-        # Step 3: Analyze mutants per run_id
+        # Step 4: Analyze mutants per run_id
         mutant_timeout_int = max(1, int(round(mutant_timeout_s)))
         analyze_errors: list[str] = []
         for rid in run_ids:
@@ -1162,7 +1182,7 @@ def run_mutation_test(
                 any_timeout = True
                 break
 
-        # Step 4: Query results from SQLite
+        # Step 5: Query results from SQLite
         killed = 0
         survived = 0
         timeout_cnt = 0

@@ -1560,7 +1560,7 @@ class TestMutationRunner(unittest.TestCase):
                 if list(cmd)[:2] == ["cmake", "--build"]:
                     j1_rss_calls += 1
                     return OOM_GUARD_RETURN_CODE, rss_oom_msg, False, 1.0
-                return 0, "", False, 0.05
+                return fake_mut_oom_recover(cmd, cwd=cwd, env=env, timeout_s=timeout_s, low_priority=low_priority)
 
             with _sandbox_safe_file_transport(upstream, pr_sha):
                 wt_j1 = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg_j1.worktree_dir)
@@ -2154,6 +2154,201 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertIn("wallet_basic.py", scmd)
                 self.assertIn("wallet_spend.py", scmd)
                 self.assertNotIn("tool_wallet.py", scmd)
+
+    def test_zero_mutant_short_circuit_skips_cmake_configure_and_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), base_sha, head_sha, cfg.worktree_dir)
+
+                # Case A: bcore-mutation mutate writes empty `mutants` table (0 rows) ->
+                # returns ran=True, ok=True, total_mutants=0 with ZERO cmake calls.
+                seen_empty_db: list[list[str]] = []
+
+                def fake_zero_mutants(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    cmd_list = list(cmd)
+                    seen_empty_db.append(cmd_list)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        rel_file = cmd_list[cmd_list.index("--file") + 1]
+                        _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=0)
+                        return 0, "", False, 0.05
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_zero_mutants):
+                    res_zero, to_zero = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_zero_rows",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertFalse(to_zero)
+                self.assertTrue(res_zero["ran"])
+                self.assertTrue(res_zero["ok"])
+                self.assertEqual(res_zero["total_mutants"], 0)
+                self.assertEqual(res_zero["mutation_score"], 1.0)
+                self.assertEqual(set(res_zero.keys()), set(_default_mutation_result().keys()))
+                self.assertTrue(any(c[:2] == ["bcore-mutation", "mutate"] for c in seen_empty_db))
+                self.assertFalse(any(c[0] == "cmake" for c in seen_empty_db))
+                self.assertFalse(any(c[:2] == ["bcore-mutation", "analyze"] for c in seen_empty_db))
+
+                # Case B: all mutants in DB already 'skipped' -> short-circuits before cmake
+                seen_skipped: list[list[str]] = []
+
+                def fake_all_skipped(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    cmd_list = list(cmd)
+                    seen_skipped.append(cmd_list)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        rel_file = cmd_list[cmd_list.index("--file") + 1]
+                        _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=2)
+                        conn = sqlite3.connect(str(db_path))
+                        try:
+                            conn.execute("UPDATE mutants SET status = 'skipped'")
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        return 0, "", False, 0.05
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_all_skipped):
+                    res_skip, to_skip = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_all_skipped",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertFalse(to_skip)
+                self.assertTrue(res_skip["ran"])
+                self.assertTrue(res_skip["ok"])
+                self.assertEqual(res_skip["total_mutants"], 0)
+                self.assertFalse(any(c[0] == "cmake" for c in seen_skipped))
+
+                # Case C: bcore-mutation missing (FileNotFoundError) -> graceful skip before cmake
+                seen_fnf: list[list[str]] = []
+
+                def fake_fnf(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    cmd_list = list(cmd)
+                    seen_fnf.append(cmd_list)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        raise FileNotFoundError("bcore-mutation")
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_fnf):
+                    res_fnf, to_fnf = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_fnf",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertFalse(to_fnf)
+                self.assertFalse(res_fnf["ran"])
+                self.assertTrue(res_fnf["ok"])
+                self.assertFalse(any(c[0] == "cmake" for c in seen_fnf))
+
+                # Case D: bcore-mutation mutate times out -> returns timed_out=True before cmake
+                seen_to: list[list[str]] = []
+
+                def fake_mutate_timeout(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    cmd_list = list(cmd)
+                    seen_to.append(cmd_list)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        return 124, "timed out", True, 60.0
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_mutate_timeout):
+                    res_to, to_flag = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_gen_timeout",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertTrue(to_flag)
+                self.assertTrue(res_to["ran"])
+                self.assertTrue(res_to["timed_out"])
+                self.assertIn("timed out", res_to["error"])
+                self.assertFalse(any(c[0] == "cmake" for c in seen_to))
+
+                # Case E: non-zero mutants -> mutate executes strictly BEFORE cmake configure/build/analyze
+                order_cmds: list[list[str]] = []
+
+                def fake_nonzero_order(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=False):
+                    cmd_list = list(cmd)
+                    order_cmds.append(cmd_list)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        rel_file = cmd_list[cmd_list.index("--file") + 1]
+                        _init_mutants_db(db_path, run_id=1, file_path=rel_file, count=1)
+                        return 0, "", False, 0.05
+                    if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        conn = sqlite3.connect(str(db_path))
+                        try:
+                            conn.execute("UPDATE mutants SET status = 'killed'")
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        return 0, "", False, 0.05
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_nonzero_order):
+                    res_ok, to_ok = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        candidate_unit_tests=["validation_tests"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_order",
+                        deadline=time.monotonic() + 120.0,
+                    )
+
+                self.assertFalse(to_ok)
+                self.assertTrue(res_ok["ran"])
+                self.assertEqual(res_ok["killed"], 1)
+                mutate_idx = next(i for i, c in enumerate(order_cmds) if c[:2] == ["bcore-mutation", "mutate"])
+                cfg_idx = next(i for i, c in enumerate(order_cmds) if c[:2] == ["cmake", "-S"])
+                build_idx = next(i for i, c in enumerate(order_cmds) if c[:2] == ["cmake", "--build"])
+                analyze_idx = next(i for i, c in enumerate(order_cmds) if c[:2] == ["bcore-mutation", "analyze"])
+                self.assertLess(mutate_idx, cfg_idx)
+                self.assertLess(cfg_idx, build_idx)
+                self.assertLess(build_idx, analyze_idx)
 
 
 if __name__ == "__main__":
