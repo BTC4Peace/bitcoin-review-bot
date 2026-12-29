@@ -1487,6 +1487,42 @@ def _intersect_suites(requested: Sequence[str], available: Sequence[str]) -> lis
     return [s for s in requested if isinstance(s, str) and s.strip().lower() in avail_set]
 
 
+_WORKER_BUILD_LOG_LOCK = threading.Lock()
+_LAST_LOGGED_WORKER_BUILD: dict[str, str] = {}
+
+
+def _format_worker_build_from_health(data: Mapping[str, Any]) -> str:
+    """Format optional worker version/build metadata from GET /v1/health JSON."""
+    if not isinstance(data, Mapping):
+        return ""
+    raw_ver = data.get("version")
+    ver = _single_line_text(raw_ver)[:32] if isinstance(raw_ver, str) else ""
+    build_map = _as_mapping(data.get("build"))
+    parts: list[str] = []
+    raw_git = build_map.get("git_sha")
+    if isinstance(raw_git, str):
+        git_sha = _single_line_text(raw_git)[:48]
+        if git_sha:
+            parts.append(f"git={git_sha}")
+    raw_src = build_map.get("src_sha")
+    if isinstance(raw_src, str):
+        src_sha = _single_line_text(raw_src)[:24]
+        if src_sha:
+            parts.append(f"src={src_sha}")
+    raw_built = build_map.get("built_at")
+    if isinstance(raw_built, str):
+        built_at = _single_line_text(raw_built)[:32]
+        if built_at:
+            parts.append(f"built={built_at}")
+    if ver and parts:
+        return f"{ver} ({', '.join(parts)})"
+    if ver:
+        return ver
+    if parts:
+        return ", ".join(parts)
+    return ""
+
+
 class AuditWorkerClient:
     """Stdlib-only client for the secret-less bitcoin-audit-worker HTTP JSON API."""
 
@@ -1497,6 +1533,19 @@ class AuditWorkerClient:
         self._capabilities: frozenset[str] | None = None
         self._repro_verify_enabled: bool | None = None
         self._differential_repro_supported: bool | None = None
+        self._worker_build: str = ""
+
+    def worker_build_label(self) -> str:
+        """Return the latest formatted worker build observed from /v1/health, if any."""
+        with self._health_lock:
+            local_build = self._worker_build
+        if local_build:
+            return local_build
+        url_key = self.config.url.strip().rstrip("/").lower()
+        if not url_key:
+            return ""
+        with _WORKER_BUILD_LOG_LOCK:
+            return _LAST_LOGGED_WORKER_BUILD.get(url_key, "")
 
     def supports_analyze_patch(self) -> bool | None:
         """Return whether the worker advertised 'analyze_patch', or None if unknown."""
@@ -1666,6 +1715,7 @@ class AuditWorkerClient:
             diff_supported_val: bool = raw_diff_supported
         else:
             diff_supported_val = "differential_repro" in caps_norm
+        worker_build = redact_secrets(_format_worker_build_from_health(data), [token])
         with self._health_lock:
             if suites_avail:
                 norm_avail = tuple(s.strip().lower() for s in suites_avail if s.strip())
@@ -1674,8 +1724,22 @@ class AuditWorkerClient:
             self._capabilities = caps_norm
             self._repro_verify_enabled = repro_enabled_val
             self._differential_repro_supported = diff_supported_val
+            self._worker_build = worker_build
+
+        url_key = self.config.url.strip().rstrip("/").lower()
+        should_log_build = False
+        with _WORKER_BUILD_LOG_LOCK:
+            if worker_build:
+                if _LAST_LOGGED_WORKER_BUILD.get(url_key) != worker_build:
+                    _LAST_LOGGED_WORKER_BUILD[url_key] = worker_build
+                    should_log_build = True
+            else:
+                _LAST_LOGGED_WORKER_BUILD.pop(url_key, None)
+        if should_log_build:
+            _log_worker(f"connected: bitcoin-audit-worker {worker_build}")
 
         if ready:
+            build_prefix = f"{worker_build}; " if worker_build else ""
             dyn_raw = data.get("dynamic")
             if isinstance(dyn_raw, Mapping):
                 dyn_state = str(
@@ -1683,13 +1747,16 @@ class AuditWorkerClient:
                 ).strip() or "unknown"
                 if suites_avail:
                     summary = (
-                        f"ready ({records} bugs, {embedder}; "
+                        f"ready ({build_prefix}{records} bugs, {embedder}; "
                         f"dynamic={dyn_state}; suites={','.join(suites_avail)})"
                     )
                 else:
-                    summary = f"ready ({records} bugs, {embedder}; dynamic={dyn_state})"
+                    summary = (
+                        f"ready ({build_prefix}{records} bugs, {embedder}; "
+                        f"dynamic={dyn_state})"
+                    )
             else:
-                summary = f"ready ({records} bugs, {embedder})"
+                summary = f"ready ({build_prefix}{records} bugs, {embedder})"
             return PreflightResult(
                 backend_name="audit_worker",
                 ok=True,

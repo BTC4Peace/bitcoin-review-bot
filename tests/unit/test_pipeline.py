@@ -4763,6 +4763,96 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(res_prose.help_wanted)
             self.assertNotIn("Verified Repro", res_prose.final_markdown)
 
+    def test_pipeline_propagates_worker_build_from_preflight_and_handles_mock_workers(self) -> None:
+        from bitcoin_review_bot.audit_worker import _LAST_LOGGED_WORKER_BUILD
+        from bitcoin_review_bot.config import AuditWorkerConfig
+        from bitcoin_review_bot.pipeline import _get_worker_build_label
+
+        # Mock without str return does not leak "<Mock ...>"
+        self.assertEqual(_get_worker_build_label(mock.Mock()), "")
+        self.assertEqual(_get_worker_build_label(None), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            base_sha = _init_git_repo(clone_dir, {"doc/note.md": "hello\n"}, "base")
+            head_sha = _commit_files(clone_dir, {"doc/note.md": "hello world\n"}, "head")
+            tok_path = root / "tok.txt"
+            tok_path.write_text("secret-pipe-worker-tok", encoding="utf-8")
+            worker_cfg = AuditWorkerConfig(
+                url="http://127.0.0.1:19787",
+                token_file=tok_path,
+                dynamic_enabled=False,
+            )
+            cfg = _make_cfg(clone_dir, work_dir, audit_worker=worker_cfg)
+            pr = PullRequestInfo(
+                number=405,
+                title="Worker build propagation test",
+                url="https://github.com/example-owner/bitcoin-fork/pull/405",
+                base_ref="master",
+                head_ref="pr-405",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            health_payload = {
+                "status": "ok",
+                "ready": True,
+                "version": "0.3.0",
+                "build": {
+                    "git_sha": "23763b9",
+                    "src_sha": "9f8e7d6c5b4a",
+                    "built_at": "2026-12-29T01:30:00Z",
+                },
+                "rag": {"state": "ready", "records": 5, "embedder": "hashing"},
+            }
+            analyze_payload = {
+                "schema_version": "1.0",
+                "elapsed_s": 0.1,
+                "static": {
+                    "analysis_complete": True,
+                    "has_prod_cpp_changes": False,
+                    "changed_prod_functions_count": 0,
+                },
+                "rag": {"enabled": True, "matches": []},
+            }
+            with (
+                mock.patch.dict(_LAST_LOGGED_WORKER_BUILD, {}, clear=True),
+                mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=health_payload),
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value=analyze_payload),
+            ):
+                res = run_review_pipeline(
+                    cfg,
+                    pr,
+                    backend_overrides={
+                        "deepseek_api": _StubBackend(
+                            "deepseek_api",
+                            [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")],
+                        ),
+                        "agy_cli": _StubBackend(
+                            "agy_cli",
+                            [
+                                _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                                _stage_ok(
+                                    "Judge",
+                                    "agy_cli",
+                                    "> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine",
+                                ),
+                            ],
+                        ),
+                    },
+                    sync_clone=False,
+                    skip_preflight=False,
+                )
+            self.assertTrue(res.ok)
+            self.assertEqual(
+                res.worker_build,
+                "0.3.0 (git=23763b9, src=9f8e7d6c5b4a, built=2026-12-29T01:30:00Z)",
+            )
+            self.assertNotIn("9f8e7d6c5b4a", res.final_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.worker
+      args:
+        GIT_SHA: "${GIT_SHA:-}"
+        BUILD_TIME: "${BUILD_TIME:-}"
     image: bitcoin-audit-worker:local
     container_name: bitcoin-audit-worker
     restart: unless-stopped
@@ -97,6 +100,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.bot
+      args:
+        GIT_SHA: "${GIT_SHA:-}"
+        BUILD_TIME: "${BUILD_TIME:-}"
     image: bitcoin-review-bot:local
     container_name: bitcoin-review-bot
     restart: unless-stopped

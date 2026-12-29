@@ -864,6 +864,80 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("max_static_bytes = 28000", docker_cfg_example)
         self.assertEqual(load_config(_PROJECT_ROOT / "deploy" / "docker" / "config.example.toml").audit_worker.max_static_bytes, 28_000)
 
+    def test_build_identity_docker_startos_scripts_and_smoke_parity(self) -> None:
+        compose_txt = (_PROJECT_ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertEqual(compose_txt.count('GIT_SHA: "${GIT_SHA:-}"'), 2)
+        self.assertEqual(compose_txt.count('BUILD_TIME: "${BUILD_TIME:-}"'), 2)
+
+        for rel_df, pkg_name, is_startos in (
+            ("deploy/docker/Dockerfile.bot", "bitcoin_review_bot", False),
+            ("deploy/docker/Dockerfile.worker", "bitcoin_audit_worker", False),
+            ("deploy/startos/Dockerfile", "bitcoin_review_bot", True),
+            ("deploy/startos-worker/Dockerfile", "bitcoin_audit_worker", True),
+        ):
+            df_txt = (_PROJECT_ROOT / rel_df).read_text(encoding="utf-8")
+            self.assertIn('ARG GIT_SHA=""', df_txt, msg=rel_df)
+            self.assertIn('ARG BUILD_TIME=""', df_txt, msg=rel_df)
+            self.assertIn(f"from {pkg_name}.version import write_build_info", df_txt, msg=rel_df)
+            self.assertIn("python3 -I -c", df_txt, msg=rel_df)
+            self.assertIn('org.opencontainers.image.revision="${GIT_SHA}"', df_txt, msg=rel_df)
+            self.assertIn('org.opencontainers.image.created="${BUILD_TIME}"', df_txt, msg=rel_df)
+            # Layer-cache placement: ARG GIT_SHA must appear AFTER pip install and BEFORE ENTRYPOINT
+            pip_idx = df_txt.rindex("pip install")
+            arg_idx = df_txt.index('ARG GIT_SHA=""')
+            entry_idx = df_txt.index("ENTRYPOINT")
+            self.assertLess(pip_idx, arg_idx, msg=f"{rel_df} must place ARG GIT_SHA after pip install")
+            self.assertLess(arg_idx, entry_idx, msg=f"{rel_df} must place ARG GIT_SHA before ENTRYPOINT")
+            if pkg_name == "bitcoin_audit_worker":
+                # Worker images must switch WORKDIR out of /opt/audit-worker/app so ./bitcoin_audit_worker
+                # does not shadow site-packages for python3 - / python3 -m invocations at runtime.
+                wd_idx = df_txt.rindex("WORKDIR /opt/audit-worker\n")
+                self.assertLess(pip_idx, wd_idx, msg=f"{rel_df} must switch WORKDIR after pip install")
+                self.assertLess(wd_idx, entry_idx, msg=f"{rel_df} must switch WORKDIR before ENTRYPOINT")
+            if is_startos:
+                self.assertIn("COPY app/.git_sha /tmp/.git_sha", df_txt, msg=rel_df)
+                self.assertIn("rm -f /tmp/.git_sha", df_txt, msg=rel_df)
+
+        for rel_mk, pkg_lock_excl in (
+            ("deploy/startos/Makefile", ":(exclude)deploy/startos/package-lock.json"),
+            ("deploy/startos-worker/Makefile", ":(exclude)deploy/startos-worker/package-lock.json"),
+        ):
+            mk_raw = (_PROJECT_ROOT / rel_mk).read_bytes()
+            self.assertNotIn(b"\r\n", mk_raw, f"{rel_mk} must use LF line endings")
+            mk_txt = mk_raw.decode("utf-8")
+            self.assertIn("app/.git_sha", mk_txt, msg=rel_mk)
+            self.assertIn("rev-parse --short=7 HEAD", mk_txt, msg=rel_mk)
+            self.assertIn(pkg_lock_excl, mk_txt, msg=rel_mk)
+
+        # Rebuild helper scripts exist; bash helper & smoke scripts use LF line endings
+        ps1_txt = (_PROJECT_ROOT / "scripts" / "docker-up.ps1").read_text(encoding="utf-8")
+        self.assertIn("GIT_SHA", ps1_txt)
+        self.assertIn("BUILD_TIME", ps1_txt)
+        self.assertIn("docker-compose.yml", ps1_txt)
+        self.assertNotIn("[CmdletBinding()]", ps1_txt)
+        self.assertIn("deploy/startos/entrypoint.sh", ps1_txt)
+        self.assertNotIn("deploy/startos ", ps1_txt)
+
+        sh_helper_txt = (_PROJECT_ROOT / "scripts" / "docker-up.sh").read_text(encoding="utf-8")
+        self.assertIn("deploy/startos/entrypoint.sh", sh_helper_txt)
+        self.assertNotIn("deploy/startos ", sh_helper_txt)
+
+        for rel_sh in (
+            "scripts/docker-up.sh",
+            "scripts/smoke_check_bot_container.sh",
+            "companion/scripts/smoke_check_container.sh",
+        ):
+            sh_raw = (_PROJECT_ROOT / rel_sh).read_bytes()
+            self.assertNotIn(b"\r\n", sh_raw, f"{rel_sh} must use LF line endings")
+
+        bot_smoke = (_PROJECT_ROOT / "scripts" / "smoke_check_bot_container.sh").read_text(encoding="utf-8")
+        self.assertIn("bitcoin-review-bot --version", bot_smoke)
+        self.assertIn("bitcoin_review_bot.version", bot_smoke)
+
+        worker_smoke = (_PROJECT_ROOT / "companion" / "scripts" / "smoke_check_container.sh").read_text(encoding="utf-8")
+        self.assertIn("bitcoin-audit-worker --version", worker_smoke)
+        self.assertIn("bitcoin_audit_worker.version", worker_smoke)
+
 
 if __name__ == "__main__":
     unittest.main()

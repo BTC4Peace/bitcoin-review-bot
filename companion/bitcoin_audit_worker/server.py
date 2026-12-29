@@ -52,6 +52,12 @@ from bitcoin_audit_worker.rag_engine import (
     RagNotReadyError,
 )
 from bitcoin_audit_worker.static_analyzer import StaticAnalyzer
+from bitcoin_audit_worker.version import (
+    SingleLineVersionAction,
+    format_build_info,
+    format_version_banner,
+    get_build_info,
+)
 from bitcoin_audit_worker.webhook import WorkerWebhookNotifier, _redact_text
 
 MAX_REQUEST_BYTES = 65_536
@@ -763,10 +769,16 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             capabilities.append("verify_repro")
             capabilities.append("differential_repro")
 
+        build_info = get_build_info()
         payload = {
             "status": overall_status,
             "ready": ready,
             "version": __version__,
+            "build": {
+                "git_sha": build_info.git_sha,
+                "src_sha": build_info.src_sha,
+                "built_at": build_info.built_at,
+            },
             "suites_available": suites_avail,
             "capabilities": capabilities,
             "repro_verify_enabled": repro_enabled,
@@ -1930,6 +1942,12 @@ def parse_args(argv: Sequence[str] | None = None) -> WorkerConfig:
         prog="bitcoin-audit-worker",
         description="Secret-less static AST and historical bug RAG companion worker",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action=SingleLineVersionAction,
+        version_factory=lambda: format_version_banner("bitcoin-audit-worker"),
+    )
     parser.add_argument("--host", default=os.environ.get("WORKER_HOST", DEFAULT_HOST))
     parser.add_argument(
         "--port",
@@ -2309,9 +2327,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_buffer=log_buffer,
     )
     logger.info(
-        "Listening on %s:%d (auth_mode=%s, embedder=%s)",
+        "Listening on %s:%d (build=%s, auth_mode=%s, embedder=%s)",
         config.host,
         config.port,
+        format_build_info(),
         config.auth_mode,
         config.embedder_name,
     )

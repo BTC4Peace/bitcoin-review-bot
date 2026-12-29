@@ -1497,6 +1497,170 @@ app_private_key_path = "{pem.as_posix()}"
                 self.assertEqual(len(parsed_json["queues"]["dismiss_held"]), 1)
                 self.assertEqual(parsed_json["queues"]["manual_rereview"], [])
 
+    def test_version_flag_and_startup_log_banners(self) -> None:
+        from bitcoin_review_bot import __version__
+        from bitcoin_review_bot.version import BuildInfo
+
+        fake_info = BuildInfo(
+            version=__version__,
+            git_sha="23763b9",
+            src_sha="a1b2c3d4e5f6",
+            built_at="2026-12-29T01:30:00Z",
+        )
+        expected_banner = (
+            f"bitcoin-review-bot {__version__} "
+            "(git=23763b9, src=a1b2c3d4e5f6, built=2026-12-29T01:30:00Z)"
+        )
+
+        # build_parser() must not eagerly compute build info when --version is not passed
+        with mock.patch(
+            "bitcoin_review_bot.version.get_build_info",
+            side_effect=AssertionError("get_build_info should be lazy"),
+        ):
+            parser = build_parser()
+            parsed_ns = parser.parse_args(["--config", "dummy.toml", "poll-once"])
+        self.assertEqual(parsed_ns.command, "poll-once")
+
+        # --version and -V exit 0 without --config or subcommand, unwrapped even at narrow COLUMNS
+        for flag in ("--version", "-V"):
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"COLUMNS": "40"}, clear=False),
+                mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_info),
+                mock.patch("sys.stdout", out),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    main([flag])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertEqual(out.getvalue().strip(), expected_banner)
+            self.assertNotIn("\n", out.getvalue().strip())
+
+        # Startup logs for continuous poll loop, one-shot poll-once, review-pr, and sync-upstream
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                f"""
+[repository]
+owner_repo = "example-owner/bitcoin-fork"
+clone_dir = "{(root / 'clone').as_posix()}"
+work_dir = "{(root / 'work').as_posix()}"
+github_token_env = "GH_TOKEN"
+
+[direct_sync]
+target_repo = "example-owner/bitcoin-fork"
+fork_repo = "example-owner/bitcoin-fork"
+app_client_id = "Iv1.test"
+app_private_key_path = "{(root / 'key.pem').as_posix()}"
+trusted_authors = ["example-owner"]
+
+[backends.deepseek_api]
+kind = "deepseek_api"
+model = "deepseek-reasoner"
+api_url = "https://api.deepseek.com/chat/completions"
+api_key_env = "DEEPSEEK_API_KEY"
+
+[backends.agy_cli]
+kind = "agy_cli"
+model = "gemini-neon"
+cli_path = "agy"
+sandbox = true
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            env = {
+                "GH_TOKEN": "ghp_test_token",
+                "BITCOIN_REVIEW_BOT_DISABLE_CREDENTIAL_MANAGER": "1",
+            }
+
+            # 1. Continuous poll loop logs banner once at startup (not repeated per cycle)
+            stop = threading.Event()
+            cycles = 0
+
+            def _fake_poll_cycle(_cfg, *, secrets):
+                nonlocal cycles
+                cycles += 1
+                if cycles >= 2:
+                    stop.set()
+                return True
+
+            poll_out = io.StringIO()
+            with (
+                mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_info),
+                mock.patch("bitcoin_review_bot.cli._run_poll_cycle", side_effect=_fake_poll_cycle),
+                mock.patch("sys.stdout", poll_out),
+            ):
+                rc_loop = _cmd_poll_loop(cfg, 0.01, secrets=(), stop_event=stop)
+            self.assertEqual(rc_loop, 0)
+            self.assertEqual(poll_out.getvalue().count(expected_banner), 1)
+            self.assertIn(f"Starting {expected_banner}: continuous polling on", poll_out.getvalue())
+
+            # 2. One-shot sync-upstream logs Running <banner>
+            sync_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_info),
+                mock.patch("bitcoin_review_bot.cli.run_direct_sync_cycle", return_value=True),
+                mock.patch("sys.stdout", sync_out),
+            ):
+                rc_sync = main(["--config", str(cfg_path), "sync-upstream", "--dry-run"])
+            self.assertEqual(rc_sync, 0)
+            self.assertIn(f"Running {expected_banner}: direct upstream sync ->", sync_out.getvalue())
+            self.assertIn("(dry-run)", sync_out.getvalue())
+
+            # 3. Continuous sync-upstream loop logs banner once even across 2 cycles
+            sync_loop_out = io.StringIO()
+            stop_sync = threading.Event()
+            sync_cycles = 0
+
+            def _fake_sync_cycle(*_args, **_kwargs):
+                nonlocal sync_cycles
+                sync_cycles += 1
+                if sync_cycles >= 2:
+                    stop_sync.set()
+                return True
+
+            from bitcoin_review_bot.cli import _cmd_sync_upstream_loop
+
+            with (
+                mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_info),
+                mock.patch("bitcoin_review_bot.cli.run_direct_sync_cycle", side_effect=_fake_sync_cycle),
+                mock.patch("sys.stdout", sync_loop_out),
+            ):
+                rc_sl = _cmd_sync_upstream_loop(cfg, 0.01, secrets=(), stop_event=stop_sync)
+            self.assertEqual(rc_sl, 0)
+            self.assertEqual(sync_loop_out.getvalue().count(expected_banner), 1)
+            self.assertIn(
+                f"Starting {expected_banner}: continuous direct upstream sync ->",
+                sync_loop_out.getvalue(),
+            )
+
+            # 4. review-pr logs Running <banner>
+            rev_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_info),
+                mock.patch("bitcoin_review_bot.cli.get_pr", return_value=_make_pr(77)),
+                mock.patch("bitcoin_review_bot.cli._process_pr", return_value=True),
+                mock.patch("sys.stdout", rev_out),
+            ):
+                rc_rev = main(["--config", str(cfg_path), "review-pr", "77"])
+            self.assertEqual(rc_rev, 0)
+            self.assertIn(f"Running {expected_banner}: review-pr #77", rev_out.getvalue())
+
+            # 5. One-shot poll-once logs Running <banner>
+            poll_once_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_info),
+                mock.patch("bitcoin_review_bot.cli._run_poll_cycle", return_value=True),
+                mock.patch("sys.stdout", poll_once_out),
+            ):
+                rc_po = main(["--config", str(cfg_path), "poll-once"])
+            self.assertEqual(rc_po, 0)
+            self.assertIn(f"Running {expected_banner}: poll-once on", poll_once_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

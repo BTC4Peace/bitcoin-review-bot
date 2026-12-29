@@ -159,6 +159,7 @@ jobs:
             deploy/startos/entrypoint.sh \
             deploy/startos-worker/entrypoint.sh \
             deploy/startos-fuzzer/entrypoint.sh \
+            scripts/docker-up.sh \
             scripts/smoke_check_bot_container.sh \
             companion/scripts/smoke_check_container.sh \
             fuzzer/scripts/smoke_check_container.sh
@@ -205,7 +206,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker build -f deploy/docker/Dockerfile.bot -t bitcoin-review-bot:ci-smoke .
+          GIT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker build \
+            --build-arg "GIT_SHA=${GIT_SHA}" \
+            --build-arg "BUILD_TIME=${BUILD_TIME}" \
+            -f deploy/docker/Dockerfile.bot -t bitcoin-review-bot:ci-smoke .
           docker run --rm --user bot --entrypoint /bin/bash \
             -v "${GITHUB_WORKSPACE}/scripts/smoke_check_bot_container.sh:/tmp/smoke_check_bot_container.sh:ro" \
             bitcoin-review-bot:ci-smoke -c "tr -d '\r' < /tmp/smoke_check_bot_container.sh | bash"

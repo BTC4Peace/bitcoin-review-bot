@@ -60,6 +60,7 @@ from bitcoin_review_bot.repro_verify import (
     persist_private_repro_bundle,
 )
 from bitcoin_review_bot.stats import compute_review_stats, format_stats_report
+from bitcoin_review_bot.version import SingleLineVersionAction, format_version_banner
 from bitcoin_review_bot.webhook import DiscordWebhookNotifier
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -569,7 +570,12 @@ def _run_poll_cycle(cfg: BotConfig, *, secrets: Sequence[str]) -> bool:
     return all_ok
 
 
-def _cmd_poll_once(cfg: BotConfig, *, secrets: Sequence[str]) -> int:
+def _cmd_poll_once(
+    cfg: BotConfig,
+    *,
+    secrets: Sequence[str],
+    _log_banner: bool = True,
+) -> int:
     cfg.repository.work_dir.mkdir(parents=True, exist_ok=True)
     lock_path = cfg.repository.work_dir / "review.lock"
     lock = FileLock(lock_path, blocking=False)
@@ -580,6 +586,12 @@ def _cmd_poll_once(cfg: BotConfig, *, secrets: Sequence[str]) -> int:
         return 0
 
     try:
+        if _log_banner:
+            _log_info(
+                f"Running {format_version_banner('bitcoin-review-bot')}: poll-once on "
+                f"{cfg.repository.owner_repo}.",
+                secrets,
+            )
         all_ok = _run_poll_cycle(cfg, secrets=secrets)
         return 0 if all_ok else 1
     except Exception as exc:
@@ -619,12 +631,13 @@ def _cmd_poll_loop(
                     pass
 
     _log_info(
-        f"Starting continuous polling on {cfg.repository.owner_repo} every {interval_s:g}s (Ctrl+C to stop).",
+        f"Starting {format_version_banner('bitcoin-review-bot')}: continuous polling on "
+        f"{cfg.repository.owner_repo} every {interval_s:g}s (Ctrl+C to stop).",
         secrets,
     )
     try:
         while not signaled and not stop.is_set():
-            _cmd_poll_once(cfg, secrets=secrets)
+            _cmd_poll_once(cfg, secrets=secrets, _log_banner=False)
             if _wait_interruptible(stop, interval_s, lambda: signaled):
                 break
         _log_info("Polling stopped.", secrets)
@@ -659,6 +672,11 @@ def _cmd_review_pr(
         return 1
 
     try:
+        _log_info(
+            f"Running {format_version_banner('bitcoin-review-bot')}: review-pr #{pr_number} "
+            f"({cfg.repository.owner_repo}).",
+            secrets,
+        )
         held_reviews = _load_cli_held_reviews(cfg.repository.work_dir)
         held_rec = held_reviews.get(str(pr_number))
         if isinstance(held_rec, dict) and not allow_security_publish:
@@ -741,6 +759,13 @@ def _cmd_sync_upstream_once(
                 pass
 
     try:
+        if _install_sigterm:
+            dry_suffix = " (dry-run)" if dry_run else ""
+            _log_info(
+                f"Running {format_version_banner('bitcoin-review-bot')}: direct upstream sync -> "
+                f"{cfg.direct_sync.target_repo}:{cfg.direct_sync.target_base}{dry_suffix}.",
+                secrets,
+            )
         all_ok = run_direct_sync_cycle(
             cfg,
             since_sha=since_sha,
@@ -804,7 +829,8 @@ def _cmd_sync_upstream_loop(
                     pass
 
     _log_info(
-        f"Starting continuous direct upstream sync -> {cfg.direct_sync.target_repo}:{cfg.direct_sync.target_base} "
+        f"Starting {format_version_banner('bitcoin-review-bot')}: continuous direct upstream sync -> "
+        f"{cfg.direct_sync.target_repo}:{cfg.direct_sync.target_base} "
         f"every {interval_s:g}s (Ctrl+C to stop).",
         secrets,
     )
@@ -883,6 +909,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bitcoin-review-bot",
         description="Standalone local dual-audit + Judge Bitcoin Core PR review bot.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action=SingleLineVersionAction,
+        version_factory=lambda: format_version_banner("bitcoin-review-bot"),
     )
     parser.add_argument(
         "--config",

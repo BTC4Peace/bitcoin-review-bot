@@ -123,6 +123,19 @@ def _log_pipeline(message: str, extra_secrets: Sequence[str] = ()) -> None:
     print(f"[{ts}] {redact_secrets(message, extra_secrets)}", file=sys.stdout, flush=True)
 
 
+def _get_worker_build_label(worker_client: AuditWorkerClient | None) -> str:
+    if worker_client is None:
+        return ""
+    fn = getattr(worker_client, "worker_build_label", None)
+    if not callable(fn):
+        return ""
+    try:
+        val = fn()
+    except Exception:
+        return ""
+    return val.strip() if isinstance(val, str) else ""
+
+
 _PHASE3A_MINIMIZED_REPRO_RE = re.compile(
     r"(?:minimized reproducer:\s*reproduced=true|base64 payload:)",
     re.IGNORECASE,
@@ -2334,12 +2347,16 @@ def run_review_pipeline(
         )
     )
 
+    effective_worker = worker_client
+    if effective_worker is None and cfg.audit_worker is not None and cfg.audit_worker.url:
+        effective_worker = AuditWorkerClient(cfg.audit_worker)
+
     if not skip_preflight:
         preflight_ok, preflight_results = run_preflight_checks(
             cfg,
             backend_overrides=backend_overrides,
             force=False,
-            worker_client=worker_client,
+            worker_client=effective_worker,
         )
         if not preflight_ok:
             reasons = [
@@ -2367,6 +2384,7 @@ def run_review_pipeline(
                 preflight_failed=True,
                 quota_blocked=llm_quota_failed,
                 bot_cycle_events=tuple(cycle_events),
+                worker_build=_get_worker_build_label(effective_worker),
             )
         cycle_events.append("preflight: ok")
 
@@ -2378,7 +2396,7 @@ def run_review_pipeline(
         ci_status=ci_status,
         conflict_resolution=conflict_resolution,
         overlapping_open_prs=overlapping_open_prs,
-        worker_client=worker_client,
+        worker_client=effective_worker,
         repo_url=repo_url,
         worker_repo_url=worker_repo_url,
         worker_base_sha=worker_base_sha,
@@ -2397,7 +2415,10 @@ def run_review_pipeline(
         extra_secrets=extra_secrets,
         cycle_events=cycle_events,
     )
+    worker_build = _get_worker_build_label(phase0.effective_worker)
     if phase0.abort_result is not None:
+        if worker_build and not phase0.abort_result.worker_build:
+            return replace(phase0.abort_result, worker_build=worker_build)
         return phase0.abort_result
 
     # Phase 1: Audit Panel (Audit A + Audit B + optional Checklist Auditor + optional Test Auditor)
@@ -2416,6 +2437,8 @@ def run_review_pipeline(
         cycle_events=cycle_events,
     )
     if phase1.abort_result is not None:
+        if worker_build and not phase1.abort_result.worker_build:
+            return replace(phase1.abort_result, worker_build=worker_build)
         return phase1.abort_result
 
     # Phase 2: Judge Pass 1 + Post-Judge Challenger + Conditional Judge Pass 1b (Challenge Reconcile)
@@ -2434,6 +2457,8 @@ def run_review_pipeline(
         cycle_events=cycle_events,
     )
     if phase2.abort_result is not None:
+        if worker_build and not phase2.abort_result.worker_build:
+            return replace(phase2.abort_result, worker_build=worker_build)
         return phase2.abort_result
 
     payload = phase0.payload
@@ -2656,4 +2681,5 @@ def run_review_pipeline(
         security_hold_reasons=tuple(hold_reasons_acc),
         private_repro_path=private_repro_path,
         citation_repair=repair_res,
+        worker_build=worker_build,
     )

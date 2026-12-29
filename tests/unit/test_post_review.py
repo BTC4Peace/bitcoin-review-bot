@@ -1930,6 +1930,61 @@ class PostReviewTests(unittest.TestCase):
         self.assertEqual(metrics["dynamic"]["alt_macro_new_diagnostics_count"], 2)
         self.assertIsNone(_WORKER_LOG_ANOMALY_RE.search(dyn.worker_log_summary))
 
+    def test_post_review_persists_bot_build_and_worker_build_metadata(self) -> None:
+        from bitcoin_review_bot.version import BuildInfo
+
+        fake_bot_info = BuildInfo(
+            version="0.1.0",
+            git_sha="23763b9",
+            src_sha="a1b2c3d4e5f6",
+            built_at="2026-12-29T01:30:00Z",
+        )
+        expected_bot_build = "0.1.0 (git=23763b9, src=a1b2c3d4e5f6, built=2026-12-29T01:30:00Z)"
+        expected_worker_build = "0.3.0 (git=23763b9, src=9f8e7d6c5b4a, built=2026-12-29T01:30:00Z)"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp), post_review_auditor="")
+            pipe_with_worker = PipelineResult(
+                pr_number=401,
+                final_markdown="> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine\n",
+                worker_build=expected_worker_build,
+            )
+            with mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_bot_info):
+                rep = run_post_review_audit(
+                    cfg,
+                    posted_review=pipe_with_worker.final_markdown,
+                    pr_number=401,
+                    head_sha="d" * 40,
+                    pipeline_result=pipe_with_worker,
+                    persist=True,
+                )
+            self.assertIsNotNone(rep.report_path)
+            assert rep.report_path is not None
+            md_text = rep.report_path.read_text(encoding="utf-8")
+            json_data = json.loads(rep.report_path.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(json_data["metadata"]["bot_build"], expected_bot_build)
+            self.assertEqual(json_data["metadata"]["worker_build"], expected_worker_build)
+            self.assertIn(f"- **bot_build:** {expected_bot_build}", md_text)
+            self.assertIn(f"- **worker_build:** {expected_worker_build}", md_text)
+
+            # Without worker_build, bot_build is still persisted and worker_build omitted
+            with mock.patch("bitcoin_review_bot.version.get_build_info", return_value=fake_bot_info):
+                rep_no_worker = run_post_review_audit(
+                    cfg,
+                    posted_review="> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine\n",
+                    pr_number=402,
+                    head_sha="e" * 40,
+                    pipeline_result=PipelineResult(pr_number=402, worker_build=""),
+                    persist=True,
+                )
+            assert rep_no_worker.report_path is not None
+            md_no_w = rep_no_worker.report_path.read_text(encoding="utf-8")
+            json_no_w = json.loads(rep_no_worker.report_path.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(json_no_w["metadata"]["bot_build"], expected_bot_build)
+            self.assertNotIn("worker_build", json_no_w["metadata"])
+            self.assertIn(f"- **bot_build:** {expected_bot_build}", md_no_w)
+            self.assertNotIn("worker_build", md_no_w)
+
 
 if __name__ == "__main__":
     unittest.main()

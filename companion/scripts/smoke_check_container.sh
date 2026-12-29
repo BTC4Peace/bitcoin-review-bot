@@ -16,6 +16,9 @@ ccache --version
 valgrind --version
 ruff --version
 bcore-mutation --help >/dev/null
+WORKER_VERSION_OUT="$(bitcoin-audit-worker --version)"
+echo "${WORKER_VERSION_OUT}"
+printf '%s\n' "${WORKER_VERSION_OUT}" | grep -Eq '^bitcoin-audit-worker [0-9]+\.[0-9]+\.[0-9]+ \(.*src=[0-9a-f]{12}.*built=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\)$'
 bitcoin-audit-worker --help >/dev/null
 bash -n /usr/local/bin/entrypoint.sh
 
@@ -34,7 +37,11 @@ import bitcoin_audit_worker.alt_macro_probe
 import bitcoin_audit_worker.dynamic_runner
 import bitcoin_audit_worker.rag_engine
 import bitcoin_audit_worker.server
+import bitcoin_audit_worker.version
 import bitcoin_audit_worker.webhook
+info = bitcoin_audit_worker.version.get_build_info()
+assert len(info.src_sha) == 12, f"Missing src_sha in build info: {info}"
+assert info.built_at, f"Missing built_at in build info: {info}"
 print("bitcoin_audit_worker imports OK")
 PY
 

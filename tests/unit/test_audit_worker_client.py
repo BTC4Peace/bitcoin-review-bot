@@ -2792,6 +2792,157 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("**Alternate-macro probes** (advisory): `ERROR`", err_md)
         self.assertNotIn("\n- injected", err_md)
 
+    def test_worker_build_parsing_deduped_connect_logging_and_legacy_compat(self) -> None:
+        import io
+        from bitcoin_review_bot.audit_worker import (
+            _LAST_LOGGED_WORKER_BUILD,
+            _format_worker_build_from_health,
+        )
+
+        # Formatter edge cases
+        self.assertEqual(_format_worker_build_from_health({}), "")
+        self.assertEqual(_format_worker_build_from_health({"version": "0.3.0"}), "0.3.0")
+        self.assertEqual(
+            _format_worker_build_from_health(
+                {
+                    "version": "0.3.0",
+                    "build": {
+                        "git_sha": "23763b9",
+                        "src_sha": "9f8e7d6c5b4a",
+                        "built_at": "2026-12-29T01:30:00Z",
+                    },
+                }
+            ),
+            "0.3.0 (git=23763b9, src=9f8e7d6c5b4a, built=2026-12-29T01:30:00Z)",
+        )
+        self.assertEqual(
+            _format_worker_build_from_health(
+                {
+                    "build": {
+                        "git_sha": "",
+                        "src_sha": "9f8e7d6c5b4a",
+                        "built_at": "2026-12-29T01:30:00Z",
+                    }
+                }
+            ),
+            "src=9f8e7d6c5b4a, built=2026-12-29T01:30:00Z",
+        )
+        # Control characters stripped and lengths bounded
+        sanitized = _format_worker_build_from_health(
+            {
+                "version": "0.3.0\r\ninjected",
+                "build": {"git_sha": "abc\tdef" + ("0" * 60), "src_sha": "1234567890ab"},
+            }
+        )
+        self.assertNotIn("\n", sanitized)
+        self.assertNotIn("\r", sanitized)
+        self.assertLess(len(sanitized), 160)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "tok.txt"
+            tok_path.write_text("worker-secret-build-test", encoding="utf-8")
+            cfg = AuditWorkerConfig(url="http://127.0.0.1:18787/", token_file=tok_path)
+            client = AuditWorkerClient(cfg)
+
+            build1 = {
+                "status": "ok",
+                "ready": True,
+                "version": "0.3.0",
+                "build": {
+                    "git_sha": "23763b9",
+                    "src_sha": "111111111111",
+                    "built_at": "2026-12-29T01:00:00Z",
+                },
+                "rag": {"state": "ready", "records": 100, "embedder": "bge"},
+                "dynamic": {"enabled": True, "state": "idle"},
+                "suites_available": ["static", "rag"],
+            }
+            build2 = {
+                **build1,
+                "build": {
+                    "git_sha": "9999999",
+                    "src_sha": "222222222222",
+                    "built_at": "2026-12-29T02:00:00Z",
+                },
+            }
+
+            with mock.patch.dict(_LAST_LOGGED_WORKER_BUILD, {}, clear=True):
+                # 1. Initial connect logs once and includes build in summary & worker_build_label()
+                out1 = io.StringIO()
+                with (
+                    mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=build1),
+                    mock.patch("sys.stdout", out1),
+                ):
+                    res1 = client.check_health()
+                self.assertTrue(res1.ok)
+                expected1 = "0.3.0 (git=23763b9, src=111111111111, built=2026-12-29T01:00:00Z)"
+                self.assertEqual(client.worker_build_label(), expected1)
+                self.assertIn(f"connected: bitcoin-audit-worker {expected1}", out1.getvalue())
+                self.assertIn(f"ready ({expected1}; 100 bugs, bge; dynamic=idle; suites=static,rag)", res1.summary)
+
+                # 2. Repeat check with identical build (even via a fresh client with normalized URL) stays silent
+                client_same_url = AuditWorkerClient(
+                    AuditWorkerConfig(url="HTTP://127.0.0.1:18787", token_file=tok_path)
+                )
+                self.assertEqual(client_same_url.worker_build_label(), expected1)
+                out2 = io.StringIO()
+                with (
+                    mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=build1),
+                    mock.patch("sys.stdout", out2),
+                ):
+                    res2 = client_same_url.check_health()
+                self.assertTrue(res2.ok)
+                self.assertEqual(out2.getvalue(), "")
+
+                # 3. Worker rebuild onto a new build logs again with the new build identity
+                out3 = io.StringIO()
+                with (
+                    mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=build2),
+                    mock.patch("sys.stdout", out3),
+                ):
+                    res3 = client.check_health()
+                self.assertTrue(res3.ok)
+                expected2 = "0.3.0 (git=9999999, src=222222222222, built=2026-12-29T02:00:00Z)"
+                self.assertEqual(client.worker_build_label(), expected2)
+                self.assertIn(f"connected: bitcoin-audit-worker {expected2}", out3.getvalue())
+
+                # 4. Legacy / downgraded worker without version/build clears stale build metadata
+                legacy_payload = {
+                    "status": "ok",
+                    "ready": True,
+                    "rag": {"state": "ready", "records": 100, "embedder": "bge"},
+                }
+                out4 = io.StringIO()
+                with (
+                    mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=legacy_payload),
+                    mock.patch("sys.stdout", out4),
+                ):
+                    res4 = client.check_health()
+                self.assertTrue(res4.ok)
+                self.assertEqual(client.worker_build_label(), "")
+                self.assertEqual(
+                    AuditWorkerClient(
+                        AuditWorkerConfig(url="HTTP://127.0.0.1:18787", token_file=tok_path)
+                    ).worker_build_label(),
+                    "",
+                )
+                self.assertEqual(out4.getvalue(), "")
+                self.assertEqual(res4.summary, "ready (100 bugs, bge)")
+
+                # 5. Subsequent upgrade back to build2 logs connected again
+                out5 = io.StringIO()
+                with (
+                    mock.patch("bitcoin_review_bot.audit_worker.get_json", return_value=build2),
+                    mock.patch("sys.stdout", out5),
+                ):
+                    res5 = client.check_health()
+                self.assertTrue(res5.ok)
+                self.assertEqual(client.worker_build_label(), expected2)
+                self.assertIn(f"connected: bitcoin-audit-worker {expected2}", out5.getvalue())
+
+                # 6. Disabled client returns empty worker_build_label
+                self.assertEqual(AuditWorkerClient(AuditWorkerConfig(url="")).worker_build_label(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

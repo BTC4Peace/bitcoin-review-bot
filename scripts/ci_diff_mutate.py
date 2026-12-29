@@ -45,7 +45,7 @@ ELIGIBLE_ROOTS: tuple[str, ...] = (
 )
 
 MODULE_TEST_MAP: dict[str, list[str]] = {
-    # src/bitcoin_review_bot/ (31 modules)
+    # src/bitcoin_review_bot/ (32 modules)
     "src/bitcoin_review_bot/active_breaker.py": ["tests/unit/test_active_breaker.py"],
     "src/bitcoin_review_bot/audit_worker.py": ["tests/unit/test_audit_worker_client.py"],
     "src/bitcoin_review_bot/checklists/loader.py": ["tests/unit/test_checklists.py"],
@@ -73,6 +73,7 @@ MODULE_TEST_MAP: dict[str, list[str]] = {
     "src/bitcoin_review_bot/repro_verify.py": ["tests/unit/test_repro_verify.py"],
     "src/bitcoin_review_bot/stats.py": ["tests/unit/test_stats.py"],
     "src/bitcoin_review_bot/tools.py": ["tests/unit/test_tools.py"],
+    "src/bitcoin_review_bot/version.py": ["tests/unit/test_version.py"],
     "src/bitcoin_review_bot/webhook.py": ["tests/unit/test_webhook.py"],
     "src/bitcoin_review_bot/backends/agy_cli.py": [
         "tests/unit/test_backends.py",
@@ -92,7 +93,7 @@ MODULE_TEST_MAP: dict[str, list[str]] = {
         "tests/unit/test_providers.py",
         "tests/unit/test_credit_preflight.py",
     ],
-    # companion/bitcoin_audit_worker/ (14 modules)
+    # companion/bitcoin_audit_worker/ (15 modules)
     "companion/bitcoin_audit_worker/alt_macro_probe.py": ["companion/tests/test_alt_macro_probe.py"],
     "companion/bitcoin_audit_worker/dynamic_runner.py": ["companion/tests/test_dynamic_runner.py"],
     "companion/bitcoin_audit_worker/fuzz_deep_runner.py": ["companion/tests/test_fuzz_deep_runner.py"],
@@ -109,6 +110,7 @@ MODULE_TEST_MAP: dict[str, list[str]] = {
         "companion/tests/test_security_hardening.py",
     ],
     "companion/bitcoin_audit_worker/tsan_matrix_runner.py": ["companion/tests/test_tsan_matrix_runner.py"],
+    "companion/bitcoin_audit_worker/version.py": ["companion/tests/test_version.py"],
     "companion/bitcoin_audit_worker/webhook.py": ["companion/tests/test_webhook.py"],
     # fuzzer/bitcoin_fuzz_lab/ (20 modules)
     "fuzzer/bitcoin_fuzz_lab/audit_worker_watcher.py": ["fuzzer/tests/test_watcher_vault_webhook.py"],

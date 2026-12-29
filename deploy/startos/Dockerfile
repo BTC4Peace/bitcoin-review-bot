@@ -46,4 +46,14 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh \
     && chmod 755 /usr/local/bin/entrypoint.sh
 
+ARG GIT_SHA=""
+ARG BUILD_TIME=""
+COPY app/.git_sha /tmp/.git_sha
+RUN BUILD_GIT_SHA="${GIT_SHA:-$(tr -d '\r\n' < /tmp/.git_sha 2>/dev/null || true)}" \
+    BUILD_TIME="${BUILD_TIME}" \
+    python3 -I -c "import os; from bitcoin_review_bot.version import write_build_info; write_build_info(git_sha=os.environ.get('BUILD_GIT_SHA', ''), built_at=os.environ.get('BUILD_TIME', ''))" \
+    && rm -f /tmp/.git_sha
+LABEL org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.created="${BUILD_TIME}"
+
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

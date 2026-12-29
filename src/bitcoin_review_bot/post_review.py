@@ -41,6 +41,7 @@ from bitcoin_review_bot.prompt import (
     _VERDICT_RISK_LINE_RE,
 )
 from bitcoin_review_bot.repro_verify import collect_security_hold_reasons
+from bitcoin_review_bot.version import format_build_info
 
 POST_REVIEW_AUDITOR_PROMPT = """You are an independent **Post-Review QA & Meta-Reviewer** auditing an already-published pull request review produced by `bitcoin-review-bot`.
 
@@ -1695,8 +1696,11 @@ def run_post_review_audit(
         "pr_title": pr_title,
         "action": action,
         "mode": mode,
+        "bot_build": format_build_info(),
     }
     if pipeline_result is not None:
+        if pipeline_result.worker_build:
+            metadata["worker_build"] = pipeline_result.worker_build
         metadata["run_metrics"] = _extract_run_metrics(pipeline_result)
 
     def _finalize_fallback(

@@ -305,6 +305,7 @@ class PipelineResult:
     challenger: StageResult | None = None
     challenge_reconcile: StageResult | None = None
     matched_checklists: tuple[str, ...] = ()
+    worker_build: str = ""
 
 
 @dataclass(frozen=True, slots=True)

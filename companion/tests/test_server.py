@@ -226,6 +226,10 @@ class TestWorkerServer(unittest.TestCase):
                     self.assertEqual(code, 200)
                     self.assertTrue(body["ready"])
                     self.assertTrue(body["clone"]["present"])
+                    self.assertIsInstance(body.get("build"), dict)
+                    self.assertRegex(body["build"].get("src_sha", ""), r"^[0-9a-f]{12}$")
+                    self.assertIn("git_sha", body["build"])
+                    self.assertIn("built_at", body["build"])
 
                     # 5b. Authenticated GET /v1/health?minimal=1 skips dynamic_manager.status()
                     with unittest.mock.patch.object(
@@ -240,6 +244,8 @@ class TestWorkerServer(unittest.TestCase):
                         {"status": "ok", "ready": True, "rag": {"state": "ready", "error": ""}},
                     )
                     self.assertNotIn("dynamic", body_min)
+                    self.assertNotIn("build", body_min)
+                    self.assertNotIn("version", body_min)
 
                     # 6. Full static + rag analyze
                     code, body = _http_call(
@@ -418,6 +424,8 @@ class TestWorkerServer(unittest.TestCase):
                 code, body = _http_call(port, "GET", "/v1/health")
                 self.assertEqual(code, 200)
                 self.assertTrue(body["ready"])
+                self.assertNotIn("build", body)
+                self.assertNotIn("version", body)
             finally:
                 stop.set()
                 t.join(timeout=5.0)
@@ -1065,6 +1073,59 @@ class TestWorkerServer(unittest.TestCase):
         self.assertEqual(cfg_lo.to_dynamic_config().functional_timeout_factor, 2)
         self.assertEqual(cfg_hi.timeout_scale, MAX_TIMEOUT_SCALE)
         self.assertEqual(cfg_nan.timeout_scale, 1.0)
+
+    def test_version_cli_flag_and_startup_log_include_build_info(self) -> None:
+        import io
+        from bitcoin_audit_worker import __version__
+        from bitcoin_audit_worker import server as srv_mod
+        from bitcoin_audit_worker.version import BuildInfo
+
+        fake_info = BuildInfo(
+            version=__version__,
+            git_sha="23763b9",
+            src_sha="9f8e7d6c5b4a",
+            built_at="2026-12-29T01:30:00Z",
+        )
+        expected_banner = (
+            f"bitcoin-audit-worker {__version__} "
+            "(git=23763b9, src=9f8e7d6c5b4a, built=2026-12-29T01:30:00Z)"
+        )
+        # Normal arg parsing must not eagerly compute build info unless -V/--version is passed
+        with mock.patch(
+            "bitcoin_audit_worker.version.get_build_info",
+            side_effect=AssertionError("get_build_info should be lazy"),
+        ):
+            parsed_cfg = parse_args(["--host", "127.0.0.1", "--port", "8787"])
+        self.assertEqual(parsed_cfg.port, 8787)
+
+        for flag in ("--version", "-V"):
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"COLUMNS": "40"}, clear=False),
+                mock.patch("bitcoin_audit_worker.version.get_build_info", return_value=fake_info),
+                mock.patch("sys.stdout", out),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    parse_args([flag])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertEqual(out.getvalue().strip(), expected_banner)
+            self.assertNotIn("\n", out.getvalue().strip())
+
+        # main() startup log includes build=...
+        with (
+            mock.patch("bitcoin_audit_worker.version.get_build_info", return_value=fake_info),
+            mock.patch.object(srv_mod, "build_server", return_value=mock.Mock()),
+            mock.patch.object(srv_mod, "serve_until_stopped", return_value=None),
+            self.assertLogs("bitcoin_audit_worker", level="INFO") as logs,
+        ):
+            rc = srv_mod.main(["--host", "127.0.0.1", "--port", "8787"])
+        self.assertEqual(rc, 0)
+        joined_logs = "\n".join(logs.output)
+        self.assertIn(
+            f"Listening on 127.0.0.1:8787 (build={__version__} "
+            "(git=23763b9, src=9f8e7d6c5b4a, built=2026-12-29T01:30:00Z)",
+            joined_logs,
+        )
 
 
 if __name__ == "__main__":

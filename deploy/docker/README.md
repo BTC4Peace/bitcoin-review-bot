@@ -81,8 +81,30 @@ docker compose up -d
 docker compose logs -f
 ```
 
+For local rebuilds that automatically embed `GIT_SHA` (with `-dirty` detection) and UTC `BUILD_TIME` into container build metadata and OCI labels, run the repo helper script from the repository root:
+
+```powershell
+# Windows PowerShell (full stack, or bot-only leaving worker running):
+.\scripts\docker-up.ps1
+.\scripts\docker-up.ps1 --no-deps bitcoin-review-bot
+```
+
+```bash
+# Linux / macOS:
+./scripts/docker-up.sh
+./scripts/docker-up.sh --no-deps bitcoin-review-bot
+```
+
+*(Plain `docker compose up -d --build` still works without env vars and automatically stamps the deterministic 12-char `src=` source fingerprint and UTC `built=` timestamp.)*
+
 ## 6. Useful Operations
 
+- **Verify running container build identity (logs, `--version`, and `/v1/health`):**
+  ```bash
+  docker compose exec -u bot bitcoin-review-bot bitcoin-review-bot --version
+  docker compose exec -u worker bitcoin-audit-worker bitcoin-audit-worker --version
+  ```
+  Compare the `src=` hash against your local checkout with `PYTHONPATH=src python3 -m bitcoin_review_bot --version`. Authenticated full `GET /v1/health` also returns `version` and `build.{git_sha, src_sha, built_at}` (while `?minimal=1` stays minimal).
 - **Trigger a zero-LLM dynamic dry-run benchmark on the worker:**
   ```bash
   curl -X POST http://127.0.0.1:8787/v1/dynamic/dry-run \
