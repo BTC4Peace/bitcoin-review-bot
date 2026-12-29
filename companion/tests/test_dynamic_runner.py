@@ -8074,6 +8074,946 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
                 ],
             )
 
+    def test_non_test_cpp_comment_only_predicate_allow_and_fail_closed(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            _all_cpp_files_comment_only,
+            _is_non_fuzz_test_or_doc_path,
+            _is_non_test_cpp_comment_only_pr,
+        )
+        from bitcoin_audit_worker.git_sync import run_git
+
+        # 1. Direct path-partition boundary checks (_is_non_fuzz_test_or_doc_path)
+        for allowed in (
+            "src/test/script_tests.cpp",
+            "./src/test/script_tests.cpp",
+            "src/wallet/test/coinselector_tests.cpp",
+            "src/qt/test/wallettests.cpp",
+            "src/qt/test/util.h",
+            "test/functional/mempool_accept.py",
+            "test/functional/test_runner.py",
+            "test/functional/test_framework/test_node.py",
+            "test/functional/data/tx_valid.json",
+            "test/functional/mocks/signer.py",
+            "doc/notes.md",
+            "doc/man/bitcoind.1",
+            "README.md",
+            "src/policy/NOTES.md",
+            "COPYING",
+            "README.txt",
+            "src/qt/locale/bitcoin_en.ts",
+        ):
+            self.assertTrue(
+                _is_non_fuzz_test_or_doc_path(allowed),
+                msg=f"Expected allowed non-fuzz test/doc path: {allowed}",
+            )
+
+        for rejected in (
+            "",
+            "src/policy/policy.cpp",
+            "src/policy/policy.h",
+            "src/test/fuzz/script_ops.cpp",
+            "src/fuzz/test/foo_tests.cpp",
+            "src/qt/test/fuzz/foo.cpp",
+            "src/qt/test/README.json",
+            "SRC/QT/TEST/foo.cpp",
+            "src/test/util/txmempool.cpp",
+            "src/wallet/test/util.h",
+            "src/test/setup_common.cpp",
+            "CMakeLists.txt",
+            "src/qt/test/CMakeLists.txt",
+            "test/functional/data/CMakeLists.txt",
+            "doc/CMakeLists.txt",
+            "cmake/foo.cmake",
+            "test/functional/data/foo.cmake",
+            "doc/foo.cmake",
+            "test/sanitizer_suppressions/ubsan",
+            "test/functional/data/foo.supp",
+            "ci/README.md",
+            "depends/README.md",
+            "cmake/README.md",
+            "test/lint/README.md",
+            "test/util/bitcoin-util-test.py",
+            "src/ipc/capnp/init.capnp",
+            "src/SECURITY.cpp",
+            "src/README_helper.h",
+            "src/SECURITY.S",
+            "src/SECURITY.asm",
+            "src/SECURITY.capnp",
+            "src/README.in",
+            "src/README.cmake.in",
+            "src/COPYING.qrc",
+            "src/SECURITY.json",
+            "src/SECURITY.rc",
+            "src/NOTES.txt",
+            "doc/foo.S",
+            "doc/foo.asm",
+            "doc/foo.capnp",
+            "doc/foo.py",
+            "doc/foo.cpp",
+            "doc/Doxyfile.in",
+            "test/functional/data/foo.cpp",
+            "test/functional/test_framework/foo.h",
+            "test/functional/mocks/foo.c",
+            "test/functional/data/foo.S",
+            "test/functional/data/foo.capnp",
+            "doc/../src/policy/policy.cpp",
+            "doc/..\\src\\policy\\policy.cpp",
+            "test/functional/data/../../src/policy/policy.cpp",
+            "test/functional/data/..\\..\\src\\policy\\policy.cpp",
+        ):
+            self.assertFalse(
+                _is_non_fuzz_test_or_doc_path(rejected),
+                msg=f"Expected fail-closed rejection for path: {rejected}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream = Path(tmp) / "upstream"
+            upstream.mkdir()
+            run_git(["init", "-b", "main"], cwd=upstream)
+            run_git(["config", "user.name", "Test"], cwd=upstream)
+            run_git(["config", "user.email", "test@example.com"], cwd=upstream)
+
+            def _write_rel(rel: str, content: str) -> None:
+                target = upstream / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            def _commit(msg: str) -> str:
+                run_git(["add", "-A"], cwd=upstream)
+                run_git(["commit", "--allow-empty", "-m", msg], cwd=upstream)
+                return run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            _write_rel("src/policy/policy.cpp", "// old comment\nint PolicyCheck(int x) { return x > 0; }\n")
+            _write_rel("src/policy/deleted_file.cpp", "// to delete\nint OldHelper() { return 1; }\n")
+            _write_rel(
+                "src/consensus/tx_verify.cpp",
+                "int VerifyTx(int x) {\n    int a = x + 1;\n    int b = a * 2;\n    int c = b - 3;\n    return c;\n}\n",
+            )
+            _write_rel("src/test/script_tests.cpp", "void TestScript() { /* v1 */ }\n")
+            _write_rel("src/test/transaction_tests.cpp", "void TestTx() { /* v1 */ }\n")
+            _write_rel("src/qt/test/wallettests.cpp", "void TestQtWallet() { /* v1 */ }\n")
+            _write_rel("src/qt/locale/bitcoin_en.ts", "<TS></TS>\n")
+            _write_rel("src/test/fuzz/script_ops.cpp", "void FuzzScript(int x) { (void)x; }\n")
+            _write_rel("src/test/util/txmempool.cpp", "int MakeTxMempool() { return 1; }\n")
+            _write_rel("src/wallet/test/util.h", "inline int WalletTestUtil() { return 1; }\n")
+            _write_rel("src/SECURITY.cpp", "int SecurityCheck() { return 1; }\n")
+            _write_rel("src/SECURITY.S", ".globl sec_fn\nsec_fn:\n    ret\n")
+            _write_rel("depends/helper.h", "// old depends comment\ninline int DepHelper() { return 1; }\n")
+            _write_rel("test/functional/mempool_accept.py", "def run(): return 1\n")
+            _write_rel("test/functional/test_runner.py", "BASE_SCRIPTS = []\n")
+            _write_rel("test/functional/test_framework/test_node.py", "class TestNode: pass\n")
+            _write_rel("test/functional/data/sample.json", "{}\n")
+            _write_rel("test/functional/mocks/mock.py", "def mock(): return 1\n")
+            _write_rel("doc/notes.md", "# Notes\n")
+            _write_rel("CMakeLists.txt", "project(bitcoin)\n")
+            _write_rel("cmake/foo.cmake", "# cmake\n")
+            _write_rel("test/sanitizer_suppressions/ubsan", "vptr:foo\n")
+            _write_rel("test/util/bitcoin-util-test.py", "def main(): pass\n")
+            _write_rel("src/ipc/capnp/init.capnp", "@0x1234;\n")
+            base_sha = _commit("base")
+
+            # Empty commit (no file content change) -> _all_cpp_files_comment_only returns False
+            empty_sha = _commit("empty commit")
+            self.assertFalse(_all_cpp_files_comment_only(upstream, base_sha, empty_sha, ["src/policy/policy.cpp"]))
+            self.assertFalse(_all_cpp_files_comment_only(upstream, "", empty_sha, ["src/policy/policy.cpp"]))
+            self.assertFalse(_all_cpp_files_comment_only(upstream, base_sha, "", ["src/policy/policy.cpp"]))
+            self.assertFalse(_all_cpp_files_comment_only(upstream, base_sha, base_sha, ["src/policy/policy.cpp"]))
+            self.assertFalse(_all_cpp_files_comment_only(upstream, base_sha, empty_sha, []))
+
+            # 2. Exact PR #153 pattern + allowed companion variants -> True
+            _write_rel(
+                "src/policy/policy.cpp",
+                "/* updated multi-line\n * policy comment\n */\nint PolicyCheck(int x) { return x > 0; }\n",
+            )
+            _write_rel("src/test/script_tests.cpp", "void TestScript() { int a = 42; (void)a; }\n")
+            _write_rel("src/test/transaction_tests.cpp", "void TestTx() { int b = 7; (void)b; }\n")
+            _write_rel("src/qt/test/wallettests.cpp", "void TestQtWallet() { int q = 3; (void)q; }\n")
+            _write_rel("test/functional/mempool_accept.py", "def run(): return 2\n")
+            _write_rel("test/functional/test_runner.py", "BASE_SCRIPTS = ['mempool_accept.py']\n")
+            _write_rel("test/functional/test_framework/test_node.py", "class TestNode:\n    ok = True\n")
+            _write_rel("test/functional/data/sample.json", '{"k": 1}\n')
+            _write_rel("test/functional/mocks/mock.py", "def mock(): return 2\n")
+            _write_rel("doc/notes.md", "# Updated Notes\n")
+            allowed_sha = _commit("comment-only prod + real test edits")
+
+            self.assertTrue(
+                _all_cpp_files_comment_only(
+                    upstream,
+                    base_sha,
+                    allowed_sha,
+                    ["src/policy/policy.cpp", "src/policy/policy.cpp"],
+                )
+            )
+            # Missing head_sha blob while worktree file exists -> False
+            self.assertFalse(
+                _all_cpp_files_comment_only(
+                    upstream,
+                    base_sha,
+                    "deadbeef" * 5,
+                    ["src/policy/policy.cpp"],
+                )
+            )
+
+            for changed in (
+                ["", "src/policy/policy.cpp", "src/test/script_tests.cpp", "src/test/transaction_tests.cpp"],
+                ["src/policy/policy.cpp", "src/qt/test/wallettests.cpp"],
+                ["src/policy/policy.cpp", "test/functional/mempool_accept.py"],
+                ["src/policy/policy.cpp", "test/functional/test_framework/test_node.py"],
+                [
+                    "src/policy/policy.cpp",
+                    "test/functional/test_runner.py",
+                    "test/functional/data/sample.json",
+                    "test/functional/mocks/mock.py",
+                    "doc/notes.md",
+                ],
+            ):
+                self.assertTrue(
+                    _is_non_test_cpp_comment_only_pr(upstream, base_sha, allowed_sha, changed),
+                    msg=f"Expected True for allowed mixed PR files: {changed}",
+                )
+
+            # Empty / identical / invalid SHAs -> False
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    empty_sha,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    "",
+                    allowed_sha,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    "",
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    base_sha,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    "deadbeef" * 5,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+            # Even if HEAD is checked out at base_sha (where git diff ..allowed_sha == base_sha..allowed_sha),
+            # empty base_sha must still return False.
+            run_git(["checkout", "-q", base_sha], cwd=upstream)
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    "",
+                    allowed_sha,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+
+            # Pure unit-test PR (empty non_test_cpp_files) -> False
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    allowed_sha,
+                    ["src/test/script_tests.cpp", "src/test/transaction_tests.cpp"],
+                )
+            )
+
+            # Disallowed non-C++ / build / suppression / traversal companion files -> False
+            for bad_file in (
+                "CMakeLists.txt",
+                "cmake/foo.cmake",
+                "test/sanitizer_suppressions/ubsan",
+                "test/util/bitcoin-util-test.py",
+                "src/ipc/capnp/init.capnp",
+                "src/policy/../test/script_tests.cpp",
+                "src/policy/../policy/policy.cpp",
+                "src/SECURITY.S",
+            ):
+                self.assertFalse(
+                    _is_non_test_cpp_comment_only_pr(
+                        upstream,
+                        base_sha,
+                        allowed_sha,
+                        ["src/policy/policy.cpp", bad_file],
+                    ),
+                    msg=f"Expected fail-closed False for companion file: {bad_file}",
+                )
+
+            # Comment-only C++ inside rejected prefix (depends/) -> False
+            _write_rel("depends/helper.h", "// new depends comment\ninline int DepHelper() { return 1; }\n")
+            dep_sha = _commit("comment-only depends header")
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    dep_sha,
+                    ["src/policy/policy.cpp", "depends/helper.h"],
+                )
+            )
+
+            # 3. Fail-closed on real code edits to fuzz harness, shared test utils, SECURITY.cpp
+            for label, rel, content in (
+                ("fuzz_harness", "src/test/fuzz/script_ops.cpp", "void FuzzScript(int x) { if (x) return; }\n"),
+                ("test_util_cpp", "src/test/util/txmempool.cpp", "int MakeTxMempool() { return 2; }\n"),
+                ("wallet_test_util_h", "src/wallet/test/util.h", "inline int WalletTestUtil() { return 2; }\n"),
+                ("security_cpp", "src/SECURITY.cpp", "int SecurityCheck() { return 2; }\n"),
+            ):
+                run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+                _write_rel(rel, content)
+                sha_bad = _commit(f"edit {label}")
+                self.assertFalse(
+                    _is_non_test_cpp_comment_only_pr(
+                        upstream,
+                        base_sha,
+                        sha_bad,
+                        ["src/policy/policy.cpp", "src/test/script_tests.cpp", rel],
+                    ),
+                    msg=f"Expected fail-closed False for real edit in {label} ({rel})",
+                )
+
+            # 4. Fail-closed on real code OR IWYU #include edit in production C++
+            for label, content in (
+                ("real_code", "int PolicyCheck(int x) { return x >= 0; }\n"),
+                ("iwyu_include", "#include <cstdint>\nint PolicyCheck(int x) { return x > 0; }\n"),
+                ("unlexable_bs", "int Policy\\\nCheck(int x) { return x > 0; }\n"),
+            ):
+                run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+                _write_rel("src/policy/policy.cpp", content)
+                sha_prod = _commit(f"prod {label}")
+                self.assertFalse(
+                    _is_non_test_cpp_comment_only_pr(
+                        upstream,
+                        base_sha,
+                        sha_prod,
+                        ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                    ),
+                    msg=f"Expected fail-closed False for prod change: {label}",
+                )
+
+            # 5. Fail-closed on newly added or deleted production C++ file
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            _write_rel("src/policy/new_file.cpp", "// brand new comment-only file\n")
+            sha_new = _commit("add new prod cpp")
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_new,
+                    ["src/policy/policy.cpp", "src/policy/new_file.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            (upstream / "src" / "policy" / "deleted_file.cpp").unlink()
+            sha_del = _commit("delete prod cpp")
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_del,
+                    ["src/policy/policy.cpp", "src/policy/deleted_file.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+            # 6. Fail-closed on assembly edit matching SECURITY* (src/SECURITY.S)
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            _write_rel("src/SECURITY.S", ".globl sec_fn\nsec_fn:\n    xor %eax, %eax\n    ret\n")
+            sha_asm = _commit("edit assembly src/SECURITY.S")
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_asm,
+                    ["src/policy/policy.cpp", "src/SECURITY.S"],
+                )
+            )
+            # Even if caller omits src/SECURITY.S from changed_files, git diff cross-check catches it
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_asm,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+            # 7. Fail-closed on git mv hiding a removed production C++ file from `git diff --name-only`
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            run_git(["mv", "src/consensus/tx_verify.cpp", "src/test/tx_verify_tests.cpp"], cwd=upstream)
+            sha_rename = _commit("rename prod cpp into unit test")
+            rename_name_only = [
+                ln
+                for ln in run_git(
+                    ["diff", "--name-only", f"{base_sha}..{sha_rename}"],
+                    cwd=upstream,
+                ).stdout.splitlines()
+                if ln
+            ]
+            self.assertNotIn("src/consensus/tx_verify.cpp", rename_name_only)
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_rename,
+                    rename_name_only,
+                )
+            )
+
+            # 8. Fail-closed on truncated/incomplete changed_files hiding real consensus edit
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            _write_rel("src/consensus/tx_verify.cpp", "int VerifyTx(int x) { return 0; }\n")
+            sha_trunc = _commit("real consensus edit omitted by caller")
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_trunc,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+            # 9. Fail-closed when actual git diff only modifies unit tests while caller lists unmodified prod C++
+            run_git(["checkout", "-q", base_sha], cwd=upstream)
+            _write_rel("src/test/script_tests.cpp", "void TestScript() { int only_test = 9; (void)only_test; }\n")
+            sha_unit_only = _commit("unit test only diff")
+            self.assertFalse(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_unit_only,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+            # 10. Omitted allowed translation file (default diff_exclude_paths :!src/qt/locale/*.ts) still allows True
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            _write_rel("src/qt/locale/bitcoin_en.ts", "<TS><context/></TS>\n")
+            sha_ts = _commit("comment-only prod + tests + omitted locale ts")
+            self.assertTrue(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_ts,
+                    ["src/policy/policy.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+            # 11. Comment-only edit to fuzz harness + real unit test -> token-identical to base_sha -> True
+            run_git(["checkout", "-q", allowed_sha], cwd=upstream)
+            _write_rel("src/test/fuzz/script_ops.cpp", "// clarified fuzz doc\nvoid FuzzScript(int x) { (void)x; }\n")
+            sha_fuzz_comment = _commit("comment-only fuzz harness + unit test")
+            self.assertTrue(
+                _is_non_test_cpp_comment_only_pr(
+                    upstream,
+                    base_sha,
+                    sha_fuzz_comment,
+                    ["src/policy/policy.cpp", "src/test/fuzz/script_ops.cpp", "src/test/script_tests.cpp"],
+                )
+            )
+
+    def test_non_test_cpp_comment_only_run_job_skips_only_fuzz_valgrind_mutation(self) -> None:
+        from bitcoin_audit_worker.git_sync import run_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream"
+            upstream.mkdir()
+            run_git(["init", "-b", "main"], cwd=upstream)
+            run_git(["config", "user.name", "Test"], cwd=upstream)
+            run_git(["config", "user.email", "test@example.com"], cwd=upstream)
+
+            def _write_rel(rel: str, content: str) -> None:
+                target = upstream / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            def _commit(msg: str) -> str:
+                run_git(["add", "-A"], cwd=upstream)
+                run_git(["commit", "-m", msg], cwd=upstream)
+                return run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            _write_rel("src/validation.cpp", "// original doc\nint ValidateTx(int x) { return x > 0; }\n")
+            _write_rel(
+                "src/consensus/extra.cpp",
+                "int ExtraCheck(int x) {\n    int a = x + 1;\n    int b = a * 2;\n    int c = b - 3;\n    return c;\n}\n",
+            )
+            _write_rel("src/SECURITY.S", ".globl sec_fn\nsec_fn:\n    ret\n")
+            _write_rel("src/test/validation_tests.cpp", "void TestValidate() { /* v1 */ }\n")
+            _write_rel("src/test/util/txmempool.cpp", "int MakeTxMempool() { return 1; }\n")
+            _write_rel("test/functional/feature_validation.py", "def run(): return 1\n")
+            base_sha = _commit("base")
+
+            # Commit A: PR #153 pattern — comment-only src/validation.cpp + real code in unit + functional tests
+            _write_rel(
+                "src/validation.cpp",
+                "// clarified comment about transaction validation\nint ValidateTx(int x) { return x > 0; }\n",
+            )
+            _write_rel("src/test/validation_tests.cpp", "void TestValidate() { int v = 1; (void)v; }\n")
+            _write_rel("test/functional/feature_validation.py", "def run(): return 2\n")
+            mixed_comment_sha = _commit("comment-only prod + test edits")
+
+            # Commit B: negative control — comment-only src/validation.cpp + real code in shared src/test/util/txmempool.cpp
+            run_git(["checkout", "-q", mixed_comment_sha], cwd=upstream)
+            _write_rel("src/test/util/txmempool.cpp", "int MakeTxMempool() { return 2; }\n")
+            test_util_sha = _commit("shared test util edit")
+
+            # Commit C: negative control — IWYU #include in src/validation.cpp + real code in unit test
+            run_git(["checkout", "-q", mixed_comment_sha], cwd=upstream)
+            _write_rel(
+                "src/validation.cpp",
+                "#include <cstdint>\n// clarified comment\nint ValidateTx(int x) { return x > 0; }\n",
+            )
+            iwyu_mixed_sha = _commit("iwyu prod + unit test")
+
+            # Commit D: negative control — git mv removes production C++ file into a unit test
+            run_git(["checkout", "-q", mixed_comment_sha], cwd=upstream)
+            run_git(["mv", "src/consensus/extra.cpp", "src/test/extra_tests.cpp"], cwd=upstream)
+            rename_prod_sha = _commit("rename prod cpp into unit test")
+
+            # Commit E: negative control — comment-only src/validation.cpp + assembly edit in src/SECURITY.S
+            run_git(["checkout", "-q", mixed_comment_sha], cwd=upstream)
+            _write_rel("src/SECURITY.S", ".globl sec_fn\nsec_fn:\n    xor %eax, %eax\n    ret\n")
+            asm_security_sha = _commit("assembly edit in src/SECURITY.S")
+
+            # Commit F: negative control — real consensus edit omitted from caller-supplied changed_files
+            run_git(["checkout", "-q", mixed_comment_sha], cwd=upstream)
+            _write_rel("src/consensus/extra.cpp", "int ExtraCheck(int x) { return 0; }\n")
+            truncated_prod_sha = _commit("real consensus edit omitted from changed_files")
+
+            cfg = DynamicConfig(
+                enabled=True,
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                cov_build_dir=root / "build-cov",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                fuzz_enabled=True,
+                fuzz_coverage_enabled=True,
+                valgrind_fuzz_enabled=True,
+                tsan_enabled=True,
+                compile_matrix_enabled=True,
+                clang_tidy_enabled=True,
+                alt_macro_probes_enabled=True,
+                bench_sanity_enabled=True,
+                mutation_enabled=True,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            all_suites = [s for s in DYNAMIC_SUITES if s != "draft_compile_check"]
+
+            def _run_case(
+                case_id: str,
+                head: str,
+                changed: list[str],
+                *,
+                suites: list[str] | None = None,
+            ) -> tuple[dict, dict[str, int]]:
+                calls = {
+                    "build": 0,
+                    "nowallet": 0,
+                    "gcc": 0,
+                    "alt_macro": 0,
+                    "tidy": 0,
+                    "lint": 0,
+                    "ctest": 0,
+                    "bench": 0,
+                    "unit": 0,
+                    "func": 0,
+                    "flake": 0,
+                    "tsan": 0,
+                    "fuzz_cov": 0,
+                    "fuzz_smoke": 0,
+                    "valgrind": 0,
+                    "mutation": 0,
+                }
+
+                def _b(*a, **kw):
+                    calls["build"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "targets": list(kw.get("targets") or ["all"]),
+                        "elapsed_s": 0.1,
+                        "error_tail": "",
+                    }, False
+
+                def _nw(*a, **kw):
+                    calls["nowallet"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1}, False
+
+                def _gcc(*a, **kw):
+                    calls["gcc"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1}, False
+
+                def _amp(*a, **kw):
+                    calls["alt_macro"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "oom_guarded": False,
+                        "elapsed_s": 0.1,
+                        "probed_count": 1,
+                        "new_diagnostics": [],
+                        "preexisting_count": 0,
+                    }
+
+                def _tidy(*a, **kw):
+                    calls["tidy"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "warning_count": 0,
+                        "warnings": [],
+                    }, False
+
+                def _lint(*a, **kw):
+                    calls["lint"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "files_checked": 1,
+                        "ruff_warnings": [],
+                    }, False
+
+                def _ctest(*a, **kw):
+                    calls["ctest"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "total": 10,
+                        "passed": 10,
+                        "failed": 0,
+                        "failed_tests": [],
+                    }, False
+
+                def _bench(*a, **kw):
+                    calls["bench"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1}, False
+
+                def _unit(*a, **kw):
+                    calls["unit"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "runs_per_suite": 5,
+                        "results": [{"suite": "validation_tests", "ok": True}],
+                    }, False
+
+                def _func(*a, **kw):
+                    calls["func"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "total": 1,
+                        "passed": 1,
+                        "skipped": 0,
+                        "failed": 0,
+                        "failed_tests": [],
+                    }, False
+
+                def _flake(*a, **kw):
+                    calls["flake"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "runs_per_file": 5,
+                        "results": [{"test": "feature_validation.py", "ok": True}],
+                    }, False
+
+                def _tsan(*a, **kw):
+                    calls["tsan"] += 1
+                    return {"ran": True, "ok": True, "timed_out": False, "elapsed_s": 0.1}, False
+
+                def _fc(*a, **kw):
+                    calls["fuzz_cov"] += 1
+                    return (
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "timed_out": False,
+                            "elapsed_s": 0.1,
+                            "changed_lines_total": 1,
+                            "changed_lines_covered": 1,
+                            "coverage_pct": 100.0,
+                            "targets_checked": ["validation_fuzz"],
+                            "targets_reaching_changed_files": ["validation_fuzz"],
+                            "targets_filtered_out": [],
+                            "prefilter_complete": True,
+                            "error": "",
+                        },
+                        {"src/validation.cpp": {2}},
+                        False,
+                    )
+
+                def _fs(*a, **kw):
+                    calls["fuzz_smoke"] += 1
+                    return (
+                        {"ran": True, "ok": True, "elapsed_s": 0.1, "error_tail": ""},
+                        {
+                            "ran": True,
+                            "ok": True,
+                            "timed_out": False,
+                            "elapsed_s": 0.1,
+                            "seconds_per_target": 180,
+                            "results": [
+                                {
+                                    "target": "validation_fuzz",
+                                    "ok": True,
+                                    "new_seeds_merged": 0,
+                                    "new_seed_files": [],
+                                }
+                            ],
+                        },
+                        False,
+                        ["validation_fuzz"],
+                    )
+
+                def _vg(*a, **kw):
+                    calls["valgrind"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "results": [{"target": "validation_fuzz", "ok": True}],
+                    }, False
+
+                def _mut(*a, **kw):
+                    calls["mutation"] += 1
+                    return {
+                        "ran": True,
+                        "ok": True,
+                        "timed_out": False,
+                        "elapsed_s": 0.1,
+                        "total_mutants": 1,
+                        "killed": 1,
+                        "survived": 0,
+                        "timeout": 0,
+                        "unviable": 0,
+                    }, False
+
+                run_git(["update-ref", "refs/heads/main", head], cwd=upstream)
+                run_git(["update-ref", "refs/pull/42/head", head], cwd=upstream)
+                with (
+                    _sandbox_safe_file_transport(upstream, head),
+                    mock.patch.object(runner, "_run_primary_build", side_effect=_b),
+                    mock.patch.object(runner, "_run_lint_check", side_effect=_lint),
+                    mock.patch.object(runner, "_run_ctest_all", side_effect=_ctest),
+                    mock.patch.object(runner, "_run_bench_sanity", side_effect=_bench),
+                    mock.patch.object(runner, "_run_unit_stress", side_effect=_unit),
+                    mock.patch.object(runner, "_run_functional_all", side_effect=_func),
+                    mock.patch.object(runner, "_run_flake_stress", side_effect=_flake),
+                    mock.patch.object(runner, "_run_fuzz_smoke", side_effect=_fs),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_nowallet_compile", side_effect=_nw),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_gcc_compile", side_effect=_gcc),
+                    mock.patch("bitcoin_audit_worker.alt_macro_probe.run_alt_macro_probes", side_effect=_amp),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_clang_tidy", side_effect=_tidy),
+                    mock.patch("bitcoin_audit_worker.tsan_matrix_runner.run_tsan_verify", side_effect=_tsan),
+                    mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_fuzz_coverage", side_effect=_fc),
+                    mock.patch("bitcoin_audit_worker.fuzz_deep_runner.run_valgrind_fuzz", side_effect=_vg),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test", side_effect=_mut),
+                    mock.patch(
+                        "bitcoin_audit_worker.mutation_runner.extract_diff_changed_lines",
+                        return_value={"src/validation.cpp": {2}},
+                    ),
+                    mock.patch("bitcoin_audit_worker.dynamic_runner.wait_for_host_memory", return_value=(True, "")),
+                ):
+                    res = runner.run_job(
+                        job_id=case_id,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head,
+                        pr_number=42,
+                        has_prod_cpp_changes=True,
+                        suites=all_suites if suites is None else suites,
+                        changed_files=changed,
+                        candidate_tests={
+                            "unit": ["validation_tests"],
+                            "functional": ["feature_validation.py"],
+                            "fuzz": ["validation_fuzz"],
+                        },
+                    )
+                return res, calls
+
+            # 1. Positive case: comment-only prod C++ + real unit/functional tests
+            with self.assertLogs("bitcoin_audit_worker.dynamic", level="INFO") as logs:
+                res_skip, calls_skip = _run_case(
+                    "mixed_comment_only_prod",
+                    mixed_comment_sha,
+                    [
+                        "src/validation.cpp",
+                        "src/test/validation_tests.cpp",
+                        "test/functional/feature_validation.py",
+                    ],
+                )
+            self.assertTrue(
+                any("non-test C++ changes are strictly comment-only" in line for line in logs.output)
+            )
+            self.assertTrue(res_skip["all_passed"])
+            self.assertFalse(res_skip["comment_only_fast_path"])
+            self.assertFalse(res_skip["iwyu_fast_path"])
+            for kept_key in (
+                "build",
+                "nowallet",
+                "gcc",
+                "alt_macro",
+                "tidy",
+                "lint",
+                "ctest",
+                "bench",
+                "unit",
+                "func",
+                "flake",
+                "tsan",
+            ):
+                self.assertEqual(calls_skip[kept_key], 1, msg=f"Expected kept suite to run: {kept_key}")
+            for kept_suite in (
+                "nowallet_compile",
+                "gcc_compile",
+                "clang_tidy",
+                "lint_check",
+                "ctest_all",
+                "bench_sanity",
+                "unit_stress",
+                "functional_all",
+                "flake_stress",
+                "tsan_verify",
+            ):
+                self.assertTrue(
+                    res_skip["suites"][kept_suite]["ran"],
+                    msg=f"Expected suite payload ran=True: {kept_suite}",
+                )
+            self.assertTrue(res_skip["build"]["ran"])
+            self.assertTrue(res_skip["build"]["alt_macro_probes"]["ran"])
+
+            # Strictly skipped: fuzz_build, fuzz_coverage, fuzz_smoke (with no skip_reason), valgrind_fuzz, mutation_test
+            self.assertFalse(res_skip["fuzz_build"]["ran"])
+            self.assertEqual(calls_skip["fuzz_cov"], 0)
+            self.assertEqual(calls_skip["fuzz_smoke"], 0)
+            self.assertEqual(calls_skip["valgrind"], 0)
+            self.assertEqual(calls_skip["mutation"], 0)
+            for skipped_suite in ("fuzz_coverage", "fuzz_smoke", "valgrind_fuzz", "mutation_test"):
+                self.assertFalse(
+                    res_skip["suites"][skipped_suite]["ran"],
+                    msg=f"Expected skipped suite ran=False: {skipped_suite}",
+                )
+            self.assertEqual(str(res_skip["suites"]["fuzz_smoke"].get("skip_reason") or ""), "")
+
+            # 2. Negative control: comment-only prod C++ + real edit to shared src/test/util/txmempool.cpp
+            res_util, calls_util = _run_case(
+                "mixed_shared_test_util",
+                test_util_sha,
+                ["src/validation.cpp", "src/test/util/txmempool.cpp"],
+            )
+            self.assertTrue(res_util["all_passed"])
+            self.assertEqual(calls_util["fuzz_cov"], 1)
+            self.assertEqual(calls_util["fuzz_smoke"], 1)
+            self.assertEqual(calls_util["valgrind"], 1)
+            self.assertEqual(calls_util["mutation"], 1)
+
+            # 3. Negative control: IWYU #include in prod C++ + real unit test -> must NOT skip fuzz/valgrind/mutation
+            res_iwyu_mix, calls_iwyu_mix = _run_case(
+                "mixed_iwyu_prod_plus_unit",
+                iwyu_mixed_sha,
+                ["src/validation.cpp", "src/test/validation_tests.cpp"],
+            )
+            self.assertTrue(res_iwyu_mix["all_passed"])
+            self.assertFalse(res_iwyu_mix["iwyu_fast_path"])
+            self.assertFalse(res_iwyu_mix["comment_only_fast_path"])
+            self.assertEqual(calls_iwyu_mix["fuzz_cov"], 1)
+            self.assertEqual(calls_iwyu_mix["fuzz_smoke"], 1)
+            self.assertEqual(calls_iwyu_mix["valgrind"], 1)
+            self.assertEqual(calls_iwyu_mix["mutation"], 1)
+
+            # 4. Negative control: draft_compile_check must NOT trigger non-test comment-only skip
+            res_draft, calls_draft = _run_case(
+                "draft_mixed_comment_only",
+                mixed_comment_sha,
+                ["src/validation.cpp", "src/test/validation_tests.cpp"],
+                suites=["draft_compile_check"],
+            )
+            self.assertTrue(res_draft["all_passed"])
+            self.assertEqual(calls_draft["fuzz_smoke"], 1)
+
+            # 5. Negative control: git mv removing production C++ into a unit test must NOT skip
+            rename_changed = [
+                ln
+                for ln in run_git(
+                    ["diff", "--name-only", f"{base_sha}..{rename_prod_sha}"],
+                    cwd=upstream,
+                ).stdout.splitlines()
+                if ln
+            ]
+            self.assertNotIn("src/consensus/extra.cpp", rename_changed)
+            res_rename, calls_rename = _run_case(
+                "mixed_rename_prod_to_test",
+                rename_prod_sha,
+                rename_changed,
+            )
+            self.assertTrue(res_rename["all_passed"])
+            self.assertEqual(calls_rename["fuzz_cov"], 1)
+            self.assertEqual(calls_rename["fuzz_smoke"], 1)
+            self.assertEqual(calls_rename["valgrind"], 1)
+            self.assertEqual(calls_rename["mutation"], 1)
+
+            # 6. Negative control: assembly edit in src/SECURITY.S must NOT skip
+            res_asm, calls_asm = _run_case(
+                "mixed_security_asm",
+                asm_security_sha,
+                ["src/validation.cpp", "src/test/validation_tests.cpp", "src/SECURITY.S"],
+            )
+            self.assertTrue(res_asm["all_passed"])
+            self.assertEqual(calls_asm["fuzz_cov"], 1)
+            self.assertEqual(calls_asm["fuzz_smoke"], 1)
+            self.assertEqual(calls_asm["valgrind"], 1)
+            self.assertEqual(calls_asm["mutation"], 1)
+
+            # 7. Negative control: truncated changed_files hiding real consensus edit must NOT skip
+            res_trunc, calls_trunc = _run_case(
+                "mixed_truncated_changed_files",
+                truncated_prod_sha,
+                ["src/validation.cpp", "src/test/validation_tests.cpp"],
+            )
+            self.assertTrue(res_trunc["all_passed"])
+            self.assertEqual(calls_trunc["fuzz_cov"], 1)
+            self.assertEqual(calls_trunc["fuzz_smoke"], 1)
+            self.assertEqual(calls_trunc["valgrind"], 1)
+            self.assertEqual(calls_trunc["mutation"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

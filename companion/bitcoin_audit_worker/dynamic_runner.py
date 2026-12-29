@@ -1315,6 +1315,33 @@ def _is_pure_doc_path_for_comment_fast_path(path: str) -> bool:
     return False
 
 
+def _all_cpp_files_comment_only(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    cpp_files: Sequence[str],
+) -> bool:
+    if not cpp_files or not base_sha or not head_sha or base_sha == head_sha:
+        return False
+    saw_change = False
+    for rel in dict.fromkeys(cpp_files):
+        if not _worktree_file_exists(worktree_dir, rel):
+            return False
+        base_text = _load_git_blob_text(worktree_dir, base_sha, rel)
+        head_text = _load_git_blob_text(worktree_dir, head_sha, rel)
+        if base_text is None or head_text is None:
+            return False
+        if base_text != head_text:
+            saw_change = True
+        base_tokens = _tokenize_cpp_without_comments(base_text)
+        head_tokens = _tokenize_cpp_without_comments(head_text)
+        if base_tokens is None or head_tokens is None:
+            return False
+        if base_tokens != head_tokens:
+            return False
+    return saw_change
+
+
 def _is_pure_comment_only_cpp_pr(
     worktree_dir: Path,
     base_sha: str,
@@ -1326,8 +1353,6 @@ def _is_pure_comment_only_cpp_pr(
     Rejects any non-doc, build, script, .py, or .supp files and fails safe on missing files,
     git show failures, unclosed comments/literals, or backslash continuations touching comments.
     """
-    if not base_sha or not head_sha or base_sha == head_sha:
-        return False
     cpp_files: list[str] = []
     for raw in changed_files:
         rel = _normalize_rel_path(raw)
@@ -1347,26 +1372,144 @@ def _is_pure_comment_only_cpp_pr(
         if _is_pure_doc_path_for_comment_fast_path(rel):
             continue
         return False
-    if not cpp_files:
+    return _all_cpp_files_comment_only(worktree_dir, base_sha, head_sha, cpp_files)
+
+
+_NON_TEST_CODE_REJECT_SUFFIXES: tuple[str, ...] = (
+    *_CPP_SOURCE_SUFFIXES,
+    ".s",
+    ".asm",
+    ".capnp",
+)
+_NON_TEST_DOC_REJECT_SUFFIXES: tuple[str, ...] = (
+    *_COMMENT_ONLY_REJECT_SUFFIXES,
+    *_NON_TEST_CODE_REJECT_SUFFIXES,
+    ".in",
+)
+
+
+def _list_git_diff_files_no_renames(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+) -> list[str] | None:
+    """Return normalized changed paths between base_sha and head_sha with rename detection disabled."""
+    try:
+        proc = run_git(
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--name-only",
+                "--no-renames",
+                f"{base_sha}..{head_sha}",
+            ],
+            cwd=worktree_dir,
+            timeout_s=30.0,
+        )
+    except Exception:
+        return None
+    return [
+        rel
+        for line in proc.stdout.splitlines()
+        if (rel := _normalize_rel_path(line))
+    ]
+
+
+def _is_non_fuzz_test_or_doc_path(path: str) -> bool:
+    """Return True iff `path` cannot affect `bin/fuzz` or production C++ binaries."""
+    norm = _normalize_rel_path(path)
+    if not norm or ".." in norm.split("/"):
+        return False
+    low = norm.lower()
+    name = low.rsplit("/", 1)[-1]
+    if (
+        low.startswith(_COMMENT_ONLY_REJECT_PREFIXES)
+        or low.endswith((".supp", ".cmake"))
+        or name == "cmakelists.txt"
+    ):
+        return False
+    if _PURE_UNIT_CPP_RE.fullmatch(norm) and "/fuzz/" not in low:
+        return True
+    if norm.startswith("src/qt/test/") and _QT_UNIT_CPP_RE.fullmatch(norm) and "/fuzz/" not in low:
+        return True
+    if _is_standalone_functional_py(norm):
+        return True
+    if norm == "test/functional/test_runner.py":
+        return True
+    if norm.startswith(
+        (
+            "test/functional/test_framework/",
+            "test/functional/data/",
+            "test/functional/mocks/",
+        )
+    ):
+        return not low.endswith(_NON_TEST_CODE_REJECT_SUFFIXES)
+    if norm.startswith("doc/"):
+        return not low.endswith(_NON_TEST_DOC_REJECT_SUFFIXES)
+    if low.endswith(".md"):
+        return True
+    if name in ("readme", "copying", "security") or (
+        name.startswith(("readme", "copying", "security"))
+        and low.endswith((".txt", ".rst", ".adoc"))
+    ):
+        return True
+    if _QT_LOCALE_TS_RE.fullmatch(norm):
+        return True
+    return False
+
+
+def _is_non_test_cpp_comment_only_pr(
+    worktree_dir: Path,
+    base_sha: str,
+    head_sha: str,
+    changed_files: Sequence[str],
+) -> bool:
+    """Return True iff every non-unit-test / non-functional-py / non-doc changed file
+    is an existing C++ file with zero non-comment token diffs.
+
+    Cross-checks `git diff --name-only --no-renames base_sha..head_sha` so renamed-away
+    or caller-omitted production, fuzz, or build files fail closed.
+    """
+    if not base_sha or not head_sha or base_sha == head_sha:
         return False
 
-    saw_change = False
-    for rel in cpp_files:
-        if not _worktree_file_exists(worktree_dir, rel):
-            return False
-        base_text = _load_git_blob_text(worktree_dir, base_sha, rel)
-        head_text = _load_git_blob_text(worktree_dir, head_sha, rel)
-        if base_text is None or head_text is None:
-            return False
-        if base_text != head_text:
-            saw_change = True
-        base_tokens = _tokenize_cpp_without_comments(base_text)
-        head_tokens = _tokenize_cpp_without_comments(head_text)
-        if base_tokens is None or head_tokens is None:
-            return False
-        if base_tokens != head_tokens:
-            return False
-    return saw_change
+    def _partition_files(paths: Sequence[str]) -> list[str] | None:
+        cpp_out: list[str] = []
+        for raw in paths:
+            rel = _normalize_rel_path(raw)
+            if not rel:
+                continue
+            if ".." in rel.split("/"):
+                return None
+            if _is_non_fuzz_test_or_doc_path(rel):
+                continue
+            low = rel.lower()
+            if low.startswith(_COMMENT_ONLY_REJECT_PREFIXES):
+                return None
+            if low.endswith(_CPP_SOURCE_SUFFIXES):
+                cpp_out.append(rel)
+                continue
+            return None
+        return cpp_out
+
+    caller_non_test_cpp = _partition_files(changed_files)
+    if not caller_non_test_cpp:
+        return False
+
+    actual_diff_files = _list_git_diff_files_no_renames(worktree_dir, base_sha, head_sha)
+    if actual_diff_files is None:
+        return False
+    actual_non_test_cpp = _partition_files(actual_diff_files)
+    if not actual_non_test_cpp:
+        return False
+
+    return _all_cpp_files_comment_only(
+        worktree_dir,
+        base_sha,
+        head_sha,
+        [*caller_non_test_cpp, *actual_non_test_cpp],
+    )
 
 
 def _is_pure_iwyu_cpp_pr(
@@ -5316,6 +5459,18 @@ class DynamicRunner:
                 norm_changed,
             )
         )
+        is_non_test_cpp_comment_only = (
+            (not is_draft_compile)
+            and (not is_pure_comment_only_pr)
+            and (not is_pure_iwyu_pr)
+            and change_class == "full"
+            and _is_non_test_cpp_comment_only_pr(
+                wt,
+                base_sha,
+                effective_head,
+                norm_changed,
+            )
+        )
         high_risk_files = [p for p in norm_changed if mutation_runner.is_high_risk_cpp_path(p)]
         is_high_risk_pr = (
             bool(high_risk_files)
@@ -5401,6 +5556,13 @@ class DynamicRunner:
                 "clang_tidy, ctest_all, unit_stress, functional_all; skipping fuzz/valgrind/mutation/tsan%s.",
                 job_tag,
                 "" if has_edited_func_py else " and unedited flake_stress",
+            )
+        elif is_non_test_cpp_comment_only:
+            logger.info(
+                "[job %s] non-test C++ changes are strictly comment-only; keeping build, compile matrix, "
+                "alt_macro_probes, clang_tidy, ctest_all, unit_stress, functional_all, flake_stress, tsan; "
+                "skipping fuzz_coverage, fuzz_smoke, valgrind_fuzz, mutation_test.",
+                job_tag,
             )
 
         # 1. Primary Build / Fast-path Symlink Guard (requires matching C++ tree stamp)
@@ -6003,31 +6165,33 @@ class DynamicRunner:
                 any_timeout = True
 
         # 6. Coverage-guided fuzz pre-filter -> fuzz_smoke -> valgrind_fuzz -> optional post-merge cov refresh
+        skip_fuzz_and_mutation = (
+            is_pure_iwyu_pr
+            or is_pure_comment_only_pr
+            or is_non_test_cpp_comment_only
+        )
         fuzz_targets = (
             self._collect_fuzz_targets(wt, norm_changed, effective_candidates)
-            if (change_class in ("fuzz_only", "full") and not is_pure_iwyu_pr and not is_pure_comment_only_pr)
+            if (change_class in ("fuzz_only", "full") and not skip_fuzz_and_mutation)
             else []
         )
         want_fuzz = (
             "fuzz_smoke" in requested_set
             and change_class in ("fuzz_only", "full")
-            and not is_pure_iwyu_pr
-            and not is_pure_comment_only_pr
+            and not skip_fuzz_and_mutation
         )
         want_fuzz_cov_req = (
             "fuzz_coverage" in requested_set
             and self.config.fuzz_coverage_enabled
             and bool(fuzz_targets)
             and change_class in ("fuzz_only", "full")
-            and not is_pure_iwyu_pr
-            and not is_pure_comment_only_pr
+            and not skip_fuzz_and_mutation
         )
         want_mutation = (
             "mutation_test" in requested_set
             and self.config.mutation_enabled
             and change_class == "full"
-            and not is_pure_iwyu_pr
-            and not is_pure_comment_only_pr
+            and not skip_fuzz_and_mutation
         )
         cov_covered_lines: dict[str, set[int]] = {}
         changed_lines_by_file: dict[str, set[int]] = {}
@@ -6277,8 +6441,7 @@ class DynamicRunner:
             and self.config.valgrind_fuzz_enabled
             and bool(valid_fuzz_targets)
             and change_class in ("fuzz_only", "full")
-            and not is_pure_iwyu_pr
-            and not is_pure_comment_only_pr
+            and not skip_fuzz_and_mutation
         )
         if want_valgrind and self._remaining_s(deadline) > 0:
             new_seeds_by_target: dict[str, list[str]] | None = None
