@@ -24,6 +24,7 @@ from bitcoin_audit_worker.dynamic_runner import (
 from bitcoin_audit_worker.git_sync import GitCloneManager, run_git
 from bitcoin_audit_worker.rag_engine import RagEngine
 from bitcoin_audit_worker.repro_runner import (
+    FUNCTIONAL_MISMATCH_ERROR_PREFIX,
     FUNCTIONAL_TMP_REL,
     MAX_FUZZ_BUILDER_BYTES,
     MAX_FUZZ_INPUT_BYTES,
@@ -31,6 +32,9 @@ from bitcoin_audit_worker.repro_runner import (
     MAX_REPRO_INCLUDES,
     MAX_REPRO_TIMEOUT_S,
     FuzzedDataProviderBuilder,
+    _derive_functional_random_seed,
+    _extract_functional_failure_signature,
+    _format_functional_failure_site,
     _inject_boost_test_case,
     classify_repro_security_floor,
     materialize_fuzz_input_bytes,
@@ -3053,6 +3057,363 @@ class TestDifferentialAndSeedHarvesting(unittest.TestCase):
                     rss_limit_mb=512,
                 )
             )
+
+    def test_functional_py_shared_deterministic_randomseed_normal_and_differential(self) -> None:
+        s1 = _derive_functional_random_seed("a" * 40, "b" * 40, "print('one')\n")
+        s2 = _derive_functional_random_seed("a" * 40, "b" * 40, "print('one')\n")
+        s3 = _derive_functional_random_seed("a" * 40, "b" * 40, "print('two')\n")
+        self.assertEqual(s1, s2)
+        self.assertNotEqual(s1, s3)
+        self.assertGreaterEqual(s1, 1)
+        self.assertLessEqual(s1, (1 << 63) - 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            test_code = "print('DIFF_OUT:v=1')\n"
+            expected_seed = _derive_functional_random_seed(head_sha, base_sha, test_code)
+
+            for differential, exec_results, expected_outcome in (
+                (
+                    False,
+                    [
+                        (1, "AssertionError: head failed", False, 0.1),
+                        (0, "ok", False, 0.1),
+                    ],
+                    "REPRODUCED_REGRESSION",
+                ),
+                (
+                    True,
+                    [
+                        (0, "DIFF_OUT:v=1\n", False, 0.1),
+                        (0, "DIFF_OUT:v=1\n", False, 0.1),
+                    ],
+                    "DIFFERENTIAL_EQUIVALENT",
+                ),
+            ):
+                captured_cmds: list[list[str]] = []
+                results_iter = iter(exec_results)
+
+                def _capture_exec(cmd, _results=results_iter, _cmds=captured_cmds, **kwargs):
+                    _cmds.append([str(c) for c in cmd])
+                    return next(_results)
+
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                        side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        side_effect=_capture_exec,
+                    ),
+                ):
+                    res = run_repro_verification(
+                        job_id=f"repro_seed_{int(differential)}",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        mode="functional_py",
+                        test_code=test_code,
+                        changed_files=["src/txmempool.cpp"],
+                        differential=differential,
+                        config=cfg,
+                        git_manager=gm,
+                    )
+                self.assertEqual(res["repro_result"]["outcome"], expected_outcome)
+                self.assertEqual(len(captured_cmds), 2)
+                seed_arg = f"--randomseed={expected_seed}"
+                self.assertIn(seed_arg, captured_cmds[0])
+                self.assertIn(seed_arg, captured_cmds[1])
+                self.assertEqual(
+                    res["repro_result"]["repro_command"],
+                    f"python3 {FUNCTIONAL_TMP_REL} {seed_arg}",
+                )
+
+    def test_extract_functional_failure_signature_edge_cases(self) -> None:
+        # 1. Relative path, Windows path, caret lines, nested helper calls
+        rel_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "audit_repro_tmp.py", line 62, in run_test\n'
+            "    assert False\n"
+            "AssertionError: boom\n"
+        )
+        self.assertEqual(_extract_functional_failure_signature(rel_tb), ((62,), "AssertionError"))
+
+        win_tb = (
+            "Traceback (most recent call last):\r\n"
+            '  File "C:\\wt\\test\\functional\\audit_repro_tmp.py", line 99, in run_test\r\n'
+            "    self.helper()\r\n"
+            "    ~~~~~~~~~~~~~^^\r\n"
+            '  File "C:\\wt\\test\\functional\\audit_repro_tmp.py", line 40, in helper\r\n'
+            "    raise ValueError\r\n"
+            "ValueError\r\n"
+        )
+        self.assertEqual(_extract_functional_failure_signature(win_tb), ((99, 40), "ValueError"))
+
+        # 2. Lookalike filename must NOT match
+        lookalike_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "/wt/test/functional/not_audit_repro_tmp.py", line 12, in run_test\n'
+            "    assert False\n"
+            "AssertionError\n"
+        )
+        self.assertEqual(_extract_functional_failure_signature(lookalike_tb), ((), ""))
+
+        # 3. Dotted exception class normalized + teardown secondary traceback in test_framework.py ignored
+        teardown_tb = (
+            "2026-12-29T23:44:24.200000Z TestFramework (ERROR): JSONRPC error\n"
+            "Traceback (most recent call last):\n"
+            '  File "/wt/test/functional/test_framework/test_framework.py", line 142, in main\n'
+            "    self.run_test()\n"
+            '  File "/wt/test/functional/audit_repro_tmp.py", line 180, in run_test\n'
+            "    self.nodes[0].sendrawtransaction(hextx)\n"
+            '  File "/wt/test/functional/test_framework/authproxy.py", line 150, in __call__\n'
+            "    raise JSONRPCException(response['error'])\n"
+            "test_framework.authproxy.JSONRPCException: bad-txns-inputs-missingorspent (-25)\n"
+            "\n"
+            "During handling of the above exception, another exception occurred:\n"
+            "\n"
+            "Traceback (most recent call last):\n"
+            '  File "/wt/test/functional/test_framework/test_framework.py", line 190, in main\n'
+            "    self.stop_nodes()\n"
+            "RuntimeError: node already stopped\n"
+            "[node0/stderr]\n"
+            "Traceback (most recent call last):\n"
+            '  File "/wt/test/functional/audit_repro_tmp.py", line 999, in fake_stderr\n'
+            "    raise KeyError('from node stderr')\n"
+            "KeyError: 'from node stderr'\n"
+        )
+        self.assertEqual(
+            _extract_functional_failure_signature(teardown_tb),
+            ((180,), "JSONRPCException"),
+        )
+
+        # 4. Chained exception inside audit_repro_tmp.py selects the last audit_repro_tmp.py block
+        chained_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "/wt/test/functional/audit_repro_tmp.py", line 100, in run_test\n'
+            "    bad()\n"
+            "test_framework.authproxy.JSONRPCException: inner\n"
+            "\n"
+            "During handling of the above exception, another exception occurred:\n"
+            "\n"
+            "Traceback (most recent call last):\n"
+            '  File "/wt/test/functional/audit_repro_tmp.py", line 105, in run_test\n'
+            "    raise AssertionError('outer')\n"
+            "AssertionError: outer\n"
+        )
+        self.assertEqual(
+            _extract_functional_failure_signature(chained_tb),
+            ((105,), "AssertionError"),
+        )
+
+        # 5. Standalone builtins, stdlib RPC/subprocess exceptions, dotted Error/error, and non-exception rejection
+        for exc_line, expected_exc in (
+            ("Exception: head failed", "Exception"),
+            ("StopIteration", "StopIteration"),
+            ("StopAsyncIteration", "StopAsyncIteration"),
+            ("ExceptionGroup: eg (1 sub-exception)", "ExceptionGroup"),
+            ("Warning: deprecated", "Warning"),
+            ("http.client.RemoteDisconnected: Remote end closed", "RemoteDisconnected"),
+            ("subprocess.TimeoutExpired: Command timed out", "TimeoutExpired"),
+            ("binascii.Error: Odd-length string", "binascii.Error"),
+            ("struct.error: unpack requires a buffer of 4 bytes", "struct.error"),
+            ("Error: generic non-python log prefix", ""),
+            ("WARNING: uppercase log line", ""),
+            ("Note: informational line", ""),
+        ):
+            tb_sample = (
+                "Traceback (most recent call last):\n"
+                '  File "/wt/test/functional/audit_repro_tmp.py", line 120, in run_test\n'
+                "    step()\n"
+                f"{exc_line}\n"
+            )
+            self.assertEqual(
+                _extract_functional_failure_signature(tb_sample),
+                ((120,), expected_exc),
+                f"Unexpected extraction for {exc_line!r}",
+            )
+
+        # 6. Formatting helper concise for short and deep frame stacks
+        self.assertEqual(
+            _format_functional_failure_site((180,), "AssertionError"),
+            "audit_repro_tmp.py:180 (AssertionError)",
+        )
+        self.assertEqual(
+            _format_functional_failure_site((180, 40), "AssertionError"),
+            "audit_repro_tmp.py:180->40 (AssertionError)",
+        )
+        self.assertEqual(
+            _format_functional_failure_site((1, 2, 3, 4, 5, 6, 7, 8, 9, 10), "RecursionError"),
+            "audit_repro_tmp.py:1->2->3->...->7->8->9->10 (RecursionError)",
+        )
+
+    def test_functional_py_head_base_mismatch_classification_and_fail_closed_invariants(self) -> None:
+        def _mk_tb(lines: tuple[int, ...], exc_line: str, extra: str = "") -> str:
+            parts = [
+                "2026-12-29T23:44:24.200000Z TestFramework (ERROR): Assertion failed",
+                "Traceback (most recent call last):",
+                '  File "/wt/test/functional/test_framework/test_framework.py", line 142, in main',
+                "    self.run_test()",
+            ]
+            for ln in lines:
+                parts.append(f'  File "/wt/test/functional/audit_repro_tmp.py", line {ln}, in run_test')
+                parts.append("    check()")
+            parts.append(exc_line)
+            if extra:
+                parts.append(extra)
+            return "\n".join(parts) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_repro_repo(root)
+            cfg = _make_config(root)
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            def _run_pair(
+                job_id: str,
+                head_out: str,
+                base_out: str,
+                *,
+                differential: bool = False,
+            ) -> dict:
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._ensure_configured_and_built",
+                        side_effect=[(True, False, False, "", 0.1), (True, False, False, "", 0.1)],
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.repro_runner._exec_subproc",
+                        side_effect=[(1, head_out, False, 0.1), (1, base_out, False, 0.1)],
+                    ),
+                ):
+                    return run_repro_verification(
+                        job_id=job_id,
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        mode="functional_py",
+                        test_code="print('probe')\n",
+                        changed_files=["src/txmempool.cpp"],
+                        differential=differential,
+                        config=cfg,
+                        git_manager=gm,
+                    )
+
+            # 1. PR #120-style mismatched line (180 vs 99, AssertionError, zero crash) -> INCONCLUSIVE
+            res_line = _run_pair(
+                "repro_mm_line",
+                _mk_tb((180,), "AssertionError: head invariant failed"),
+                _mk_tb((99,), "AssertionError: base setup fill_mempool failed"),
+            )
+            self.assertEqual(res_line["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertFalse(res_line["repro_result"]["deterministic_security_sensitive"])
+            self.assertIn(FUNCTIONAL_MISMATCH_ERROR_PREFIX, res_line["error"])
+            self.assertIn("head=audit_repro_tmp.py:180 (AssertionError)", res_line["error"])
+            self.assertIn("base=audit_repro_tmp.py:99 (AssertionError)", res_line["error"])
+            self.assertIn(
+                f"[{FUNCTIONAL_MISMATCH_ERROR_PREFIX}:",
+                res_line["repro_result"]["head_result"]["output_tail"],
+            )
+
+            # 2. Helper-call frame-tuple mismatch ((180, 40) vs (99, 40)) -> INCONCLUSIVE
+            res_helper = _run_pair(
+                "repro_mm_helper",
+                _mk_tb((180, 40), "AssertionError: failed in helper"),
+                _mk_tb((99, 40), "AssertionError: failed in helper"),
+            )
+            self.assertEqual(res_helper["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertFalse(res_helper["repro_result"]["deterministic_security_sensitive"])
+            self.assertIn("audit_repro_tmp.py:180->40 (AssertionError)", res_helper["error"])
+            self.assertIn("audit_repro_tmp.py:99->40 (AssertionError)", res_helper["error"])
+
+            # 3. Same-line different-exception mismatch (AssertionError vs JSONRPCException) -> INCONCLUSIVE
+            res_exc = _run_pair(
+                "repro_mm_exc",
+                _mk_tb((120,), "AssertionError: unexpected response"),
+                _mk_tb((120,), "test_framework.authproxy.JSONRPCException: mempool full (-25)"),
+            )
+            self.assertEqual(res_exc["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertFalse(res_exc["repro_result"]["deterministic_security_sensitive"])
+            self.assertIn("head=audit_repro_tmp.py:120 (AssertionError)", res_exc["error"])
+            self.assertIn("base=audit_repro_tmp.py:120 (JSONRPCException)", res_exc["error"])
+
+            # 4. Identical (180,) + AssertionError on Head & Base -> still PRE_EXISTING (fail-closed)
+            res_same = _run_pair(
+                "repro_mm_same",
+                _mk_tb((180,), "AssertionError: same failure"),
+                _mk_tb((180,), "AssertionError: same failure"),
+            )
+            self.assertEqual(res_same["repro_result"]["outcome"], "PRE_EXISTING")
+            self.assertTrue(res_same["repro_result"]["deterministic_security_sensitive"])
+
+            # 5. Mismatched lines with crash/sanitizer on Head OR Base -> still PRE_EXISTING (fail-closed)
+            res_head_asan = _run_pair(
+                "repro_mm_hasan",
+                _mk_tb((180,), "AssertionError: node died", extra="==123==ERROR: AddressSanitizer: heap-use-after-free"),
+                _mk_tb((99,), "AssertionError: base setup failed"),
+            )
+            self.assertEqual(res_head_asan["repro_result"]["outcome"], "PRE_EXISTING")
+            self.assertTrue(res_head_asan["repro_result"]["deterministic_security_sensitive"])
+
+            res_base_check = _run_pair(
+                "repro_mm_bchk",
+                _mk_tb((180,), "AssertionError: head failed"),
+                _mk_tb((99,), "AssertionError: node died", extra="src/txmempool.cpp:400 void Trim(): `m_size > 0` check failed."),
+            )
+            self.assertEqual(res_base_check["repro_result"]["outcome"], "PRE_EXISTING")
+            self.assertTrue(res_base_check["repro_result"]["deterministic_security_sensitive"])
+
+            # 6. Missing audit_repro_tmp.py traceback on either side -> still PRE_EXISTING (fail-closed)
+            res_missing_base_tb = _run_pair(
+                "repro_mm_notb",
+                _mk_tb((180,), "AssertionError: head failed"),
+                "Test failed without python traceback\n",
+            )
+            self.assertEqual(res_missing_base_tb["repro_result"]["outcome"], "PRE_EXISTING")
+            self.assertTrue(res_missing_base_tb["repro_result"]["deterministic_security_sensitive"])
+
+            # 7. New RPC method on Base (-32601 Method not found) stays REPRODUCED_NEW_API (precedes mismatch check)
+            res_new_api = _run_pair(
+                "repro_mm_newapi",
+                _mk_tb((180,), "AssertionError: head regression"),
+                _mk_tb((90,), "test_framework.authproxy.JSONRPCException: Method not found (-32601)"),
+            )
+            self.assertEqual(res_new_api["repro_result"]["outcome"], "REPRODUCED_NEW_API")
+
+            # 8. Same-line mismatch between standalone Exception and AssertionError -> INCONCLUSIVE
+            res_builtin_exc = _run_pair(
+                "repro_mm_builtin_exc",
+                _mk_tb((120,), "Exception: head custom raise"),
+                _mk_tb((120,), "AssertionError: base assert"),
+            )
+            self.assertEqual(res_builtin_exc["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertIn("head=audit_repro_tmp.py:120 (Exception)", res_builtin_exc["error"])
+            self.assertIn("base=audit_repro_tmp.py:120 (AssertionError)", res_builtin_exc["error"])
+
+            # 9. Early [node0/stderr] printed by test script itself before traceback must NOT wipe out traceback
+            res_early_stderr = _run_pair(
+                "repro_mm_early_stderr",
+                "[node0/stderr]\n" + _mk_tb((180,), "AssertionError: head after log"),
+                _mk_tb((99,), "AssertionError: base setup failed"),
+            )
+            self.assertEqual(res_early_stderr["repro_result"]["outcome"], "INCONCLUSIVE")
+            self.assertIn("head=audit_repro_tmp.py:180 (AssertionError)", res_early_stderr["error"])
+
+            # 10. differential=True failing on both Head & Base at different lines stays PRE_EXISTING (fail-closed)
+            res_diff_both_fail = _run_pair(
+                "repro_mm_diff_pre",
+                _mk_tb((180,), "AssertionError: head setup failed"),
+                _mk_tb((99,), "AssertionError: base setup failed"),
+                differential=True,
+            )
+            self.assertEqual(res_diff_both_fail["repro_result"]["outcome"], "PRE_EXISTING")
+            self.assertTrue(res_diff_both_fail["repro_result"]["deterministic_security_sensitive"])
 
 
 if __name__ == "__main__":

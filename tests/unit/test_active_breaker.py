@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 from bitcoin_review_bot.active_breaker import (
     _build_active_breaker_user_content,
+    _build_breaker_setup_retry_user_content,
     _extract_crash_file_line,
     _extract_diff_changed_lines,
     _extract_prioritized_audit_excerpt,
+    _is_functional_calibration_mismatch,
     _is_untouched_setup_abort,
     _make_retry_test_case_name,
     _sync_boost_test_case_name_in_code,
@@ -1903,6 +1905,412 @@ class ActiveBreakerSetupAbortRetryTests(unittest.TestCase):
             self.assertTrue(sum_b.results[0].security_sensitive)
             self.assertIn("Genuine P2P pre-existing DoS", sum_b.results[0].security_reason)
             self.assertTrue(sum_b.security_hold)
+
+    def test_is_functional_calibration_mismatch_and_retry_user_content(self) -> None:
+        non_diff_probe = {"differential": False, "mode": "functional_py", "title": "Mempool trim probe"}
+        diff_probe = {"differential": True, "mode": "functional_py", "title": "Diff probe"}
+
+        res_err = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="INCONCLUSIVE",
+            mode="functional_py",
+            error="functional_py head/base failure mismatch: head=audit_repro_tmp.py:180 (AssertionError) vs base=audit_repro_tmp.py:99 (AssertionError)",
+            head_output_tail=("INFO setup log\n" * 200) + "Traceback: head line 180 AssertionError\n",
+            base_output_tail=("INFO base log\n" * 200) + "Traceback: base line 99 AssertionError\n",
+            base_ran=True,
+        )
+        self.assertTrue(_is_functional_calibration_mismatch(non_diff_probe, res_err))
+
+        # Tail-only fallback (when top-level error was stripped/absent)
+        res_tail_only = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="INCONCLUSIVE",
+            mode="functional_py",
+            head_output_tail="AssertionError\n[functional_py head/base failure mismatch: head=audit_repro_tmp.py:180 (AssertionError) vs base=audit_repro_tmp.py:99 (AssertionError)]",
+        )
+        self.assertTrue(_is_functional_calibration_mismatch(non_diff_probe, res_tail_only))
+
+        # Negative cases: PRE_EXISTING, boost_unit, differential, crash_signature, unrelated INCONCLUSIVE
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="PRE_EXISTING",
+                    mode="functional_py",
+                    error="functional_py head/base failure mismatch: head=... vs base=...",
+                ),
+            )
+        )
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="INCONCLUSIVE",
+                    mode="boost_unit",
+                    error="functional_py head/base failure mismatch: head=... vs base=...",
+                ),
+            )
+        )
+        self.assertFalse(_is_functional_calibration_mismatch(diff_probe, res_err))
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="INCONCLUSIVE",
+                    mode="functional_py",
+                    differential=True,
+                    error="functional_py head/base failure mismatch: head=... vs base=...",
+                ),
+            )
+        )
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="INCONCLUSIVE",
+                    mode="functional_py",
+                    crash_signature="AddressSanitizer: SEGV",
+                    error="functional_py head/base failure mismatch: head=... vs base=...",
+                ),
+            )
+        )
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="INCONCLUSIVE",
+                    mode="functional_py",
+                    error="functional_py probe skipped (SkipTest exit 77)",
+                    head_output_tail="[functional_py head/base failure mismatch: spoofed in stdout]",
+                ),
+            )
+        )
+        # Spoofed/mid-log marker or passed/timed-out phase must NOT trigger calibration mismatch
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="INCONCLUSIVE",
+                    mode="functional_py",
+                    base_timed_out=True,
+                    head_output_tail="[functional_py head/base failure mismatch: fake]",
+                ),
+            )
+        )
+        self.assertFalse(
+            _is_functional_calibration_mismatch(
+                non_diff_probe,
+                WorkerReproResult(
+                    ok=True,
+                    ran=True,
+                    outcome="INCONCLUSIVE",
+                    mode="functional_py",
+                    head_output_tail="[functional_py head/base failure mismatch: mid-log]\nTrailing test output",
+                ),
+            )
+        )
+
+        # _build_breaker_setup_retry_user_content includes error + tail-preserved Head & Base tracebacks
+        user_ctx = _build_breaker_setup_retry_user_content(
+            _make_payload(changed_files=("src/txmempool.cpp",)),
+            "Triage: routine",
+            non_diff_probe,
+            res_err,
+        )
+        self.assertIn("Attempt 1 outcome: INCONCLUSIVE (non-crash functional_py Head-vs-Base calibration mismatch)", user_ctx)
+        self.assertIn("Worker diagnostic: functional_py head/base failure mismatch:", user_ctx)
+        self.assertIn("Head output tail:", user_ctx)
+        self.assertIn("Traceback: head line 180 AssertionError", user_ctx)
+        self.assertIn("Base output tail:", user_ctx)
+        self.assertIn("Traceback: base line 99 AssertionError", user_ctx)
+
+        # Even when all earlier bounded error/output/summary fields are full-size, Base output tail survives intact
+        res_full_diag = WorkerReproResult(
+            ok=True,
+            ran=True,
+            outcome="PRE_EXISTING",
+            mode="functional_py",
+            error="E" * 1200,
+            crash_signature="C" * 300,
+            head_error_tail="H" * 4000,
+            head_output_tail=("h" * 3000) + "\nHEAD_TAIL_SURVIVES",
+            base_ran=True,
+            base_error_tail="B" * 3000,
+            base_output_tail=("b" * 1000) + "\nBASE_EARLY_FRAME_SURVIVES\n" + ("x" * 1200) + "\nBASE_TAIL_SURVIVES",
+        )
+        full_ctx = _build_breaker_setup_retry_user_content(
+            _make_payload(changed_files=("src/txmempool.cpp",)),
+            "Triage: routine",
+            non_diff_probe,
+            res_full_diag,
+        )
+        self.assertIn("Base output tail:", full_ctx)
+        self.assertIn("BASE_EARLY_FRAME_SURVIVES", full_ctx)
+        self.assertIn("BASE_TAIL_SURVIVES", full_ctx)
+
+    def test_dual_track_functional_calibration_retry_not_reproduced_regression_skip_and_bounded(
+        self,
+    ) -> None:
+        from bitcoin_review_bot.repro_verify import format_repro_xml_for_judge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(Path(tmp), active_breaker_max_retries=1)
+            payload = _make_payload(changed_files=("src/txmempool.cpp",))
+            plan_json = json.dumps(
+                {
+                    "probes": [
+                        {
+                            "title": "Mempool trim size threshold invariant",
+                            "probe_kind": "assumption_falsify",
+                            "mode": "functional_py",
+                            "test_code": "print('attempt 1')\n",
+                            "security_sensitive": True,
+                            "security_reason": "Remote P2P mempool eviction DoS",
+                        }
+                    ]
+                }
+            )
+            mismatch_worker_res = WorkerReproResult(
+                ok=True,
+                ran=True,
+                outcome="INCONCLUSIVE",
+                mode="functional_py",
+                head_passed=False,
+                base_ran=True,
+                base_passed=False,
+                head_output_tail=(
+                    'File "/wt/test/functional/audit_repro_tmp.py", line 180, in run_test\n'
+                    "AssertionError: head assertion\n"
+                    "[functional_py head/base failure mismatch: head=audit_repro_tmp.py:180 (AssertionError) vs base=audit_repro_tmp.py:99 (AssertionError)]"
+                ),
+                base_output_tail=(
+                    'File "/wt/test/functional/audit_repro_tmp.py", line 99, in run_test\n'
+                    "AssertionError: base setup failed\n"
+                ),
+                error=(
+                    "functional_py head/base failure mismatch: "
+                    "head=audit_repro_tmp.py:180 (AssertionError) vs base=audit_repro_tmp.py:99 (AssertionError)"
+                ),
+                deterministic_security_sensitive=False,
+                elapsed_s=6.0,
+            )
+
+            # 1. Attempt 2 fixes brittle setup -> NOT_REPRODUCED -> both rows recorded, security_hold=False
+            retry_clean_json = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "functional_py",
+                    "test_code": "print('attempt 2 clean')\n",
+                    "security_sensitive": True,
+                    "security_reason": "Remote P2P mempool eviction DoS",
+                }
+            )
+            backend_clean = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(total=300), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_clean_json, TokenUsage(total=250), 1.0, 1, False, True),
+                ],
+            )
+            worker_clean = _StubWorkerClient(
+                [
+                    mismatch_worker_res,
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="NOT_REPRODUCED",
+                        mode="functional_py",
+                        head_passed=True,
+                        elapsed_s=4.0,
+                    ),
+                ]
+            )
+            sum_clean = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_clean,
+                worker_client=worker_clean,
+            )
+            self.assertEqual(len(backend_clean.requests), 2)
+            self.assertEqual(backend_clean.requests[1].system_prompt, ACTIVE_BREAKER_SETUP_RETRY_PROMPT)
+            self.assertIn("Base output tail:", backend_clean.requests[1].user_content)
+            self.assertIn("audit_repro_tmp.py:99", backend_clean.requests[1].user_content)
+            self.assertEqual(len(sum_clean.results), 2)
+            self.assertEqual(sum_clean.results[0].outcome, "INCONCLUSIVE")
+            self.assertFalse(sum_clean.results[0].security_sensitive)
+            self.assertEqual(
+                sum_clean.results[1].finding_title,
+                "Mempool trim size threshold invariant (calibration retry)",
+            )
+            self.assertEqual(sum_clean.results[1].outcome, "NOT_REPRODUCED")
+            self.assertFalse(sum_clean.results[1].security_sensitive)
+            self.assertFalse(sum_clean.security_hold)
+            self.assertEqual(sum_clean.breaker_hits_count, 0)
+            self.assertEqual(sum_clean.inconclusive_count, 1)
+            self.assertEqual(sum_clean.breaker_probes_executed, 2)
+
+            # 2. Attempt 2 drops security_sensitive in JSON but reproduces REPRODUCED_REGRESSION ->
+            #    Attempt 2 preserves security_sensitive=True -> security_hold=True!
+            retry_reg_json = json.dumps(
+                {
+                    "action": "run",
+                    "mode": "functional_py",
+                    "test_code": "print('attempt 2 reg')\n",
+                    "security_sensitive": False,
+                }
+            )
+            backend_reg = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_reg_json, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_reg = _StubWorkerClient(
+                [
+                    mismatch_worker_res,
+                    WorkerReproResult(
+                        ok=True,
+                        ran=True,
+                        outcome="REPRODUCED_REGRESSION",
+                        mode="functional_py",
+                        head_passed=False,
+                        base_ran=True,
+                        base_passed=True,
+                        head_output_tail="AssertionError: regression on head",
+                        base_output_tail="PASS",
+                        deterministic_security_sensitive=False,
+                        elapsed_s=5.0,
+                    ),
+                ]
+            )
+            sum_reg = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_reg,
+                worker_client=worker_reg,
+            )
+            self.assertEqual(len(sum_reg.results), 2)
+            self.assertEqual(sum_reg.results[0].outcome, "INCONCLUSIVE")
+            self.assertFalse(sum_reg.results[0].security_sensitive)
+            self.assertEqual(sum_reg.results[1].outcome, "REPRODUCED_REGRESSION")
+            self.assertTrue(sum_reg.results[1].security_sensitive)
+            self.assertIn("Remote P2P mempool eviction DoS", sum_reg.results[1].security_reason)
+            self.assertTrue(sum_reg.security_hold)
+            self.assertEqual(sum_reg.verified_count, 1)
+            self.assertEqual(sum_reg.breaker_hits_count, 1)
+            judge_xml = format_repro_xml_for_judge(sum_reg)
+            self.assertIn("Mempool trim size threshold invariant (calibration retry)", judge_xml)
+            self.assertIn("REPRODUCED_REGRESSION", judge_xml)
+
+            # 3. Attempt 2 returns action="skip" (preserving security_sensitive=True) ->
+            #    Attempt 1 stays INCONCLUSIVE with security_sensitive=False (NO false security hold!)
+            retry_skip_json = json.dumps(
+                {
+                    "action": "skip",
+                    "skip_reason": "Cannot isolate mempool sizing cleanly from pre-existing behavior.",
+                    "security_sensitive": True,
+                    "security_reason": "Remote P2P mempool eviction DoS",
+                }
+            )
+            backend_skip = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_skip_json, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_skip = _StubWorkerClient([mismatch_worker_res])
+            sum_skip = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_skip,
+                worker_client=worker_skip,
+            )
+            self.assertEqual(len(worker_skip.calls), 1)
+            self.assertEqual(len(sum_skip.results), 1)
+            self.assertEqual(sum_skip.results[0].outcome, "INCONCLUSIVE")
+            self.assertFalse(sum_skip.results[0].security_sensitive)
+            self.assertFalse(sum_skip.security_hold)
+
+            # 4. Attempt 2 hits COMPILE_ERROR and compile-fix returns action="skip" (security_sensitive=True) ->
+            #    Attempt 1 STILL stays INCONCLUSIVE with security_sensitive=False (NO false hold!)
+            backend_fix_skip = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_clean_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_skip_json, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_fix_skip = _StubWorkerClient(
+                [
+                    mismatch_worker_res,
+                    WorkerReproResult(
+                        ok=True,
+                        ran=False,
+                        outcome="COMPILE_ERROR",
+                        mode="functional_py",
+                        head_compile_ok=False,
+                        head_error_tail="syntax error",
+                    ),
+                ]
+            )
+            sum_fix_skip = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_fix_skip,
+                worker_client=worker_fix_skip,
+            )
+            self.assertEqual(len(sum_fix_skip.results), 1)
+            self.assertEqual(sum_fix_skip.results[0].outcome, "INCONCLUSIVE")
+            self.assertFalse(sum_fix_skip.results[0].security_sensitive)
+            self.assertFalse(sum_fix_skip.security_hold)
+
+            # 5. Attempt 2 ALSO returns INCONCLUSIVE mismatch -> strictly bounded to 1 retry (no Attempt 3!)
+            backend_bounded = _StubBackend(
+                "agy_cli_xhigh",
+                [
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", plan_json, TokenUsage(), 1.0, 1, False, True),
+                    StageResult("Active Breaker", "agy_cli_xhigh", "m", retry_clean_json, TokenUsage(), 1.0, 1, False, True),
+                ],
+            )
+            worker_bounded = _StubWorkerClient([mismatch_worker_res, mismatch_worker_res])
+            sum_bounded = run_active_breaker_loop(
+                cfg,
+                _make_pr(),
+                payload,
+                "Triage: routine",
+                breaker_backend=backend_bounded,
+                worker_client=worker_bounded,
+            )
+            self.assertEqual(len(backend_bounded.requests), 2)
+            self.assertEqual(len(worker_bounded.calls), 2)
+            self.assertEqual(len(sum_bounded.results), 2)
+            self.assertEqual(sum_bounded.inconclusive_count, 2)
+            self.assertFalse(sum_bounded.security_hold)
 
 
 if __name__ == "__main__":

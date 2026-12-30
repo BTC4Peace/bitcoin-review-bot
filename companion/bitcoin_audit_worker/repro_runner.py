@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import base64
 import binascii
+import hashlib
 import inspect
 import logging
 import math
@@ -282,6 +283,97 @@ _CONSENSUS_SCRIPT_CRYPTO_PREFIXES = (
     "src/crypto/",
     "src/secp256k1/",
 )
+
+FUNCTIONAL_MISMATCH_ERROR_PREFIX = "functional_py head/base failure mismatch"
+_TRACEBACK_HEADER_RE = re.compile(r"^Traceback \(most recent call last\):[ \t]*\r?$", re.MULTILINE)
+_FUNC_TMP_FRAME_RE = re.compile(
+    r'^[ \t]+File\s+"(?:[^"\r\n]*[/\\])?audit_repro_tmp\.py",\s*line\s+(\d+)\b'
+)
+_PY_EXC_LINE_RE = re.compile(
+    r"^("
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*"
+    r"(?:"
+    r"(?:BaseException|BaseExceptionGroup|Exception|ExceptionGroup|"
+    r"StopIteration|StopAsyncIteration|SystemExit|KeyboardInterrupt|"
+    r"GeneratorExit|Warning|SkipTest|TimeoutExpired|RemoteDisconnected|"
+    r"BadStatusLine|IncompleteRead|CannotSendRequest|ResponseNotReady)"
+    r"|[A-Za-z_][A-Za-z0-9_]*(?:ExceptionGroup|Error|Exception|Warning|Exit|Interrupt)"
+    r")"
+    r"|(?:[A-Za-z_][A-Za-z0-9_]*\.)+(?:Error|error)"
+    r")(?::(?:\s|$)|\s*$)"
+)
+_NODE_STDERR_SECTION_RE = re.compile(
+    r"(?im)^\[(?:node[^\]]*|[^\]]*bitcoind[^\]]*)/stderr\][ \t]*\r?$"
+)
+
+
+def _derive_functional_random_seed(head_sha: str, base_sha: str, test_code: str) -> int:
+    """Derive a deterministic positive 63-bit PRNG seed shared across functional_py Head and Base runs."""
+    digest = hashlib.sha256(
+        f"{head_sha}\n{base_sha}\n{test_code}".encode("utf-8", errors="replace")
+    ).digest()
+    # Positive 63-bit integer matching BitcoinTestFramework --randomseed range
+    return (int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)) or 1
+
+
+def _extract_functional_failure_signature(
+    output: str,
+    *,
+    strip_node_stderr: bool = True,
+) -> tuple[tuple[int, ...], str]:
+    """Extract (audit_repro_tmp.py line-number tuple, exception class) from the last matching traceback."""
+    if not output:
+        return (), ""
+    cleaned = strip_functional_test_boilerplate(output)
+    if strip_node_stderr:
+        stderr_match = _NODE_STDERR_SECTION_RE.search(cleaned)
+        if stderr_match:
+            cleaned = cleaned[: stderr_match.start()]
+    matches = list(_TRACEBACK_HEADER_RE.finditer(cleaned))
+    if not matches:
+        return (), ""
+
+    last_sig: tuple[tuple[int, ...], str] = ((), "")
+    for idx, hdr in enumerate(matches):
+        seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
+        segment = cleaned[hdr.end() : seg_end]
+        if segment.startswith("\r\n"):
+            segment = segment[2:]
+        elif segment.startswith(("\n", "\r")):
+            segment = segment[1:]
+        frames: list[int] = []
+        exc_type = ""
+        for line in segment.splitlines():
+            if not line:
+                break
+            if line[0] in (" ", "\t"):
+                m_frame = _FUNC_TMP_FRAME_RE.match(line)
+                if m_frame:
+                    frames.append(int(m_frame.group(1)))
+                continue
+            m_exc = _PY_EXC_LINE_RE.match(line)
+            if m_exc:
+                raw_exc = m_exc.group(1)
+                tail_exc = raw_exc.rsplit(".", 1)[-1]
+                exc_type = raw_exc if tail_exc in ("Error", "error") else tail_exc
+            break
+        if frames:
+            last_sig = (tuple(frames), exc_type)
+    return last_sig
+
+
+def _format_functional_failure_site(frames: Sequence[int], exc_type: str) -> str:
+    """Format an extracted audit_repro_tmp.py frame tuple and exception class concisely."""
+    if len(frames) > 8:
+        loc = (
+            "->".join(str(ln) for ln in frames[:3])
+            + "->...->"
+            + "->".join(str(ln) for ln in frames[-4:])
+        )
+    else:
+        loc = "->".join(str(ln) for ln in frames)
+    site = f"audit_repro_tmp.py:{loc}" if loc else "audit_repro_tmp.py"
+    return f"{site} ({exc_type})" if exc_type else site
 
 
 def _is_functional_setup_crash(output: str) -> bool:
@@ -2276,6 +2368,12 @@ def run_repro_verification(
         if validated["mode"] != "fuzz_input":
             _invalidate_built_tree_marker(build_dir)
 
+        func_random_seed = (
+            _derive_functional_random_seed(effective_head, validated_base, validated["test_code"])
+            if validated["mode"] == "functional_py"
+            else 1
+        )
+
         # ------------------------------------------------------------------
         # Step 1: Head Run
         # ------------------------------------------------------------------
@@ -2486,7 +2584,7 @@ def run_repro_verification(
             ]
             head_env = env
         else:
-            repro_command = f"python3 {FUNCTIONAL_TMP_REL}"
+            repro_command = f"python3 {FUNCTIONAL_TMP_REL} --randomseed={func_random_seed}"
             # Always incrementally build bitcoind/bitcoin-cli at head so stale base binaries are never tested
             b_ok, b_to, b_oom, b_err, _ = _ensure_configured_and_built(
                 wt=wt,
@@ -2544,6 +2642,7 @@ def run_repro_verification(
                 str(script_path),
                 f"--cachedir={repro_cache_dir}",
                 f"--tmpdir={head_tmp}",
+                f"--randomseed={func_random_seed}",
             ]
             cfg_ini = build_dir / "test" / "config.ini"
             if cfg_ini.is_file():
@@ -2957,6 +3056,7 @@ def run_repro_verification(
                 str(base_script_path),
                 f"--cachedir={repro_cache_dir}",
                 f"--tmpdir={base_tmp}",
+                f"--randomseed={func_random_seed}",
             ]
             cfg_ini = build_dir / "test" / "config.ini"
             if cfg_ini.is_file():
@@ -3111,6 +3211,35 @@ def run_repro_verification(
                     base_out_full=base_out_scan,
                     effective_changed=effective_changed,
                 )
+            if not validated.get("differential", False) and not head_crash and not base_crash:
+                head_frames, head_exc = _extract_functional_failure_signature(
+                    head_out,
+                    strip_node_stderr=False,
+                )
+                base_frames, base_exc = _extract_functional_failure_signature(
+                    base_out,
+                    strip_node_stderr=False,
+                )
+                if head_frames and base_frames and (
+                    head_frames != base_frames
+                    or (bool(head_exc) and bool(base_exc) and head_exc != base_exc)
+                ):
+                    head_desc = _format_functional_failure_site(head_frames, head_exc)
+                    base_desc = _format_functional_failure_site(base_frames, base_exc)
+                    mismatch_msg = (
+                        f"{FUNCTIONAL_MISMATCH_ERROR_PREFIX}: "
+                        f"head={head_desc} vs base={base_desc}"
+                    )
+                    head_result["output_tail"] = _tail_utf8(
+                        f"{head_result['output_tail']}\n[{mismatch_msg}]".strip()
+                    )
+                    return _finish_normal(
+                        "INCONCLUSIVE",
+                        head_out_full=head_out_scan,
+                        base_out_full=base_out_scan,
+                        effective_changed=effective_changed,
+                        top_error=mismatch_msg,
+                    )
         return _finish_normal(
             "PRE_EXISTING",
             head_out_full=head_out_scan,

@@ -947,17 +947,24 @@ class PromptTests(unittest.TestCase):
         self.assertIsNone(ruff_sql_re.search(ACTIVE_BREAKER_SYSTEM_PROMPT))
         self.assertIsNone(ruff_sql_re.search(ACTIVE_BREAKER_SETUP_RETRY_PROMPT))
 
-        # Caller-domain precondition rules in ACTIVE_BREAKER_SYSTEM_PROMPT
+        # Caller-domain precondition & single-hypothesis calibration rules in ACTIVE_BREAKER_SYSTEM_PROMPT
         for domain_marker in (
             "Caller-Domain Precondition Rule",
             "NodeId",
             "CConnman::GetNewNodeId()",
             "INT64_MIN",
             "caller-valid",
+            "One cohesive hypothesis per probe",
+            "mega-probe",
+            "Do not bundle known or deferred pre-existing bugs",
+            "Cross-Review Reconciliation",
+            "Verify setup preconditions first",
+            "BOOST_REQUIRE",
+            "fill_mempool",
         ):
             self.assertIn(domain_marker, ACTIVE_BREAKER_SYSTEM_PROMPT)
 
-        # ACTIVE_BREAKER_SETUP_RETRY_PROMPT contracts: registered XML tags only + no security downgrade
+        # ACTIVE_BREAKER_SETUP_RETRY_PROMPT contracts: registered XML tags only + no security downgrade + calibration mismatch
         for retry_marker in (
             "<repro_verification>",
             "<previous_repro_spec>",
@@ -968,17 +975,26 @@ class PromptTests(unittest.TestCase):
             'NEVER downgrade `"security_sensitive": true` to `false`',
             '"action": "skip"',
             "DIFF_OUT:",
+            "INCONCLUSIVE",
+            "functional_py",
+            "audit_repro_tmp.py",
+            "REPRODUCED_REGRESSION",
+            "NOT_REPRODUCED",
         ):
             self.assertIn(retry_marker, ACTIVE_BREAKER_SETUP_RETRY_PROMPT)
 
-        # Verify every XML wrapper tag referenced in ACTIVE_BREAKER_SETUP_RETRY_PROMPT is registered in _ESCAPE_TAGS_RE
-        for raw_tag in re.findall(r"`<(/?[a-z][a-z0-9_]+)(?:\s[^>]*)?>`", ACTIVE_BREAKER_SETUP_RETRY_PROMPT):
-            if raw_tag in ("iostream", "key", "val"):
-                continue
-            self.assertIsNotNone(
-                _ESCAPE_TAGS_RE.search(f"<{raw_tag}>"),
-                f"Unregistered XML tag <{raw_tag}> in ACTIVE_BREAKER_SETUP_RETRY_PROMPT",
-            )
+        # Verify every XML wrapper tag referenced in ACTIVE_BREAKER_SYSTEM_PROMPT & ACTIVE_BREAKER_SETUP_RETRY_PROMPT is registered in _ESCAPE_TAGS_RE
+        for prompt_name, prompt_body in (
+            ("ACTIVE_BREAKER_SYSTEM_PROMPT", ACTIVE_BREAKER_SYSTEM_PROMPT),
+            ("ACTIVE_BREAKER_SETUP_RETRY_PROMPT", ACTIVE_BREAKER_SETUP_RETRY_PROMPT),
+        ):
+            for raw_tag in re.findall(r"`<(/?[a-z][a-z0-9_]+)(?:\s[^>]*)?>`", prompt_body):
+                if raw_tag in ("iostream", "fstream", "filesystem", "key", "val", "test_case_name"):
+                    continue
+                self.assertIsNotNone(
+                    _ESCAPE_TAGS_RE.search(f"<{raw_tag}>"),
+                    f"Unregistered XML tag <{raw_tag}> in {prompt_name}",
+                )
 
         cleaned = sanitize_markdown("Checked `&lt;already_tested_findings>` against `&lt;repro_verification>`.")
         self.assertEqual(cleaned, "Checked `<already_tested_findings>` against `<repro_verification>`.")

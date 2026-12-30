@@ -11,7 +11,7 @@ from typing import Any
 
 from bitcoin_review_bot.backends.base import ReviewerBackend, StageRequest, StageResult, redact_secrets
 from bitcoin_review_bot.config import BotConfig
-from bitcoin_review_bot.fs_utils import truncate_utf8
+from bitcoin_review_bot.fs_utils import truncate_utf8, truncate_utf8_tail
 from bitcoin_review_bot.git_ops import escape_tags, format_audit_user_content
 from bitcoin_review_bot.models import (
     DiffPayload,
@@ -604,6 +604,41 @@ def _is_untouched_setup_abort(
     return not any(abs(ln - crash_line) <= 3 for ln in touched)
 
 
+def _is_functional_calibration_mismatch(
+    probe: Mapping[str, Any],
+    worker_res: WorkerReproResult,
+) -> bool:
+    """Return True iff a non-crash functional_py probe returned INCONCLUSIVE due to Head/Base failure mismatch."""
+    if worker_res.outcome != "INCONCLUSIVE":
+        return False
+    if worker_res.mode != "functional_py":
+        return False
+    if bool(probe.get("differential", False)) or bool(worker_res.differential):
+        return False
+    if worker_res.crash_signature:
+        return False
+    if (
+        worker_res.head_passed
+        or worker_res.base_passed
+        or worker_res.head_timed_out
+        or worker_res.base_timed_out
+    ):
+        return False
+    err_low = (worker_res.error or "").strip().lower()
+    if err_low:
+        return err_low.startswith("functional_py head/base failure mismatch")
+    tail_lines = [
+        ln.strip().lower()
+        for ln in (worker_res.head_output_tail or "").splitlines()
+        if ln.strip()
+    ]
+    return bool(
+        tail_lines
+        and tail_lines[-1].startswith("[functional_py head/base failure mismatch:")
+        and tail_lines[-1].endswith("]")
+    )
+
+
 def _match_raw_cpp_string_end(code: str, start: int) -> int | None:
     """Return the index past the closing quote of a C++ raw string literal at `start`, or None."""
     if start > 0 and (code[start - 1].isalnum() or code[start - 1] == "_"):
@@ -748,11 +783,19 @@ def _build_breaker_setup_retry_user_content(
         else ""
     )
 
+    attempt1_outcome = worker_res.outcome or "PRE_EXISTING"
+    outcome_note = (
+        "non-crash functional_py Head-vs-Base calibration mismatch"
+        if attempt1_outcome == "INCONCLUSIVE"
+        else "preserved fail-closed in private audit trail"
+    )
     repro_lines: list[str] = [
-        f"Attempt 1 outcome: {worker_res.outcome or 'PRE_EXISTING'} (preserved fail-closed in private audit trail)",
+        f"Attempt 1 outcome: {attempt1_outcome} ({outcome_note})",
         f"Mode: {worker_res.mode or probe.get('mode', '')}",
         f"Differential: {str(is_diff).lower()}",
     ]
+    if worker_res.error:
+        repro_lines.append(f"Worker diagnostic: {truncate_utf8(worker_res.error, 1024)}")
     if worker_res.crash_signature:
         repro_lines.append(f"Crash signature: {worker_res.crash_signature}")
     head_sum = _summarize_head_result(worker_res, ())
@@ -771,13 +814,17 @@ def _build_breaker_setup_retry_user_content(
         )
     if worker_res.head_output_tail:
         repro_lines.append(
-            f"Head output tail:\n{truncate_utf8(worker_res.head_output_tail, 2048)}"
+            f"Head output tail:\n{truncate_utf8_tail(worker_res.head_output_tail, 2048)}"
         )
     if worker_res.base_error_tail:
         repro_lines.append(
             f"Base error tail:\n{truncate_utf8(worker_res.base_error_tail, 2048)}"
         )
-    repro_diag = truncate_utf8("\n".join(repro_lines), 8_192)
+    if worker_res.base_output_tail:
+        repro_lines.append(
+            f"Base output tail:\n{truncate_utf8_tail(worker_res.base_output_tail, 2048)}"
+        )
+    repro_diag = truncate_utf8("\n".join(repro_lines), 14_336)
 
     return (
         f"{base_ctx}\n"
@@ -1537,8 +1584,8 @@ def run_active_breaker_loop(
             security_hold_reasons.append(attempt1_sec_reason)
         results.append(attempt1_res)
 
-        # Dual-track setup-abort retry: preserve Attempt 1 fail-closed and run Attempt 2 with caller-valid inputs.
-        if (
+        # Dual-track setup-abort / functional calibration retry: keep Attempt 1 recorded and run 1 bounded retry.
+        is_untouched_setup = (
             not worker_unavailable
             and final_worker_res is not None
             and _is_untouched_setup_abort(
@@ -1547,8 +1594,14 @@ def run_active_breaker_loop(
                 changed_lines,
                 truncated_changed_files=truncated_changed_files,
             )
-            and _remaining() > 0.0
-        ):
+        )
+        is_func_cal_mismatch = (
+            not worker_unavailable
+            and final_worker_res is not None
+            and not is_untouched_setup
+            and _is_functional_calibration_mismatch(cur_spec, final_worker_res)
+        )
+        if (is_untouched_setup or is_func_cal_mismatch) and final_worker_res is not None and _remaining() > 0.0:
             rem_setup_retry = _remaining()
             if rem_setup_retry > 0.0:
                 retry_hard = min(float(cfg.pipeline.active_breaker_hard_timeout_s), rem_setup_retry)
@@ -1588,7 +1641,11 @@ def run_active_breaker_loop(
                 except ValueError:
                     continue
                 if retry_spec["action"] == "skip":
-                    if bool(retry_spec.get("security_sensitive", False)) and not attempt1_res.security_sensitive:
+                    if (
+                        attempt1_res.outcome != "INCONCLUSIVE"
+                        and bool(retry_spec.get("security_sensitive", False))
+                        and not attempt1_res.security_sensitive
+                    ):
                         skip_sec_reason = _combine_security_reason(
                             "",
                             str(retry_spec.get("security_reason") or "").strip(),
@@ -1608,7 +1665,11 @@ def run_active_breaker_loop(
                 except ValueError:
                     continue
 
-                retry_title = f"{title} (domain-fixed retry)"
+                retry_title = (
+                    f"{title} (calibration retry)"
+                    if is_func_cal_mismatch
+                    else f"{title} (domain-fixed retry)"
+                )
                 attempt1_case_name = str(cur_spec.get("test_case_name") or "")
                 retry_spec["title"] = retry_title
                 retry_spec["probe_kind"] = probe_kind
@@ -1664,7 +1725,8 @@ def run_active_breaker_loop(
                     probes_executed += 1
                 if retry_budget_exhausted_first or retry_skipped_by_fix:
                     if (
-                        retry_skipped_by_fix
+                        attempt1_res.outcome != "INCONCLUSIVE"
+                        and retry_skipped_by_fix
                         and retry_any_spec_sec
                         and not attempt1_res.security_sensitive
                     ):
