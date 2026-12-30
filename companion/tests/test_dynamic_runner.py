@@ -9210,6 +9210,726 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             finally:
                 proc_utils.set_oom_guard_hook(prev)
 
+    def test_extract_lint_py_excludes_parsing_hardening_and_fallback(self) -> None:
+        from bitcoin_audit_worker.dynamic_runner import (
+            _DEFAULT_LINT_PY_EXCLUDES,
+            _MAX_UTIL_RS_BYTES,
+            _extract_lint_py_excludes,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Missing util.rs falls back to static 7-entry default
+            wt_missing = root / "wt_missing"
+            wt_missing.mkdir()
+            self.assertEqual(_extract_lint_py_excludes(wt_missing), _DEFAULT_LINT_PY_EXCLUDES)
+
+            # 2. Real Bitcoin Core util.rs shape (with comments, brackets in comments, and extra subtree)
+            wt_real = root / "wt_real"
+            util_path = wt_real / "test" / "lint" / "test_runner" / "src" / "util.rs"
+            util_path.parent.mkdir(parents=True)
+            util_path.write_text(
+                """
+// Copyright (c) The Bitcoin Core developers
+/// Return all subtree paths
+pub fn get_subtrees() -> Vec<&'static str> {
+    // Keep in sync with [test/lint/README.md#git-subtree-checksh]
+    /* block comment with "fake/ignored" entry */
+    vec![
+        "src/crc32c",
+        "src/crypto/ctaes",
+        "src/ipc/libmultiprocess",
+        "src/leveldb",
+        "src/minisketch",
+        "src/secp256k1",
+        "src/new_subtree",
+    ]
+}
+
+/// Return the pathspecs to exclude by default
+pub fn get_pathspecs_default_excludes() -> Vec<String> {
+    get_subtrees()
+        .iter()
+        .chain(&[
+            "doc/release-notes/release-notes-*", // archived notes
+            "doc/archive/*",
+        ])
+        .map(|s| format!(":(exclude){s}"))
+        .collect()
+}
+""",
+                encoding="utf-8",
+            )
+            parsed = _extract_lint_py_excludes(wt_real)
+            self.assertEqual(
+                parsed,
+                (
+                    "src/crc32c",
+                    "src/crypto/ctaes",
+                    "src/ipc/libmultiprocess",
+                    "src/leveldb",
+                    "src/minisketch",
+                    "src/secp256k1",
+                    "src/new_subtree",
+                    "doc/release-notes/release-notes-*",
+                    "doc/archive/*",
+                ),
+            )
+
+            # 3. Rejects unsafe/injected pathspecs from untrusted PR edits while keeping safe entries
+            wt_inject = root / "wt_inject"
+            inj_path = wt_inject / "test" / "lint" / "test_runner" / "src" / "util.rs"
+            inj_path.parent.mkdir(parents=True)
+            inj_path.write_text(
+                """
+pub fn get_subtrees() -> Vec<&'static str> {
+    vec![
+        "src/secp256k1",
+        "--exec=x",
+        "../escape",
+        "src/../escape",
+        "src//double",
+        ":foo",
+        ":(attr:evil)",
+        "*",
+    ]
+}
+pub fn get_pathspecs_default_excludes() -> Vec<String> {
+    get_subtrees().iter().chain(&[":(glob)**", "doc/release-notes/release-notes-*"]).collect()
+}
+""",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _extract_lint_py_excludes(wt_inject),
+                ("src/secp256k1", "doc/release-notes/release-notes-*"),
+            )
+
+            # 4. Unparseable / all-unsafe / oversized util.rs falls back cleanly
+            inj_path.write_text('pub fn get_subtrees() -> Vec<&str> { vec!["--exec=x", "../escape"] }\n', encoding="utf-8")
+            self.assertEqual(_extract_lint_py_excludes(wt_inject), _DEFAULT_LINT_PY_EXCLUDES)
+
+            inj_path.write_text("not rust at all\n", encoding="utf-8")
+            self.assertEqual(_extract_lint_py_excludes(wt_inject), _DEFAULT_LINT_PY_EXCLUDES)
+
+            inj_path.write_bytes(b" " * (_MAX_UTIL_RS_BYTES + 10))
+            self.assertEqual(_extract_lint_py_excludes(wt_inject), _DEFAULT_LINT_PY_EXCLUDES)
+
+            # 5. Symlinked util.rs (leaf OR intermediate parent dir) is rejected and falls back cleanly
+            wt_sym = root / "wt_sym"
+            sym_path = wt_sym / "test" / "lint" / "test_runner" / "src" / "util.rs"
+            sym_path.parent.mkdir(parents=True)
+            outside = root / "outside_util.rs"
+            outside.write_text(
+                'pub fn get_subtrees() -> Vec<&str> { vec!["src/outside_only"] }\n',
+                encoding="utf-8",
+            )
+            try:
+                sym_path.symlink_to(outside)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                self.assertEqual(_extract_lint_py_excludes(wt_sym), _DEFAULT_LINT_PY_EXCLUDES)
+
+            wt_mid_sym = root / "wt_mid_sym"
+            (wt_mid_sym / "evil").mkdir(parents=True)
+            (wt_mid_sym / "evil" / "util.rs").write_text(
+                'pub fn get_subtrees() -> Vec<&str> { vec!["src/evil_mid_symlink"] }\n',
+                encoding="utf-8",
+            )
+            (wt_mid_sym / "test" / "lint" / "test_runner").mkdir(parents=True)
+            try:
+                (wt_mid_sym / "test" / "lint" / "test_runner" / "src").symlink_to(wt_mid_sym / "evil")
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                self.assertEqual(_extract_lint_py_excludes(wt_mid_sym), _DEFAULT_LINT_PY_EXCLUDES)
+
+            # 6. Complex Rust syntax: nested /* /* */ */ block comments, char literals '"', raw strings r#"..."#,
+            #    and string literals containing `&[` must not confuse extraction
+            wt_rust_edge = root / "wt_rust_edge"
+            edge_path = wt_rust_edge / "test" / "lint" / "test_runner" / "src" / "util.rs"
+            edge_path.parent.mkdir(parents=True)
+            edge_path.write_text(
+                r'''
+/* outer comment /* nested comment */
+pub fn get_subtrees() -> Vec<&'static str> { vec!["src/commented_out"] }
+*/
+pub fn helper(s: &str) -> &str {
+    let _q = '"';
+    let _raw = r#"Missing closing " and trailing \"#;
+    s.trim_matches('"')
+}
+pub fn get_subtrees() -> Vec<&'static str> {
+    let _ch = '"';
+    let _brace = '}';
+    vec![
+        "src/crc32c",
+        "src/secp256k1",
+    ]
+}
+pub fn get_pathspecs_default_excludes() -> Vec<String> {
+    let _hint = "see &[unclosed";
+    get_subtrees()
+        .iter()
+        .chain(&[
+            "doc/release-notes/release-notes-*",
+        ])
+        .map(|s| format!(":(exclude){s}"))
+        .collect()
+}
+''',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _extract_lint_py_excludes(wt_rust_edge),
+                ("src/crc32c", "src/secp256k1", "doc/release-notes/release-notes-*"),
+            )
+
+    def test_run_lint_check_repo_wide_ruff_on_ruff_toml_changes(self) -> None:
+        from bitcoin_audit_worker import dynamic_runner as dr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            (wt / "test" / "functional").mkdir(parents=True)
+            (wt / "test" / "lint" / "test_runner" / "src").mkdir(parents=True)
+            (wt / "ruff.toml").write_text("[lint]\nselect = ['COM818']\n", encoding="utf-8")
+            (wt / ".ruff.toml").write_text("[lint]\nselect = ['COM818']\n", encoding="utf-8")
+            (wt / "test" / "functional" / "touched.py").write_text("x = 1\n", encoding="utf-8")
+            (wt / "test" / "functional" / "untouched.py").write_text("y = 2\n", encoding="utf-8")
+            (wt / "test" / "lint" / "test_runner" / "src" / "util.rs").write_text(
+                'pub fn get_subtrees() -> Vec<&str> { vec!["src/secp256k1"] }\n'
+                'pub fn get_pathspecs_default_excludes() -> Vec<String> {\n'
+                '    get_subtrees().iter().chain(&["doc/release-notes/release-notes-*"]).collect()\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone", allow_local_repos=True))
+
+            # 1. ruff.toml-only PR (zero modified .py files): skips py_compile, runs git diff --check on ruff.toml,
+            #    lists tracked non-excluded .py files, runs repo-wide ruff advisories without failing ok.
+            git_calls: list[list[str]] = []
+            sub_calls: list[list[str]] = []
+
+            def fake_git(args, **kwargs):
+                git_calls.append(list(args))
+                if "ls-files" in args:
+                    return subprocess.CompletedProcess(
+                        ["git", *args],
+                        0,
+                        "test/functional/touched.py\x00test/functional/untouched.py\x00../escape.py\x00",
+                        "",
+                    )
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+            def fake_sub(cmd, **kwargs):
+                sub_calls.append(list(cmd))
+                if "py_compile" in cmd:
+                    return (0, "", False, 0.01)
+                return (
+                    1,
+                    "test/functional/untouched.py:1:1: COM818 error tuple\nFound 1 error.\n[*] 1 fixable\n",
+                    False,
+                    0.05,
+                )
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub),
+            ):
+                res, to = runner._run_lint_check(wt, ["ruff.toml"], "a" * 40, "b" * 40, time.monotonic() + 30.0)
+
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["files_checked"], 0)
+            self.assertEqual(res["ruff_scope"], "repo")
+            self.assertEqual(res["ruff_files_checked"], 2)
+            self.assertEqual(res["ruff_warnings"], ["test/functional/untouched.py:1:1: COM818 error tuple"])
+            # py_compile NOT called; only ruff check called
+            self.assertEqual(len(sub_calls), 1)
+            self.assertEqual(
+                sub_calls[0],
+                [
+                    "/usr/bin/ruff",
+                    "check",
+                    "--no-cache",
+                    "--output-format=concise",
+                    "--",
+                    "test/functional/touched.py",
+                    "test/functional/untouched.py",
+                ],
+            )
+            diff_calls = [c for c in git_calls if c and c[0] == "diff"]
+            self.assertEqual(len(diff_calls), 1)
+            self.assertIn("ruff.toml", diff_calls[0])
+            ls_calls = [c for c in git_calls if "ls-files" in c]
+            self.assertEqual(len(ls_calls), 1)
+            self.assertIn(":(exclude)src/secp256k1", ls_calls[0])
+            self.assertIn(":(exclude)doc/release-notes/release-notes-*", ls_calls[0])
+
+            # 2. ruff.toml + modified .py: runs py_compile on modified .py AND repo-wide ruff on both
+            sub_calls.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub),
+            ):
+                res_mix, _ = runner._run_lint_check(
+                    wt, [".ruff.toml", "test/functional/touched.py"], "a" * 40, "b" * 40, time.monotonic() + 30.0
+                )
+            self.assertTrue(res_mix["ok"])
+            self.assertEqual(res_mix["files_checked"], 1)
+            self.assertEqual(res_mix["ruff_scope"], "repo")
+            self.assertEqual(res_mix["ruff_files_checked"], 2)
+            self.assertEqual(len(sub_calls), 2)
+            self.assertIn("py_compile", sub_calls[0])
+            self.assertEqual(sub_calls[1][0], "/usr/bin/ruff")
+
+            # 3. ruff exit code 2 (config/version error): advisory notice, ok stays True, ruff_files_checked=0
+            def fake_sub_exit2(cmd, **kwargs):
+                return (
+                    2,
+                    "ruff failed\n  Cause: Unknown rule selector `FUTURE999` in `select` from `ruff.toml`\n",
+                    False,
+                    0.02,
+                )
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub_exit2),
+            ):
+                res_e2, to_e2 = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertFalse(to_e2)
+            self.assertTrue(res_e2["ok"])
+            self.assertEqual(res_e2["ruff_scope"], "repo")
+            self.assertEqual(res_e2["ruff_files_checked"], 0)
+            self.assertEqual(len(res_e2["ruff_warnings"]), 1)
+            self.assertIn("ruff config/version error (exit 2):", res_e2["ruff_warnings"][0])
+            self.assertIn("FUTURE999", res_e2["ruff_warnings"][0])
+
+            # 4. Graceful fallback when ruff binary is missing
+            with mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value=None):
+                res_noruff, _ = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(res_noruff["ran"])
+            self.assertTrue(res_noruff["ok"])
+            self.assertEqual(res_noruff["ruff_scope"], "diff")
+            self.assertEqual(res_noruff["ruff_files_checked"], 0)
+
+            # 5. Graceful fallback when git ls-files fails: falls back to diff-scoped py_files
+            sub_calls.clear()
+
+            def fake_git_fail(args, **kwargs):
+                if "ls-files" in args:
+                    return subprocess.CompletedProcess(["git", *args], 128, "", "fatal")
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git_fail),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub),
+            ):
+                res_fb, _ = runner._run_lint_check(
+                    wt, ["ruff.toml", "test/functional/touched.py"], "", "", time.monotonic() + 30.0
+                )
+            self.assertTrue(res_fb["ok"])
+            self.assertEqual(res_fb["ruff_scope"], "diff")
+            self.assertEqual(res_fb["ruff_files_checked"], 1)
+            self.assertEqual(sub_calls[-1][-1], "test/functional/touched.py")
+
+            # 5b. When git ls-files fails AND zero .py files changed, never invoke ruff with empty args
+            sub_calls.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git_fail),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub),
+            ):
+                res_fb_empty, _ = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(res_fb_empty["ok"])
+            self.assertEqual(res_fb_empty["ruff_scope"], "diff")
+            self.assertEqual(res_fb_empty["ruff_files_checked"], 0)
+            self.assertEqual(sub_calls, [])
+
+            # 6. Batching across _RUFF_BATCH_SIZE splits calls cleanly
+            sub_calls.clear()
+            for idx in range(3):
+                (wt / "test" / "functional" / f"extra_{idx}.py").write_text("z = 1\n", encoding="utf-8")
+            five_files = "\x00".join(
+                [
+                    "test/functional/touched.py",
+                    "test/functional/untouched.py",
+                    "test/functional/extra_0.py",
+                    "test/functional/extra_1.py",
+                    "test/functional/extra_2.py",
+                ]
+            )
+            with (
+                mock.patch.object(dr, "_RUFF_BATCH_SIZE", 2),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.run_git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, five_files, ""),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                    side_effect=lambda cmd, **kw: (sub_calls.append(list(cmd)) or (0, "", False, 0.01)),
+                ),
+            ):
+                res_batch, _ = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(res_batch["ok"])
+            self.assertEqual(res_batch["ruff_scope"], "repo")
+            self.assertEqual(res_batch["ruff_files_checked"], 5)
+            self.assertEqual(len(sub_calls), 3)
+
+            # 6b. Exit code 2 on batch 1 aborts remaining batches immediately with ruff_files_checked=0
+            sub_calls.clear()
+            with (
+                mock.patch.object(dr, "_RUFF_BATCH_SIZE", 2),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.run_git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, five_files, ""),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                    side_effect=lambda cmd, **kw: (
+                        sub_calls.append(list(cmd)) or (2, "ruff failed\n  Cause: bad toml\n", False, 0.01)
+                    ),
+                ),
+            ):
+                res_b2, _ = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(res_b2["ok"])
+            self.assertEqual(res_b2["ruff_scope"], "repo")
+            self.assertEqual(res_b2["ruff_files_checked"], 0)
+            self.assertEqual(len(sub_calls), 1)
+            self.assertIn("ruff config/version error (exit 2):", res_b2["ruff_warnings"][0])
+
+            # 6c. Exit code 2 on batch 2 after batch 1 fills MAX_DIFF_WARNINGS still surfaces exit-2 at index 0
+            sub_calls.clear()
+            full_batch1_out = (
+                "\n".join(f"test/functional/touched.py:{i + 1}:1: F401 warn{i}" for i in range(dr.MAX_DIFF_WARNINGS))
+                + "\nFound 50 errors.\n"
+            )
+            batch_counter = [0]
+
+            def fake_sub_batch2_exit2(cmd, **kw):
+                sub_calls.append(list(cmd))
+                batch_counter[0] += 1
+                if batch_counter[0] == 1:
+                    return (1, full_batch1_out, False, 0.01)
+                return (2, f"ruff failed\n  Cause: bad config in `{wt / 'ruff.toml'}`\n", False, 0.01)
+
+            with (
+                mock.patch.object(dr, "_RUFF_BATCH_SIZE", 2),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.run_git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, five_files, ""),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub_batch2_exit2),
+            ):
+                res_b2_full, _ = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(res_b2_full["ok"])
+            self.assertEqual(res_b2_full["ruff_files_checked"], 2)
+            self.assertEqual(len(sub_calls), 2)
+            self.assertEqual(len(res_b2_full["ruff_warnings"]), dr.MAX_DIFF_WARNINGS)
+            self.assertIn("ruff config/version error (exit 2):", res_b2_full["ruff_warnings"][0])
+            self.assertNotIn(str(wt), res_b2_full["ruff_warnings"][0])
+
+            # 6d. Unexpected non-0/1/2 exit code (e.g. -9 SIGKILL) does not increment ruff_files_checked and stops batching
+            sub_calls.clear()
+            with (
+                mock.patch.object(dr, "_RUFF_BATCH_SIZE", 2),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.run_git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, five_files, ""),
+                ),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                    side_effect=lambda cmd, **kw: (sub_calls.append(list(cmd)) or (-9, "", False, 0.01)),
+                ),
+            ):
+                res_sig, _ = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(res_sig["ok"])
+            self.assertEqual(res_sig["ruff_files_checked"], 0)
+            self.assertEqual(len(sub_calls), 1)
+            self.assertEqual(res_sig["ruff_warnings"], ["ruff check failed (exit -9)"])
+
+            # 6e. Mid-batch timeout (batch 2 of 3) records partial ruff_files_checked and marks timed_out
+            sub_calls.clear()
+            to_counter = [0]
+
+            def fake_sub_mid_timeout(cmd, **kw):
+                sub_calls.append(list(cmd))
+                to_counter[0] += 1
+                if to_counter[0] == 1:
+                    return (0, "", False, 0.01)
+                return (0, "", True, 1.0)
+
+            with (
+                mock.patch.object(dr, "_RUFF_BATCH_SIZE", 2),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner.run_git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, five_files, ""),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub_mid_timeout),
+            ):
+                res_mid_to, mid_to = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertTrue(mid_to)
+            self.assertTrue(res_mid_to["timed_out"])
+            self.assertFalse(res_mid_to["ok"])
+            self.assertEqual(res_mid_to["ruff_files_checked"], 2)
+            self.assertEqual(len(sub_calls), 2)
+
+            # 6f. Exit code 2 on non-ruff.toml diff (pre-existing broken ruff.toml) stays advisory with ruff_scope="diff"
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git),
+                mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                    side_effect=lambda cmd, **kw: (
+                        (0, "", False, 0.01)
+                        if "py_compile" in cmd
+                        else (2, "ruff failed\n  Cause: unknown rule\n", False, 0.01)
+                    ),
+                ),
+            ):
+                res_diff_e2, diff_to = runner._run_lint_check(
+                    wt, ["test/functional/touched.py"], "", "", time.monotonic() + 30.0
+                )
+            self.assertFalse(diff_to)
+            self.assertTrue(res_diff_e2["ok"])
+            self.assertEqual(res_diff_e2["ruff_scope"], "diff")
+            self.assertEqual(res_diff_e2["ruff_files_checked"], 0)
+            self.assertIn("ruff config/version error (exit 2):", res_diff_e2["ruff_warnings"][0])
+
+            # 7. Deleted ruff.toml (absent on disk): skips git diff --check on missing file, still lints repo-wide
+            (wt / "ruff.toml").unlink()
+            git_calls.clear()
+            sub_calls.clear()
+            with (
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.run_git", side_effect=fake_git),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub),
+            ):
+                res_del, _ = runner._run_lint_check(wt, ["ruff.toml"], "a" * 40, "b" * 40, time.monotonic() + 30.0)
+            self.assertTrue(res_del["ran"])
+            self.assertTrue(res_del["ok"])
+            self.assertEqual(res_del["ruff_scope"], "repo")
+            self.assertEqual(res_del["ruff_files_checked"], 2)
+            self.assertEqual([c for c in git_calls if c and c[0] == "diff"], [])
+
+    def test_run_lint_check_real_ruff_end_to_end_when_installed(self) -> None:
+        import shutil
+
+        if not shutil.which("ruff"):
+            self.skipTest("ruff binary not installed on PATH")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            run_git(["init"], cwd=wt)
+            run_git(["config", "user.email", "test@example.invalid"], cwd=wt)
+            run_git(["config", "user.name", "Test"], cwd=wt)
+            (wt / "test" / "functional").mkdir(parents=True)
+            (wt / "src" / "secp256k1").mkdir(parents=True)
+            (wt / "test" / "lint" / "test_runner" / "src").mkdir(parents=True)
+            (wt / "ruff.toml").write_text("[lint]\nselect = ['F401']\n", encoding="utf-8")
+            (wt / "test" / "functional" / "untouched.py").write_text("import os\n", encoding="utf-8")
+            (wt / "src" / "secp256k1" / "vendored.py").write_text("import sys\n", encoding="utf-8")
+            (wt / "test" / "lint" / "test_runner" / "src" / "util.rs").write_text(
+                'pub fn get_subtrees() -> Vec<&\'static str> {\n'
+                '    vec!["src/secp256k1"]\n'
+                '}\n'
+                'pub fn get_pathspecs_default_excludes() -> Vec<String> {\n'
+                '    get_subtrees().iter().chain(&["doc/release-notes/release-notes-*"]).collect()\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=wt)
+            run_git(["commit", "-m", "init"], cwd=wt)
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            runner = DynamicRunner(cfg, GitCloneManager(root / "clone", allow_local_repos=True))
+
+            # 1. Real ruff flags untouched.py (F401) while util.rs excludes src/secp256k1/vendored.py
+            res, to = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertFalse(to)
+            self.assertTrue(res["ran"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["ruff_scope"], "repo")
+            self.assertEqual(res["ruff_files_checked"], 1)
+            self.assertTrue(any("untouched.py" in w and "F401" in w for w in res["ruff_warnings"]))
+            self.assertFalse(any("vendored.py" in w for w in res["ruff_warnings"]))
+
+            # 2. Real ruff unsafe-fix rule (B006) filters footer line ("1 unsafe fix available...") cleanly
+            (wt / "ruff.toml").write_text("[lint]\nselect = ['B006']\n", encoding="utf-8")
+            (wt / "test" / "functional" / "untouched.py").write_text(
+                "def f(x=[]):\n    return x\n", encoding="utf-8"
+            )
+            res_b006, to_b006 = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertFalse(to_b006)
+            self.assertTrue(res_b006["ok"])
+            self.assertEqual(res_b006["ruff_scope"], "repo")
+            self.assertEqual(res_b006["ruff_files_checked"], 1)
+            self.assertEqual(len(res_b006["ruff_warnings"]), 1, msg=res_b006["ruff_warnings"])
+            self.assertIn("B006", res_b006["ruff_warnings"][0])
+
+            # 3. Invalid ruff.toml triggers real ruff exit code 2 -> clear advisory notice (no worktree path leak), ok stays True
+            (wt / "ruff.toml").write_text("[lint]\nselect = ['NOT_A_REAL_RULE_999']\n", encoding="utf-8")
+            res_e2, to_e2 = runner._run_lint_check(wt, ["ruff.toml"], "", "", time.monotonic() + 30.0)
+            self.assertFalse(to_e2)
+            self.assertTrue(res_e2["ran"])
+            self.assertTrue(res_e2["ok"])
+            self.assertEqual(res_e2["ruff_scope"], "repo")
+            self.assertEqual(res_e2["ruff_files_checked"], 0)
+            self.assertTrue(
+                any(
+                    "ruff config/version error (exit 2):" in w and "NOT_A_REAL_RULE_999" in w
+                    for w in res_e2["ruff_warnings"]
+                ),
+                msg=res_e2["ruff_warnings"],
+            )
+            self.assertFalse(
+                any(str(wt) in w or str(wt.resolve()) in w for w in res_e2["ruff_warnings"]),
+                msg=res_e2["ruff_warnings"],
+            )
+
+    def test_docs_fast_path_runs_lint_check_for_ruff_toml_only_without_cpp_build(self) -> None:
+        self.assertEqual(classify_changed_files(["ruff.toml"]), "docs")
+        self.assertEqual(classify_changed_files([".ruff.toml"]), "docs")
+        self.assertEqual(classify_changed_files(["test/functional/ruff.toml"]), "docs")
+        self.assertEqual(
+            classify_changed_files(["test/functional/ruff.toml", "test/functional/wallet_basic.py"]),
+            "functional_only",
+        )
+        self.assertEqual(classify_changed_files(["../ruff.toml"]), "full")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, _, _, _ = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "src" / "secp256k1").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "lint" / "test_runner" / "src").mkdir(parents=True, exist_ok=True)
+            (upstream / "ruff.toml").write_text("[lint]\nselect = ['F401']\n", encoding="utf-8")
+            (upstream / "test" / "functional" / "untouched.py").write_text("x = 1\n", encoding="utf-8")
+            (upstream / "src" / "secp256k1" / "vendored.py").write_text(
+                "import unused_should_be_excluded\n", encoding="utf-8"
+            )
+            (upstream / "test" / "lint" / "test_runner" / "src" / "util.rs").write_text(
+                'pub fn get_subtrees() -> Vec<&\'static str> {\n'
+                '    vec!["src/secp256k1"]\n'
+                '}\n'
+                'pub fn get_pathspecs_default_excludes() -> Vec<String> {\n'
+                '    get_subtrees().iter().chain(&["doc/release-notes/release-notes-*"]).collect()\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            run_git(
+                [
+                    "add",
+                    "ruff.toml",
+                    "test/functional/untouched.py",
+                    "src/secp256k1/vendored.py",
+                    "test/lint/test_runner/src/util.rs",
+                ],
+                cwd=upstream,
+            )
+            run_git(["commit", "-m", "add ruff config, py files, and util.rs"], cwd=upstream)
+            base_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            (upstream / "ruff.toml").write_text("[lint]\nselect = ['F401', 'COM818']\n", encoding="utf-8")
+            run_git(["add", "ruff.toml"], cwd=upstream)
+            run_git(["commit", "-m", "enable COM818 in ruff.toml"], cwd=upstream)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            run_git(["update-ref", "refs/heads/main", head_sha], cwd=upstream)
+            run_git(["update-ref", "refs/pull/163/head", head_sha], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "corpora",
+                tmp_dir=root / "tmp",
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            runner = DynamicRunner(cfg, gm)
+
+            ruff_cmds: list[list[str]] = []
+
+            def fake_sub(cmd, **kwargs):
+                ruff_cmds.append(list(cmd))
+                return (
+                    1,
+                    "test/functional/untouched.py:1:1: COM818 tuple\nFound 1 error.\n",
+                    False,
+                    0.02,
+                )
+
+            with (
+                _sandbox_safe_file_transport(upstream, head_sha),
+                mock.patch.object(
+                    runner,
+                    "_run_primary_build",
+                    side_effect=AssertionError("C++ build must not run for pure ruff.toml PR"),
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_sub),
+                self.assertLogs("bitcoin_audit_worker.dynamic", level="INFO") as logs,
+            ):
+                res = runner.run_job(
+                    job_id="ruffonly163",
+                    repo_url=upstream.as_uri(),
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    pr_number=163,
+                    has_prod_cpp_changes=False,
+                    suites=("lint_check",),
+                    changed_files=["ruff.toml"],
+                )
+
+            self.assertEqual(res["status"], "completed")
+            self.assertTrue(res["all_passed"])
+            self.assertFalse(res["build"]["ran"])
+            self.assertTrue(res["build"]["skipped_no_cpp_changes"])
+            lint = res["suites"]["lint_check"]
+            self.assertTrue(lint["ran"])
+            self.assertTrue(lint["ok"])
+            self.assertEqual(lint["files_checked"], 0)
+            self.assertEqual(lint["ruff_scope"], "repo")
+            # Real git ls-files + parsed util.rs excluded src/secp256k1/vendored.py and kept untouched.py
+            self.assertEqual(len(ruff_cmds), 1)
+            passed_py = ruff_cmds[0][ruff_cmds[0].index("--") + 1 :]
+            self.assertEqual(lint["ruff_files_checked"], len(passed_py))
+            self.assertGreaterEqual(len(passed_py), 1)
+            self.assertIn("test/functional/untouched.py", passed_py)
+            self.assertNotIn("src/secp256k1/vendored.py", passed_py)
+            self.assertTrue(any(f"repo-wide ruff {len(passed_py)} py" in line for line in logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

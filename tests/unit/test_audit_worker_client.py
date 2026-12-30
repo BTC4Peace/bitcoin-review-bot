@@ -1104,6 +1104,132 @@ class AuditWorkerClientTests(unittest.TestCase):
         self.assertIn("bench ok", one_line)
         self.assertIn("lint ok, 1 ruff", one_line)
 
+    def test_format_dynamic_verification_flake_skipped_and_repo_wide_lint(self) -> None:
+        # 1. flake_stress banner surfaces skipped_all count when > 0 and omits it when 0
+        flake_with_skip = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 42.0,
+            "build": {"ran": True, "ok": True, "elapsed_s": 5.0},
+            "suites": {
+                "flake_stress": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "runs_per_file": 10,
+                    "elapsed_s": 37.0,
+                    "results": [
+                        {"test": "feature_a.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0, "skipped_all": False},
+                        {"test": "feature_b.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0, "skipped_all": False},
+                        {"test": "wallet_migration.py", "runs": 10, "passed": 0, "failed": 0, "skipped": 10, "skipped_all": True},
+                    ],
+                }
+            },
+        }
+        md_skip, sum_skip = format_dynamic_verification(flake_with_skip)
+        self.assertIn("[WARNING: SKIPPED ALL]", md_skip)
+        self.assertIn("flake 10x (3 scripts, 1 skipped)", sum_skip)
+
+        flake_no_skip = {
+            **flake_with_skip,
+            "suites": {
+                "flake_stress": {
+                    **flake_with_skip["suites"]["flake_stress"],
+                    "results": [
+                        {"test": "feature_a.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0, "skipped_all": False},
+                        {"test": "feature_b.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0, "skipped_all": False},
+                        {"test": "feature_c.py", "runs": 10, "passed": 10, "failed": 0, "skipped": 0, "skipped_all": False},
+                    ],
+                }
+            },
+        }
+        _, sum_no_skip = format_dynamic_verification(flake_no_skip)
+        self.assertIn("flake 10x (3 scripts)", sum_no_skip)
+        self.assertNotIn("skipped", sum_no_skip)
+
+        # 2. lint_check with ruff_scope="repo" surfaces repo-wide count in both markdown and banner
+        repo_lint_clean = {
+            "status": "completed",
+            "all_passed": True,
+            "elapsed_s": 0.8,
+            "build": {"ran": False, "ok": True, "skipped_no_cpp_changes": True, "elapsed_s": 0.0},
+            "suites": {
+                "lint_check": {
+                    "ran": True,
+                    "ok": True,
+                    "timed_out": False,
+                    "elapsed_s": 0.6,
+                    "files_checked": 4,
+                    "ruff_scope": "repo",
+                    "ruff_files_checked": 382,
+                    "syntax_errors": [],
+                    "conflict_markers": [],
+                    "ruff_warnings": [],
+                }
+            },
+        }
+        md_clean, sum_clean = format_dynamic_verification(repo_lint_clean)
+        self.assertIn(
+            "**lint_check**: `PASS` (4 modified py file(s); repo-wide ruff: 382 py file(s), 0 syntax error(s), 0 ruff warning(s), 0.6s)",
+            md_clean,
+        )
+        self.assertIn("lint ok (repo-wide 382 py)", sum_clean)
+
+        repo_lint_warns = {
+            **repo_lint_clean,
+            "suites": {
+                "lint_check": {
+                    **repo_lint_clean["suites"]["lint_check"],
+                    "files_checked": 0,
+                    "ruff_warnings": [
+                        "test/functional/a.py:10:1: COM818 error tuple",
+                        "test/functional/b.py:20:1: COM818 error tuple",
+                    ],
+                }
+            },
+        }
+        md_warns, sum_warns = format_dynamic_verification(repo_lint_warns)
+        self.assertIn(
+            "**lint_check**: `PASS` (0 modified py file(s); repo-wide ruff: 382 py file(s), 0 syntax error(s), 2 ruff warning(s), 0.6s)",
+            md_warns,
+        )
+        self.assertIn("lint ok (repo-wide 382 py, 2 ruff)", sum_warns)
+
+        # 3. diff-scoped lint_check keeps legacy formatting unchanged
+        diff_lint = {
+            **repo_lint_clean,
+            "suites": {
+                "lint_check": {
+                    **repo_lint_clean["suites"]["lint_check"],
+                    "files_checked": 2,
+                    "ruff_scope": "diff",
+                    "ruff_files_checked": 2,
+                }
+            },
+        }
+        md_diff, sum_diff = format_dynamic_verification(diff_lint)
+        self.assertIn("**lint_check**: `PASS` (2 py file(s), 0 syntax error(s), 0 ruff warning(s), 0.6s)", md_diff)
+        self.assertIn("lint ok in 0.8s", sum_diff)
+        self.assertNotIn("repo-wide", md_diff)
+        self.assertNotIn("repo-wide", sum_diff)
+
+        # 4. repo-wide exit-2 notice + negative ruff_files_checked clamping
+        repo_lint_exit2 = {
+            **repo_lint_clean,
+            "suites": {
+                "lint_check": {
+                    **repo_lint_clean["suites"]["lint_check"],
+                    "files_checked": 0,
+                    "ruff_files_checked": -5,
+                    "ruff_warnings": ["ruff config/version error (exit 2): Cause: bad toml"],
+                }
+            },
+        }
+        md_e2, sum_e2 = format_dynamic_verification(repo_lint_exit2)
+        self.assertIn("repo-wide ruff: 0 py file(s)", md_e2)
+        self.assertIn("lint ok (repo-wide 0 py, 1 ruff)", sum_e2)
+        self.assertIn("ruff config/version error (exit 2): Cause: bad toml", md_e2)
+
     def test_run_dynamic_job_pauses_execution_timeout_while_queued_or_warming(self) -> None:
         cfg = AuditWorkerConfig(
             url="http://127.0.0.1:8787",

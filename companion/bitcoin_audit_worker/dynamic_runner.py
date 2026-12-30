@@ -744,6 +744,7 @@ def extract_fuzz_targets(cpp_path: Path) -> list[str]:
 _NON_BUILD_CONFIG_FILES = frozenset(
     {
         "ruff.toml",
+        ".ruff.toml",
         ".clang-format",
         ".editorconfig",
         ".gitattributes",
@@ -755,6 +756,422 @@ _NON_BUILD_CONFIG_FILES = frozenset(
         "codeowners",
     }
 )
+_DEFAULT_LINT_PY_EXCLUDES: tuple[str, ...] = (
+    "src/crc32c",
+    "src/crypto/ctaes",
+    "src/ipc/libmultiprocess",
+    "src/leveldb",
+    "src/minisketch",
+    "src/secp256k1",
+    "doc/release-notes/release-notes-*",
+)
+_SAFE_GIT_EXCLUDE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./*-]{0,127}$")
+_RUST_CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,16}\}|.)|[^'\\\n\r])'"
+)
+_RUFF_SUMMARY_LINE_RE = re.compile(
+    r"^(?:Found \d+ error|\[\*\] |No fixes available\b|\d+ unsafe fix(?:es)? available\b)"
+)
+_MAX_LINT_PY_EXCLUDES = 32
+_MAX_UTIL_RS_BYTES = 262_144
+_RUFF_BATCH_SIZE = 500
+
+
+def _is_ruff_config_path(path: str) -> bool:
+    norm = _normalize_rel_path(str(path or ""))
+    if not norm or norm.startswith("-") or "\x00" in norm or ".." in norm.split("/"):
+        return False
+    return norm.rsplit("/", 1)[-1].lower() in ("ruff.toml", ".ruff.toml")
+
+
+def _has_symlink_component(base_resolved: Path, rel_parts: Sequence[str]) -> bool:
+    """Return True if any path component relative to base_resolved is a symlink."""
+    cur = base_resolved
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _tokenize_rust(text: str) -> list[tuple[str, str]]:
+    """Tokenize Rust source into (kind, value) tokens, skipping comments and char literals.
+
+    Handles // line comments, nested /* /* */ */ block comments, raw strings (r#"..."#),
+    byte/C strings, normal strings, and char literals without confusing lifetimes ('static).
+    """
+    tokens: list[tuple[str, str]] = []
+    n = len(text)
+    idx = 0
+    while idx < n:
+        ch = text[idx]
+        if ch.isspace():
+            idx += 1
+            continue
+        if ch == "/" and idx + 1 < n and text[idx + 1] == "/":
+            nl = text.find("\n", idx + 2)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and idx + 1 < n and text[idx + 1] == "*":
+            depth = 1
+            idx += 2
+            while idx < n and depth > 0:
+                if text[idx] == "/" and idx + 1 < n and text[idx + 1] == "*":
+                    depth += 1
+                    idx += 2
+                elif text[idx] == "*" and idx + 1 < n and text[idx + 1] == "/":
+                    depth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        raw_prefix_len = 0
+        if ch == "r":
+            raw_prefix_len = 1
+        elif ch in ("b", "c") and idx + 1 < n and text[idx + 1] == "r":
+            raw_prefix_len = 2
+        if raw_prefix_len:
+            j = idx + raw_prefix_len
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (idx + raw_prefix_len)
+                content_start = j + 1
+                close_seq = '"' + ("#" * hashes)
+                end_pos = text.find(close_seq, content_start)
+                if end_pos == -1:
+                    break
+                if raw_prefix_len == 1:
+                    tokens.append(("str", text[content_start:end_pos]))
+                idx = end_pos + len(close_seq)
+                continue
+        if ch in ("b", "c") and idx + 1 < n and text[idx + 1] == '"':
+            idx += 2
+            while idx < n:
+                if text[idx] == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if text[idx] == '"':
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if ch == "b" and idx + 1 < n and text[idx + 1] == "'":
+            m_bchar = _RUST_CHAR_LITERAL_RE.match(text, idx + 1)
+            if m_bchar is not None:
+                idx = m_bchar.end()
+                continue
+        if ch == '"':
+            start = idx + 1
+            idx = start
+            while idx < n:
+                if text[idx] == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if text[idx] == '"':
+                    tokens.append(("str", text[start:idx]))
+                    idx += 1
+                    break
+                idx += 1
+            else:
+                break
+            continue
+        if ch == "'":
+            m_char = _RUST_CHAR_LITERAL_RE.match(text, idx)
+            if m_char is not None:
+                idx = m_char.end()
+                continue
+            tokens.append(("punct", "'"))
+            idx += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = idx
+            idx += 1
+            while idx < n and (text[idx].isalnum() or text[idx] == "_"):
+                idx += 1
+            tokens.append(("ident", text[start:idx]))
+            continue
+        tokens.append(("punct", ch))
+        idx += 1
+    return tokens
+
+
+def _extract_rust_fn_body_tokens(
+    tokens: Sequence[tuple[str, str]],
+    fn_name: str,
+) -> list[tuple[str, str]] | None:
+    """Return balanced `{ ... }` body tokens of `fn <fn_name>(...)`."""
+    n = len(tokens)
+    idx = 0
+    while idx + 2 < n:
+        if tokens[idx] == ("ident", "fn") and tokens[idx + 1] == ("ident", fn_name):
+            j = idx + 2
+            if j < n and tokens[j] == ("punct", "<"):
+                angle_depth = 1
+                j += 1
+                while j < n and angle_depth > 0:
+                    if tokens[j] == ("punct", "<"):
+                        angle_depth += 1
+                    elif tokens[j] == ("punct", ">"):
+                        angle_depth -= 1
+                    j += 1
+            if j < n and tokens[j] == ("punct", "("):
+                paren_depth = 1
+                j += 1
+                while j < n and paren_depth > 0:
+                    if tokens[j] == ("punct", "("):
+                        paren_depth += 1
+                    elif tokens[j] == ("punct", ")"):
+                        paren_depth -= 1
+                    j += 1
+                while j < n and tokens[j] not in (("punct", "{"), ("punct", ";")):
+                    j += 1
+                if j < n and tokens[j] == ("punct", "{"):
+                    body_start = j + 1
+                    brace_depth = 1
+                    j += 1
+                    while j < n and brace_depth > 0:
+                        if tokens[j] == ("punct", "{"):
+                            brace_depth += 1
+                        elif tokens[j] == ("punct", "}"):
+                            brace_depth -= 1
+                        j += 1
+                    if brace_depth == 0:
+                        return list(tokens[body_start : j - 1])
+        idx += 1
+    return None
+
+
+def _extract_rust_bracket_literals(
+    body_tokens: Sequence[tuple[str, str]],
+    *,
+    require_prefix: bool = True,
+) -> list[str]:
+    """Extract string literal tokens inside balanced `vec![...]` / `&[...]` (or bare `[...]`)."""
+    literals: list[str] = []
+    n = len(body_tokens)
+    idx = 0
+    while idx < n:
+        bracket_start: int | None = None
+        if require_prefix:
+            if (
+                idx + 2 < n
+                and body_tokens[idx] == ("ident", "vec")
+                and body_tokens[idx + 1] == ("punct", "!")
+                and body_tokens[idx + 2] == ("punct", "[")
+            ):
+                bracket_start = idx + 3
+            elif (
+                idx + 1 < n
+                and body_tokens[idx] == ("punct", "&")
+                and body_tokens[idx + 1] == ("punct", "[")
+            ):
+                bracket_start = idx + 2
+        elif body_tokens[idx] == ("punct", "["):
+            bracket_start = idx + 1
+
+        if bracket_start is None:
+            idx += 1
+            continue
+
+        j = bracket_start
+        depth = 1
+        while j < n and depth > 0:
+            if body_tokens[j] == ("punct", "["):
+                depth += 1
+            elif body_tokens[j] == ("punct", "]"):
+                depth -= 1
+            j += 1
+        if depth != 0:
+            break
+        for kind, val in body_tokens[bracket_start : j - 1]:
+            if kind == "str":
+                literals.append(val)
+        idx = j
+    return literals
+
+
+def _is_safe_git_exclude(raw: str) -> bool:
+    if not raw or not _SAFE_GIT_EXCLUDE_RE.fullmatch(raw):
+        return False
+    parts = raw.split("/")
+    if "//" in raw or ".." in parts or "." in parts:
+        return False
+    return True
+
+
+def _extract_lint_py_excludes(worktree_dir: Path) -> tuple[str, ...]:
+    """Parse Bitcoin Core `util.rs` lint exclusions safely, with static fallback."""
+    wt_resolved = worktree_dir.resolve()
+    rel_parts = ("test", "lint", "test_runner", "src", "util.rs")
+    util_rs = wt_resolved.joinpath(*rel_parts)
+    try:
+        if _has_symlink_component(wt_resolved, rel_parts):
+            return _DEFAULT_LINT_PY_EXCLUDES
+        lst = util_rs.lstat()
+        if not stat.S_ISREG(lst.st_mode) or lst.st_size > _MAX_UTIL_RS_BYTES:
+            return _DEFAULT_LINT_PY_EXCLUDES
+        resolved = util_rs.resolve()
+        if resolved == wt_resolved or not resolved.is_relative_to(wt_resolved):
+            return _DEFAULT_LINT_PY_EXCLUDES
+        with resolved.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_UTIL_RS_BYTES + 1)
+        if len(raw_bytes) > _MAX_UTIL_RS_BYTES:
+            return _DEFAULT_LINT_PY_EXCLUDES
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except OSError:
+        return _DEFAULT_LINT_PY_EXCLUDES
+
+    tokens = _tokenize_rust(text)
+    subtrees_tokens = _extract_rust_fn_body_tokens(tokens, "get_subtrees")
+    if not subtrees_tokens:
+        return _DEFAULT_LINT_PY_EXCLUDES
+
+    raw_subtrees = _extract_rust_bracket_literals(subtrees_tokens, require_prefix=True)
+    if not raw_subtrees:
+        raw_subtrees = _extract_rust_bracket_literals(subtrees_tokens, require_prefix=False)
+    subtrees = [entry for entry in raw_subtrees if _is_safe_git_exclude(entry)]
+    if not subtrees:
+        return _DEFAULT_LINT_PY_EXCLUDES
+
+    extra_excludes: list[str] = []
+    defaults_tokens = _extract_rust_fn_body_tokens(tokens, "get_pathspecs_default_excludes")
+    if defaults_tokens:
+        raw_extra = _extract_rust_bracket_literals(defaults_tokens, require_prefix=True)
+        if not raw_extra:
+            raw_extra = _extract_rust_bracket_literals(defaults_tokens, require_prefix=False)
+        extra_excludes = [entry for entry in raw_extra if _is_safe_git_exclude(entry)]
+
+    combined = list(dict.fromkeys([*subtrees, *extra_excludes]))
+    return tuple(combined[:_MAX_LINT_PY_EXCLUDES])
+
+
+def _filter_safe_worktree_files(
+    wt_resolved: Path,
+    paths: Sequence[str],
+    *,
+    suffix: str = "",
+) -> list[str]:
+    """Keep deduplicated relative paths that exist as non-symlink regular files inside wt_resolved."""
+    want_suffix = suffix.lower()
+    safe_files: list[str] = []
+    seen: set[str] = set()
+    for raw_rel in paths:
+        rel = _normalize_rel_path(str(raw_rel or ""))
+        parts = rel.split("/") if rel else []
+        if (
+            not rel
+            or rel in seen
+            or rel.startswith("-")
+            or "\x00" in rel
+            or "" in parts
+            or ".." in parts
+            or "." in parts
+        ):
+            continue
+        if want_suffix and not rel.lower().endswith(want_suffix):
+            continue
+        cand = wt_resolved / rel
+        try:
+            if _has_symlink_component(wt_resolved, parts) or not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            if resolved == wt_resolved or not resolved.is_relative_to(wt_resolved):
+                continue
+        except OSError:
+            continue
+        seen.add(rel)
+        safe_files.append(rel)
+    return safe_files
+
+
+def _list_repo_lint_py_files(
+    worktree_dir: Path,
+    timeout_s: float,
+) -> tuple[bool, list[str]]:
+    """List tracked non-excluded `.py` files mirroring Bitcoin Core's `lint_py.rs`."""
+    wt_resolved = worktree_dir.resolve()
+    excludes = _extract_lint_py_excludes(worktree_dir)
+    cmd = [
+        "-c",
+        "core.quotePath=false",
+        "ls-files",
+        "-z",
+        "--",
+        "*.py",
+        *(f":(exclude){ex}" for ex in excludes),
+    ]
+    try:
+        proc = run_git(
+            cmd,
+            cwd=worktree_dir,
+            timeout_s=min(30.0, max(1.0, timeout_s)),
+            check=False,
+        )
+    except Exception:
+        return (False, [])
+    if proc.returncode != 0:
+        return (False, [])
+    raw_entries = [entry for entry in (proc.stdout or "").split("\x00") if entry]
+    return (True, _filter_safe_worktree_files(wt_resolved, raw_entries, suffix=".py"))
+
+
+def _summarize_ruff_exit2_error(
+    raw_output: str,
+    *,
+    worktree_dir: Path | None = None,
+) -> str:
+    """Compact ruff exit-2 config/CLI failure output into a concise single-line notice."""
+    text = raw_output or ""
+    if worktree_dir is not None:
+        bases: list[Path] = [worktree_dir]
+        try:
+            bases.append(worktree_dir.resolve())
+        except OSError:
+            pass
+        prefixes: list[str] = []
+        for base in bases:
+            raw_prefix = str(base).rstrip("/\\")
+            if raw_prefix:
+                prefixes.append(raw_prefix + "/")
+                prefixes.append(raw_prefix + "\\")
+                posix_prefix = raw_prefix.replace("\\", "/")
+                if posix_prefix != raw_prefix:
+                    prefixes.append(posix_prefix + "/")
+        for pref in dict.fromkeys(prefixes):
+            text = text.replace(pref, "")
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"[|^~\s]+", stripped):
+            continue
+        lines.append(stripped)
+    if len(lines) > 1 and lines[0].lower() == "ruff failed":
+        lines = lines[1:]
+    if not lines:
+        return "check ruff.toml syntax or ruff version compatibility"
+    joined = re.sub(r"\s+", " ", "; ".join(lines[:6])).strip()
+    if len(joined) > 300:
+        return joined[:297].rstrip() + "..."
+    return joined
+
+
+def _format_lint_log_detail(lint_res: Mapping[str, Any]) -> str:
+    """Format concise log detail for lint_check completion logs."""
+    files_checked = int(lint_res.get("files_checked", 0) or 0)
+    ruff_warns = len(lint_res.get("ruff_warnings") or ())
+    if str(lint_res.get("ruff_scope") or "").strip().lower() == "repo":
+        ruff_files = int(lint_res.get("ruff_files_checked", 0) or 0)
+        return (
+            f"{files_checked} py file(s), "
+            f"repo-wide ruff {ruff_files} py, "
+            f"{ruff_warns} ruff warn"
+        )
+    return f"{files_checked} py file(s), {ruff_warns} ruff warn"
+
+
 _CONTRIB_FUNCTIONAL_TESTED_PREFIXES = (
     "contrib/linearize/",
     "contrib/signet/",
@@ -1563,7 +1980,7 @@ def _is_doc_or_non_code_path(path: str) -> bool:
         return True
     if _QT_LOCALE_TS_RE.fullmatch(path):
         return True
-    if lowered in _NON_BUILD_CONFIG_FILES:
+    if lowered in _NON_BUILD_CONFIG_FILES or _is_ruff_config_path(path):
         return True
     if path.startswith("contrib/"):
         if path.startswith(_CONTRIB_FUNCTIONAL_TESTED_PREFIXES):
@@ -2411,6 +2828,8 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "timed_out": False,
             "elapsed_s": 0.0,
             "files_checked": 0,
+            "ruff_scope": "diff",
+            "ruff_files_checked": 0,
             "syntax_errors": [],
             "conflict_markers": [],
             "ruff_warnings": [],
@@ -3442,30 +3861,15 @@ class DynamicRunner:
         head_sha: str,
         deadline: float,
     ) -> tuple[dict[str, Any], bool]:
-        """Run fast Python syntax (py_compile), git conflict-marker, and optional ruff checks."""
+        """Run fast Python syntax (py_compile), git conflict-marker, and advisory ruff checks."""
         wt_resolved = worktree_dir.resolve()
-        py_files: list[str] = []
-        for raw_rel in changed_files:
-            rel = _normalize_rel_path(str(raw_rel or ""))
-            if (
-                not rel
-                or not rel.lower().endswith(".py")
-                or rel.startswith("-")
-                or "\x00" in rel
-                or ".." in rel.split("/")
-            ):
-                continue
-            cand = worktree_dir / rel
-            try:
-                if cand.is_symlink() or not cand.is_file():
-                    continue
-                resolved = cand.resolve()
-                if resolved == wt_resolved or not resolved.is_relative_to(wt_resolved):
-                    continue
-            except OSError:
-                continue
-            py_files.append(rel)
-        if not py_files:
+        py_files = _filter_safe_worktree_files(wt_resolved, changed_files, suffix=".py")
+        ruff_cfg_files = _filter_safe_worktree_files(
+            wt_resolved,
+            [p for p in changed_files if _is_ruff_config_path(str(p or ""))],
+        )
+        ruff_config_changed = any(_is_ruff_config_path(str(p or "")) for p in changed_files)
+        if not py_files and not ruff_config_changed:
             return (
                 {
                     "ran": False,
@@ -3473,6 +3877,8 @@ class DynamicRunner:
                     "timed_out": False,
                     "elapsed_s": 0.0,
                     "files_checked": 0,
+                    "ruff_scope": "diff",
+                    "ruff_files_checked": 0,
                     "syntax_errors": [],
                     "conflict_markers": [],
                     "ruff_warnings": [],
@@ -3491,6 +3897,8 @@ class DynamicRunner:
                     "timed_out": True,
                     "elapsed_s": 0.0,
                     "files_checked": len(py_files),
+                    "ruff_scope": "diff",
+                    "ruff_files_checked": 0,
                     "syntax_errors": [],
                     "conflict_markers": [],
                     "ruff_warnings": [],
@@ -3504,32 +3912,36 @@ class DynamicRunner:
         ruff_warnings: list[str] = []
         failure_parts: list[str] = []
         any_timeout = False
+        ruff_scope = "diff"
+        ruff_files_checked = 0
         lint_env = scrub_subprocess_env()
 
         # 1. Hard-gating Python syntax compilation check (-I isolates from untrusted worktree imports)
-        rc, py_out, py_to, _ = _run_subprocess(
-            [sys.executable, "-I", "-m", "py_compile", "--", *py_files],
-            cwd=worktree_dir,
-            env=lint_env,
-            timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
-            low_priority=True,
-        )
-        if py_to:
-            any_timeout = True
-            failure_parts.append("py_compile timed out")
-        elif rc != 0:
-            for line in (py_out or "").splitlines():
-                stripped = line.strip()
-                if stripped:
-                    syntax_errors.append(stripped)
-            failure_parts.append(py_out or "py_compile failed")
+        if py_files:
+            rc, py_out, py_to, _ = _run_subprocess(
+                [sys.executable, "-I", "-m", "py_compile", "--", *py_files],
+                cwd=worktree_dir,
+                env=lint_env,
+                timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
+                low_priority=True,
+            )
+            if py_to:
+                any_timeout = True
+                failure_parts.append("py_compile timed out")
+            elif rc != 0:
+                for line in (py_out or "").splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        syntax_errors.append(stripped)
+                failure_parts.append(py_out or "py_compile failed")
 
         # 2. Hard-gating leftover conflict marker check via git diff --check
+        diff_targets = list(dict.fromkeys([*py_files, *ruff_cfg_files]))
         rem = self._remaining_s(deadline)
-        if not any_timeout and rem > 0 and base_sha and head_sha and base_sha != head_sha:
+        if not any_timeout and rem > 0 and diff_targets and base_sha and head_sha and base_sha != head_sha:
             try:
                 chk_proc = run_git(
-                    ["diff", "--check", f"{base_sha}..{head_sha}", "--", *py_files],
+                    ["diff", "--check", f"{base_sha}..{head_sha}", "--", *diff_targets],
                     cwd=worktree_dir,
                     timeout_s=min(30.0, max(1.0, rem)),
                     check=False,
@@ -3543,26 +3955,62 @@ class DynamicRunner:
             except Exception:
                 pass
 
-        # 3. Advisory ruff check (when installed in image)
+        # 3. Advisory ruff check (repo-wide when ruff.toml/.ruff.toml changed, diff-scoped otherwise)
         rem = self._remaining_s(deadline)
         ruff_bin = shutil.which("ruff")
         if not any_timeout and rem > 0 and ruff_bin:
-            r_rc, r_out, r_to, _ = _run_subprocess(
-                [ruff_bin, "check", "--output-format=concise", "--", *py_files],
-                cwd=worktree_dir,
-                env=lint_env,
-                timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
-                low_priority=True,
-            )
-            if r_to:
-                any_timeout = True
-            elif r_rc != 0 and r_out:
-                for line in r_out.splitlines():
-                    stripped = line.strip()
-                    if stripped and not stripped.startswith(("Found ", "[*]")):
-                        ruff_warnings.append(stripped)
-                        if len(ruff_warnings) >= MAX_DIFF_WARNINGS:
-                            break
+            if ruff_config_changed:
+                ls_ok, repo_py_files = _list_repo_lint_py_files(worktree_dir, rem)
+                if ls_ok:
+                    ruff_scope = "repo"
+                    ruff_targets = repo_py_files
+                else:
+                    ruff_scope = "diff"
+                    ruff_targets = py_files
+            else:
+                ruff_scope = "diff"
+                ruff_targets = py_files
+
+            for batch_start in range(0, len(ruff_targets), _RUFF_BATCH_SIZE):
+                rem = self._remaining_s(deadline)
+                if rem <= 0:
+                    any_timeout = True
+                    failure_parts.append("ruff check timed out")
+                    break
+                batch = ruff_targets[batch_start : batch_start + _RUFF_BATCH_SIZE]
+                r_rc, r_out, r_to, _ = _run_subprocess(
+                    [ruff_bin, "check", "--no-cache", "--output-format=concise", "--", *batch],
+                    cwd=worktree_dir,
+                    env=lint_env,
+                    timeout_s=min(self.config.lint_timeout_s, max(1.0, rem)),
+                    low_priority=True,
+                )
+                if r_to:
+                    any_timeout = True
+                    failure_parts.append("ruff check timed out")
+                    break
+                if r_rc == 2:
+                    detail = _summarize_ruff_exit2_error(r_out, worktree_dir=worktree_dir)
+                    ruff_warnings.insert(0, f"ruff config/version error (exit 2): {detail}")
+                    del ruff_warnings[MAX_DIFF_WARNINGS:]
+                    break
+                if r_rc not in (0, 1):
+                    ruff_warnings.insert(0, f"ruff check failed (exit {r_rc})")
+                    del ruff_warnings[MAX_DIFF_WARNINGS:]
+                    break
+                ruff_files_checked += len(batch)
+                if r_rc == 1:
+                    batch_added = False
+                    for line in (r_out or "").splitlines():
+                        stripped = line.strip()
+                        if stripped and not _RUFF_SUMMARY_LINE_RE.match(stripped):
+                            if len(ruff_warnings) < MAX_DIFF_WARNINGS:
+                                ruff_warnings.append(stripped)
+                                batch_added = True
+                            else:
+                                break
+                    if not batch_added and len(ruff_warnings) < MAX_DIFF_WARNINGS:
+                        ruff_warnings.append(f"ruff check exited with code {r_rc}")
 
         ok = (not any_timeout) and (not syntax_errors) and (not conflict_markers)
         return (
@@ -3572,6 +4020,8 @@ class DynamicRunner:
                 "timed_out": any_timeout,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "files_checked": len(py_files),
+                "ruff_scope": ruff_scope,
+                "ruff_files_checked": ruff_files_checked,
                 "syntax_errors": syntax_errors[:25],
                 "conflict_markers": conflict_markers[:25],
                 "ruff_warnings": ruff_warnings[:MAX_DIFF_WARNINGS],
@@ -5552,18 +6002,16 @@ class DynamicRunner:
             if (
                 change_class == "docs"
                 and "lint_check" in suites_requested
-                and any(p.lower().endswith(".py") for p in norm_changed)
+                and any(
+                    p.lower().endswith(".py") or _is_ruff_config_path(p)
+                    for p in norm_changed
+                )
             ):
                 _notify("suite_start", "lint_check", "checking Python syntax & lint")
                 lint_res, lint_to = self._run_lint_check(wt, norm_changed, base_sha, effective_head, deadline)
                 suite_results["lint_check"] = lint_res
                 if lint_res.get("ran"):
-                    _log_suite_done(
-                        "lint_check",
-                        lint_res,
-                        f"{lint_res.get('files_checked', 0)} py file(s), "
-                        f"{len(lint_res.get('ruff_warnings', []))} ruff warn",
-                    )
+                    _log_suite_done("lint_check", lint_res, _format_lint_log_detail(lint_res))
                 if lint_to:
                     return _finalize("timed_out")
                 if lint_res.get("ran") and not lint_res.get("ok"):
@@ -5860,18 +6308,15 @@ class DynamicRunner:
             _log_suite_done("clang_tidy", tidy_res, f"{tidy_res.get('warning_count', 0)} warn")
 
         # 3b. Fast Python lint_check (py_compile + conflict markers + optional ruff)
-        want_lint = "lint_check" in requested_set and any(p.lower().endswith(".py") for p in norm_changed)
+        want_lint = "lint_check" in requested_set and any(
+            p.lower().endswith(".py") or _is_ruff_config_path(p) for p in norm_changed
+        )
         if want_lint and self._remaining_s(deadline) > 0:
             _notify("suite_start", "lint_check", "checking Python syntax & lint")
             lint_res, lint_to = self._run_lint_check(wt, norm_changed, base_sha, effective_head, deadline)
             suite_results["lint_check"] = lint_res
             if lint_res.get("ran"):
-                _log_suite_done(
-                    "lint_check",
-                    lint_res,
-                    f"{lint_res.get('files_checked', 0)} py file(s), "
-                    f"{len(lint_res.get('ruff_warnings', []))} ruff warn",
-                )
+                _log_suite_done("lint_check", lint_res, _format_lint_log_detail(lint_res))
             if lint_to:
                 any_timeout = True
 

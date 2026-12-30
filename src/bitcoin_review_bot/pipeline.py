@@ -488,6 +488,7 @@ _QT_LOCALE_TS_RE = re.compile(r"^src/qt/locale/.+\.ts$")
 _NON_BUILD_CONFIG_FILES = frozenset(
     {
         "ruff.toml",
+        ".ruff.toml",
         ".clang-format",
         ".editorconfig",
         ".gitattributes",
@@ -544,7 +545,7 @@ def _is_non_code_doc(path: str) -> bool:
         return True
     if name.startswith(("README", "COPYING", "SECURITY")):
         return True
-    if lowered in _NON_BUILD_CONFIG_FILES:
+    if lowered in _NON_BUILD_CONFIG_FILES or _is_ruff_config_path(path):
         return True
     if path.startswith("contrib/"):
         if path.startswith(_CONTRIB_FUNCTIONAL_TESTED_PREFIXES):
@@ -595,6 +596,13 @@ def _normalize_repo_path(raw: str) -> str:
     return norm.lstrip("/")
 
 
+def _is_ruff_config_path(path: str) -> bool:
+    norm = _normalize_repo_path(path)
+    if not norm or norm.startswith("-") or "\x00" in norm or ".." in norm.split("/"):
+        return False
+    return norm.rsplit("/", 1)[-1].lower() in ("ruff.toml", ".ruff.toml")
+
+
 def select_dynamic_suites(
     changed_files: Sequence[str],
     *,
@@ -638,6 +646,7 @@ def select_dynamic_suites(
     has_candidate_unit = any(str(t).strip() for t in candidate_unit_tests)
     has_candidate_func = any(str(t).strip() for t in candidate_functional_tests)
     has_py_files = any(p.lower().endswith(".py") for p in norm_files)
+    has_lint_targets = has_py_files or any(_is_ruff_config_path(p) for p in norm_files)
 
     # Empty changed_files guard BEFORE any all(...) predicate.
     if not norm_files:
@@ -654,11 +663,11 @@ def select_dynamic_suites(
     code_files = [p for p in norm_files if not _is_non_code_doc(p)]
     if not code_files:
         if not has_prod_cpp_changes:
-            if has_py_files and "lint_check" in allowed:
+            if has_lint_targets and "lint_check" in allowed:
                 return ("lint_check",)
             return ()
         selected = ["ctest_all", "bench_sanity", "functional_all"]
-        if has_py_files:
+        if has_lint_targets:
             selected.insert(0, "lint_check")
         if has_candidate_fuzz:
             selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage"))
@@ -671,7 +680,7 @@ def select_dynamic_suites(
     # production edits route cleanly without wasting non-GUI suites).
     if all(_is_qt_code_path(p) for p in code_files):
         selected = []
-        if has_py_files:
+        if has_lint_targets:
             selected.append("lint_check")
         selected.extend(
             ("ctest_all", "unit_stress", "clang_tidy", "nowallet_compile", "gcc_compile")
@@ -685,7 +694,7 @@ def select_dynamic_suites(
 
         if all(_is_framework_or_harness(p) or _is_standalone_functional_py(p) for p in code_files):
             selected = []
-            if has_py_files:
+            if has_lint_targets:
                 selected.append("lint_check")
             if any(p.startswith("test/util/") for p in code_files):
                 selected.append("ctest_all")
@@ -695,18 +704,24 @@ def select_dynamic_suites(
             return tuple(s for s in selected if s in allowed)
 
         if all(_PURE_FUZZ_CPP_RE.fullmatch(p) for p in code_files):
-            selected = ["fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "clang_tidy"]
+            selected = []
+            if has_lint_targets:
+                selected.append("lint_check")
+            selected.extend(("fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "clang_tidy"))
             return tuple(s for s in selected if s in allowed)
 
         if all(_PURE_UNIT_CPP_RE.fullmatch(p) or _QT_UNIT_PATH_RE.fullmatch(p) for p in code_files):
-            selected = ["ctest_all", "unit_stress", "tsan_verify", "clang_tidy"]
+            selected = []
+            if has_lint_targets:
+                selected.append("lint_check")
+            selected.extend(("ctest_all", "unit_stress", "tsan_verify", "clang_tidy"))
             if any(_QT_UNIT_PATH_RE.fullmatch(p) for p in code_files):
                 selected.extend(("nowallet_compile", "gcc_compile"))
             return tuple(s for s in selected if s in allowed)
 
     # Row 6: Production C++ / headers / build files / fuzz util or headers / unknown / has_prod_cpp_changes
     selected = []
-    if has_py_files:
+    if has_lint_targets:
         selected.append("lint_check")
     selected.extend(("ctest_all", "bench_sanity"))
     has_qt_code = any(_is_qt_code_path(p) for p in code_files)

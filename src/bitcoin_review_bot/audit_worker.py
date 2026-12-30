@@ -848,8 +848,13 @@ def format_dynamic_verification(
                 _append_tail(f"`{tname}` failure tail", item.get("failure_tail"))
         if (not fl_ok or fl_to) and flake.get("failure_tail"):
             _append_tail("flake_stress failure tail", flake.get("failure_tail"))
+        fl_skipped_all = sum(1 for fl_item in fl_list if bool(fl_item.get("skipped_all", False)))
         script_word = "script" if len(fl_list) == 1 else "scripts"
-        summary_bits.append(f"flake {fl_runs}x ({len(fl_list)} {script_word})" + (" (TIMEOUT)" if fl_to else ""))
+        fl_skip_note = f", {fl_skipped_all} skipped" if fl_skipped_all > 0 else ""
+        summary_bits.append(
+            f"flake {fl_runs}x ({len(fl_list)} {script_word}{fl_skip_note})"
+            + (" (TIMEOUT)" if fl_to else "")
+        )
 
     fuzz = _as_opt_mapping(suites_map.get("fuzz_smoke"))
     if fuzz and bool(fuzz.get("ran", False)):
@@ -1163,11 +1168,20 @@ def format_dynamic_verification(
         ln_syn = _as_str_list(lint.get("syntax_errors"))
         ln_cm = _as_str_list(lint.get("conflict_markers"))
         ln_ruff = _as_str_list(lint.get("ruff_warnings"))
+        ln_ruff_scope = str(lint.get("ruff_scope") or "").strip().lower()
+        ln_ruff_files = max(0, _safe_int(lint.get("ruff_files_checked", 0)))
         ln_tag = "TIMED_OUT" if ln_to else ("PASS" if ln_ok else "FAIL")
-        lines.append(
-            f"- **lint_check**: `{ln_tag}` ({ln_files} py file(s), "
-            f"{len(ln_syn)} syntax error(s), {len(ln_ruff)} ruff warning(s), {ln_elapsed:.1f}s)"
-        )
+        if ln_ruff_scope == "repo":
+            lines.append(
+                f"- **lint_check**: `{ln_tag}` ({ln_files} modified py file(s); "
+                f"repo-wide ruff: {ln_ruff_files} py file(s), "
+                f"{len(ln_syn)} syntax error(s), {len(ln_ruff)} ruff warning(s), {ln_elapsed:.1f}s)"
+            )
+        else:
+            lines.append(
+                f"- **lint_check**: `{ln_tag}` ({ln_files} py file(s), "
+                f"{len(ln_syn)} syntax error(s), {len(ln_ruff)} ruff warning(s), {ln_elapsed:.1f}s)"
+            )
         for err in ln_syn[:15]:
             lines.append(f"  - Syntax error: `{err}`")
         for cm in ln_cm[:15]:
@@ -1176,8 +1190,12 @@ def format_dynamic_verification(
             lines.append(f"  - Ruff: `{rw}`")
         if not ln_ok or ln_to:
             _append_tail("lint_check failure tail", lint.get("failure_tail"))
+        ln_status_word = "TIMEOUT" if ln_to else ("ok" if ln_ok else "FAIL")
         ruff_note = f", {len(ln_ruff)} ruff" if ln_ruff else ""
-        summary_bits.append(f"lint {'TIMEOUT' if ln_to else ('ok' if ln_ok else 'FAIL')}{ruff_note}")
+        if ln_ruff_scope == "repo":
+            summary_bits.append(f"lint {ln_status_word} (repo-wide {ln_ruff_files} py{ruff_note})")
+        else:
+            summary_bits.append(f"lint {ln_status_word}{ruff_note}")
 
     if not summary_bits:
         if build_ran:

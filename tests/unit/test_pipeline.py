@@ -1393,6 +1393,71 @@ class PipelineTests(unittest.TestCase):
                 msg=full_file,
             )
 
+        # ruff.toml / .ruff.toml schedule lint_check across docs fast path and every C++/test branch
+        all_with_lint = (*all_p3, "lint_check", "bench_sanity")
+        self.assertEqual(
+            select_dynamic_suites(["ruff.toml"], has_prod_cpp_changes=False, configured_suites=all_with_lint),
+            ("lint_check",),
+        )
+        self.assertEqual(
+            select_dynamic_suites([".ruff.toml"], has_prod_cpp_changes=False, configured_suites=all_with_lint),
+            ("lint_check",),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["test/functional/ruff.toml"], has_prod_cpp_changes=False, configured_suites=all_with_lint
+            ),
+            ("lint_check",),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["test/functional/ruff.toml", "test/functional/wallet_basic.py"],
+                has_prod_cpp_changes=False,
+                configured_suites=all_with_lint,
+            ),
+            ("lint_check", "flake_stress"),
+        )
+        self.assertEqual(
+            select_dynamic_suites(["ruff.toml"], has_prod_cpp_changes=False, configured_suites=all_p3),
+            (),
+        )
+        self.assertNotIn(
+            "lint_check",
+            select_dynamic_suites(["../ruff.toml"], has_prod_cpp_changes=False, configured_suites=all_with_lint),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["ruff.toml", "src/test/fuzz/tx_pool.cpp"],
+                has_prod_cpp_changes=False,
+                configured_suites=all_with_lint,
+            ),
+            ("lint_check", "fuzz_smoke", "valgrind_fuzz", "fuzz_coverage", "clang_tidy"),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["ruff.toml", "src/test/foo_tests.cpp"],
+                has_prod_cpp_changes=False,
+                configured_suites=all_with_lint,
+            ),
+            ("lint_check", "ctest_all", "unit_stress", "tsan_verify", "clang_tidy"),
+        )
+        self.assertEqual(
+            select_dynamic_suites(
+                ["ruff.toml", "src/qt/sendcoinsdialog.cpp"],
+                has_prod_cpp_changes=True,
+                configured_suites=all_with_lint,
+            ),
+            ("lint_check", *expected_qt_only),
+        )
+        self.assertIn(
+            "lint_check",
+            select_dynamic_suites(
+                ["ruff.toml", "src/validation.cpp"],
+                has_prod_cpp_changes=True,
+                configured_suites=all_with_lint,
+            ),
+        )
+
     def test_pipeline_dynamic_gate_failure_timeout_unavailable_and_allow_dynamic_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
