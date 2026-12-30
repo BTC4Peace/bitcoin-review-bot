@@ -145,8 +145,9 @@ _PHASE3A_FUZZ_FAIL_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _PHASE3A_SANITIZER_CRASH_RE = re.compile(
-    r"(?:AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer|MemorySanitizer|HWAddressSanitizer|"
-    r"ERROR:\s*libFuzzer:\s*deadly signal|SEGV on unknown address|DEADLYSIGNAL|"
+    r"(?:(?:Address|UndefinedBehavior|Thread|Memory|Leak|HWAddress)Sanitizer(?::|[ \t]+CHECK failed\b)|"
+    r"(?:ERROR|SUMMARY):[ \t]*libFuzzer:[ \t]*(?:deadly signal|out-of-memory|fuzz target overwrites its const input)\b|"
+    r"SEGV on unknown address|DEADLYSIGNAL|"
     r"heap-buffer-overflow|stack-buffer-overflow|global-buffer-overflow|"
     r"heap-use-after-free|stack-use-after-scope|stack-use-after-return|use-after-poison|"
     r"double-free|alloc-dealloc-mismatch|runtime error:|"

@@ -2130,6 +2130,78 @@ judge = "deepseek_api"
         self.assertTrue(hold_san)
         self.assertIn("sanitizer/memory crash", reason_san)
 
+        # 6. Truncated SUMMARY: libFuzzer: crash variants, LeakSanitizer:, and Sanitizer CHECK failed -> MUST hold
+        for crash_snippet in (
+            "SUMMARY: libFuzzer: deadly signal",
+            "SUMMARY: libFuzzer: out-of-memory",
+            "SUMMARY: libFuzzer: fuzz target overwrites its const input",
+            "==1==ERROR: LeakSanitizer: detected memory leaks",
+            "==1==AddressSanitizer CHECK failed: /src/asan_allocator.cpp:12",
+            "==1==ERROR: HWAddressSanitizer: tag-mismatch",
+        ):
+            with self.subTest(hold_snippet=crash_snippet):
+                dyn_crash = DynamicVerificationResult(
+                    ok=True,
+                    ran=True,
+                    all_passed=False,
+                    timed_out=True,
+                    markdown=(
+                        "- **fuzz_smoke**: `TIMED_OUT` (180s/target across 1 target(s), 180.0s)\n"
+                        f"    {crash_snippet}\n"
+                    ),
+                    failure_summary="fuzz_smoke timed out",
+                )
+                held, hold_reason = _detect_phase3a_security_hold(dyn_crash)
+                self.assertTrue(held)
+                self.assertIn("sanitizer/memory crash", hold_reason)
+
+        # 7. Advisory-only prose, libFuzzer timeout, and non-fuzz ctest check failed/unreachable -> NO false hold
+        for benign_snippet, suite_label, fail_sum in (
+            (
+                "Combine libFuzzer with AddressSanitizer or similar for better crash reports.",
+                "fuzz_smoke",
+                "fuzz_smoke timed out",
+            ),
+            (
+                "==12345==LeakSanitizer has encountered a fatal error.",
+                "fuzz_smoke",
+                "fuzz_smoke timed out",
+            ),
+            (
+                "==123== ERROR: libFuzzer: timeout after 1200 seconds\nSUMMARY: libFuzzer: timeout",
+                "fuzz_smoke",
+                "fuzz_smoke timed out",
+            ),
+            (
+                "SUMMARY: libFuzzer: deadly signalx",
+                "fuzz_smoke",
+                "fuzz_smoke timed out",
+            ),
+            (
+                "src/rpc/misc.cpp:42 void fn(): `x` check failed.",
+                "ctest_all",
+                "ctest_all failed",
+            ),
+            (
+                "/data/worktrees/dynamic/src/rpc/misc.cpp:42 void fn(): unreachable.",
+                "ctest_all",
+                "ctest_all failed",
+            ),
+        ):
+            with self.subTest(benign_snippet=benign_snippet):
+                dyn_benign = DynamicVerificationResult(
+                    ok=True,
+                    ran=True,
+                    all_passed=False,
+                    timed_out=(suite_label == "fuzz_smoke"),
+                    markdown=(
+                        f"- **{suite_label}**: `{'TIMED_OUT' if suite_label == 'fuzz_smoke' else 'FAIL'}`\n"
+                        f"    {benign_snippet}\n"
+                    ),
+                    failure_summary=fail_sum,
+                )
+                self.assertEqual(_detect_phase3a_security_hold(dyn_benign), (False, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

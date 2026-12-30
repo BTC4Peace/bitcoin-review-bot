@@ -2457,6 +2457,53 @@ class ReproVerifyTests(unittest.TestCase):
             "",
         )
 
+    def test_persist_private_repro_bundle_wraps_backtick_crash_signature_safely(self) -> None:
+        bt_sig = (
+            "/data/worktrees/dynamic/src/test/fuzz/txdownloadman.cpp:455 "
+            "void txdownloadman_impl_fuzz_target(FuzzBufferType): "
+            "`txdownload_impl.m_orphanage->HaveTx(tx->GetWitnessHash())` check failed."
+        )
+        summary = ReproVerificationSummary(
+            ran=True,
+            verified_count=1,
+            security_hold=True,
+            results=(
+                ReproFindingResult(
+                    finding_title="Orphanage check failure",
+                    severity="Bug",
+                    mode="fuzz_input",
+                    fuzz_target="txdownloadman_impl",
+                    outcome="REPRODUCED_REGRESSION",
+                    crash_signature=bt_sig,
+                    security_sensitive=True,
+                    security_reason=f"Crash/sanitizer signature in high-risk subsystem src/node/txdownloadman_impl.cpp: {bt_sig[:120]}",
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
+            hold_id = generate_hold_id(pr_number=162, head_sha="abcdef123456")
+            md_path = persist_private_repro_bundle(
+                work_dir,
+                hold_id=hold_id,
+                target_repo="owner/repo",
+                source_kind="p2_target_pr",
+                pr_number=162,
+                head_sha="abcdef123456" + "0" * 28,
+                base_sha="123456abcdef" + "0" * 28,
+                title="Test backtick crash signature",
+                url="https://github.com/owner/repo/pull/162",
+                audit_markdown="Audit body\n",
+                help_wanted=True,
+                degraded=False,
+                security_hold_reasons=("High-risk crash",),
+                repro_summary=summary,
+                publish_metadata={"pr_number": 162},
+            )
+            report_md = md_path.read_text(encoding="utf-8")
+            self.assertIn(f"- **Crash Signature:** ``{bt_sig}``", report_md)
+
 
 if __name__ == "__main__":
     unittest.main()

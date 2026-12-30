@@ -1302,6 +1302,185 @@ class TestSecurityFloorAndSanitizerEnv(unittest.TestCase):
                 self.assertEqual(reason_nc, "")
                 self.assertEqual(sig_nc, "")
 
+    def test_extract_crash_signature_bitcoin_core_aborts_and_fallbacks(self) -> None:
+        from bitcoin_audit_worker.repro_runner import _extract_crash_signature
+
+        # 1. Full PR #162 libFuzzer Assert() transcript: captures real file:line check failed line,
+        #    never libFuzzer's AddressSanitizer prose advisory, and keeps fail-closed high-risk hold.
+        pr162_abort_line = (
+            "/data/worktrees/dynamic/src/test/fuzz/txdownloadman.cpp:455 "
+            "void txdownloadman_impl_fuzz_target(FuzzBufferType): "
+            "`txdownload_impl.m_orphanage->HaveTx(tx->GetWitnessHash())` check failed."
+        )
+        pr162_transcript = (
+            "INFO: Running with entropic power schedule (0xFF, 100).\n"
+            f"{pr162_abort_line}\n"
+            "==12345== ERROR: libFuzzer: deadly signal\n"
+            "    #0 0x55555555 in __sanitizer_print_stack_trace\n"
+            "NOTE: libFuzzer has rudimentary signal handlers.\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\n"
+            "SUMMARY: libFuzzer: deadly signal\n"
+        )
+        self.assertEqual(_extract_crash_signature(pr162_transcript), pr162_abort_line)
+        sec_162, reason_162, sig_162 = classify_repro_security_floor(
+            "REPRODUCED_REGRESSION",
+            head_output=pr162_transcript,
+            changed_files=["src/node/txdownloadman_impl.cpp"],
+            target_file="src/test/fuzz/txdownloadman.cpp",
+        )
+        self.assertTrue(sec_162)
+        self.assertEqual(sig_162, pr162_abort_line)
+        self.assertIn("txdownloadman.cpp:455", reason_162)
+        self.assertNotIn("Combine libFuzzer", reason_162)
+
+        # Interleaved trailing output after check failed. still extracts the abort line.
+        interleaved_abort = (
+            "/data/worktrees/dynamic/src/test/fuzz/txdownloadman.cpp:455 fn(): "
+            "`have_tx` check failed.==12345== ERROR: libFuzzer: deadly signal"
+        )
+        self.assertEqual(_extract_crash_signature(interleaved_abort), interleaved_abort)
+
+        # Bare / indented check failed line also matches.
+        self.assertEqual(
+            _extract_crash_signature("  `x != nullptr` check failed.\n"),
+            "`x != nullptr` check failed.",
+        )
+
+        # 2. AssertUnreachable() beats generic libFuzzer header and Process terminated by signal SIGABRT
+        #    even when generic fallback lines appear above it.
+        unreachable_line = (
+            "/data/worktrees/dynamic/src/net_processing.cpp:3465 void Foo(): unreachable."
+        )
+        unreachable_out = (
+            "==12345== ERROR: libFuzzer: deadly signal\n"
+            "Process terminated by signal SIGABRT (6, exit -6)\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\n"
+            f"{unreachable_line}\n"
+            "SUMMARY: libFuzzer: deadly signal\n"
+        )
+        self.assertEqual(_extract_crash_signature(unreachable_out), unreachable_line)
+
+        # 3. 2-pass priority: specific crash line below generic libFuzzer header still wins.
+        asan_below_libfuzzer = (
+            "==123== ERROR: libFuzzer: deadly signal\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow src/txmempool.cpp:42\n"
+        )
+        self.assertEqual(
+            _extract_crash_signature(asan_below_libfuzzer),
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow src/txmempool.cpp:42",
+        )
+        check_failed_below_libfuzzer = (
+            "==123== ERROR: libFuzzer: deadly signal\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\n"
+            f"{pr162_abort_line}\n"
+        )
+        self.assertEqual(_extract_crash_signature(check_failed_below_libfuzzer), pr162_abort_line)
+
+        # 4. Pure libFuzzer crash without abort header (full + tail-truncated): falls back to libFuzzer
+        #    header/summary, never the AddressSanitizer prose advisory.
+        pure_libfuzzer = (
+            "==123== ERROR: libFuzzer: deadly signal\n"
+            "NOTE: libFuzzer has rudimentary signal handlers.\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\n"
+            "SUMMARY: libFuzzer: deadly signal\n"
+        )
+        self.assertEqual(
+            _extract_crash_signature(pure_libfuzzer),
+            "==123== ERROR: libFuzzer: deadly signal",
+        )
+        truncated_libfuzzer = (
+            "NOTE: libFuzzer has rudimentary signal handlers.\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\n"
+            "SUMMARY: libFuzzer: deadly signal\n"
+        )
+        self.assertEqual(
+            _extract_crash_signature(truncated_libfuzzer),
+            "SUMMARY: libFuzzer: deadly signal",
+        )
+        self.assertEqual(
+            _extract_crash_signature("Process terminated by signal SIGABRT (6, exit -6)\n"),
+            "Process terminated by signal SIGABRT (6, exit -6)",
+        )
+        # Fallback tiering: libFuzzer ERROR beats SUMMARY, Process terminated by signal, and bare SIG*;
+        # SUMMARY beats Process terminated by signal and bare SIG*; Process terminated beats bare SIG*;
+        # PID-stripped ERROR: libFuzzer: also matches.
+        self.assertEqual(
+            _extract_crash_signature(
+                "Process terminated by signal SIGABRT (6, exit -6)\n"
+                "==123== ERROR: libFuzzer: out-of-memory (used: 2049Mb; limit: 2048Mb)\n"
+            ),
+            "==123== ERROR: libFuzzer: out-of-memory (used: 2049Mb; limit: 2048Mb)",
+        )
+        self.assertEqual(
+            _extract_crash_signature(
+                "INFO: installed handler for SIGABRT\n"
+                "==123== ERROR: libFuzzer: deadly signal\n"
+                "SUMMARY: libFuzzer: deadly signal\n"
+            ),
+            "==123== ERROR: libFuzzer: deadly signal",
+        )
+        self.assertEqual(
+            _extract_crash_signature(
+                "INFO: installed handler for SIGSEGV\n"
+                "SUMMARY: libFuzzer: deadly signal\n"
+            ),
+            "SUMMARY: libFuzzer: deadly signal",
+        )
+        self.assertEqual(
+            _extract_crash_signature(
+                "SUMMARY: libFuzzer: out-of-memory\n"
+                "==123== ERROR: libFuzzer: out-of-memory (used: 2049Mb; limit: 2048Mb)\n"
+            ),
+            "==123== ERROR: libFuzzer: out-of-memory (used: 2049Mb; limit: 2048Mb)",
+        )
+        self.assertEqual(
+            _extract_crash_signature(
+                "INFO: installed handler for SIGABRT\n"
+                "Process terminated by signal SIGABRT (6, exit -6)\n"
+            ),
+            "Process terminated by signal SIGABRT (6, exit -6)",
+        )
+        self.assertEqual(
+            _extract_crash_signature("ERROR: libFuzzer: deadly signal\n"),
+            "ERROR: libFuzzer: deadly signal",
+        )
+
+        # 5. Sanitizer colon and CHECK failed variants all match in Pass 1.
+        for san_line in (
+            "==1==AddressSanitizer CHECK failed: /src/asan_allocator.cpp:123 (\"(0)\")",
+            "SUMMARY: AddressSanitizer: heap-use-after-free src/coins.cpp:10",
+            "UndefinedBehaviorSanitizer:DEADLYSIGNAL",
+            "==1==ERROR: LeakSanitizer: detected memory leaks",
+            "==1==ERROR: HWAddressSanitizer: tag-mismatch on address 0x0",
+            "==1==ThreadSanitizer CHECK failed: /src/tsan_rtl.cpp:99",
+        ):
+            with self.subTest(san_line=san_line):
+                self.assertEqual(_extract_crash_signature(san_line), san_line)
+
+        # 6. Non-crash negative cases return empty string (including timeout/whitespace edge cases).
+        for non_crash in (
+            "",
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.",
+            "==12345==LeakSanitizer has encountered a fatal error.",
+            "==123== ERROR: libFuzzer: timeout after 1200 seconds",
+            "==123== ERROR: libFuzzer:   timeout after 60 seconds",
+            "==123== ERROR: libFuzzer: TIMEOUT after 60 seconds",
+            "==123== ERROR: libFuzzer: ",
+            "SUMMARY: libFuzzer: timeout",
+            "SUMMARY: libFuzzer:   timeout",
+            "SUMMARY: libFuzzer: TIMEOUT",
+            "SUMMARY: libFuzzer: ",
+            "2026-12-30T00:00:00Z TestFramework (ERROR): Assertion failed",
+            'src/test/rpc_tests.cpp(12): error: in "suite/case": check false has failed',
+            "the `foo` check failed earlier",
+            "src/net_processing.cpp:42 fn(): `   ` check failed.",
+            "src/net_processing.cpp:42     : unreachable.",
+            "Compiling src/net_processing.cpp:3465\nwarning: something: unreachable.",
+        ):
+            with self.subTest(non_crash=non_crash):
+                self.assertEqual(_extract_crash_signature(non_crash), "")
+
     def test_signal_crash_note_strict_fatal_signals_and_boost_disabled_strip(self) -> None:
         from bitcoin_audit_worker.proc_utils import strip_boost_disabled_lines
         from bitcoin_audit_worker.repro_runner import _POSIX_SIGNAL_NAMES, _signal_crash_note

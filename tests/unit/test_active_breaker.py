@@ -1224,6 +1224,20 @@ class ActiveBreakerSetupAbortRetryTests(unittest.TestCase):
             _extract_crash_file_line("/data/worktrees/dynamic/src/../etc/passwd.cpp:1"),
             ("", None),
         )
+        self.assertEqual(
+            _extract_crash_file_line(
+                "/data/worktrees/dynamic/src/test/fuzz/txdownloadman.cpp:455 "
+                "void txdownloadman_impl_fuzz_target(FuzzBufferType): "
+                "`txdownload_impl.m_orphanage->HaveTx(h)` check failed."
+            ),
+            ("src/test/fuzz/txdownloadman.cpp", 455),
+        )
+        self.assertEqual(
+            _extract_crash_file_line(
+                "/data/worktrees/dynamic/src/net_processing.cpp:3465 void Foo(): unreachable."
+            ),
+            ("src/net_processing.cpp", 3465),
+        )
 
     def test_is_untouched_setup_abort_conditions(self) -> None:
         changed = {"src/txrequest.cpp": {239, 240}}

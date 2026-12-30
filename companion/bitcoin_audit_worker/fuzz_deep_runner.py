@@ -71,9 +71,14 @@ DEFAULT_FUZZ_COVERAGE_TARGET_TIMEOUT_S = 300.0
 _SAFE_FUZZ_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _EVAL_TARGET_RE = _SAFE_FUZZ_TARGET_RE
 _EVAL_CRASH_MARKER_RE = re.compile(
-    r"(?:==\d+==ERROR:|AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer"
-    r"|MemorySanitizer|LeakSanitizer|runtime error:|DEADLYSIGNAL|\bSIGSEGV\b|\bSIGABRT\b"
-    r"|Assertion .* failed|Check failed|stack-overflow|heap-use-after-free|heap-buffer-overflow)"
+    r"(?:==\d+==[ \t]*ERROR:(?![ \t]*libFuzzer:(?:[ \t]*(?i:timeout\b)|[ \t]*(?:[\r\n\v\f]|$)))[ \t]*\S"
+    r"|SUMMARY:[ \t]*libFuzzer:(?![ \t]*(?i:timeout\b))[ \t]*\S"
+    r"|(?:Address|UndefinedBehavior|Thread|Memory|Leak|HWAddress)Sanitizer(?::|[ \t]+CHECK failed\b)"
+    r"|runtime error:|DEADLYSIGNAL|\bSIGSEGV\b|\bSIGABRT\b"
+    r"|Assertion .* failed|Check failed"
+    r"|(?:(?:^|[\r\n])[ \t]*|:[ \t]+)`(?=[ \t]*[^`\s])[^`\r\n]+`[ \t]+check failed\b"
+    r"|(?:^|\s|[/\\])(?:src|test)[/\\][^\s:]{1,256}\.(?:cpp|cc|cxx|c|h|hpp|hh):\d+[ \t]+\S[^\r\n]{0,1023}:[ \t]+unreachable\."
+    r"|stack-overflow|heap-use-after-free|heap-buffer-overflow)"
 )
 _LIBFUZZER_DONE_RE = re.compile(r"Done\s+(\d+)\s+runs")
 _LIBFUZZER_STAT_RE = re.compile(r"stat::number_of_executed_units:\s*(\d+)")

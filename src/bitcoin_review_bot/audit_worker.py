@@ -35,8 +35,11 @@ _MAX_TRANSIENT_POLL_BACKOFF_S = 30.0
 _POLL_ERROR_LOG_INTERVAL_S = 60.0
 MAX_REPRO_SINGLE_RUN_TIMEOUT_S = 300.0
 _LEGACY_CRASH_TAIL_RE = re.compile(
-    r"(?:AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer|MemorySanitizer|HWAddressSanitizer|"
-    r"ERROR:\s*libFuzzer:|SEGV on unknown address|DEADLYSIGNAL|runtime error:|"
+    r"(?:(?:Address|UndefinedBehavior|Thread|Memory|Leak|HWAddress)Sanitizer(?::|[ \t]+CHECK failed\b)|"
+    r"(?:ERROR|SUMMARY):[ \t]*libFuzzer:(?![ \t]*timeout\b)[ \t]*\S|"
+    r"(?:(?:^|[\r\n])[ \t]*|:[ \t]+)`(?=[ \t]*[^`\s])[^`\r\n]+`[ \t]+check failed\b|"
+    r"(?:^|\s|[/\\])(?:src|test)[/\\][^\s:]{1,256}\.(?:cpp|cc|cxx|c|h|hpp|hh):\d+[ \t]+\S[^\r\n]{0,1023}:[ \t]+unreachable\.|"
+    r"SEGV on unknown address|DEADLYSIGNAL|runtime error:|"
     r"Invalid (?:read|write) of size|Use of uninitialised value)",
     re.IGNORECASE,
 )

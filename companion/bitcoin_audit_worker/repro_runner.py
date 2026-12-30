@@ -215,23 +215,22 @@ _FUZZ_BUILDER_BANNED_NAMES = frozenset(
 )
 
 _CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"AddressSanitizer"),
-    re.compile(r"UndefinedBehaviorSanitizer"),
-    re.compile(r"ThreadSanitizer"),
-    re.compile(r"MemorySanitizer"),
-    re.compile(r"LeakSanitizer"),
+    re.compile(r"AddressSanitizer(?::|[ \t]+CHECK failed\b)"),
+    re.compile(r"UndefinedBehaviorSanitizer(?::|[ \t]+CHECK failed\b)"),
+    re.compile(r"ThreadSanitizer(?::|[ \t]+CHECK failed\b)"),
+    re.compile(r"MemorySanitizer(?::|[ \t]+CHECK failed\b)"),
+    re.compile(r"LeakSanitizer(?::|[ \t]+CHECK failed\b)"),
+    re.compile(r"HWAddressSanitizer(?::|[ \t]+CHECK failed\b)"),
     re.compile(r"runtime error:"),
-    re.compile(r"\bSIGSEGV\b"),
-    re.compile(r"\bSIGABRT\b"),
-    re.compile(r"\bSIGBUS\b"),
-    re.compile(r"\bSIGFPE\b"),
-    re.compile(r"\bSIGILL\b"),
-    re.compile(r"\bSIGTRAP\b"),
-    re.compile(r"\bSIGSYS\b"),
     re.compile(r"DEADLYSIGNAL"),
     re.compile(r"SEGV on unknown address"),
     re.compile(r"Assertion .* failed"),
     re.compile(r"Check failed"),
+    re.compile(r"(?:(?:^|[\r\n])[ \t]*|:[ \t]+)`(?=[ \t]*[^`\s])[^`\r\n]+`[ \t]+check failed\b"),
+    re.compile(
+        r"(?:^|\s|[/\\])(?:src|test)[/\\][^\s:]{1,256}\.(?:cpp|cc|cxx|c|h|hpp|hh):\d+[ \t]+"
+        r"\S[^\r\n]{0,1023}:[ \t]+unreachable\."
+    ),
     re.compile(r"Fatal internal error", re.IGNORECASE),
     re.compile(r"Internal bug detected", re.IGNORECASE),
     re.compile(r"std::terminate"),
@@ -260,7 +259,13 @@ _CRASH_SIGNATURE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r'stack overflow|data misalignment|array bounds exceeded)\b',
         re.IGNORECASE,
     ),
-    re.compile(r"Process terminated by signal"),
+)
+
+_CRASH_SIGNATURE_FALLBACK_TIERS: tuple[tuple[re.Pattern[str], ...], ...] = (
+    (re.compile(r"(?:==\d+==[ \t]*)?ERROR:[ \t]*libFuzzer:(?![ \t]*(?i:timeout\b))[ \t]*\S"),),
+    (re.compile(r"SUMMARY:[ \t]*libFuzzer:(?![ \t]*(?i:timeout\b))[ \t]*\S"),),
+    (re.compile(r"Process terminated by signal"),),
+    (re.compile(r"\b(?:SIGSEGV|SIGABRT|SIGBUS|SIGFPE|SIGILL|SIGTRAP|SIGSYS)\b"),),
 )
 
 _NEW_API_PY_RE = re.compile(
@@ -1305,10 +1310,12 @@ def _inject_boost_test_case(
 def _extract_crash_signature(text: str) -> str:
     if not text:
         return ""
-    for line in text.splitlines():
-        for pat in _CRASH_SIGNATURE_PATTERNS:
-            if pat.search(line):
-                return line.strip()[:300]
+    lines = text.splitlines()
+    for patterns in (_CRASH_SIGNATURE_PATTERNS, *_CRASH_SIGNATURE_FALLBACK_TIERS):
+        for line in lines:
+            for pat in patterns:
+                if pat.search(line):
+                    return line.strip()[:300]
     return ""
 
 

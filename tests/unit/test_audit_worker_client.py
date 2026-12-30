@@ -3085,6 +3085,59 @@ class AuditWorkerClientTests(unittest.TestCase):
             self.assertEqual(res_nr.mutation_untested, 0)
             self.assertFalse(res_nr.mutation_aborted)
 
+    def test_has_real_fuzz_or_valgrind_failure_legacy_tail_regex(self) -> None:
+        from bitcoin_review_bot.audit_worker import _has_real_fuzz_or_valgrind_failure
+
+        legacy_timed_out_suite = {"timed_out": True}
+
+        # Real crash signatures in legacy timed-out items (without per-item timed_out key) -> True
+        crash_tails = (
+            "NOTE: Combine libFuzzer with AddressSanitizer or similar.\nSUMMARY: libFuzzer: deadly signal\n",
+            "==123== ERROR: libFuzzer: out-of-memory (used: 2049Mb; limit: 2048Mb)",
+            "==1==ERROR: LeakSanitizer: detected memory leaks",
+            "==1==AddressSanitizer CHECK failed: /src/asan.cpp:12",
+            "==1==ERROR: HWAddressSanitizer: tag-mismatch",
+            (
+                "/data/worktrees/dynamic/src/test/fuzz/txdownloadman.cpp:455 "
+                "void txdownloadman_impl_fuzz_target(FuzzBufferType): `have_tx` check failed."
+            ),
+            "progress\r`have_tx` check failed.",
+            "/data/worktrees/dynamic/src/net_processing.cpp:3465 void Foo(): unreachable.",
+        )
+        for tail in crash_tails:
+            with self.subTest(crash_tail=tail):
+                self.assertTrue(
+                    _has_real_fuzz_or_valgrind_failure(
+                        legacy_timed_out_suite,
+                        [{"ok": False, "failure_tail": tail}],
+                    )
+                )
+
+        # Advisory-only prose, libFuzzer timeouts, and non-crash lines -> False
+        benign_tails = (
+            "NOTE: libFuzzer has rudimentary signal handlers.\n"
+            "      Combine libFuzzer with AddressSanitizer or similar for better crash reports.",
+            "==12345==LeakSanitizer has encountered a fatal error.",
+            "==123== ERROR: libFuzzer: timeout after 60 seconds",
+            "==123== ERROR: libFuzzer:   TIMEOUT after 60 seconds",
+            "==123== ERROR: libFuzzer: ",
+            "SUMMARY: libFuzzer: timeout",
+            "SUMMARY: libFuzzer:   timeout",
+            "SUMMARY: libFuzzer: ",
+            "the `foo` check failed earlier",
+            "src/net_processing.cpp:42 fn(): `   ` check failed.",
+            "src/net_processing.cpp:42     : unreachable.",
+            "Compiling src/net_processing.cpp:3465\nwarning: something: unreachable.",
+        )
+        for tail in benign_tails:
+            with self.subTest(benign_tail=tail):
+                self.assertFalse(
+                    _has_real_fuzz_or_valgrind_failure(
+                        legacy_timed_out_suite,
+                        [{"ok": False, "failure_tail": tail}],
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3720,6 +3720,58 @@ class TestFuzzDeepRunner(unittest.TestCase):
             self.assertLessEqual(rec_tight["per_target_profdata"][0], 20.0)
             self.assertLessEqual(rec_tight["merged_cov"][0], 20.0)
 
+    def test_eval_crash_marker_regex_tightened_and_bitcoin_core_aborts(self) -> None:
+        from bitcoin_audit_worker.fuzz_deep_runner import _EVAL_CRASH_MARKER_RE
+
+        should_match = (
+            "==123== ERROR: libFuzzer: deadly signal",
+            "==123==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1",
+            "SUMMARY: libFuzzer: deadly signal",
+            "SUMMARY: libFuzzer: out-of-memory",
+            "==1==AddressSanitizer CHECK failed: /src/asan_allocator.cpp:123",
+            "==1==ERROR: LeakSanitizer: detected memory leaks",
+            "==1==ERROR: HWAddressSanitizer: tag-mismatch",
+            (
+                "/data/worktrees/dynamic/src/test/fuzz/txdownloadman.cpp:455 "
+                "void txdownloadman_impl_fuzz_target(FuzzBufferType): "
+                "`txdownload_impl.m_orphanage->HaveTx(h)` check failed."
+            ),
+            "INFO: seed\n`x > 0` check failed.\n",
+            "progress\r`x > 0` check failed.",
+            "/data/worktrees/dynamic/src/net_processing.cpp:3465 void Foo(): unreachable.",
+            "INFO: seed\nsrc/net_processing.cpp:3465 void Foo(): unreachable.\n",
+        )
+        for sample in should_match:
+            with self.subTest(match=sample):
+                self.assertIsNotNone(_EVAL_CRASH_MARKER_RE.search(sample))
+
+        should_not_match = (
+            "Combine libFuzzer with AddressSanitizer or similar for better crash reports.",
+            "==12345==LeakSanitizer has encountered a fatal error.",
+            "==123== ERROR: libFuzzer: timeout after 60 seconds",
+            "==123== ERROR: libFuzzer:   TIMEOUT after 60 seconds",
+            "==123== ERROR: libFuzzer: ",
+            "==123== ERROR: libFuzzer:\n",
+            "==123== ERROR: libFuzzer:   \r\nSUMMARY: libFuzzer: timeout\n",
+            "==123== ERROR: libFuzzer:\x0btimeout",
+            "==123== ERROR: libFuzzer:\x0ctimeout",
+            "==123== ERROR: ",
+            "==123==ERROR: ",
+            "SUMMARY: libFuzzer: timeout",
+            "SUMMARY: libFuzzer:   timeout",
+            "SUMMARY: libFuzzer: TIMEOUT",
+            "SUMMARY: libFuzzer: ",
+            'error: in "suite/case": check false has failed',
+            "2026-12-30T00:00:00Z TestFramework (ERROR): Assertion failed",
+            "the `foo` check failed earlier",
+            "src/net_processing.cpp:42 fn(): `   ` check failed.",
+            "src/net_processing.cpp:42     : unreachable.",
+            "Compiling src/net_processing.cpp:3465\nwarning: something: unreachable.",
+        )
+        for sample in should_not_match:
+            with self.subTest(no_match=sample):
+                self.assertIsNone(_EVAL_CRASH_MARKER_RE.search(sample))
+
 
 if __name__ == "__main__":
     unittest.main()

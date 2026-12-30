@@ -2349,7 +2349,9 @@ def persist_private_repro_bundle(
             if item["repro_command"]:
                 md_lines.append(f"- **Command:** `{item['repro_command']}`")
             if item["crash_signature"]:
-                md_lines.append(f"- **Crash Signature:** `{item['crash_signature']}`")
+                md_lines.append(
+                    f"- **Crash Signature:** {_wrap_inline_code_safe(item['crash_signature'])}"
+                )
             if item["security_reason"]:
                 md_lines.append(f"- **Security Reason:** {item['security_reason']}")
             if item["head_summary"]:
