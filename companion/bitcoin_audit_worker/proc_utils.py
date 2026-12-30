@@ -24,6 +24,7 @@ MAX_TAIL_BYTES = 8_192
 DEFAULT_MAX_CAPTURE_BYTES = 512 * 1024
 DEFAULT_CHILD_OOM_SCORE_ADJ = 900
 DEFAULT_TEST_MAX_FILE_SIZE_MB = 512
+DEFAULT_MUTATION_MAX_VMEM_MB = 4096
 DEFAULT_CCACHE_SLOPPINESS = "include_file_mtime,include_file_ctime,time_macros"
 DEFAULT_ACTIVE_OOM_WAIT_S = 300.0
 OOM_GUARD_RETURN_CODE = -9
@@ -64,6 +65,23 @@ _ACTIVE_MIN_HOST_FREE_RAM_GB: float = 12.0
 
 _ACTIVE_PIDS_LOCK = threading.Lock()
 _ACTIVE_CHILD_PIDS: set[int] = set()
+
+_OOM_GUARD_HOOK_LOCK = threading.Lock()
+_OOM_GUARD_HOOK: Callable[[str], None] | None = None
+
+
+def set_oom_guard_hook(
+    cb: Callable[[str], None] | None,
+) -> Callable[[str], None] | None:
+    """Register a best-effort callback invoked immediately before OOM-GUARD kills a process group.
+
+    Returns the previously registered callback so callers can safely restore it in ``finally``.
+    """
+    global _OOM_GUARD_HOOK
+    with _OOM_GUARD_HOOK_LOCK:
+        prev = _OOM_GUARD_HOOK
+        _OOM_GUARD_HOOK = cb
+        return prev
 
 
 def scrub_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -570,6 +588,36 @@ def _wrap_max_file_size(
     ]
 
 
+def _wrap_max_vmem(
+    cmd: Sequence[str],
+    max_vmem_mb: int,
+    *,
+    malloc_arena_max: int = 2,
+) -> list[str]:
+    """Cap per-process virtual address space via POSIX sh `ulimit -v` (KiB) + MALLOC_ARENA_MAX."""
+    if os.name == "nt":
+        return list(cmd)
+    mb = int(max_vmem_mb)
+    if mb <= 0:
+        return list(cmd)
+    sh_bin = shutil.which("sh")
+    if not sh_bin:
+        return list(cmd)
+    kib = mb * 1024
+    arena_part = (
+        f"export MALLOC_ARENA_MAX={int(malloc_arena_max)}; "
+        if int(malloc_arena_max) > 0
+        else ""
+    )
+    return [
+        sh_bin,
+        "-c",
+        f'ulimit -v {kib} 2>/dev/null || true; {arena_part}exec "$@"',
+        "vmem-guard",
+        *cmd,
+    ]
+
+
 def _wrap_oom_score_adj(
     cmd: Sequence[str],
     score: int = DEFAULT_CHILD_OOM_SCORE_ADJ,
@@ -625,6 +673,7 @@ def _run_subprocess(
     min_host_free_ram_gb: float | None = None,
     oom_score_adj: int | None = DEFAULT_CHILD_OOM_SCORE_ADJ,
     max_file_size_mb: int | None = None,
+    max_vmem_mb: int | None = None,
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
     poll_interval_s: float | None = None,
     read_host_memory_fn: Callable[[], tuple[float, float] | None] | None = None,
@@ -633,6 +682,7 @@ def _run_subprocess(
     wrap_low_priority_fn: Callable[[Sequence[str]], list[str]] | None = None,
     wrap_oom_score_adj_fn: Callable[[Sequence[str], int], list[str]] | None = None,
     wrap_max_file_size_fn: Callable[[Sequence[str], int], list[str]] | None = None,
+    wrap_max_vmem_fn: Callable[[Sequence[str], int], list[str]] | None = None,
 ) -> tuple[int, str, bool, float]:
     """Run a subprocess with scrubbed env, pre-wrap binary check, bounded stdout, and RAM watchdog."""
     if not cmd:
@@ -644,6 +694,7 @@ def _run_subprocess(
     low_prio = wrap_low_priority_fn or _wrap_low_priority
     oom_wrap = wrap_oom_score_adj_fn or _wrap_oom_score_adj
     fsize_wrap = wrap_max_file_size_fn or _wrap_max_file_size
+    vmem_wrap = wrap_max_vmem_fn or _wrap_max_vmem
     killer = kill_fn or _kill_process_group
     host_mem_fn = read_host_memory_fn or read_host_memory_mb
     ram_guard_fn = check_ram_guard_fn or check_ram_guard
@@ -652,6 +703,8 @@ def _run_subprocess(
     actual_cmd = low_prio(cmd) if low_priority else list(cmd)
     if max_file_size_mb is not None and int(max_file_size_mb) > 0:
         actual_cmd = fsize_wrap(actual_cmd, int(max_file_size_mb))
+    if max_vmem_mb is not None and int(max_vmem_mb) > 0:
+        actual_cmd = vmem_wrap(actual_cmd, int(max_vmem_mb))
     if oom_score_adj is not None:
         actual_cmd = oom_wrap(actual_cmd, oom_score_adj)
 
@@ -699,6 +752,13 @@ def _run_subprocess(
                         if not oom_reason_box:
                             oom_reason_box.append(reason)
                     logger.warning("%s", reason)
+                    with _OOM_GUARD_HOOK_LOCK:
+                        oom_hook = _OOM_GUARD_HOOK
+                    if oom_hook is not None:
+                        try:
+                            oom_hook(reason)
+                        except Exception:
+                            pass
                     killer(proc, force=True)
                     return
 
@@ -848,6 +908,7 @@ __all__ = [
     "DEFAULT_ACTIVE_OOM_WAIT_S",
     "DEFAULT_CHILD_OOM_SCORE_ADJ",
     "DEFAULT_MAX_CAPTURE_BYTES",
+    "DEFAULT_MUTATION_MAX_VMEM_MB",
     "DEFAULT_TEST_MAX_FILE_SIZE_MB",
     "MAX_TAIL_BYTES",
     "OOM_GUARD_RETURN_CODE",
@@ -861,6 +922,7 @@ __all__ = [
     "_tail_utf8",
     "_wrap_low_priority",
     "_wrap_max_file_size",
+    "_wrap_max_vmem",
     "_wrap_oom_score_adj",
     "call_with_supported_kwargs",
     "check_ram_guard",
@@ -874,6 +936,7 @@ __all__ = [
     "read_process_groups_rss_mb",
     "register_active_child_pid",
     "scrub_subprocess_env",
+    "set_oom_guard_hook",
     "short_job_tmp_dir",
     "step_down_build_jobs",
     "strip_boost_disabled_lines",

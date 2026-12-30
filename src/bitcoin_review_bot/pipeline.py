@@ -2602,8 +2602,20 @@ def run_review_pipeline(
             summary_parts.append(f"*Dynamic verification: {dyn_res.summary_line}*")
         if dyn_res.ran:
             deep_bits: list[str] = []
-            if dyn_res.mutation_markdown or dyn_res.survivors_count > 0:
-                deep_bits.append(f"{dyn_res.survivors_count} surviving mutant(s)")
+            if (
+                dyn_res.mutation_markdown
+                or dyn_res.survivors_count > 0
+                or dyn_res.mutation_untested > 0
+                or dyn_res.mutation_aborted
+            ):
+                mut_bit = f"{dyn_res.survivors_count} surviving mutant(s)"
+                if dyn_res.mutation_untested > 0 and dyn_res.mutation_aborted:
+                    mut_bit += f" (incomplete: {dyn_res.mutation_untested} untested, aborted)"
+                elif dyn_res.mutation_untested > 0:
+                    mut_bit += f" (incomplete: {dyn_res.mutation_untested} untested)"
+                elif dyn_res.mutation_aborted:
+                    mut_bit += " (aborted)"
+                deep_bits.append(mut_bit)
             if dyn_res.coverage_markdown or dyn_res.uncovered_lines_count > 0:
                 deep_bits.append(f"{dyn_res.uncovered_lines_count} uncovered changed line(s)")
             if deep_bits:

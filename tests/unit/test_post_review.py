@@ -2216,6 +2216,117 @@ class PostReviewTests(unittest.TestCase):
                 flags_partial,
             )
 
+    def test_aborted_and_incomplete_mutation_hygiene_metrics_and_counters(self) -> None:
+        clean_body = "> **Risk:** Low | **Triage:** `routine`\n\n## Summary\nLooks good.\n\nTriage: routine\n"
+
+        # 1. Incomplete mutation run (6 untested, aborted, 0 survivors) raises explicit hygiene finding
+        dyn_incomplete = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            elapsed_s=61.2,
+            survivors_count=0,
+            mutation_untested=6,
+            mutation_aborted=True,
+        )
+        flags_inc = run_deterministic_review_checks(clean_body, dynamic_result=dyn_incomplete)
+        self.assertEqual(
+            flags_inc,
+            ["Mutation testing aborted/incomplete (6 mutant(s) untested)."],
+        )
+
+        # 2. Aborted with 0 untested (e.g. baseline build OOM or timeout before evaluation) raises explicit finding
+        dyn_aborted_zero = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            survivors_count=0,
+            mutation_untested=0,
+            mutation_aborted=True,
+        )
+        flags_ab0 = run_deterministic_review_checks(clean_body, dynamic_result=dyn_aborted_zero)
+        self.assertEqual(flags_ab0, ["Mutation testing aborted before completion."])
+
+        # 3. Clean mutation run emits no mutation hygiene finding
+        dyn_clean = DynamicVerificationResult(
+            ok=True,
+            ran=True,
+            all_passed=True,
+            survivors_count=0,
+            mutation_untested=0,
+            mutation_aborted=False,
+        )
+        self.assertEqual(run_deterministic_review_checks(clean_body, dynamic_result=dyn_clean), [])
+
+        # 4. _extract_run_metrics exposes mutation_untested and mutation_aborted
+        pipe_res = PipelineResult(
+            pr_number=161,
+            final_markdown=clean_body,
+            help_wanted=False,
+            degraded=False,
+            audit_a=StageResult(
+                stage_name="Audit A",
+                backend_name="deepseek_api",
+                model="deepseek-reasoner",
+                body="A",
+                usage=TokenUsage(),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            audit_b=StageResult(
+                stage_name="Audit B",
+                backend_name="agy_cli",
+                model="gemini",
+                body="B",
+                usage=TokenUsage(),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            judge=StageResult(
+                stage_name="Judge",
+                backend_name="agy_cli",
+                model="gemini",
+                body=clean_body,
+                usage=TokenUsage(),
+                elapsed_s=1.0,
+                rounds_used=1,
+                help_wanted=False,
+                ok=True,
+            ),
+            dynamic_result=dyn_incomplete,
+        )
+        metrics = _extract_run_metrics(pipe_res)
+        self.assertEqual(metrics["dynamic"]["mutation_untested"], 6)
+        self.assertTrue(metrics["dynamic"]["mutation_aborted"])
+
+        # Missing dynamic_result defaults mutation_untested=0 and mutation_aborted=False
+        pipe_res_no_dyn = PipelineResult(
+            pr_number=161,
+            final_markdown=clean_body,
+            help_wanted=False,
+            degraded=False,
+            audit_a=pipe_res.audit_a,
+            audit_b=pipe_res.audit_b,
+            judge=pipe_res.judge,
+            dynamic_result=None,
+        )
+        metrics_no_dyn = _extract_run_metrics(pipe_res_no_dyn)
+        self.assertEqual(metrics_no_dyn["dynamic"]["mutation_untested"], 0)
+        self.assertFalse(metrics_no_dyn["dynamic"]["mutation_aborted"])
+
+        # 5. build_post_review_user_content Dynamic counters includes mutation_untested & mutation_aborted
+        user_xml = build_post_review_user_content(
+            clean_body,
+            pipeline_result=None,
+            dynamic_result=dyn_incomplete,
+        )
+        self.assertIn("mutation_untested=6", user_xml)
+        self.assertIn("mutation_aborted=True", user_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

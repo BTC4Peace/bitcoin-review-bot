@@ -4853,6 +4853,164 @@ class PipelineTests(unittest.TestCase):
             )
             self.assertNotIn("9f8e7d6c5b4a", res.final_markdown)
 
+    def test_deep_assurance_footer_surfaces_incomplete_and_aborted_mutation_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            base_sha = _init_git_repo(clone_dir, {"src/bitcoin-cli.cpp": "int f() { return 1; }\n"}, "init")
+            (clone_dir / "src" / "bitcoin-cli.cpp").write_text("int f() { return 2; }\n", encoding="utf-8")
+            run_git(["add", "."], cwd=clone_dir)
+            run_git(["commit", "-m", "cli tweak"], cwd=clone_dir)
+            head_sha = run_git(["rev-parse", "HEAD"], cwd=clone_dir).stdout.strip()
+
+            pr = PullRequestInfo(
+                number=161,
+                title="cli: tweak formatting",
+                url="https://github.com/bitcoin-v/bitcoin/pull/161",
+                base_ref="master",
+                head_ref="cli-tweak",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                is_cross_repository=False,
+            )
+
+            class _StubDynWorker:
+                def __init__(self, dyn: DynamicVerificationResult) -> None:
+                    self._dyn = dyn
+
+                def check_health(self) -> PreflightResult:
+                    return PreflightResult("audit_worker", True, summary="ready (10 bugs)")
+
+                def analyze(self, *_args, **_kwargs) -> WorkerAnalysisResult:
+                    return WorkerAnalysisResult(
+                        ok=True,
+                        has_prod_cpp_changes=True,
+                        changed_prod_functions_count=1,
+                        analysis_complete=True,
+                    )
+
+                def run_dynamic_job(self, *_args, **_kwargs) -> DynamicVerificationResult:
+                    return self._dyn
+
+            cfg = _make_cfg(
+                clone_dir,
+                work_dir,
+                audit_worker=AuditWorkerConfig(url="http://127.0.0.1:8787", dynamic_enabled=True),
+            )
+
+            cases = [
+                (
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=True,
+                        build_ok=True,
+                        summary_line="ctest 10/10 in 12.0s",
+                        mutation_markdown="Summary: score=100.0%; total=1; killed=1; survived=0; untested=6; oom_guarded=true\nError: [OOM-GUARD]",
+                        survivors_count=0,
+                        mutation_untested=6,
+                        mutation_aborted=True,
+                    ),
+                    "*Deep assurance: 0 surviving mutant(s) (incomplete: 6 untested, aborted).*",
+                ),
+                (
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=True,
+                        build_ok=True,
+                        summary_line="ctest 10/10 in 12.0s",
+                        survivors_count=0,
+                        mutation_untested=3,
+                        mutation_aborted=False,
+                    ),
+                    "*Deep assurance: 0 surviving mutant(s) (incomplete: 3 untested).*",
+                ),
+                (
+                    DynamicVerificationResult(
+                        ok=True,
+                        ran=True,
+                        all_passed=True,
+                        build_ok=True,
+                        summary_line="ctest 10/10 in 12.0s",
+                        survivors_count=0,
+                        mutation_untested=0,
+                        mutation_aborted=True,
+                    ),
+                    "*Deep assurance: 0 surviving mutant(s) (aborted).*",
+                ),
+            ]
+            for dyn_case, expected_footer in cases:
+                res = run_review_pipeline(
+                    cfg,
+                    pr,
+                    backend_overrides={
+                        "deepseek_api": _StubBackend(
+                            "deepseek_api",
+                            [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")],
+                        ),
+                        "agy_cli": _StubBackend(
+                            "agy_cli",
+                            [
+                                _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                                _stage_ok(
+                                    "Judge",
+                                    "agy_cli",
+                                    "> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine",
+                                ),
+                            ],
+                        ),
+                    },
+                    sync_clone=False,
+                    worker_client=_StubDynWorker(dyn_case),  # type: ignore[arg-type]
+                    allow_dynamic=True,
+                )
+                self.assertTrue(res.ok)
+                self.assertIn(expected_footer, res.final_markdown)
+                self.assertNotIn("*Deep assurance: 0 surviving mutant(s).*", res.final_markdown)
+
+            # When dynamic ran without mutation_test (empty mutation_markdown, 0 survivors/untested, not aborted),
+            # Deep assurance footer must NOT appear at all.
+            dyn_no_mut = DynamicVerificationResult(
+                ok=True,
+                ran=True,
+                all_passed=True,
+                build_ok=True,
+                summary_line="ctest 10/10 in 12.0s",
+                mutation_markdown="",
+                survivors_count=0,
+                mutation_untested=0,
+                mutation_aborted=False,
+            )
+            res_no_mut = run_review_pipeline(
+                cfg,
+                pr,
+                backend_overrides={
+                    "deepseek_api": _StubBackend(
+                        "deepseek_api",
+                        [_stage_ok("Audit A", "deepseek_api", "A\nTriage: routine")],
+                    ),
+                    "agy_cli": _StubBackend(
+                        "agy_cli",
+                        [
+                            _stage_ok("Audit B", "agy_cli", "B\nTriage: routine"),
+                            _stage_ok(
+                                "Judge",
+                                "agy_cli",
+                                "> **Risk:** Low | **Triage:** `routine`\n\nTriage: routine",
+                            ),
+                        ],
+                    ),
+                },
+                sync_clone=False,
+                worker_client=_StubDynWorker(dyn_no_mut),  # type: ignore[arg-type]
+                allow_dynamic=True,
+            )
+            self.assertTrue(res_no_mut.ok)
+            self.assertNotIn("*Deep assurance:", res_no_mut.final_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

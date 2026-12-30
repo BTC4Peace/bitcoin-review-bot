@@ -9014,6 +9014,202 @@ class TestDynamicJobManagerAndServer(unittest.TestCase):
             self.assertEqual(calls_trunc["valgrind"], 1)
             self.assertEqual(calls_trunc["mutation"], 1)
 
+    def test_run_job_oom_guard_telemetry_hook_restore_and_partial_mutation_logging(self) -> None:
+        from bitcoin_audit_worker import alt_macro_probe, dynamic_runner, proc_utils
+        from bitcoin_audit_worker.log_buffer import WorkerLogRingBuffer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                mutation_enabled=True,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+            log_buf = WorkerLogRingBuffer()
+            runner = DynamicRunner(cfg, gm, log_buffer=log_buf)
+
+            # 1. Verify dynamic_runner._run_subprocess forwards max_vmem_mb to proc_utils._run_subprocess
+            with mock.patch.object(
+                proc_utils,
+                "_run_subprocess",
+                return_value=(0, "ok", False, 0.01),
+            ) as m_pu_run:
+                dynamic_runner._run_subprocess(
+                    ["echo", "hi"],
+                    cwd=root,
+                    max_vmem_mb=3072,
+                )
+            self.assertEqual(m_pu_run.call_args.kwargs["max_vmem_mb"], 3072)
+
+            # 2. Verify run_job registers OOM-GUARD telemetry hook, records low-water sample,
+            #    logs untested=6/7 + OOM-GUARD on partial mutation_test without failing all_passed,
+            #    and restores prior hook in finally.
+            sentinel_calls: list[str] = []
+
+            def prior_hook(reason: str) -> None:
+                sentinel_calls.append(reason)
+
+            low_water_snap = {
+                "cpu_temp_c": 70.0,
+                "cpu_sensor": "coretemp",
+                "nvme_temp_c": 40.0,
+                "sys_max_temp_c": 70.0,
+                "sensors": {"coretemp": 70.0},
+                "load_1m": 3.5,
+                "load_5m": 2.0,
+                "mem_total_mb": 12288.0,
+                "mem_avail_mb": 1479.0,
+            }
+            normal_snap = dict(low_water_snap, mem_avail_mb=8192.0)
+            use_low_water = {"active": False}
+
+            def fake_snapshot():
+                return dict(low_water_snap if use_low_water["active"] else normal_snap)
+
+            def fake_mut_oom(*_args, **_kwargs):
+                # Simulate _ram_watchdog invoking the registered OOM-GUARD hook right before SIGKILL
+                use_low_water["active"] = True
+                try:
+                    with proc_utils._OOM_GUARD_HOOK_LOCK:
+                        active_hook = proc_utils._OOM_GUARD_HOOK
+                    self.assertIsNotNone(active_hook)
+                    assert active_hook is not None
+                    active_hook(
+                        "[OOM-GUARD] Terminated subprocess group (pgid=12345): "
+                        "host_avail=1479MB dropped below reserve=2048MB (child_rss=8512MB, total=12288MB)"
+                    )
+                finally:
+                    use_low_water["active"] = False
+                return (
+                    {
+                        "ran": True,
+                        "ok": False,
+                        "timed_out": False,
+                        "oom_guarded": True,
+                        "elapsed_s": 12.3,
+                        "total_mutants": 1,
+                        "killed": 1,
+                        "killed_by_unit": 0,
+                        "killed_by_functional": 1,
+                        "survived": 0,
+                        "timeout": 0,
+                        "unviable": 0,
+                        "untested": 6,
+                        "mutation_score": 1.0,
+                        "coverage_guided": False,
+                        "survivors": [],
+                        "functional_only_kills": [],
+                        "stage2_tested": 0,
+                        "stage2_untested": 0,
+                        "stage2_timed_out": False,
+                        "error": "bcore-mutation analyze exited -9 (run_id=1): [OOM-GUARD] host_avail=1479MB dropped below reserve=2048MB",
+                    },
+                    False,
+                )
+
+            prev = proc_utils.set_oom_guard_hook(prior_hook)
+            try:
+                with (
+                    _sandbox_safe_file_transport(upstream, pr_sha),
+                    mock.patch("bitcoin_audit_worker.telemetry.read_system_snapshot", side_effect=fake_snapshot),
+                    mock.patch.object(
+                        runner,
+                        "_run_primary_build",
+                        return_value=(
+                            {
+                                "ran": True,
+                                "ok": True,
+                                "oom_guarded": False,
+                                "skipped_no_cpp_changes": False,
+                                "sanitizers": cfg.sanitizers,
+                                "targets": ["all"],
+                                "elapsed_s": 1.0,
+                                "ccache_hit_rate": "95%",
+                                "diff_warnings": [],
+                                "alt_macro_probes": alt_macro_probe.default_alt_macro_probes_result(),
+                                "error_tail": "",
+                            },
+                            False,
+                        ),
+                    ),
+                    mock.patch(
+                        "bitcoin_audit_worker.alt_macro_probe.run_alt_macro_probes",
+                        return_value=alt_macro_probe.default_alt_macro_probes_result(),
+                    ),
+                    mock.patch("bitcoin_audit_worker.mutation_runner.run_mutation_test", side_effect=fake_mut_oom),
+                    self.assertLogs("bitcoin_audit_worker.dynamic", level="INFO") as cm,
+                ):
+                    res = runner.run_job(
+                        job_id="oomhook01",
+                        repo_url=upstream.as_uri(),
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        has_prod_cpp_changes=True,
+                        suites=("mutation_test",),
+                        changed_files=["src/validation.cpp"],
+                    )
+
+                # Hook restored to prior_hook after run_job returns
+                with proc_utils._OOM_GUARD_HOOK_LOCK:
+                    self.assertIs(proc_utils._OOM_GUARD_HOOK, prior_hook)
+                self.assertEqual(sentinel_calls, [])
+
+                # Telemetry captured the 1479 MB low-water mark and preserved diagnostic target
+                self.assertEqual(res["telemetry"]["min_mem_avail_mb"], 1479.0)
+                self.assertIn("oom_guard", res["telemetry"].get("by_phase", {}))
+                tel_lines = [
+                    json.loads(ln)
+                    for ln in runner.telemetry.jsonl_path.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                oom_events = [rec for rec in tel_lines if rec.get("event") == "oom_guard"]
+                self.assertEqual(len(oom_events), 1)
+                self.assertIn("host_avail=1479MB dropped below reserve=2048MB", oom_events[0]["target"])
+                self.assertIn("child_rss=8512MB", oom_events[0]["target"])
+
+                # Advisory suite: all_passed stays True, while log & suite payload report OOM-GUARD + untested=6/7
+                self.assertTrue(res["all_passed"])
+                self.assertFalse(res["suites"]["mutation_test"]["ok"])
+                self.assertTrue(res["suites"]["mutation_test"]["oom_guarded"])
+                self.assertEqual(res["suites"]["mutation_test"]["untested"], 6)
+                joined_logs = "\n".join(cm.output)
+                self.assertIn(
+                    "mutation_test -> OOM-GUARD (killed=1/1 survived=0 untested=6/7 timeout=0 unviable=0",
+                    joined_logs,
+                )
+
+                # DynamicJobManager extracts [OOM-GUARD] detail & includes untested in summary
+                oom_detail = DynamicJobManager._extract_oom_guard_detail(res)
+                self.assertIn("mutation_test:", oom_detail)
+                self.assertIn("[OOM-GUARD]", oom_detail)
+                dm = DynamicJobManager(cfg, gm, runner=runner)
+                try:
+                    j_sum = dm._summarize_completed_job(res)
+                finally:
+                    dm.shutdown()
+                self.assertEqual(j_sum["suite_timings"]["mutation_test"]["untested"], 6)
+                self.assertEqual(j_sum["suite_timings"]["mutation_test"]["status"], "fail")
+
+                # 3. Hook is ALSO restored if _run_job_impl raises an unhandled exception
+                with mock.patch.object(runner, "_run_job_impl", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        runner.run_job(
+                            job_id="oomhook_exc",
+                            repo_url=upstream.as_uri(),
+                            base_sha=base_sha,
+                            head_sha=head_sha,
+                        )
+                with proc_utils._OOM_GUARD_HOOK_LOCK:
+                    self.assertIs(proc_utils._OOM_GUARD_HOOK, prior_hook)
+            finally:
+                proc_utils.set_oom_guard_hook(prev)
+
 
 if __name__ == "__main__":
     unittest.main()

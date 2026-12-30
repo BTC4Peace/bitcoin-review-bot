@@ -1958,6 +1958,141 @@ class TestServerRagLogTelemetryWebhookStaticHardening(unittest.TestCase):
                 stop.set()
                 th.join(timeout=5.0)
 
+    def test_wrap_max_vmem_and_oom_guard_hook_invocation_and_isolation(self) -> None:
+        # 1. POSIX formatting with MALLOC_ARENA_MAX=2, arena=0, non-positive MB, missing sh, Windows no-op
+        with (
+            mock.patch.object(proc_utils.os, "name", "posix"),
+            mock.patch.object(proc_utils.shutil, "which", return_value="/bin/sh"),
+        ):
+            wrapped = proc_utils._wrap_max_vmem(["python3", "test_runner.py"], 4096)
+            self.assertEqual(wrapped[:2], ["/bin/sh", "-c"])
+            self.assertIn("ulimit -v 4194304 2>/dev/null || true;", wrapped[2])
+            self.assertIn("export MALLOC_ARENA_MAX=2;", wrapped[2])
+            self.assertTrue(wrapped[2].endswith('exec "$@"'))
+            self.assertEqual(wrapped[3:], ["vmem-guard", "python3", "test_runner.py"])
+
+            wrapped_no_arena = proc_utils._wrap_max_vmem(
+                ["bitcoind"],
+                2048,
+                malloc_arena_max=0,
+            )
+            self.assertIn("ulimit -v 2097152 2>/dev/null || true;", wrapped_no_arena[2])
+            self.assertNotIn("MALLOC_ARENA_MAX", wrapped_no_arena[2])
+            self.assertEqual(wrapped_no_arena[3:], ["vmem-guard", "bitcoind"])
+
+            self.assertEqual(proc_utils._wrap_max_vmem(["echo", "ok"], 0), ["echo", "ok"])
+            self.assertEqual(proc_utils._wrap_max_vmem(["echo", "ok"], -1), ["echo", "ok"])
+
+        with (
+            mock.patch.object(proc_utils.os, "name", "posix"),
+            mock.patch.object(proc_utils.shutil, "which", return_value=None),
+        ):
+            self.assertEqual(proc_utils._wrap_max_vmem(["echo", "ok"], 4096), ["echo", "ok"])
+
+        with mock.patch.object(proc_utils.os, "name", "nt"):
+            self.assertEqual(proc_utils._wrap_max_vmem(["echo", "ok"], 4096), ["echo", "ok"])
+
+        # 2. _run_subprocess forwards max_vmem_mb to wrap_max_vmem_fn only when > 0
+        with tempfile.TemporaryDirectory() as tmp:
+            vmem_calls: list[tuple[list[str], int]] = []
+
+            def spy_vmem(cmd, mb):
+                vmem_calls.append((list(cmd), int(mb)))
+                return list(cmd)
+
+            rc, _out, to, _ = proc_utils._run_subprocess(
+                [sys.executable, "-c", "print('ok')"],
+                cwd=Path(tmp),
+                low_priority=False,
+                oom_score_adj=None,
+                max_vmem_mb=3072,
+                wrap_max_vmem_fn=spy_vmem,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(to)
+            self.assertEqual(len(vmem_calls), 1)
+            self.assertEqual(vmem_calls[0][1], 3072)
+
+            vmem_calls.clear()
+            proc_utils._run_subprocess(
+                [sys.executable, "-c", "print('ok')"],
+                cwd=Path(tmp),
+                low_priority=False,
+                oom_score_adj=None,
+                max_vmem_mb=0,
+                wrap_max_vmem_fn=spy_vmem,
+            )
+            self.assertEqual(vmem_calls, [])
+
+            # 3. set_oom_guard_hook runs strictly BEFORE kill_fn and survives hook exceptions
+            events: list[str] = []
+            seen_reasons: list[str] = []
+            oom_reason = "[OOM-GUARD] Terminated subprocess group (pgid=1): host_avail=1400MB dropped below reserve=2048MB"
+
+            def fake_hook(reason: str) -> None:
+                events.append("hook")
+                seen_reasons.append(reason)
+
+            def fake_kill(proc, *, force: bool = False) -> None:
+                events.append(f"kill:{force}")
+                proc_utils._kill_process_group(proc, force=force)
+
+            prev = proc_utils.set_oom_guard_hook(fake_hook)
+            try:
+                self.assertIsNone(prev)
+                rc_oom, out_oom, to_oom, _ = proc_utils._run_subprocess(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    cwd=Path(tmp),
+                    timeout_s=10.0,
+                    low_priority=False,
+                    oom_score_adj=None,
+                    max_ram_gb=8.0,
+                    min_host_free_ram_gb=2.0,
+                    poll_interval_s=0.02,
+                    read_host_memory_fn=lambda: (12_000.0, 1_400.0),
+                    check_ram_guard_fn=lambda _pid, **_kw: (True, oom_reason),
+                    kill_fn=fake_kill,
+                )
+            finally:
+                restored = proc_utils.set_oom_guard_hook(prev)
+            self.assertIs(restored, fake_hook)
+            self.assertEqual(rc_oom, proc_utils.OOM_GUARD_RETURN_CODE)
+            self.assertFalse(to_oom)
+            self.assertIn("[OOM-GUARD]", out_oom)
+            self.assertEqual(events, ["hook", "kill:True"])
+            self.assertEqual(seen_reasons, [oom_reason])
+
+            # 4. Raising inside the OOM-GUARD hook never blocks killer(proc, force=True)
+            killed_after_boom: list[bool] = []
+
+            def exploding_hook(_reason: str) -> None:
+                raise RuntimeError("telemetry disk full")
+
+            def kill_after_boom(proc, *, force: bool = False) -> None:
+                killed_after_boom.append(force)
+                proc_utils._kill_process_group(proc, force=force)
+
+            prev2 = proc_utils.set_oom_guard_hook(exploding_hook)
+            try:
+                rc_boom, out_boom, _to_boom, _ = proc_utils._run_subprocess(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    cwd=Path(tmp),
+                    timeout_s=10.0,
+                    low_priority=False,
+                    oom_score_adj=None,
+                    max_ram_gb=8.0,
+                    min_host_free_ram_gb=2.0,
+                    poll_interval_s=0.02,
+                    read_host_memory_fn=lambda: (12_000.0, 1_400.0),
+                    check_ram_guard_fn=lambda _pid, **_kw: (True, oom_reason),
+                    kill_fn=kill_after_boom,
+                )
+            finally:
+                proc_utils.set_oom_guard_hook(prev2)
+            self.assertEqual(rc_boom, proc_utils.OOM_GUARD_RETURN_CODE)
+            self.assertIn("[OOM-GUARD]", out_boom)
+            self.assertEqual(killed_after_boom, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

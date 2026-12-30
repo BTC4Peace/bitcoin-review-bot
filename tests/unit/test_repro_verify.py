@@ -1849,6 +1849,8 @@ class ReproVerifyTests(unittest.TestCase):
             survivors_count=3,
             mutation_stage2_untested=1,
             mutation_stage2_timed_out=True,
+            mutation_untested=6,
+            mutation_aborted=True,
             uncovered_lines_count=7,
             worker_log_summary=f"line1\n[OOM-GUARD] tripped key={secret_tok}\n[WARNING] slow",
             telemetry_summary=f"min_mem_avail_mb=1800, peak_cpu_temp_c=82.5, tok={secret_tok}",
@@ -1863,6 +1865,8 @@ class ReproVerifyTests(unittest.TestCase):
             "survivors_count",
             "mutation_stage2_untested",
             "mutation_stage2_timed_out",
+            "mutation_untested",
+            "mutation_aborted",
             "uncovered_lines_count",
             "worker_log_summary",
             "telemetry_summary",
@@ -1914,6 +1918,8 @@ class ReproVerifyTests(unittest.TestCase):
             self.assertEqual(reconstructed.survivors_count, 3)
             self.assertEqual(reconstructed.mutation_stage2_untested, 1)
             self.assertTrue(reconstructed.mutation_stage2_timed_out)
+            self.assertEqual(reconstructed.mutation_untested, 6)
+            self.assertTrue(reconstructed.mutation_aborted)
             self.assertEqual(reconstructed.uncovered_lines_count, 7)
             self.assertIn("[OOM-GUARD]", reconstructed.worker_log_summary)
             self.assertIn("min_mem_avail_mb=1800", reconstructed.telemetry_summary)
@@ -1968,6 +1974,8 @@ class ReproVerifyTests(unittest.TestCase):
                 "all_passed": "false",
                 "timed_out": "false",
                 "mutation_stage2_timed_out": "false",
+                "mutation_untested": True,
+                "mutation_aborted": "true",
                 "elapsed_s": float("nan"),
                 "survivors_count": True,
                 "uncovered_lines_count": "not-an-int",
@@ -1980,10 +1988,18 @@ class ReproVerifyTests(unittest.TestCase):
         self.assertTrue(malformed.all_passed)
         self.assertFalse(malformed.timed_out)
         self.assertFalse(malformed.mutation_stage2_timed_out)
+        self.assertEqual(malformed.mutation_untested, 0)
+        self.assertFalse(malformed.mutation_aborted)
         self.assertEqual(malformed.elapsed_s, 0.0)
         self.assertEqual(malformed.survivors_count, 0)
         self.assertEqual(malformed.uncovered_lines_count, 0)
         self.assertEqual(malformed.summary_line, "")
+
+        # Legacy persisted dynamic_summary missing mutation_untested/mutation_aborted defaults cleanly
+        legacy = deserialize_dynamic_summary({"ran": True, "ok": True, "all_passed": True, "survivors_count": 1})
+        assert legacy is not None
+        self.assertEqual(legacy.mutation_untested, 0)
+        self.assertFalse(legacy.mutation_aborted)
 
     def test_active_breaker_xml_omits_clean_probes_and_verified_details_filters_dismissed_divergence(self) -> None:
         summary = ReproVerificationSummary(

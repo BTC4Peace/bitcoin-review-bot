@@ -2350,6 +2350,640 @@ class TestMutationRunner(unittest.TestCase):
                 self.assertLess(cfg_idx, build_idx)
                 self.assertLess(build_idx, analyze_idx)
 
+    def test_vmem_cap_clamping_kill_cmd_guards_and_oom_partial_run_accounting(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import _mutation_vmem_cap_mb
+        from bitcoin_audit_worker.proc_utils import OOM_GUARD_RETURN_CODE
+
+        # 1. Dynamic vmem cap clamping across host RAM sizes and degenerate inputs
+        class _Cfg:
+            def __init__(self, ram_gb):
+                self.max_worker_ram_gb = ram_gb
+
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(2)), 2048)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(4)), 2048)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(6)), 3072)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(9)), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(28)), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(0)), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(-4)), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(None)), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(float("nan"))), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(float("inf"))), 4096)
+        self.assertEqual(_mutation_vmem_cap_mb(_Cfg(True)), 4096)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "test" / "functional").mkdir(parents=True, exist_ok=True)
+            (upstream / "test" / "functional" / "interface_bitcoin_cli.py").write_text(
+                "#!/usr/bin/env python3\n",
+                encoding="utf-8",
+            )
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 1;\n}\n",
+                encoding="utf-8",
+            )
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "add cli test and validation"], cwd=upstream)
+            new_head = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            (upstream / "src" / "validation.cpp").write_text(
+                "int ConnectBlock() {\n    return 2;\n}\n",
+                encoding="utf-8",
+            )
+            real_diff = run_git(["diff", "--", "src/validation.cpp"], cwd=upstream).stdout
+            run_git(["checkout", "--", "src/validation.cpp"], cwd=upstream)
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                mutation_dir=root / "mutation",
+                max_worker_ram_gb=6,  # -> 3072 MiB = 3145728 KiB
+                mutation_mutant_timeout_s=75.0,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            # 2. All 3 kill_cmd branches (unit-suite, bare-unit, functional-kill) place
+            #    ulimit -v + export MALLOC_ARENA_MAX=2 strictly AFTER cmake --build && (
+            #    and Stage-2 test_runner.py receives max_vmem_mb=3072 while cmake stays uncapped.
+            seen_calls: list[tuple[list[str], int | None, int | None]] = []
+
+            def fake_subproc(
+                cmd,
+                *,
+                cwd,
+                env=None,
+                timeout_s=600.0,
+                low_priority=True,
+                max_file_size_mb=None,
+                max_vmem_mb=None,
+            ):
+                cmd_list = list(cmd)
+                seen_calls.append((cmd_list, max_file_size_mb, max_vmem_mb))
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=1)
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET diff = ?", (real_diff,))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE mutants SET status = 'survived'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.05
+                if any("test_runner.py" in part for part in cmd_list):
+                    return 1, "std::bad_alloc killed mutant", False, 0.1
+                return 0, "", False, 0.05
+
+            expected_prefix = (
+                "ulimit -f 524288 2>/dev/null || true; "
+                "ulimit -v 3145728 2>/dev/null || true; "
+                "export MALLOC_ARENA_MAX=2; "
+            )
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_subproc):
+                    # 2a. Filtered unit suites + Stage-2 functional
+                    res_unit, _ = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["interface_bitcoin_cli.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="vmem_unit",
+                        deadline=time.monotonic() + 300.0,
+                    )
+                    self.assertTrue(res_unit["ok"])
+                    self.assertEqual(res_unit["killed_by_functional"], 1)
+                    self.assertEqual(res_unit["untested"], 0)
+                    self.assertFalse(res_unit["oom_guarded"])
+                    self.assertEqual(res_unit["error"], "")
+
+                    analyze_unit = next(c for c in seen_calls if c[0][:2] == ["bcore-mutation", "analyze"])
+                    b_unit, t_unit = analyze_unit[0][analyze_unit[0].index("-c") + 1].split(" && (", 1)
+                    self.assertNotIn("ulimit", b_unit)
+                    self.assertNotIn("MALLOC_ARENA_MAX", b_unit)
+                    self.assertTrue(t_unit.startswith(expected_prefix), t_unit)
+
+                    s2_calls = [c for c in seen_calls if any("test_runner.py" in a for a in c[0])]
+                    self.assertEqual(len(s2_calls), 1)
+                    self.assertEqual(s2_calls[0][1], 512)
+                    self.assertEqual(s2_calls[0][2], 3072)
+                    for cmd_c, fsize_c, vmem_c in seen_calls:
+                        if cmd_c[0] == "cmake":
+                            self.assertIsNone(fsize_c)
+                            self.assertIsNone(vmem_c)
+
+                    # 2b. Bare unit test branch (no unit suites, no functional scripts)
+                    seen_calls.clear()
+                    run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=[],
+                        candidate_functional_tests=[],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="vmem_bare",
+                        deadline=time.monotonic() + 300.0,
+                    )
+                    analyze_bare = next(c for c in seen_calls if c[0][:2] == ["bcore-mutation", "analyze"])
+                    b_bare, t_bare = analyze_bare[0][analyze_bare[0].index("-c") + 1].split(" && (", 1)
+                    self.assertNotIn("ulimit", b_bare)
+                    self.assertNotIn("MALLOC_ARENA_MAX", b_bare)
+                    self.assertTrue(t_bare.startswith(expected_prefix), t_bare)
+
+                    # 2c. Functional-kill branch (no unit suites, with functional scripts)
+                    seen_calls.clear()
+                    run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=[],
+                        candidate_functional_tests=["interface_bitcoin_cli.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="vmem_func",
+                        deadline=time.monotonic() + 300.0,
+                    )
+                    analyze_func = next(c for c in seen_calls if c[0][:2] == ["bcore-mutation", "analyze"])
+                    b_func, t_func = analyze_func[0][analyze_func[0].index("-c") + 1].split(" && (", 1)
+                    self.assertNotIn("ulimit", b_func)
+                    self.assertNotIn("MALLOC_ARENA_MAX", b_func)
+                    self.assertTrue(t_func.startswith(expected_prefix), t_func)
+
+            # 3. PR #161 regression: 7 mutants across 2 run_ids (5 in run_id=1, 2 in run_id=2):
+            #    mutant 1 'killed', mutant 2 'running', mutants 3..7 'pending',
+            #    analyze exits -9 with [OOM-GUARD] -> ok=False, oom_guarded=True,
+            #    total_mutants=1, killed=1, untested=6, run_id=2 NOT started, Stage-2 skipped.
+            oom_analyze_run_ids: list[str] = []
+            stage2_invoked = False
+
+            def fake_pr161_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                nonlocal stage2_invoked
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=5)
+                    _init_mutants_db(db_path, run_id=2, file_path="src/validation.cpp", count=2)
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    rid = cmd_list[cmd_list.index("--run-id") + 1]
+                    oom_analyze_run_ids.append(rid)
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        rows = conn.execute("SELECT id FROM mutants ORDER BY id").fetchall()
+                        conn.execute("UPDATE mutants SET status = 'killed' WHERE id = ?", (rows[0][0],))
+                        conn.execute("UPDATE mutants SET status = 'running' WHERE id = ?", (rows[1][0],))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return (
+                        OOM_GUARD_RETURN_CODE,
+                        "[OOM-GUARD] Terminated subprocess group (pgid=99): host_avail=1479MB dropped below reserve=2048MB",
+                        False,
+                        10.2,
+                    )
+                if any("test_runner.py" in part for part in cmd_list):
+                    stage2_invoked = True
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt_oom = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_pr161_oom):
+                    res_oom, to_oom = run_mutation_test(
+                        wt_oom,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        candidate_functional_tests=["interface_bitcoin_cli.py"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="pr161_oom",
+                        deadline=time.monotonic() + 300.0,
+                    )
+
+            self.assertFalse(to_oom)
+            self.assertTrue(res_oom["ran"])
+            self.assertFalse(res_oom["ok"])
+            self.assertTrue(res_oom["oom_guarded"])
+            self.assertFalse(res_oom["timed_out"])
+            self.assertEqual(res_oom["total_mutants"], 1)
+            self.assertEqual(res_oom["killed"], 1)
+            self.assertEqual(res_oom["survived"], 0)
+            self.assertEqual(res_oom["untested"], 6)
+            self.assertIn("[OOM-GUARD]", res_oom["error"])
+            self.assertIn("host_avail=1479MB", res_oom["error"])
+            self.assertIn("exited -9 (run_id=1):", res_oom["error"])
+            self.assertEqual(oom_analyze_run_ids, ["1"])
+            self.assertFalse(stage2_invoked)
+
+            # 3b. Multi-run_id: run_id=1 exits 1 (non-OOM), run_id=2 hits kernel SIGKILL -9 (no [OOM-GUARD] marker in stdout)
+            #     -> error prioritizes run_id=2's [OOM-GUARD] diagnostic rather than shadowing it with run_id=1's non-OOM error.
+            def fake_multi_run_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=2)
+                    _init_mutants_db(db_path, run_id=2, file_path="src/validation.cpp", count=2)
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    rid = cmd_list[cmd_list.index("--run-id") + 1]
+                    if rid == "1":
+                        return 1, "transient analyze error", False, 0.1
+                    return OOM_GUARD_RETURN_CODE, "kernel killed", False, 0.2
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt_m2 = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_multi_run_oom):
+                    res_m2, _ = run_mutation_test(
+                        wt_m2,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="multi_run_oom",
+                        deadline=time.monotonic() + 300.0,
+                    )
+            self.assertFalse(res_m2["ok"])
+            self.assertTrue(res_m2["oom_guarded"])
+            self.assertIn("terminated by [OOM-GUARD] (rc=-9, run_id=2): kernel killed", res_m2["error"])
+
+            # 4. Non-OOM partial run with unproductive/error/equivalent -> unviable and pending -> untested
+            def fake_partial_non_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                cmd_list = list(cmd)
+                if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=6)
+                    return 0, "", False, 0.05
+                if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                    db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        rows = [r[0] for r in conn.execute("SELECT id FROM mutants ORDER BY id").fetchall()]
+                        conn.execute("UPDATE mutants SET status = 'killed' WHERE id = ?", (rows[0],))
+                        conn.execute("UPDATE mutants SET status = 'unproductive' WHERE id = ?", (rows[1],))
+                        conn.execute("UPDATE mutants SET status = 'error' WHERE id = ?", (rows[2],))
+                        conn.execute("UPDATE mutants SET status = 'equivalent' WHERE id = ?", (rows[3],))
+                        # rows[4], rows[5] remain 'pending'
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    return 0, "", False, 0.1
+                return 0, "", False, 0.05
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt_part = gm.prepare_worktree(upstream.as_uri(), head_sha, new_head, cfg.worktree_dir)
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_partial_non_oom):
+                    res_part, to_part = run_mutation_test(
+                        wt_part,
+                        repo_url=upstream.as_uri(),
+                        base_sha=head_sha,
+                        head_sha=new_head,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="mut_partial_non_oom",
+                        deadline=time.monotonic() + 300.0,
+                    )
+            self.assertFalse(to_part)
+            self.assertTrue(res_part["ran"])
+            self.assertFalse(res_part["ok"])
+            self.assertFalse(res_part["oom_guarded"])
+            self.assertEqual(res_part["killed"], 1)
+            self.assertEqual(res_part["unviable"], 3)
+            self.assertEqual(res_part["total_mutants"], 4)
+            self.assertEqual(res_part["untested"], 2)
+            self.assertIn("2 mutant(s) untested", res_part["error"])
+
+    def test_early_step_aborts_timeouts_oom_and_sqlite_failure_accounting(self) -> None:
+        from bitcoin_audit_worker.mutation_runner import _default_mutation_result
+        from bitcoin_audit_worker.proc_utils import OOM_GUARD_RETURN_CODE
+
+        # Default payload initializes oom_guarded=False and untested=0
+        default_res = _default_mutation_result()
+        self.assertIs(default_res["oom_guarded"], False)
+        self.assertEqual(default_res["untested"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream, base_sha, head_sha, pr_sha = _create_local_repo(root)
+            (upstream / "src" / "validation.cpp").write_text("int f() {\n    return 1;\n}\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "v1"], cwd=upstream)
+            h1 = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            (upstream / "src" / "validation.cpp").write_text("int f() {\n    return 2;\n}\n", encoding="utf-8")
+            run_git(["add", "."], cwd=upstream)
+            run_git(["commit", "-m", "v2"], cwd=upstream)
+            h2 = run_git(["rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            cfg = DynamicConfig(
+                worktree_dir=root / "wt",
+                build_dir=root / "build",
+                fuzz_build_dir=root / "build-fuzz",
+                ccache_dir=root / "ccache",
+                fuzz_corpora_dir=root / "fuzz_corpora",
+                tmp_dir=root / "tmp",
+                mutation_dir=root / "mutation",
+                build_jobs=1,
+            )
+            gm = GitCloneManager(root / "clone", allow_local_repos=True)
+
+            with _sandbox_safe_file_transport(upstream, pr_sha):
+                wt = gm.prepare_worktree(upstream.as_uri(), h1, h2, cfg.worktree_dir)
+
+                # 1. Pre-worktree deadline exceeded -> ran=True, ok=False, timed_out=True
+                res_pre, to_pre = run_mutation_test(
+                    wt,
+                    repo_url=upstream.as_uri(),
+                    base_sha=h1,
+                    head_sha=h2,
+                    changed_files=["src/validation.cpp"],
+                    config=cfg,
+                    git_manager=gm,
+                    job_id="pre_to",
+                    deadline=time.monotonic() - 1.0,
+                )
+                self.assertTrue(to_pre)
+                self.assertTrue(res_pre["ran"])
+                self.assertFalse(res_pre["ok"])
+                self.assertTrue(res_pre["timed_out"])
+
+                # 2. Step 1 bcore-mutation mutate timeout -> ok=False, timed_out=True
+                with mock.patch(
+                    "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                    return_value=(-1, "", True, 1.0),
+                ):
+                    res_mto, to_mto = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=h1,
+                        head_sha=h2,
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="m_to",
+                        deadline=time.monotonic() + 120.0,
+                    )
+                self.assertTrue(to_mto)
+                self.assertFalse(res_mto["ok"])
+                self.assertTrue(res_mto["timed_out"])
+
+                # 3. Step 1 bcore-mutation mutate OOM-GUARD (both with marker and bare SIGKILL -9)
+                for m_job, m_out, expected_frag in (
+                    (
+                        "m_oom1",
+                        "[OOM-GUARD] host_avail=1100MB dropped below reserve=2048MB",
+                        "bcore-mutation mutate exited -9 (src/validation.cpp): [OOM-GUARD] host_avail=1100MB",
+                    ),
+                    (
+                        "m_oom2",
+                        "oom killed",
+                        "bcore-mutation mutate terminated by [OOM-GUARD] (rc=-9, src/validation.cpp): oom killed",
+                    ),
+                ):
+                    with mock.patch(
+                        "bitcoin_audit_worker.dynamic_runner._run_subprocess",
+                        return_value=(OOM_GUARD_RETURN_CODE, m_out, False, 1.0),
+                    ):
+                        res_moom, to_moom = run_mutation_test(
+                            wt,
+                            repo_url=upstream.as_uri(),
+                            base_sha=h1,
+                            head_sha=h2,
+                            changed_files=["src/validation.cpp"],
+                            config=cfg,
+                            git_manager=gm,
+                            job_id=m_job,
+                            deadline=time.monotonic() + 120.0,
+                        )
+                    self.assertFalse(to_moom)
+                    self.assertTrue(res_moom["ran"])
+                    self.assertFalse(res_moom["ok"])
+                    self.assertTrue(res_moom["oom_guarded"])
+                    self.assertIn(expected_frag, res_moom["error"])
+
+                # 4. Step 3 cmake configure OOM-GUARD (bare SIGKILL -9) -> ok=False, oom_guarded=True, untested=4, [OOM-GUARD] tagged
+                def fake_cfg_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                    cmd_list = list(cmd)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=4)
+                        return 0, "", False, 0.05
+                    if cmd_list[0] == "cmake" and "--build" not in cmd_list:
+                        return OOM_GUARD_RETURN_CODE, "killed during configure", False, 0.5
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cfg_oom):
+                    res_cfg, _ = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=h1,
+                        head_sha=h2,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="cfg_oom",
+                        deadline=time.monotonic() + 120.0,
+                    )
+                self.assertTrue(res_cfg["ran"])
+                self.assertFalse(res_cfg["ok"])
+                self.assertTrue(res_cfg["oom_guarded"])
+                self.assertEqual(res_cfg["untested"], 4)
+                self.assertIn("mutation cmake configure terminated by [OOM-GUARD] (rc=-9): killed during configure", res_cfg["error"])
+
+                # 4b. Non-OOM cmake configure failure preserves error without injecting [OOM-GUARD]
+                def fake_cfg_non_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                    cmd_list = list(cmd)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=4)
+                        return 0, "", False, 0.05
+                    if cmd_list[0] == "cmake" and "--build" not in cmd_list:
+                        return 1, "cmake missing boost", False, 0.5
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cfg_non_oom):
+                    res_cfg_err, _ = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=h1,
+                        head_sha=h2,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="cfg_err",
+                        deadline=time.monotonic() + 120.0,
+                    )
+                self.assertFalse(res_cfg_err["ok"])
+                self.assertFalse(res_cfg_err["oom_guarded"])
+                self.assertEqual(res_cfg_err["error"], "cmake missing boost")
+                self.assertNotIn("[OOM-GUARD]", res_cfg_err["error"])
+
+                # 5. Step 3 baseline build OOM-GUARD (bare SIGKILL -9) -> ok=False, oom_guarded=True, untested=4, [OOM-GUARD] tagged
+                def fake_build_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                    cmd_list = list(cmd)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=4)
+                        return 0, "", False, 0.05
+                    if cmd_list[:2] == ["cmake", "--build"]:
+                        return OOM_GUARD_RETURN_CODE, "killed during build", False, 0.5
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_oom):
+                    res_bld, _ = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=h1,
+                        head_sha=h2,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="bld_oom",
+                        deadline=time.monotonic() + 120.0,
+                    )
+                self.assertTrue(res_bld["ran"])
+                self.assertFalse(res_bld["ok"])
+                self.assertTrue(res_bld["oom_guarded"])
+                self.assertEqual(res_bld["untested"], 4)
+                self.assertIn("mutation target build terminated by [OOM-GUARD] (rc=-9): killed during build", res_bld["error"])
+
+                # 5b. Non-OOM baseline build failure preserves error without injecting [OOM-GUARD]
+                def fake_build_non_oom(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                    cmd_list = list(cmd)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=4)
+                        return 0, "", False, 0.05
+                    if cmd_list[:2] == ["cmake", "--build"]:
+                        return 1, "clang compile error", False, 0.5
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_non_oom):
+                    res_bld_err, _ = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=h1,
+                        head_sha=h2,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="bld_err",
+                        deadline=time.monotonic() + 120.0,
+                    )
+                self.assertFalse(res_bld_err["ok"])
+                self.assertFalse(res_bld_err["oom_guarded"])
+                self.assertEqual(res_bld_err["error"], "clang compile error")
+                self.assertNotIn("[OOM-GUARD]", res_bld_err["error"])
+
+                # 6. Step 3 deadline exceeded before configure & before build -> ok=False, timed_out=True, untested=4
+                for expire_at, jid in (("before_cfg", "exp_cfg"), ("before_bld", "exp_bld")):
+                    clock = {"now": 1000.0}
+
+                    def fake_monotonic(_c=clock):
+                        return _c["now"]
+
+                    def fake_step_exp(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, _exp=expire_at, _c=clock, **_kw):
+                        cmd_list = list(cmd)
+                        if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                            db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                            _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=4)
+                            if _exp == "before_cfg":
+                                _c["now"] = 2000.0
+                            return 0, "", False, 0.05
+                        if cmd_list[0] == "cmake" and "--build" not in cmd_list:
+                            if _exp == "before_bld":
+                                _c["now"] = 2000.0
+                            return 0, "", False, 0.05
+                        return 0, "", False, 0.05
+
+                    with (
+                        mock.patch("bitcoin_audit_worker.mutation_runner.time.monotonic", side_effect=fake_monotonic),
+                        mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_step_exp),
+                    ):
+                        res_exp, to_exp = run_mutation_test(
+                            wt,
+                            repo_url=upstream.as_uri(),
+                            base_sha=h1,
+                            head_sha=h2,
+                            candidate_unit_tests=["validation_tests"],
+                            changed_files=["src/validation.cpp"],
+                            config=cfg,
+                            git_manager=gm,
+                            job_id=jid,
+                            deadline=1500.0,
+                        )
+                    self.assertTrue(to_exp)
+                    self.assertTrue(res_exp["ran"])
+                    self.assertFalse(res_exp["ok"])
+                    self.assertTrue(res_exp["timed_out"])
+                    self.assertEqual(res_exp["untested"], 4)
+
+                # 7. Step 5 SQLite read failure -> ran=True, ok=False, untested=4, preserves error
+                def fake_corrupt_db(cmd, *, cwd, env=None, timeout_s=600.0, low_priority=True, **_kw):
+                    cmd_list = list(cmd)
+                    if cmd_list[:2] == ["bcore-mutation", "mutate"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        _init_mutants_db(db_path, run_id=1, file_path="src/validation.cpp", count=4)
+                        return 0, "", False, 0.05
+                    if cmd_list[:2] == ["bcore-mutation", "analyze"]:
+                        db_path = Path(cmd_list[cmd_list.index("--sqlite") + 1])
+                        db_path.write_bytes(b"not-a-valid-sqlite-db")
+                        return 0, "", False, 0.05
+                    return 0, "", False, 0.05
+
+                with mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_corrupt_db):
+                    res_sq, to_sq = run_mutation_test(
+                        wt,
+                        repo_url=upstream.as_uri(),
+                        base_sha=h1,
+                        head_sha=h2,
+                        candidate_unit_tests=["validation_tests"],
+                        changed_files=["src/validation.cpp"],
+                        config=cfg,
+                        git_manager=gm,
+                        job_id="sq_fail",
+                        deadline=time.monotonic() + 120.0,
+                    )
+                self.assertFalse(to_sq)
+                self.assertTrue(res_sq["ran"])
+                self.assertFalse(res_sq["ok"])
+                self.assertEqual(res_sq["untested"], 4)
+                self.assertIn("mutation SQLite read failed:", res_sq["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

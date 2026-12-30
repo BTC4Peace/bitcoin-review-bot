@@ -50,6 +50,7 @@ from bitcoin_audit_worker.proc_utils import (
     read_host_memory_mb,
     read_process_group_rss_mb,
     scrub_subprocess_env,
+    set_oom_guard_hook,
     short_job_tmp_dir,
     step_down_build_jobs,
     strip_boost_disabled_lines,
@@ -572,6 +573,7 @@ def _run_subprocess(
     min_host_free_ram_gb: float | None = None,
     oom_score_adj: int | None = DEFAULT_CHILD_OOM_SCORE_ADJ,
     max_file_size_mb: int | None = None,
+    max_vmem_mb: int | None = None,
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
 ) -> tuple[int, str, bool, float]:
     """Run a subprocess with scrubbed env, pre-wrap binary check, bounded capture, and RAM guard."""
@@ -586,6 +588,7 @@ def _run_subprocess(
         min_host_free_ram_gb=min_host_free_ram_gb,
         oom_score_adj=oom_score_adj,
         max_file_size_mb=max_file_size_mb,
+        max_vmem_mb=max_vmem_mb,
         max_capture_bytes=max_capture_bytes,
         poll_interval_s=RAM_WATCHDOG_POLL_S,
         read_host_memory_fn=read_host_memory_mb,
@@ -2316,12 +2319,14 @@ def _default_suites_payload(config: DynamicConfig, *, is_pure_fuzz: bool = False
             "ran": False,
             "ok": True,
             "timed_out": False,
+            "oom_guarded": False,
             "elapsed_s": 0.0,
             "total_mutants": 0,
             "killed": 0,
             "survived": 0,
             "timeout": 0,
             "unviable": 0,
+            "untested": 0,
             "mutation_score": 1.0,
             "coverage_guided": False,
             "survivors": [],
@@ -5117,6 +5122,56 @@ class DynamicRunner:
         dry_run: bool = False,
         progress_cb: Callable[[str, str, str, dict[str, Any] | None], None] | None = None,
     ) -> dict[str, Any]:
+        def _on_oom_guard(reason: str) -> None:
+            try:
+                detail = str(reason or "").strip()
+                if "): " in detail:
+                    detail = detail.split("): ", 1)[1].strip()
+                self.telemetry.record_sample(
+                    "oom_guard",
+                    target=detail[:160],
+                    event="oom_guard",
+                )
+            except Exception:
+                pass
+
+        prev_oom_hook = set_oom_guard_hook(_on_oom_guard)
+        try:
+            return self._run_job_impl(
+                job_id=job_id,
+                repo_url=repo_url,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                pr_number=pr_number,
+                has_prod_cpp_changes=has_prod_cpp_changes,
+                suites=suites,
+                changed_files=changed_files,
+                candidate_tests=candidate_tests,
+                patch_text=patch_text,
+                priority=priority,
+                dry_run=dry_run,
+                progress_cb=progress_cb,
+            )
+        finally:
+            set_oom_guard_hook(prev_oom_hook)
+
+    def _run_job_impl(
+        self,
+        *,
+        job_id: str,
+        repo_url: str,
+        base_sha: str,
+        head_sha: str,
+        pr_number: int | None = None,
+        has_prod_cpp_changes: bool = False,
+        suites: Sequence[str] = (),
+        changed_files: Sequence[str] | None = None,
+        candidate_tests: Mapping[str, Any] | None = None,
+        patch_text: str = "",
+        priority: str = "high",
+        dry_run: bool = False,
+        progress_cb: Callable[[str, str, str, dict[str, Any] | None], None] | None = None,
+    ) -> dict[str, Any]:
         started = time.monotonic()
         deadline = started + self.config.overall_timeout_s
         suites_requested = list(dict.fromkeys(suites))
@@ -5192,6 +5247,8 @@ class DynamicRunner:
                             sub_tail = str(item.get("failure_tail") or item.get("error_tail") or "").strip()
                             parts.append(f"[{label}] {sub_tail}" if sub_tail else f"[{label}] failed")
                     raw_tail = "\n".join(parts).strip()
+                if not raw_tail:
+                    raw_tail = str(res.get("error") or "").strip()
                 if raw_tail:
                     tail_lines = [ln for ln in raw_tail.splitlines() if ln.strip()][-20:]
                     if tail_lines:
@@ -6626,6 +6683,13 @@ class DynamicRunner:
             )
             suite_results["mutation_test"] = mut_res
             if mut_res.get("ran"):
+                untested_mut = int(mut_res.get("untested", 0) or 0)
+                total_eval = int(mut_res.get("total_mutants", 0) or 0)
+                untested_note = (
+                    f" untested={untested_mut}/{total_eval + untested_mut}"
+                    if untested_mut > 0
+                    else ""
+                )
                 s2_untested = int(mut_res.get("stage2_untested", 0) or 0)
                 s2_note = ""
                 if s2_untested > 0:
@@ -6634,8 +6698,8 @@ class DynamicRunner:
                 _log_suite_done(
                     "mutation_test",
                     mut_res,
-                    f"killed={mut_res.get('killed', 0)}/{mut_res.get('total_mutants', 0)} "
-                    f"survived={mut_res.get('survived', 0)}{s2_note} "
+                    f"killed={mut_res.get('killed', 0)}/{total_eval} "
+                    f"survived={mut_res.get('survived', 0)}{s2_note}{untested_note} "
                     f"timeout={mut_res.get('timeout', 0)} unviable={mut_res.get('unviable', 0)}",
                 )
             elif mut_res.get("error"):
@@ -7557,6 +7621,9 @@ class DynamicJobManager:
                     entry["killed"] = int(sres.get("killed", 0) or 0)
                     entry["survived"] = int(sres.get("survived", 0) or 0)
                     entry["tested"] = int(sres.get("total_mutants", sres.get("mutants_tested", 0)) or 0)
+                    mut_untested = int(sres.get("untested", 0) or 0)
+                    if mut_untested > 0:
+                        entry["untested"] = mut_untested
                 timings[sname] = entry
         if str(result.get("job_type") or "") == "verify_repro":
             repro = result.get("repro_result")

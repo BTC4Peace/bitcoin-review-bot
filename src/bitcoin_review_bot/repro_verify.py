@@ -2098,6 +2098,8 @@ def serialize_dynamic_summary(
         "survivors_count": max(0, int(dynamic_result.survivors_count)),
         "mutation_stage2_untested": max(0, int(dynamic_result.mutation_stage2_untested)),
         "mutation_stage2_timed_out": bool(dynamic_result.mutation_stage2_timed_out),
+        "mutation_untested": max(0, int(dynamic_result.mutation_untested)),
+        "mutation_aborted": bool(dynamic_result.mutation_aborted),
         "uncovered_lines_count": max(0, int(dynamic_result.uncovered_lines_count)),
         "worker_log_summary": redact_secrets(bounded_log, extra_secrets),
         "telemetry_summary": redact_secrets(
@@ -2145,6 +2147,8 @@ def deserialize_dynamic_summary(raw: Any) -> DynamicVerificationResult | None:
         survivors_count=_safe_int(raw.get("survivors_count"), 0),
         mutation_stage2_untested=_safe_int(raw.get("mutation_stage2_untested"), 0),
         mutation_stage2_timed_out=_safe_bool(raw.get("mutation_stage2_timed_out"), False),
+        mutation_untested=_safe_int(raw.get("mutation_untested"), 0),
+        mutation_aborted=_safe_bool(raw.get("mutation_aborted"), False),
         uncovered_lines_count=_safe_int(raw.get("uncovered_lines_count"), 0),
         worker_log_summary=_safe_str(raw.get("worker_log_summary")),
         telemetry_summary=_safe_str(raw.get("telemetry_summary")),

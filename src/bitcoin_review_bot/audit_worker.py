@@ -1217,6 +1217,8 @@ def format_mutation_testing(
     survived = _safe_int(mut.get("survived", 0))
     timeout = _safe_int(mut.get("timeout", 0))
     unviable = _safe_int(mut.get("unviable", 0))
+    untested = max(0, _safe_int(mut.get("untested", 0)))
+    oom_guarded = bool(mut.get("oom_guarded", False))
     mutation_score = _safe_float(mut.get("mutation_score", 1.0))
     coverage_guided = bool(mut.get("coverage_guided", False))
     timed_out = bool(mut.get("timed_out", False))
@@ -1249,6 +1251,10 @@ def format_mutation_testing(
         summary_parts.append(f"stage2_untested={stage2_untested}")
     if stage2_timed_out:
         summary_parts.append("stage2_deadline_hit=true")
+    if untested > 0:
+        summary_parts.append(f"untested={untested}")
+    if oom_guarded:
+        summary_parts.append("oom_guarded=true")
     if timed_out:
         summary_parts.append("timed_out=true")
     lines: list[str] = [f"Summary: {'; '.join(summary_parts)}"]
@@ -2380,6 +2386,8 @@ class AuditWorkerClient:
         survivors_count = 0
         mutation_stage2_untested = 0
         mutation_stage2_timed_out = False
+        mutation_untested = 0
+        mutation_aborted = False
         if bool(mut_suite.get("ran", False)):
             raw_surv_list = mut_suite.get("survivors")
             fallback_surv = (
@@ -2390,6 +2398,13 @@ class AuditWorkerClient:
             survivors_count = _safe_int(mut_suite.get("survived", fallback_surv))
             mutation_stage2_untested = max(0, _safe_int(mut_suite.get("stage2_untested", 0)))
             mutation_stage2_timed_out = bool(mut_suite.get("stage2_timed_out", False))
+            mutation_untested = max(0, _safe_int(mut_suite.get("untested", 0)))
+            mutation_aborted = (
+                not bool(mut_suite.get("ok", True))
+                or bool(mut_suite.get("oom_guarded", False))
+                or bool(mut_suite.get("timed_out", False))
+                or mutation_untested > 0
+            )
 
         cov_suite = _as_mapping(suites_map.get("fuzz_coverage"))
         uncovered_lines_count = 0
@@ -2434,6 +2449,8 @@ class AuditWorkerClient:
             survivors_count=survivors_count,
             mutation_stage2_untested=mutation_stage2_untested,
             mutation_stage2_timed_out=mutation_stage2_timed_out,
+            mutation_untested=mutation_untested,
+            mutation_aborted=mutation_aborted,
             uncovered_lines_count=uncovered_lines_count,
             timed_out=(status == "timed_out"),
             worker_log_summary=worker_log_summary,

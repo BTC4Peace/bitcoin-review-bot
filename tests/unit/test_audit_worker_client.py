@@ -2943,6 +2943,148 @@ class AuditWorkerClientTests(unittest.TestCase):
                 # 6. Disabled client returns empty worker_build_label
                 self.assertEqual(AuditWorkerClient(AuditWorkerConfig(url="")).worker_build_label(), "")
 
+    def test_format_mutation_testing_and_dynamic_result_for_aborted_partial_run(self) -> None:
+        # 1. Aborted OOM-GUARD partial mutation run surfaces untested + oom_guarded + Error
+        aborted_mut = {
+            "ran": True,
+            "ok": False,
+            "timed_out": False,
+            "oom_guarded": True,
+            "elapsed_s": 42.5,
+            "total_mutants": 1,
+            "killed": 1,
+            "killed_by_unit": 0,
+            "killed_by_functional": 1,
+            "survived": 0,
+            "timeout": 0,
+            "unviable": 0,
+            "untested": 6,
+            "mutation_score": 1.0,
+            "coverage_guided": False,
+            "survivors": [],
+            "error": "bcore-mutation analyze exited -9 (run_id=1): [OOM-GUARD] host_avail=1479MB dropped below reserve=2048MB",
+        }
+        md = format_mutation_testing(aborted_mut, max_bytes=12_000)
+        self.assertIn("untested=6", md)
+        self.assertIn("oom_guarded=true", md)
+        self.assertIn("Error: bcore-mutation analyze exited -9", md)
+        self.assertIn("[OOM-GUARD]", md)
+
+        # Clean legacy payload omitting ok/timed_out/oom_guarded/untested omits new summary tokens
+        legacy_mut = {
+            "ran": True,
+            "total_mutants": 7,
+            "killed": 7,
+            "survived": 0,
+            "mutation_score": 1.0,
+        }
+        legacy_md = format_mutation_testing(legacy_mut, max_bytes=12_000)
+        self.assertNotIn("untested=", legacy_md)
+        self.assertNotIn("oom_guarded=", legacy_md)
+
+        # 2. AuditWorkerClient.run_dynamic_job populates mutation_untested & mutation_aborted
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "creds.json"
+            tok_path.write_text(json.dumps({"apiKey": "tok"}), encoding="utf-8")
+            client = AuditWorkerClient(
+                AuditWorkerConfig(
+                    url="http://127.0.0.1:8787",
+                    token_file=tok_path,
+                    dynamic_enabled=True,
+                    dynamic_timeout_s=60.0,
+                    dynamic_poll_interval_s=0.01,
+                )
+            )
+
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j_ab", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j_ab",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 50.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {"mutation_test": aborted_mut},
+                    },
+                ),
+            ):
+                res_ab = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertTrue(res_ab.all_passed)
+            self.assertEqual(res_ab.survivors_count, 0)
+            self.assertEqual(res_ab.mutation_untested, 6)
+            self.assertTrue(res_ab.mutation_aborted)
+            self.assertIn("untested=6", res_ab.mutation_markdown)
+            self.assertIn("oom_guarded=true", res_ab.mutation_markdown)
+
+            # Timed out mutation_test with 0 untested still sets mutation_aborted=True
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j_to", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j_to",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 50.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {
+                            "mutation_test": {
+                                "ran": True,
+                                "ok": False,
+                                "timed_out": True,
+                                "untested": 0,
+                                "total_mutants": 0,
+                                "killed": 0,
+                                "survived": 0,
+                            }
+                        },
+                    },
+                ),
+            ):
+                res_to = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertEqual(res_to.mutation_untested, 0)
+            self.assertTrue(res_to.mutation_aborted)
+
+            # Clean legacy mutation_test truly omitting ok/timed_out/oom_guarded/untested sets 0 / False
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j_ok", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j_ok",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 50.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {"mutation_test": legacy_mut},
+                    },
+                ),
+            ):
+                res_ok = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertEqual(res_ok.mutation_untested, 0)
+            self.assertFalse(res_ok.mutation_aborted)
+
+            # When mutation_test did not run (ran=False), mutation_untested=0 and mutation_aborted=False
+            with (
+                mock.patch("bitcoin_review_bot.audit_worker.post_json", return_value={"job_id": "j_nr", "status": "queued"}),
+                mock.patch(
+                    "bitcoin_review_bot.audit_worker.get_json",
+                    return_value={
+                        "job_id": "j_nr",
+                        "status": "completed",
+                        "all_passed": True,
+                        "elapsed_s": 10.0,
+                        "build": {"ran": True, "ok": True},
+                        "suites": {"mutation_test": {"ran": False}},
+                    },
+                ),
+            ):
+                res_nr = client.run_dynamic_job("https://github.com/bitcoin/bitcoin.git", "1" * 40, "2" * 40)
+            self.assertEqual(res_nr.mutation_untested, 0)
+            self.assertFalse(res_nr.mutation_aborted)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shlex
@@ -43,6 +44,8 @@ MAX_STAGE2_FUNC_SCRIPTS = 2
 _OOM_GUARD_RETURN_CODE = -9
 _MAX_TAIL_BYTES = 8_192
 _MUTATION_KILL_FSIZE_BLOCKS_512 = 524_288  # 256 MiB in 512-byte POSIX ulimit -f blocks
+_MUTATION_MIN_VMEM_MB = 2048
+_MUTATION_MAX_VMEM_MB = 4096
 _MUTATION_SAFETY_TIMEOUT_PAD_S = 10
 _SLOW_OR_SKIPPED_FUNC_SUBSTRINGS = (
     "feature_dbcrash",
@@ -466,6 +469,7 @@ def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]
         "ran": False,
         "ok": True,
         "timed_out": False,
+        "oom_guarded": False,
         "elapsed_s": 0.0,
         "total_mutants": 0,
         "killed": 0,
@@ -474,6 +478,7 @@ def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]
         "survived": 0,
         "timeout": 0,
         "unviable": 0,
+        "untested": 0,
         "mutation_score": 1.0,
         "coverage_guided": coverage_guided,
         "survivors": [],
@@ -483,6 +488,23 @@ def _default_mutation_result(*, coverage_guided: bool = False) -> dict[str, Any]
         "stage2_timed_out": False,
         "error": "",
     }
+
+
+def _mutation_vmem_cap_mb(config: Any) -> int:
+    """Compute bounded per-process virtual memory cap (MiB) for post-build mutant test runs."""
+    raw = getattr(config, "max_worker_ram_gb", 0.0)
+    if isinstance(raw, bool):
+        return _MUTATION_MAX_VMEM_MB
+    try:
+        raw_max_gb = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return _MUTATION_MAX_VMEM_MB
+    if not math.isfinite(raw_max_gb) or raw_max_gb <= 0.0:
+        return _MUTATION_MAX_VMEM_MB
+    return max(
+        _MUTATION_MIN_VMEM_MB,
+        min(_MUTATION_MAX_VMEM_MB, int(raw_max_gb * 1024.0 // 2)),
+    )
 
 
 def _is_oom_guard(rc: int, out: str) -> bool:
@@ -659,13 +681,17 @@ def _exec_subproc(
     timeout_s: float = 600.0,
     low_priority: bool = True,
     max_file_size_mb: int | None = None,
+    max_vmem_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
     from bitcoin_audit_worker import dynamic_runner
 
     return call_with_supported_kwargs(
         dynamic_runner._run_subprocess,
         cmd,
-        optional_kwargs={"max_file_size_mb": max_file_size_mb},
+        optional_kwargs={
+            "max_file_size_mb": max_file_size_mb,
+            "max_vmem_mb": max_vmem_mb,
+        },
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
@@ -681,11 +707,15 @@ def _invoke_exec_subproc(
     timeout_s: float = 600.0,
     low_priority: bool = True,
     max_file_size_mb: int | None = None,
+    max_vmem_mb: int | None = None,
 ) -> tuple[int, str, bool, float]:
     return call_with_supported_kwargs(
         _exec_subproc,
         cmd,
-        optional_kwargs={"max_file_size_mb": max_file_size_mb},
+        optional_kwargs={
+            "max_file_size_mb": max_file_size_mb,
+            "max_vmem_mb": max_vmem_mb,
+        },
         cwd=cwd,
         env=env,
         timeout_s=timeout_s,
@@ -756,6 +786,7 @@ def run_mutation_test(
         if rem <= 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
+            res["ok"] = False
             res["timed_out"] = True
             res["error"] = "overall timeout exceeded before mutation_test"
             return res, True
@@ -901,6 +932,25 @@ def run_mutation_test(
             if m_to:
                 any_timeout = True
                 break
+            if is_oom_guarded_result(m_rc, m_out, timed_out=m_to):
+                err_tail = (m_out or "").strip()[-800:]
+                logger.warning(
+                    "bcore-mutation mutate hit OOM-GUARD (rc=%d) for %s: %s",
+                    m_rc,
+                    rel,
+                    err_tail,
+                )
+                res = _default_mutation_result(coverage_guided=coverage_guided)
+                res["ran"] = True
+                res["ok"] = False
+                res["oom_guarded"] = True
+                res["elapsed_s"] = round(time.monotonic() - started, 3)
+                res["error"] = (
+                    f"bcore-mutation mutate exited {m_rc} ({rel}): {err_tail}"
+                    if "[OOM-GUARD]" in err_tail
+                    else f"bcore-mutation mutate terminated by [OOM-GUARD] (rc={m_rc}, {rel}): {err_tail}"
+                )
+                return res, False
             if m_rc != 0:
                 logger.warning(
                     "bcore-mutation mutate exited %d for %s: %s",
@@ -912,6 +962,7 @@ def run_mutation_test(
         if any_timeout:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
+            res["ok"] = False
             res["timed_out"] = True
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             res["error"] = "mutation generation timed out"
@@ -924,6 +975,7 @@ def run_mutation_test(
 
         # Step 2: Enforce deterministic mutant cap in SQLite and short-circuit on 0 mutants
         run_ids: list[int] = []
+        scheduled_mutants = 0
         try:
             conn = sqlite3.connect(str(tmp_db))
             try:
@@ -963,6 +1015,10 @@ def run_mutation_test(
                         (rid, rid, max(1, cap)),
                     )
                 conn.commit()
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM mutants WHERE status != 'skipped'"
+                ).fetchone()
+                scheduled_mutants = int(cnt_row[0]) if cnt_row else 0
             finally:
                 conn.close()
         except sqlite3.Error as exc:
@@ -977,7 +1033,9 @@ def run_mutation_test(
         if rem <= 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
+            res["ok"] = False
             res["timed_out"] = True
+            res["untested"] = scheduled_mutants
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             res["error"] = "overall timeout exceeded before mutation build"
             return res, True
@@ -1005,9 +1063,16 @@ def run_mutation_test(
         if timed_out or rc != 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
+            res["ok"] = False
             res["timed_out"] = timed_out
+            cfg_oom = is_oom_guarded_result(rc, cfg_out, timed_out=timed_out)
+            res["oom_guarded"] = cfg_oom
+            res["untested"] = scheduled_mutants
             res["elapsed_s"] = round(time.monotonic() - started, 3)
-            res["error"] = (cfg_out or "mutation cmake configure failed")[-1000:]
+            cfg_err = (cfg_out or "mutation cmake configure failed")[-1000:]
+            if cfg_oom and "[OOM-GUARD]" not in cfg_err:
+                cfg_err = f"mutation cmake configure terminated by [OOM-GUARD] (rc={rc}): {cfg_err}"
+            res["error"] = cfg_err
             logger.warning("mutation_test cmake configure failed (rc=%d, timeout=%s)", rc, timed_out)
             return res, timed_out
 
@@ -1015,7 +1080,9 @@ def run_mutation_test(
         if rem <= 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
+            res["ok"] = False
             res["timed_out"] = True
+            res["untested"] = scheduled_mutants
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             res["error"] = "overall timeout exceeded before mutation build"
             return res, True
@@ -1040,11 +1107,26 @@ def run_mutation_test(
         if timed_out or rc != 0:
             res = _default_mutation_result(coverage_guided=coverage_guided)
             res["ran"] = True
+            res["ok"] = False
             res["timed_out"] = timed_out
+            build_oom = is_oom_guarded_result(rc, build_out, timed_out=timed_out)
+            res["oom_guarded"] = build_oom
+            res["untested"] = scheduled_mutants
             res["elapsed_s"] = round(time.monotonic() - started, 3)
-            res["error"] = (build_out or "mutation target build failed")[-1000:]
+            build_err = (build_out or "mutation target build failed")[-1000:]
+            if build_oom and "[OOM-GUARD]" not in build_err:
+                build_err = f"mutation target build terminated by [OOM-GUARD] (rc={rc}): {build_err}"
+            res["error"] = build_err
             logger.warning("mutation_test target build failed (targets=%s, rc=%d, timeout=%s)", build_targets, rc, timed_out)
             return res, timed_out
+
+        vmem_cap_mb = _mutation_vmem_cap_mb(config)
+        vmem_cap_kib = vmem_cap_mb * 1024
+        guard_prefix = (
+            f"ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; "
+            f"ulimit -v {vmem_cap_kib} 2>/dev/null || true; "
+            "export MALLOC_ARENA_MAX=2; "
+        )
 
         if use_functional_kill:
             runner_path = mutation_build_dir / "test" / "functional" / "test_runner.py"
@@ -1063,7 +1145,7 @@ def run_mutation_test(
             func_cmd_str = " ".join(shlex.quote(part) for part in func_cmd_parts)
             kill_cmd = (
                 f"cmake --build {shlex.quote(str(mutation_build_dir))} --target bitcoind bitcoin-cli -j{config.build_jobs} "
-                f"&& (ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; "
+                f"&& ({guard_prefix}"
                 f"timeout --kill-after=5 {safety_timeout_s} {func_cmd_str})"
             )
             logger.info(
@@ -1118,23 +1200,23 @@ def run_mutation_test(
                 )
                 kill_cmd = (
                     f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
-                    f"&& (ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; {suite_cmds})"
+                    f"&& ({guard_prefix}{suite_cmds})"
                 )
             else:
                 test_cmd_parts = [str(test_bitcoin_bin), "--catch_system_error=no"]
                 test_cmd_str = " ".join(shlex.quote(part) for part in test_cmd_parts)
                 kill_cmd = (
                     f"cmake --build {shlex.quote(str(mutation_build_dir))} --target test_bitcoin -j{config.build_jobs} "
-                    f"&& (ulimit -f {_MUTATION_KILL_FSIZE_BLOCKS_512} 2>/dev/null || true; "
+                    f"&& ({guard_prefix}"
                     f"timeout --kill-after=5 {safety_timeout_s} {test_cmd_str})"
                 )
 
         # Step 4: Analyze mutants per run_id
         mutant_timeout_int = max(1, int(round(mutant_timeout_s)))
         analyze_errors: list[str] = []
+        analyze_oom = False
+        analyze_oom_error = ""
         for rid in run_ids:
-            if any_timeout:
-                break
             rem = deadline - time.monotonic()
             if rem <= 0:
                 any_timeout = True
@@ -1169,6 +1251,22 @@ def run_mutation_test(
                 logger.warning("bcore-mutation analyze failed: %s", exc)
                 analyze_errors.append(f"bcore-mutation analyze failed: {exc}")
                 break
+            if is_oom_guarded_result(a_rc, a_out, timed_out=a_to):
+                analyze_oom = True
+                err_tail = (a_out or "").strip()[-800:]
+                logger.warning(
+                    "bcore-mutation analyze hit OOM-GUARD (rc=%d) for run_id=%d: %s",
+                    a_rc,
+                    rid,
+                    err_tail,
+                )
+                analyze_oom_error = (
+                    f"bcore-mutation analyze exited {a_rc} (run_id={rid}): {err_tail}"
+                    if "[OOM-GUARD]" in err_tail
+                    else f"bcore-mutation analyze terminated by [OOM-GUARD] (rc={a_rc}, run_id={rid}): {err_tail}"
+                )
+                analyze_errors.append(analyze_oom_error)
+                break
             if a_rc != 0 and not a_to:
                 err_tail = (a_out or "").strip()[-800:]
                 logger.warning(
@@ -1187,6 +1285,7 @@ def run_mutation_test(
         survived = 0
         timeout_cnt = 0
         unviable = 0
+        untested = 0
         survivors: list[dict[str, Any]] = []
         try:
             conn = sqlite3.connect(str(tmp_db))
@@ -1197,8 +1296,17 @@ def run_mutation_test(
                 ).fetchall()
             finally:
                 conn.close()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             res = _default_mutation_result(coverage_guided=coverage_guided)
+            res["ran"] = True
+            res["ok"] = False
+            res["timed_out"] = any_timeout
+            res["oom_guarded"] = analyze_oom
+            res["untested"] = scheduled_mutants
+            res["error"] = (
+                analyze_oom_error
+                or (analyze_errors[0] if analyze_errors else f"mutation SQLite read failed: {exc}")
+            )
             res["elapsed_s"] = round(time.monotonic() - started, 3)
             return res, any_timeout
 
@@ -1220,8 +1328,10 @@ def run_mutation_test(
                 )
             elif st == "timeout":
                 timeout_cnt += 1
-            elif st == "unviable":
+            elif st in ("unviable", "unproductive", "error", "equivalent"):
                 unviable += 1
+            elif st in ("pending", "running"):
+                untested += 1
 
         # Stage 2: Re-test unit-surviving mutants against fast functional scripts, prioritizing
         # RPC-path survivors (up to MAX_STAGE2_RPC_SURVIVORS) plus up to MAX_STAGE2_FUNC_SURVIVORS
@@ -1235,6 +1345,7 @@ def run_mutation_test(
             and bool(survivors)
             and bool(func_scripts)
             and (not any_timeout)
+            and (not analyze_oom)
         )
         if stage2_applicable and (deadline - time.monotonic()) <= 45.0:
             stage2_timed_out = True
@@ -1375,6 +1486,7 @@ def run_mutation_test(
                                 ),
                                 low_priority=True,
                                 max_file_size_mb=DEFAULT_TEST_MAX_FILE_SIZE_MB,
+                                max_vmem_mb=vmem_cap_mb,
                             )
                         except OSError as exc:
                             logger.warning("mutation_test Stage-2 functional run error for mutant %s: %s", mut_id, exc)
@@ -1439,17 +1551,23 @@ def run_mutation_test(
         total_mutants = killed + survived + timeout_cnt + unviable
         denom = killed + survived
         mutation_score = round(killed / denom, 3) if denom > 0 else 1.0
+        aborted = bool(analyze_errors) or analyze_oom or (untested > 0)
         error_msg = ""
         if any_timeout:
             error_msg = "mutation analysis timed out"
-        elif analyze_errors and total_mutants == 0:
+        elif analyze_oom_error:
+            error_msg = analyze_oom_error
+        elif analyze_errors:
             error_msg = analyze_errors[0]
+        elif untested > 0:
+            error_msg = f"mutation analysis incomplete ({untested} mutant(s) untested)"
 
         return (
             {
                 "ran": True,
-                "ok": not bool(analyze_errors and total_mutants == 0),  # Advisory suite: survivors never fail dynamic gate
+                "ok": not (any_timeout or aborted),
                 "timed_out": any_timeout,
+                "oom_guarded": analyze_oom,
                 "elapsed_s": round(time.monotonic() - started, 3),
                 "total_mutants": total_mutants,
                 "killed": killed,
@@ -1458,6 +1576,7 @@ def run_mutation_test(
                 "survived": survived,
                 "timeout": timeout_cnt,
                 "unviable": unviable,
+                "untested": untested,
                 "mutation_score": mutation_score,
                 "coverage_guided": coverage_guided,
                 "survivors": survivors,

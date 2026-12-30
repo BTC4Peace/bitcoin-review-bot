@@ -659,6 +659,14 @@ def run_deterministic_review_checks(
                         "but the published review does not address them."
                     )
 
+        mut_untested = max(0, int(eff_dynamic.mutation_untested))
+        if mut_untested > 0:
+            findings.append(
+                f"Mutation testing aborted/incomplete ({mut_untested} mutant(s) untested)."
+            )
+        elif eff_dynamic.mutation_aborted:
+            findings.append("Mutation testing aborted before completion.")
+
         if eff_dynamic.worker_log_summary:
             seen_markers: list[str] = []
             for m in _WORKER_LOG_ANOMALY_RE.finditer(eff_dynamic.worker_log_summary):
@@ -1046,6 +1054,8 @@ def _extract_run_metrics(pipeline_result: PipelineResult | None) -> dict[str, An
         "survivors_count": int(dyn.survivors_count) if dyn is not None else 0,
         "mutation_stage2_untested": int(dyn.mutation_stage2_untested) if dyn is not None else 0,
         "mutation_stage2_timed_out": bool(dyn.mutation_stage2_timed_out) if dyn is not None else False,
+        "mutation_untested": int(dyn.mutation_untested) if dyn is not None else 0,
+        "mutation_aborted": bool(dyn.mutation_aborted) if dyn is not None else False,
         "uncovered_lines_count": int(dyn.uncovered_lines_count) if dyn is not None else 0,
         "ccache_hit_pct": ccache_hit_pct,
         "min_mem_avail_mb": min_mem_avail_mb,
@@ -1221,6 +1231,8 @@ def build_post_review_user_content(
                 f"survivors={eff_dynamic.survivors_count}",
                 f"stage2_untested={eff_dynamic.mutation_stage2_untested}",
                 f"stage2_timed_out={eff_dynamic.mutation_stage2_timed_out}",
+                f"mutation_untested={eff_dynamic.mutation_untested}",
+                f"mutation_aborted={eff_dynamic.mutation_aborted}",
                 f"uncovered_lines={eff_dynamic.uncovered_lines_count}",
             ]
             log_parts.append("Dynamic counters: " + ", ".join(dyn_bits))
