@@ -32,7 +32,7 @@ flowchart LR
     CH -->|"7. optional base-vs-head PoC & probes"| REPRO["Repro Verifier & Active Breaker"]
     REPRO -->|"verified / disproved / differential / seeds"| WRK
     REPRO -->|"reconcile + citation check"| GH["GitHub PR & Conflict Tracker"]
-    GH -.->|"8. optional post-publish QA"| QA["Post-Review Auditor -> Discord"]
+    GH -.->|"8. optional post-publish QA"| QA["Post-Review Auditor -> webhook notification"]
     FUZZ["bitcoin-fuzz-lab\n(Ephyra / AFL++ / Honggfuzz / libFuzzer)"] -.->|"pauses while worker is active"| WRK
 ```
 
