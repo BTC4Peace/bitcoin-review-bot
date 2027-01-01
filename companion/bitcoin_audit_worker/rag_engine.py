@@ -187,6 +187,8 @@ def resolve_bugs_jsonl_path(
     mod = mutant_rag_mod if mutant_rag_mod is not None else _import_optional("mutant_rag")
     if mod is not None and getattr(mod, "__file__", None):
         mod_dir = Path(mod.__file__).resolve().parent
+        candidates.append(mod_dir / "data" / "bitcoin-core" / "bugs.jsonl")
+        candidates.append(mod_dir.parent / "data" / "bitcoin-core" / "bugs.jsonl")
         candidates.append(mod_dir / "data" / "bugs.jsonl")
         candidates.append(mod_dir.parent / "data" / "bugs.jsonl")
 

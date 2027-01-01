@@ -364,6 +364,37 @@ class TestRagEngine(unittest.TestCase):
             self.assertEqual(status["state"], "error")
             self.assertIn("bugs.jsonl", status["error"])
 
+    def test_resolve_bugs_jsonl_path_prefers_bitcoin_core_subdir_over_legacy(self) -> None:
+        from unittest import mock
+
+        from bitcoin_audit_worker.rag_engine import resolve_bugs_jsonl_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            pkg_dir = root / "mutant_rag"
+            pkg_dir.mkdir(parents=True)
+            fake_init = pkg_dir / "__init__.py"
+            fake_init.write_text("", encoding="utf-8")
+            fake_mod = types.ModuleType("mutant_rag")
+            fake_mod.__file__ = str(fake_init)
+
+            legacy_bugs = root / "data" / "bugs.jsonl"
+            legacy_bugs.parent.mkdir(parents=True, exist_ok=True)
+            legacy_bugs.write_text("{}\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict("os.environ", {"WORKER_BUGS_JSONL": ""}),
+                mock.patch("bitcoin_audit_worker.rag_engine.DEFAULT_BUGS_JSONL", root / "absent.jsonl"),
+            ):
+                # Legacy layout still resolves when bitcoin-core subdir is absent
+                self.assertEqual(resolve_bugs_jsonl_path(mutant_rag_mod=fake_mod), legacy_bugs)
+
+                # New bcore-mutation-rag >= 19b31fa layout (data/bitcoin-core/bugs.jsonl) takes precedence
+                bc_bugs = root / "data" / "bitcoin-core" / "bugs.jsonl"
+                bc_bugs.parent.mkdir(parents=True, exist_ok=True)
+                bc_bugs.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(resolve_bugs_jsonl_path(mutant_rag_mod=fake_mod), bc_bugs)
+
 
 if __name__ == "__main__":
     unittest.main()

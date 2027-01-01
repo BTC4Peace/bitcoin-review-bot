@@ -188,7 +188,7 @@ PYTHONPATH=src python -m unittest discover -s tests/e2e -v
 
 - **Bruno Garcia (`brunoerg`)** for upstream Bitcoin Core analysis, RAG, mutation, and fuzzing tooling:
   - [`brunoerg/bcore-mutation-plan`](https://github.com/brunoerg/bcore-mutation-plan) — `tree-sitter-cpp` AST/call-graph analysis and candidate test mapping.
-  - [`brunoerg/bcore-mutation-rag`](https://github.com/brunoerg/bcore-mutation-rag) — Bitcoin Core historical bug dataset (`data/bugs.jsonl`) and FAISS retrieval.
+  - [`brunoerg/bcore-mutation-rag`](https://github.com/brunoerg/bcore-mutation-rag) — Bitcoin Core historical bug dataset (`data/bitcoin-core/bugs.jsonl`) and FAISS retrieval.
   - [`brunoerg/bcore-mutation`](https://github.com/brunoerg/bcore-mutation) — diff-scoped C++ mutation testing.
   - [`brunoerg/ephyra`](https://github.com/brunoerg/ephyra) — property-based Bitcoin Core fuzzing and harness workflows.
   - See [deploy/startos-worker/THIRD_PARTY_NOTICES.md](deploy/startos-worker/THIRD_PARTY_NOTICES.md) for companion third-party notices.

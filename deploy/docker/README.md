@@ -2,7 +2,7 @@
 
 Mirrors the two-service StartOS architecture (`bitcoin-audit-worker` + `bitcoin-review-bot`) using Docker Compose over a private bridge network (`audit_net`).
 
-- **`bitcoin-audit-worker`**: Isolated Linux container with Clang 19 + ASan/UBSan/TSan `libc++` + Valgrind + `bcore-mutation` + FAISS RAG + `0.3.0:3` physical RAM watchdog & TSan caps. Exposes `/v1/health` and API strictly on the private Docker network and `127.0.0.1:8787` (Bearer auth).
+- **`bitcoin-audit-worker`**: Isolated Linux container with Clang 23 + ASan/UBSan/TSan `libc++` + Valgrind + `bcore-mutation` + FAISS RAG + `0.3.0:3` physical RAM watchdog & TSan caps. Exposes `/v1/health` and API strictly on the private Docker network and `127.0.0.1:8787` (Bearer auth).
 - **`bitcoin-review-bot`**: Secret-bearing container (`GH_TOKEN`, `DEEPSEEK_API_KEY`, read-only GitHub App `.pem`, persistent `agy` login in `bot_data:/data/home`). Waits automatically via `depends_on: condition: service_healthy` until the worker's RAG index is ready.
 
 ## 1. Windows Docker Desktop (WSL2) One-Time RAM Tuning
@@ -84,15 +84,17 @@ docker compose logs -f
 For local rebuilds that automatically embed `GIT_SHA` (with `-dirty` detection) and UTC `BUILD_TIME` into container build metadata and OCI labels, run the repo helper script from the repository root:
 
 ```powershell
-# Windows PowerShell (full stack, or bot-only leaving worker running):
+# Windows PowerShell (full stack, bot-only leaving worker running, or force-refreshing `agy`):
 .\scripts\docker-up.ps1
 .\scripts\docker-up.ps1 --no-deps bitcoin-review-bot
+.\scripts\docker-up.ps1 -RefreshAgy --no-deps bitcoin-review-bot
 ```
 
 ```bash
 # Linux / macOS:
 ./scripts/docker-up.sh
 ./scripts/docker-up.sh --no-deps bitcoin-review-bot
+./scripts/docker-up.sh --refresh-agy --no-deps bitcoin-review-bot
 ```
 
 *(Plain `docker compose up -d --build` still works without env vars and automatically stamps the deterministic 12-char `src=` source fingerprint and UTC `built=` timestamp.)*

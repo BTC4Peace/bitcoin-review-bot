@@ -19,7 +19,7 @@ const dict = {
   'RAG Triage Min Confidence': 12,
   'Minimum triage confidence threshold when indexing bugs.jsonl (0.0 to 1.0).': 13,
   'Enable Dynamic Sanitizer & Fuzz Verification': 14,
-  'Compile PR changes with Clang 19 + ASan/UBSan/IntegerSan and execute uncapped CTest, unit stress, functional, flake, and libFuzzer suites.': 15,
+  'Compile PR changes with Clang 23 + ASan/UBSan/IntegerSan and execute uncapped CTest, unit stress, functional, flake, and libFuzzer suites.': 15,
   'Parallel Compile & CTest Jobs': 16,
   'Maximum parallel compiler and CTest worker jobs (1 to 64).': 17,
   'ccache Max Size (GB)': 18,

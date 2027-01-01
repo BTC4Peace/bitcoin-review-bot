@@ -33,7 +33,7 @@ make x86_64
 
 - **Bruno Garcia (`brunoerg`)** for upstream Bitcoin Core static AST analysis and historical bug RAG tooling:
   - [`brunoerg/bcore-mutation-plan`](https://github.com/brunoerg/bcore-mutation-plan) (pinned at commit `1dffae0184cc6188ba6f247effd507579ad4ab5a`, MIT per `pyproject.toml`) — `tree-sitter-cpp` AST/call-graph analysis and test mapping.
-  - [`brunoerg/bcore-mutation-rag`](https://github.com/brunoerg/bcore-mutation-rag) (pinned at commit `d6a6facfa2915adad115bd0cfa84814f9c8701ed`, no explicit license file declared upstream) — Bitcoin Core historical bug dataset (`data/bugs.jsonl`) and FAISS retrieval pipeline.
+  - [`brunoerg/bcore-mutation-rag`](https://github.com/brunoerg/bcore-mutation-rag) (pinned at commit `19b31fa6bc6b3d79c945296d0f9b286f024bc769`, MIT License) — Bitcoin Core historical bug dataset (`data/bitcoin-core/bugs.jsonl`) and FAISS retrieval pipeline.
   - See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full third-party dependency notices bundled in the worker image.
 - **Upstream Open-Source Foundations**:
   - **Tree-sitter** & **`tree-sitter-cpp`** — incremental C++ parsing.

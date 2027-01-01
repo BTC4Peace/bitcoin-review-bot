@@ -10,7 +10,7 @@ The `bitcoin-fuzz-lab` container image builds and bundles the following upstream
 
 ## `AFLplusplus/AFLplusplus`
 - **Repository:** https://github.com/AFLplusplus/AFLplusplus
-- **Pinned tag:** `v5.03c`
+- **Pinned tag:** `v5.05c`
 - **License:** AGPL-3.0-or-later
 
 ## `google/honggfuzz`

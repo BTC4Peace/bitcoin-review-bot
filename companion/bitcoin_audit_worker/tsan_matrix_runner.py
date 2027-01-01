@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -12,6 +13,7 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,6 +47,16 @@ _CLANG_TIDY_MIN_SECONDS_PER_TU = 15.0
 _CLANG_TIDY_SECONDS_PER_BATCH = 30.0
 _CLANG_TIDY_MAX_SCALED_TIMEOUT_S = 360.0
 _CLANG_TIDY_MAX_SEQUENTIAL_TIMEOUT_S = 900.0
+_BITCOIN_TIDY_MAX_FILES = 128
+_BITCOIN_TIDY_MAX_FILE_BYTES = 1_048_576
+_BITCOIN_TIDY_MAX_SO_BYTES = 64 * 1024 * 1024
+_BITCOIN_TIDY_BUILD_TIMEOUT_S = 180.0
+_BITCOIN_TIDY_PROBE_TIMEOUT_S = 15.0
+_BITCOIN_TIDY_MIN_BUILD_REM_S = 30.0
+_BITCOIN_TIDY_RESERVED_TIDY_REM_S = 15.0
+_BITCOIN_TIDY_STAMP_FILE = ".plugin_stamp"
+_BITCOIN_TIDY_SO_NAME = "libbitcoin-tidy.so"
+_BITCOIN_TIDY_BUILD_LOCK = threading.Lock()
 DEFAULT_LLVM_SYMBOLIZER = "/usr/bin/llvm-symbolizer"
 
 _CTEST_SUMMARY_RE = re.compile(
@@ -1040,8 +1052,452 @@ def _default_clang_tidy_result() -> dict[str, Any]:
         "files_checked": 0,
         "warning_count": 0,
         "diagnostics": [],
+        "bitcoin_tidy_plugin": False,
         "error": "",
     }
+
+
+def _is_clang_tidy_plugin_load_error(output: str) -> bool:
+    """Return True if clang-tidy failed to dlopen/load a --load= plugin at runtime."""
+    low = (output or "").lower()
+    return "-load request ignored" in low or "unable to load plugin" in low
+
+
+def _sha256_file(path: Path, *, max_bytes: int = _BITCOIN_TIDY_MAX_SO_BYTES) -> str | None:
+    """Compute SHA-256 of a regular non-symlink file up to ``max_bytes``."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                hasher.update(chunk)
+    except OSError:
+        return None
+    return hasher.hexdigest() if total > 0 else None
+
+
+def _hash_bitcoin_tidy_tree(
+    plugin_src_resolved: Path,
+    llvm_cmakedir: str,
+    tidy_version: str,
+) -> str | None:
+    """Compute a deterministic SHA-256 stamp over contrib/devtools/bitcoin-tidy and toolchain metadata."""
+    hasher = hashlib.sha256()
+    hasher.update(b"bitcoin-tidy-v1\x00")
+    hasher.update(llvm_cmakedir.encode("utf-8", errors="replace") + b"\x00")
+    hasher.update(tidy_version.encode("utf-8", errors="replace") + b"\x00")
+
+    walk_errors: list[OSError] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        walk_errors.append(exc)
+
+    file_count = 0
+    for cur_dir, dirnames, filenames in os.walk(
+        plugin_src_resolved,
+        followlinks=False,
+        onerror=_on_walk_error,
+    ):
+        if walk_errors:
+            break
+        cur_path = Path(cur_dir)
+        dirnames.sort()
+        filenames.sort()
+        for dname in dirnames:
+            dpath = cur_path / dname
+            if dpath.is_symlink():
+                logger.warning("bitcoin-tidy contains symlink directory %r; skipping plugin build.", dname)
+                return None
+        for fname in filenames:
+            fpath = cur_path / fname
+            if fpath.is_symlink():
+                logger.warning("bitcoin-tidy contains symlink file %r; skipping plugin build.", fname)
+                return None
+            if not fpath.is_file():
+                logger.warning("bitcoin-tidy contains non-regular entry %r; skipping plugin build.", fname)
+                return None
+            try:
+                resolved_file = fpath.resolve()
+            except OSError as exc:
+                logger.warning(
+                    "bitcoin-tidy failed to resolve source file (%s); skipping plugin build.",
+                    exc.strerror or type(exc).__name__,
+                )
+                return None
+            if not resolved_file.is_relative_to(plugin_src_resolved):
+                logger.warning("bitcoin-tidy source file %r escapes plugin directory; skipping.", fname)
+                return None
+            file_count += 1
+            if file_count > _BITCOIN_TIDY_MAX_FILES:
+                logger.warning(
+                    "bitcoin-tidy exceeds %d source files; skipping plugin build.",
+                    _BITCOIN_TIDY_MAX_FILES,
+                )
+                return None
+            try:
+                with fpath.open("rb") as fh:
+                    data = fh.read(_BITCOIN_TIDY_MAX_FILE_BYTES + 1)
+            except OSError as exc:
+                logger.warning(
+                    "bitcoin-tidy failed to read source file (%s); skipping plugin build.",
+                    exc.strerror or type(exc).__name__,
+                )
+                return None
+            if len(data) > _BITCOIN_TIDY_MAX_FILE_BYTES:
+                logger.warning(
+                    "bitcoin-tidy source file %r exceeds %d bytes; skipping plugin build.",
+                    fname,
+                    _BITCOIN_TIDY_MAX_FILE_BYTES,
+                )
+                return None
+            rel_posix = resolved_file.relative_to(plugin_src_resolved).as_posix()
+            hasher.update(rel_posix.encode("utf-8", errors="replace") + b"\x00")
+            hasher.update(str(len(data)).encode("ascii") + b"\x00")
+            hasher.update(data + b"\x00")
+
+    if walk_errors:
+        first_err = walk_errors[0]
+        logger.warning(
+            "bitcoin-tidy failed to traverse source tree (%s); skipping plugin build.",
+            first_err.strerror or type(first_err).__name__,
+        )
+        return None
+
+    return hasher.hexdigest()
+
+
+def _clean_directory_contents(directory: Path) -> bool:
+    """Remove all immediate children of ``directory`` without unlinking ``directory`` itself."""
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        try:
+            if child.is_symlink() or child.is_file():
+                child.unlink()
+            elif child.is_dir():
+                _remove_tree(child)
+            else:
+                child.unlink()
+        except OSError:
+            return False
+    return True
+
+
+def _ensure_bitcoin_tidy_plugin(
+    worktree_dir: Path,
+    build_dir: Path,
+    config: Any,
+    *,
+    deadline: float,
+    env: Mapping[str, str],
+) -> Path | None:
+    """Build or reuse cached Bitcoin Core ``libbitcoin-tidy.so`` plugin; return None on fallback."""
+    try:
+        wt_resolved = worktree_dir.resolve()
+    except OSError:
+        return None
+
+    cur_check = worktree_dir
+    for part in ("contrib", "devtools", "bitcoin-tidy"):
+        cur_check = cur_check / part
+        if cur_check.is_symlink():
+            logger.warning("bitcoin-tidy path contains symlink segment %r; falling back to -bitcoin-*.", part)
+            return None
+        if not cur_check.exists():
+            return None
+
+    plugin_src = cur_check
+    if not plugin_src.is_dir():
+        return None
+    try:
+        plugin_src_resolved = plugin_src.resolve()
+    except OSError:
+        return None
+    if not plugin_src_resolved.is_relative_to(wt_resolved):
+        logger.warning("bitcoin-tidy directory escapes worktree; falling back to -bitcoin-*.")
+        return None
+
+    cmake_lists = plugin_src_resolved / "CMakeLists.txt"
+    if cmake_lists.is_symlink() or not cmake_lists.is_file():
+        return None
+
+    rem = deadline - time.monotonic()
+    if rem < 5.0:
+        logger.warning("Insufficient deadline remaining for bitcoin-tidy plugin; falling back to -bitcoin-*.")
+        return None
+
+    try:
+        llvm_rc, llvm_out, llvm_to, _ = _exec_subproc(
+            ["llvm-config", "--cmakedir"],
+            cwd=worktree_dir,
+            env=env,
+            timeout_s=min(_BITCOIN_TIDY_PROBE_TIMEOUT_S, max(1.0, rem)),
+            low_priority=True,
+        )
+    except OSError as exc:
+        logger.warning(
+            "llvm-config unavailable (%s); falling back to -bitcoin-*.",
+            exc.strerror or type(exc).__name__,
+        )
+        return None
+    if llvm_to or llvm_rc != 0:
+        logger.warning("llvm-config --cmakedir failed (rc=%d, timeout=%s); falling back to -bitcoin-*.", llvm_rc, llvm_to)
+        return None
+
+    cmakedir_lines = [ln.strip() for ln in llvm_out.splitlines() if ln.strip()]
+    if not cmakedir_lines:
+        logger.warning("llvm-config --cmakedir returned empty output; falling back to -bitcoin-*.")
+        return None
+    llvm_cmakedir = cmakedir_lines[0]
+    if llvm_cmakedir.startswith("-") or "\x00" in llvm_cmakedir or not Path(llvm_cmakedir).is_dir():
+        logger.warning("LLVM CMake directory unavailable (%r); falling back to -bitcoin-*.", llvm_cmakedir)
+        return None
+
+    rem = deadline - time.monotonic()
+    if rem < 5.0:
+        return None
+    try:
+        ver_rc, ver_out, ver_to, _ = _exec_subproc(
+            ["clang-tidy", "--version"],
+            cwd=worktree_dir,
+            env=env,
+            timeout_s=min(_BITCOIN_TIDY_PROBE_TIMEOUT_S, max(1.0, rem)),
+            low_priority=True,
+        )
+    except OSError as exc:
+        logger.warning(
+            "clang-tidy --version unavailable (%s); falling back to -bitcoin-*.",
+            exc.strerror or type(exc).__name__,
+        )
+        return None
+    if ver_to or ver_rc != 0 or not ver_out.strip():
+        logger.warning("clang-tidy --version failed (rc=%d, timeout=%s); falling back to -bitcoin-*.", ver_rc, ver_to)
+        return None
+    tidy_version = " ".join(ver_out.strip().split())
+
+    desired_stamp = _hash_bitcoin_tidy_tree(plugin_src_resolved, llvm_cmakedir, tidy_version)
+    if not desired_stamp:
+        return None
+
+    try:
+        build_dir_resolved = Path(build_dir).resolve()
+    except OSError:
+        return None
+    tidy_build_dir = build_dir_resolved.parent / "build-tidy"
+    if tidy_build_dir.is_symlink():
+        logger.warning("build-tidy path is a symlink; falling back to -bitcoin-*.")
+        return None
+
+    with _BITCOIN_TIDY_BUILD_LOCK:
+        if tidy_build_dir.is_symlink():
+            logger.warning("build-tidy path is a symlink; falling back to -bitcoin-*.")
+            return None
+        try:
+            tidy_build_dir.mkdir(parents=True, exist_ok=True)
+            tidy_resolved = tidy_build_dir.resolve()
+        except OSError as exc:
+            logger.warning(
+                "Failed to prepare build-tidy directory (%s); falling back to -bitcoin-*.",
+                exc.strerror or type(exc).__name__,
+            )
+            return None
+
+        stamp_path = tidy_resolved / _BITCOIN_TIDY_STAMP_FILE
+        plugin_path = tidy_resolved / _BITCOIN_TIDY_SO_NAME
+        if (
+            stamp_path.is_file()
+            and not stamp_path.is_symlink()
+            and plugin_path.is_file()
+            and not plugin_path.is_symlink()
+        ):
+            try:
+                if plugin_path.resolve().is_relative_to(tidy_resolved):
+                    cached_stamp = stamp_path.read_text(encoding="utf-8", errors="replace").strip()
+                    actual_so_sha = _sha256_file(plugin_path)
+                    if actual_so_sha and cached_stamp == f"{desired_stamp}|{actual_so_sha}":
+                        return plugin_path
+            except OSError:
+                pass
+
+        rem = deadline - time.monotonic()
+        if rem < _BITCOIN_TIDY_MIN_BUILD_REM_S:
+            logger.warning(
+                "Insufficient deadline remaining (%.1fs) to cold-build bitcoin-tidy plugin; falling back to -bitcoin-*.",
+                rem,
+            )
+            return None
+
+        build_deadline = min(
+            deadline - _BITCOIN_TIDY_RESERVED_TIDY_REM_S,
+            time.monotonic() + _BITCOIN_TIDY_BUILD_TIMEOUT_S,
+        )
+
+        if not _clean_directory_contents(tidy_resolved):
+            logger.warning("Failed to clean stale build-tidy directory; falling back to -bitcoin-*.")
+            return None
+
+        cfg_cmd = [
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            str(plugin_src_resolved),
+            "-B",
+            str(tidy_resolved),
+            "-DCMAKE_C_COMPILER=clang",
+            "-DCMAKE_CXX_COMPILER=clang++",
+            f"-DLLVM_DIR={llvm_cmakedir}",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ]
+        cfg_rem = build_deadline - time.monotonic()
+        if cfg_rem < 5.0:
+            logger.warning("Insufficient budget remaining for bitcoin-tidy configure; falling back to -bitcoin-*.")
+            return None
+        try:
+            cfg_rc, cfg_out, cfg_to, _ = _exec_subproc(
+                cfg_cmd,
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=max(5.0, cfg_rem),
+                low_priority=True,
+            )
+        except OSError as exc:
+            logger.warning(
+                "cmake configure for bitcoin-tidy failed (%s); falling back to -bitcoin-*.",
+                exc.strerror or type(exc).__name__,
+            )
+            return None
+        if cfg_to or cfg_rc != 0:
+            logger.warning(
+                "bitcoin-tidy cmake configure failed (rc=%d, timeout=%s): %s; falling back to -bitcoin-*.",
+                cfg_rc,
+                cfg_to,
+                _tail_utf8(cfg_out, 512),
+            )
+            return None
+
+        bld_rem = build_deadline - time.monotonic()
+        if bld_rem < 5.0:
+            logger.warning("Plugin build budget reached before bitcoin-tidy build; falling back to -bitcoin-*.")
+            return None
+
+        plugin_jobs = max(1, min(4, int(getattr(config, "build_jobs", 2))))
+        build_cmd = [
+            "cmake",
+            "--build",
+            str(tidy_resolved),
+            "--target",
+            "bitcoin-tidy",
+            "-j",
+            str(plugin_jobs),
+        ]
+        try:
+            bld_rc, bld_out, bld_to, _ = _exec_subproc(
+                build_cmd,
+                cwd=worktree_dir,
+                env=env,
+                timeout_s=max(5.0, bld_rem),
+                low_priority=True,
+            )
+        except OSError as exc:
+            logger.warning(
+                "cmake build for bitcoin-tidy failed (%s); falling back to -bitcoin-*.",
+                exc.strerror or type(exc).__name__,
+            )
+            return None
+
+        if (
+            is_oom_guarded_result(bld_rc, bld_out, timed_out=bld_to)
+            and (plugin_jobs > 1 or is_host_memory_oom_guarded(bld_rc, bld_out, timed_out=bld_to))
+            and (build_deadline - time.monotonic()) > 10.0
+        ):
+            logger.warning(
+                "bitcoin-tidy build hit OOM-GUARD at -j %d; retrying once with -j 1...",
+                plugin_jobs,
+            )
+            min_free_gb = max(0.0, float(getattr(config, "min_host_free_ram_gb", 0.0) or 0.0))
+            mem_ok, _mem_reason = wait_for_host_memory(
+                min_free_gb,
+                max_wait_s=min(DEFAULT_ACTIVE_OOM_WAIT_S, max(1.0, build_deadline - time.monotonic() - 5.0)),
+                suite_name="bitcoin_tidy (-j 1 retry)",
+            )
+            retry_rem = build_deadline - time.monotonic()
+            if mem_ok and retry_rem > 5.0:
+                retry_cmd = [
+                    "cmake",
+                    "--build",
+                    str(tidy_resolved),
+                    "--target",
+                    "bitcoin-tidy",
+                    "-j",
+                    "1",
+                ]
+                try:
+                    bld_rc, bld_out, bld_to, _ = _exec_subproc(
+                        retry_cmd,
+                        cwd=worktree_dir,
+                        env=env,
+                        timeout_s=max(5.0, retry_rem),
+                        low_priority=True,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "cmake retry build for bitcoin-tidy failed (%s); falling back to -bitcoin-*.",
+                        exc.strerror or type(exc).__name__,
+                    )
+                    return None
+
+        if bld_to or bld_rc != 0:
+            logger.warning(
+                "bitcoin-tidy build failed (rc=%d, timeout=%s): %s; falling back to -bitcoin-*.",
+                bld_rc,
+                bld_to,
+                _tail_utf8(bld_out, 512),
+            )
+            return None
+
+        if plugin_path.is_symlink() or not plugin_path.is_file():
+            logger.warning("bitcoin-tidy build did not produce %s; falling back to -bitcoin-*.", _BITCOIN_TIDY_SO_NAME)
+            return None
+        try:
+            if not plugin_path.resolve().is_relative_to(tidy_resolved):
+                logger.warning("Built bitcoin-tidy plugin escapes build-tidy; falling back to -bitcoin-*.")
+                return None
+        except OSError:
+            return None
+
+        built_so_sha = _sha256_file(plugin_path)
+        if not built_so_sha:
+            logger.warning("Built bitcoin-tidy plugin is empty or unreadable; falling back to -bitcoin-*.")
+            return None
+
+        tmp_stamp = tidy_resolved / f"{_BITCOIN_TIDY_STAMP_FILE}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_stamp.write_text(f"{desired_stamp}|{built_so_sha}\n", encoding="utf-8")
+            os.replace(tmp_stamp, stamp_path)
+        except OSError as exc:
+            logger.warning(
+                "Failed to persist bitcoin-tidy stamp (%s); falling back to -bitcoin-*.",
+                exc.strerror or type(exc).__name__,
+            )
+            try:
+                tmp_stamp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+        logger.info("Built and cached bitcoin-tidy plugin (%s)", desired_stamp[:12])
+        return plugin_path
 
 
 def _compute_clang_tidy_timeout_s(
@@ -1233,32 +1689,53 @@ def run_clang_tidy(
         res["error"] = "overall timeout exceeded before clang-tidy"
         return res, True
 
-    tu_args = [tu_by_rel[rel] for rel in selected_tus]
-    base_cmd = [
-        "clang-tidy",
-        "-p",
-        str(build_dir),
-        "--checks=-bitcoin-*",
-        "--warnings-as-errors=",
-        f"--line-filter={json.dumps(line_filter_entries)}",
-    ]
-    if changed_headers:
-        basenames = sorted({re.escape(Path(h).name) for h in changed_headers})
-        base_cmd.append(f"--header-filter=({'|'.join(basenames)})$")
-
     tidy_started = time.monotonic()
+    tidy_env = _base_ccache_env(config)
+    plugin_path = _ensure_bitcoin_tidy_plugin(
+        worktree_dir,
+        build_dir,
+        config,
+        deadline=deadline,
+        env=tidy_env,
+    )
+
+    tu_args = [tu_by_rel[rel] for rel in selected_tus]
+    bitcoin_tidy_plugin_used = plugin_path is not None
+
+    def _build_tidy_cmd(use_plugin: bool) -> list[str]:
+        cmd = [
+            "clang-tidy",
+            "-p",
+            str(build_dir),
+        ]
+        if use_plugin and plugin_path is not None:
+            cmd.append(f"--load={plugin_path}")
+        else:
+            cmd.append("--checks=-bitcoin-*")
+        cmd.extend(
+            [
+                "--warnings-as-errors=-*",
+                f"--line-filter={json.dumps(line_filter_entries)}",
+            ]
+        )
+        if changed_headers:
+            basenames = sorted({re.escape(Path(h).name) for h in changed_headers})
+            cmd.append(f"--header-filter=({'|'.join(basenames)})$")
+        return cmd
+
+    base_cmd = _build_tidy_cmd(bitcoin_tidy_plugin_used)
+
     tidy_workers = _compute_clang_tidy_workers(config, len(tu_args))
     scaled_tidy_timeout = _compute_clang_tidy_timeout_s(
         float(config.clang_tidy_timeout_s),
         len(tu_args),
         tidy_workers,
     )
-    tidy_deadline = min(deadline, tidy_started + scaled_tidy_timeout)
-    tidy_env = _base_ccache_env(config)
+    tidy_deadline = min(deadline, time.monotonic() + scaled_tidy_timeout)
     stop_event = threading.Event()
     os_err_holder: list[OSError] = []
 
-    def _run_single_tu(tu_path: str) -> tuple[str, str, bool, bool, bool]:
+    def _run_single_tu_with_cmd(cmd_prefix: Sequence[str], tu_path: str) -> tuple[str, str, bool, bool, bool]:
         if stop_event.is_set():
             return tu_path, "", True, False, False
         tu_rem = tidy_deadline - time.monotonic()
@@ -1267,7 +1744,7 @@ def run_clang_tidy(
             return tu_path, "", True, False, False
         try:
             rc, tu_out, tu_to, _tu_el = _exec_subproc(
-                [*base_cmd, tu_path],
+                [*cmd_prefix, tu_path],
                 cwd=worktree_dir,
                 env=tidy_env,
                 timeout_s=max(1.0, tu_rem),
@@ -1283,6 +1760,9 @@ def run_clang_tidy(
         if _is_clang_tidy_oom_killed(rc, tu_out):
             return tu_path, tu_out, False, False, True
         return tu_path, tu_out, False, True, False
+
+    def _run_single_tu(tu_path: str) -> tuple[str, str, bool, bool, bool]:
+        return _run_single_tu_with_cmd(base_cmd, tu_path)
 
     ran_tidy_parallel = len(tu_args) > 1 and tidy_workers > 1
     if not ran_tidy_parallel:
@@ -1314,6 +1794,26 @@ def run_clang_tidy(
                 if stop_event.is_set() or (tidy_deadline - time.monotonic()) <= 1.0:
                     break
                 tu_outcomes[idx] = _run_single_tu(tu_outcomes[idx][0])
+
+    if bitcoin_tidy_plugin_used:
+        plugin_err_indices = [
+            p_idx
+            for p_idx, p_outcome in enumerate(tu_outcomes)
+            if _is_clang_tidy_plugin_load_error(p_outcome[1])
+        ]
+        if plugin_err_indices:
+            logger.warning(
+                "clang_tidy: bitcoin-tidy plugin failed to load at runtime on %d/%d TU(s); "
+                "retrying with --checks=-bitcoin-*.",
+                len(plugin_err_indices),
+                len(tu_args),
+            )
+            bitcoin_tidy_plugin_used = False
+            fallback_cmd = _build_tidy_cmd(False)
+            for p_idx in plugin_err_indices:
+                if stop_event.is_set() or (tidy_deadline - time.monotonic()) <= 1.0:
+                    break
+                tu_outcomes[p_idx] = _run_single_tu_with_cmd(fallback_cmd, tu_outcomes[p_idx][0])
 
     if os_err_holder and not any(done for _p, _o, _t, done, _oom in tu_outcomes):
         res = _default_clang_tidy_result()
@@ -1379,6 +1879,7 @@ def run_clang_tidy(
             "files_checked": files_checked,
             "warning_count": len(diagnostics),
             "diagnostics": diagnostics,
+            "bitcoin_tidy_plugin": bitcoin_tidy_plugin_used,
             "error": err_msg,
         },
         timed_out,

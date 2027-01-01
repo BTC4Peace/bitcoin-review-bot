@@ -410,7 +410,7 @@ jobs:
       - name: Install coverage
         shell: bash
         run: |
-          pip install coverage==7.18.0
+          pip install coverage==7.18.1
 
       - name: Run branch coverage across unit suites
         shell: bash
@@ -454,7 +454,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis==6.177.1
+          pip install hypothesis==6.184.2
 
       - name: Run deterministic property and contract suite
         shell: bash
@@ -476,7 +476,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis==6.177.1
+          pip install hypothesis==6.184.2
 
       - name: Run deep randomized property fuzzing
         shell: bash

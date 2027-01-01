@@ -1,7 +1,8 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/data/home \
     PATH="/usr/local/bin:${PATH}"
 
@@ -20,8 +21,10 @@ RUN apt-get update \
         util-linux \
     && rm -rf /var/lib/apt/lists/*
 
+ARG AGY_CACHE_BUST=""
 # Install Antigravity CLI (agy) under root-owned /opt/agy so non-root `bot` can execute it
-RUN mkdir -p /opt/agy \
+RUN : "${AGY_CACHE_BUST}" \
+    && mkdir -p /opt/agy \
     && HOME=/opt/agy curl -fsSL https://antigravity.google/cli/install.sh | HOME=/opt/agy bash \
     && AGY_BIN="$(find /opt/agy -maxdepth 6 -type f -name agy -perm -111 2>/dev/null | head -n 1)" \
     && test -n "$AGY_BIN" \

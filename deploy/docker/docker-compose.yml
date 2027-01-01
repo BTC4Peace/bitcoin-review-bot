@@ -103,6 +103,7 @@ services:
       args:
         GIT_SHA: "${GIT_SHA:-}"
         BUILD_TIME: "${BUILD_TIME:-}"
+        AGY_CACHE_BUST: "${AGY_CACHE_BUST:-}"
     image: bitcoin-review-bot:local
     container_name: bitcoin-review-bot
     restart: unless-stopped

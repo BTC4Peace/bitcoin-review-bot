@@ -46,7 +46,7 @@ const inputSpec = InputSpec.of({
   dynamicEnabled: Value.toggle({
     name: i18n('Enable Dynamic Sanitizer & Fuzz Verification'),
     description: i18n(
-      'Compile PR changes with Clang 19 + ASan/UBSan/IntegerSan and execute uncapped CTest, unit stress, functional, flake, and libFuzzer suites.',
+      'Compile PR changes with Clang 23 + ASan/UBSan/IntegerSan and execute uncapped CTest, unit stress, functional, flake, and libFuzzer suites.',
     ),
     default: true,
   }),

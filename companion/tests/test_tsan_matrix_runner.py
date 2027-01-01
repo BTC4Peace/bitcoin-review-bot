@@ -1514,6 +1514,491 @@ class TestTsanAndMatrixRunner(unittest.TestCase):
             self.assertGreater(seen_timeouts[0], 700.0)
             self.assertLessEqual(seen_timeouts[0], 720.5)
 
+    def test_bitcoin_tidy_plugin_build_cache_invalidation_and_fallbacks(self) -> None:
+        import contextlib
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = root / "wt"
+            build_dir = root / "build"
+            tidy_src = wt / "contrib" / "devtools" / "bitcoin-tidy"
+            llvm_cmake = root / "llvm_cmake"
+            (wt / "src").mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            tidy_src.mkdir(parents=True)
+            llvm_cmake.mkdir(parents=True)
+
+            (wt / "src" / "thread.cpp").write_text(
+                "#include <string>\nthread_local std::string foo;\n",
+                encoding="utf-8",
+            )
+            (tidy_src / "CMakeLists.txt").write_text("project(bitcoin-tidy LANGUAGES CXX)\n", encoding="utf-8")
+            (tidy_src / "bitcoin-tidy.cpp").write_text("// v1\n", encoding="utf-8")
+            (build_dir / "compile_commands.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "directory": str(build_dir),
+                            "command": f"clang++ -c {wt / 'src' / 'thread.cpp'}",
+                            "file": str(wt / "src" / "thread.cpp"),
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build_dir,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+            )
+            tidy_build_dir = root / "build-tidy"
+            seen_cmds: list[list[str]] = []
+
+            def fake_build_and_tidy(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["llvm-config", "--cmakedir"]:
+                    return 0, f"{llvm_cmake}\n", False, 0.01
+                if cmd_list[:2] == ["clang-tidy", "--version"]:
+                    return 0, "Ubuntu LLVM version 23.1.8\n", False, 0.01
+                if cmd_list[0] == "cmake" and "-S" in cmd_list:
+                    return 0, "-- Configuring done\n", False, 0.1
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    bdir = Path(cmd_list[2])
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    (bdir / "libbitcoin-tidy.so").write_bytes(b"\x7fELFfake-plugin")
+                    return 0, "[2/2] Linking CXX shared module libbitcoin-tidy.so\n", False, 0.2
+                if cmd_list[0] == "clang-tidy":
+                    return (
+                        0,
+                        f"{wt}/src/thread.cpp:2:1: warning: Variable with non-trivial destructor cannot be thread_local. "
+                        "[bitcoin-nontrivial-threadlocal]\n",
+                        False,
+                        0.1,
+                    )
+                return 0, "", False, 0.01
+
+            # 1. Cache miss: configures & builds plugin, writes .plugin_stamp, passes --load=<so> without --checks=-bitcoin-*
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[2, 2]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_and_tidy),
+            ):
+                res1, to1 = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+
+            self.assertFalse(to1)
+            self.assertTrue(res1["ran"])
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["bitcoin_tidy_plugin"])
+            self.assertEqual(res1["warning_count"], 1)
+            self.assertEqual(res1["diagnostics"][0]["check"], "bitcoin-nontrivial-threadlocal")
+            self.assertTrue((tidy_build_dir / ".plugin_stamp").is_file())
+            self.assertTrue((tidy_build_dir / "libbitcoin-tidy.so").is_file())
+            cmake_calls_1 = [c for c in seen_cmds if c[0] == "cmake"]
+            self.assertEqual(len(cmake_calls_1), 2)
+            self.assertIn(f"-DLLVM_DIR={llvm_cmake}", cmake_calls_1[0])
+            self.assertIn("--target", cmake_calls_1[1])
+            self.assertIn("bitcoin-tidy", cmake_calls_1[1])
+            tidy_cmd_1 = [c for c in seen_cmds if c[0] == "clang-tidy" and "--version" not in c][0]
+            self.assertIn(f"--load={tidy_build_dir / 'libbitcoin-tidy.so'}", tidy_cmd_1)
+            self.assertNotIn("--checks=-bitcoin-*", tidy_cmd_1)
+            self.assertIn("--warnings-as-errors=-*", tidy_cmd_1)
+
+            # 2. Cache hit: unchanged source tree skips cmake completely while keeping --load=<so>
+            seen_cmds.clear()
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[2, 2]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_and_tidy),
+            ):
+                res2, to2 = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+
+            self.assertFalse(to2)
+            self.assertTrue(res2["bitcoin_tidy_plugin"])
+            self.assertEqual([c for c in seen_cmds if c[0] == "cmake"], [])
+            tidy_cmd_2 = [c for c in seen_cmds if c[0] == "clang-tidy" and "--version" not in c][0]
+            self.assertIn(f"--load={tidy_build_dir / 'libbitcoin-tidy.so'}", tidy_cmd_2)
+            self.assertNotIn("--checks=-bitcoin-*", tidy_cmd_2)
+
+            # 3. Content change in contrib/devtools/bitcoin-tidy/ invalidates .plugin_stamp and rebuilds
+            old_stamp = (tidy_build_dir / ".plugin_stamp").read_text(encoding="utf-8").strip()
+            (tidy_src / "bitcoin-tidy.cpp").write_text("// v2 new check\n", encoding="utf-8")
+            seen_cmds.clear()
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[2, 2]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_and_tidy),
+            ):
+                res3, to3 = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+
+            self.assertFalse(to3)
+            self.assertTrue(res3["bitcoin_tidy_plugin"])
+            self.assertEqual(len([c for c in seen_cmds if c[0] == "cmake"]), 2)
+            new_stamp = (tidy_build_dir / ".plugin_stamp").read_text(encoding="utf-8").strip()
+            self.assertNotEqual(old_stamp, new_stamp)
+
+            # 4a. Missing llvm-config -> graceful fallback to --checks=-bitcoin-*
+            seen_cmds.clear()
+
+            def fake_no_llvm_config(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[0] == "llvm-config":
+                    raise FileNotFoundError(2, "No such file or directory", "llvm-config")
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[2, 2]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_no_llvm_config),
+            ):
+                res_nollvm, to_nollvm = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(to_nollvm)
+            self.assertTrue(res_nollvm["ok"])
+            self.assertFalse(res_nollvm["bitcoin_tidy_plugin"])
+            tidy_cmd_nollvm = [c for c in seen_cmds if c[0] == "clang-tidy"][0]
+            self.assertIn("--checks=-bitcoin-*", tidy_cmd_nollvm)
+            self.assertFalse(any(a.startswith("--load=") for a in tidy_cmd_nollvm))
+
+            # 4b. cmake build failure -> graceful fallback to --checks=-bitcoin-*
+            (tidy_src / "bitcoin-tidy.cpp").write_text("// v3 broken\n", encoding="utf-8")
+            seen_cmds.clear()
+
+            def fake_cmake_fail(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["llvm-config", "--cmakedir"]:
+                    return 0, f"{llvm_cmake}\n", False, 0.01
+                if cmd_list[:2] == ["clang-tidy", "--version"]:
+                    return 0, "Ubuntu LLVM version 23.1.8\n", False, 0.01
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    return 1, "fatal error: clang-tidy/ClangTidyModule.h not found\n", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[2, 2]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_cmake_fail),
+            ):
+                res_fail, to_fail = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(to_fail)
+            self.assertTrue(res_fail["ok"])
+            self.assertFalse(res_fail["bitcoin_tidy_plugin"])
+            tidy_cmd_fail = [c for c in seen_cmds if c[0] == "clang-tidy" and "--version" not in c][0]
+            self.assertIn("--checks=-bitcoin-*", tidy_cmd_fail)
+            self.assertFalse(any(a.startswith("--load=") for a in tidy_cmd_fail))
+
+            # 4c. Symlink escape inside contrib/devtools/bitcoin-tidy/ -> rejected, falls back cleanly
+            outside_file = root / "outside.cpp"
+            outside_file.write_text("// outside\n", encoding="utf-8")
+            evil_link = tidy_src / "escape.cpp"
+            created_real_symlink = False
+            try:
+                os.symlink(outside_file, evil_link)
+                created_real_symlink = True
+            except OSError:
+                evil_link.write_text("// simulated symlink on unprivileged Windows\n", encoding="utf-8")
+
+            seen_cmds.clear()
+            orig_is_symlink = Path.is_symlink
+
+            def _sim_is_symlink(path_self: Path) -> bool:
+                if path_self.name == "escape.cpp":
+                    return True
+                return orig_is_symlink(path_self)
+
+            cm_symlink = (
+                mock.patch.object(Path, "is_symlink", autospec=True, side_effect=_sim_is_symlink)
+                if not created_real_symlink
+                else contextlib.nullcontext()
+            )
+            with (
+                cm_symlink,
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[2, 2]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_build_and_tidy),
+            ):
+                res_sym, to_sym = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(to_sym)
+            self.assertTrue(res_sym["ok"])
+            self.assertFalse(res_sym["bitcoin_tidy_plugin"])
+            self.assertEqual([c for c in seen_cmds if c[0] == "cmake"], [])
+            tidy_cmd_sym = [c for c in seen_cmds if c[0] == "clang-tidy" and "--version" not in c][0]
+            self.assertIn("--checks=-bitcoin-*", tidy_cmd_sym)
+            self.assertFalse(any(a.startswith("--load=") for a in tidy_cmd_sym))
+
+    def test_bitcoin_tidy_plugin_hardening_oom_retry_corruption_load_fallback_and_tight_deadline(self) -> None:
+        from bitcoin_audit_worker.tsan_matrix_runner import _hash_bitcoin_tidy_tree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wt = root / "wt"
+            build_dir = root / "build"
+            tidy_src = wt / "contrib" / "devtools" / "bitcoin-tidy"
+            llvm_cmake = root / "llvm_cmake"
+            (wt / "src").mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            tidy_src.mkdir(parents=True)
+            llvm_cmake.mkdir(parents=True)
+
+            (wt / "src" / "thread.cpp").write_text("int x = 0;\n", encoding="utf-8")
+            (tidy_src / "CMakeLists.txt").write_text("project(bitcoin-tidy LANGUAGES CXX)\n", encoding="utf-8")
+            (tidy_src / "bitcoin-tidy.cpp").write_text("// v1\n", encoding="utf-8")
+            (build_dir / "compile_commands.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "directory": str(build_dir),
+                            "command": f"clang++ -c {wt / 'src' / 'thread.cpp'}",
+                            "file": str(wt / "src" / "thread.cpp"),
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = DynamicConfig(
+                worktree_dir=wt,
+                build_dir=build_dir,
+                ccache_dir=root / "ccache",
+                tmp_dir=root / "tmp",
+                build_jobs=4,
+            )
+            tidy_build_dir = root / "build-tidy"
+
+            # 1. OOM-GUARD on -j 4 retries once at -j 1 and succeeds
+            seen_cmds: list[list[str]] = []
+            build_attempts = 0
+
+            def fake_oom_then_ok(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True):
+                nonlocal build_attempts
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["llvm-config", "--cmakedir"]:
+                    return 0, f"{llvm_cmake}\n", False, 0.01
+                if cmd_list[:2] == ["clang-tidy", "--version"]:
+                    return 0, "Debian LLVM version 23.1.9\n", False, 0.01
+                if cmd_list[0] == "cmake" and "-S" in cmd_list:
+                    return 0, "-- Configuring done\n", False, 0.05
+                if cmd_list[:2] == ["cmake", "--build"]:
+                    build_attempts += 1
+                    if build_attempts == 1:
+                        return -9, "[OOM-GUARD] killed plugin compile\n", False, 0.1
+                    bdir = Path(cmd_list[2])
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    (bdir / "libbitcoin-tidy.so").write_bytes(b"\x7fELFgood-plugin-v1")
+                    return 0, "[2/2] Linking CXX shared module libbitcoin-tidy.so\n", False, 0.1
+                return 0, "", False, 0.05
+
+            with (
+                mock.patch("bitcoin_audit_worker.tsan_matrix_runner.wait_for_host_memory", return_value=(True, "ok")),
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[1, 1]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
+            ):
+                res_oom, to_oom = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+
+            self.assertFalse(to_oom)
+            self.assertTrue(res_oom["bitcoin_tidy_plugin"])
+            build_cmds = [c for c in seen_cmds if c[:2] == ["cmake", "--build"]]
+            self.assertEqual(len(build_cmds), 2)
+            self.assertEqual(build_cmds[0][-2:], ["-j", "4"])
+            self.assertEqual(build_cmds[1][-2:], ["-j", "1"])
+
+            # 2. Warm cache hit succeeds even under tight deadline (15s < 30s cold-build threshold)
+            seen_cmds.clear()
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[1, 1]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
+            ):
+                res_tight_hit, to_tight_hit = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 15.0,
+                )
+            self.assertFalse(to_tight_hit)
+            self.assertTrue(res_tight_hit["bitcoin_tidy_plugin"])
+            self.assertEqual([c for c in seen_cmds if c[0] == "cmake"], [])
+
+            # 3. Corrupted/truncated cached libbitcoin-tidy.so invalidates cache even with unchanged .plugin_stamp
+            (tidy_build_dir / "libbitcoin-tidy.so").write_bytes(b"corrupt")
+            # 3a. Under tight deadline (< 30s), cold rebuild is skipped rather than starving clang-tidy
+            seen_cmds.clear()
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[1, 1]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
+            ):
+                res_tight_miss, to_tight_miss = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 18.0,
+                )
+            self.assertFalse(to_tight_miss)
+            self.assertFalse(res_tight_miss["bitcoin_tidy_plugin"])
+            self.assertEqual([c for c in seen_cmds if c[0] == "cmake"], [])
+
+            # 3b. With ample deadline, corrupted .so triggers automatic clean rebuild
+            seen_cmds.clear()
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[1, 1]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_oom_then_ok),
+            ):
+                res_rebuilt, to_rebuilt = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(to_rebuilt)
+            self.assertTrue(res_rebuilt["bitcoin_tidy_plugin"])
+            self.assertEqual(len([c for c in seen_cmds if c[0] == "cmake"]), 2)
+            self.assertEqual((tidy_build_dir / "libbitcoin-tidy.so").read_bytes(), b"\x7fELFgood-plugin-v1")
+
+            # 4. Runtime '-load request ignored' triggers clean retry with --checks=-bitcoin-*
+            seen_cmds.clear()
+
+            def fake_runtime_load_error(cmd, *, cwd, env=None, timeout_s=120.0, low_priority=True):
+                cmd_list = list(cmd)
+                seen_cmds.append(cmd_list)
+                if cmd_list[:2] == ["llvm-config", "--cmakedir"]:
+                    return 0, f"{llvm_cmake}\n", False, 0.01
+                if cmd_list[:2] == ["clang-tidy", "--version"]:
+                    return 0, "Debian LLVM version 23.1.9\n", False, 0.01
+                if cmd_list[0] == "clang-tidy" and any(a.startswith("--load=") for a in cmd_list):
+                    return (
+                        1,
+                        "Error opening 'libbitcoin-tidy.so': undefined symbol\n  -load request ignored.\n",
+                        False,
+                        0.05,
+                    )
+                if cmd_list[0] == "clang-tidy":
+                    return (
+                        0,
+                        f"{wt}/src/thread.cpp:1:1: warning: fallback check [bugprone-integer-division]\n",
+                        False,
+                        0.05,
+                    )
+                return 0, "", False, 0.01
+
+            with (
+                mock.patch(
+                    "bitcoin_audit_worker.tsan_matrix_runner._extract_diff_line_ranges",
+                    return_value={"src/thread.cpp": [[1, 1]]},
+                ),
+                mock.patch("bitcoin_audit_worker.dynamic_runner._run_subprocess", side_effect=fake_runtime_load_error),
+            ):
+                res_load_err, to_load_err = run_clang_tidy(
+                    wt,
+                    ["src/thread.cpp"],
+                    "a" * 40,
+                    "b" * 40,
+                    cfg,
+                    deadline=time.monotonic() + 300.0,
+                )
+            self.assertFalse(to_load_err)
+            self.assertTrue(res_load_err["ok"])
+            self.assertFalse(res_load_err["bitcoin_tidy_plugin"])
+            self.assertEqual(res_load_err["warning_count"], 1)
+            self.assertEqual(res_load_err["diagnostics"][0]["check"], "bugprone-integer-division")
+            tidy_invocations = [c for c in seen_cmds if c[0] == "clang-tidy" and "--version" not in c]
+            self.assertEqual(len(tidy_invocations), 2)
+            self.assertTrue(any(a.startswith("--load=") for a in tidy_invocations[0]))
+            self.assertIn("--checks=-bitcoin-*", tidy_invocations[1])
+            self.assertFalse(any(a.startswith("--load=") for a in tidy_invocations[1]))
+
+            # 5. os.walk onerror fails closed (returns None instead of partial hash)
+            def fake_walk_err(_top, *, followlinks=False, onerror=None):
+                if onerror is not None:
+                    onerror(PermissionError(13, "Permission denied"))
+                return iter([])
+
+            with mock.patch("bitcoin_audit_worker.tsan_matrix_runner.os.walk", side_effect=fake_walk_err):
+                self.assertIsNone(_hash_bitcoin_tidy_tree(tidy_src, str(llvm_cmake), "23.1.9"))
+
 
 if __name__ == "__main__":
     unittest.main()

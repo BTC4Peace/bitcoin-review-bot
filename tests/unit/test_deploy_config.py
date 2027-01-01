@@ -938,6 +938,154 @@ class DeployAndConfigTests(unittest.TestCase):
         self.assertIn("bitcoin-audit-worker --version", worker_smoke)
         self.assertIn("bitcoin_audit_worker.version", worker_smoke)
 
+    def test_toolchain_container_and_stamp_upgrade_parity(self) -> None:
+        # 1. All 6 Dockerfiles silence pip outdated banners via top ENV
+        all_dockerfiles = (
+            "deploy/docker/Dockerfile.bot",
+            "deploy/startos/Dockerfile",
+            "deploy/docker/Dockerfile.worker",
+            "deploy/startos-worker/Dockerfile",
+            "deploy/docker-fuzzer/Dockerfile",
+            "deploy/startos-fuzzer/Dockerfile",
+        )
+        for rel_df in all_dockerfiles:
+            df_txt = (_PROJECT_ROOT / rel_df).read_text(encoding="utf-8")
+            self.assertIn("PIP_DISABLE_PIP_VERSION_CHECK=1", df_txt, msg=rel_df)
+
+        # 2. Both bot Dockerfiles on Debian Trixie + AGY_CACHE_BUST placed before agy install
+        for rel_bot in ("deploy/docker/Dockerfile.bot", "deploy/startos/Dockerfile"):
+            df_txt = (_PROJECT_ROOT / rel_bot).read_text(encoding="utf-8")
+            self.assertTrue(df_txt.startswith("FROM python:3.12-slim-trixie"), msg=rel_bot)
+            self.assertIn('ARG AGY_CACHE_BUST=""', df_txt, msg=rel_bot)
+            apt_idx = df_txt.index("rm -rf /var/lib/apt/lists/*")
+            bust_idx = df_txt.index('ARG AGY_CACHE_BUST=""')
+            agy_idx = df_txt.index("https://antigravity.google/cli/install.sh")
+            self.assertLess(apt_idx, bust_idx, msg=f"{rel_bot} must place AGY_CACHE_BUST after apt-get")
+            self.assertLess(bust_idx, agy_idx, msg=f"{rel_bot} must place AGY_CACHE_BUST before agy install")
+
+        compose_txt = (_PROJECT_ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn('AGY_CACHE_BUST: "${AGY_CACHE_BUST:-}"', compose_txt)
+
+        ps1_txt = (_PROJECT_ROOT / "scripts" / "docker-up.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("[CmdletBinding()]", ps1_txt)
+        self.assertIn("-RefreshAgy", ps1_txt)
+        self.assertIn("--refresh-agy", ps1_txt)
+        self.assertIn("AGY_CACHE_BUST", ps1_txt)
+
+        sh_txt = (_PROJECT_ROOT / "scripts" / "docker-up.sh").read_text(encoding="utf-8")
+        self.assertIn("--refresh-agy", sh_txt)
+        self.assertIn("AGY_CACHE_BUST", sh_txt)
+
+        # 3. Both worker Dockerfiles on Clang/LLVM 23 + hardened llvmorg-23.1.8 + bitcoin-tidy dev + ruff==0.17.8 + bcore-mutation-rag 19b31fa
+        rag_sha = "19b31fa6bc6b3d79c945296d0f9b286f024bc769"
+        llvm_sha256 = "3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433"
+        for rel_wrk in ("deploy/docker/Dockerfile.worker", "deploy/startos-worker/Dockerfile"):
+            df_txt = (_PROJECT_ROOT / rel_wrk).read_text(encoding="utf-8")
+            for needle in (
+                "llvm-toolchain-trixie-23 main",
+                "llvmorg-23.1.8/llvm-project-23.1.8.src.tar.xz",
+                "llvm-project-23.1.8.src/libc",
+                llvm_sha256,
+                "LIBCXX_ABI_DEFINES=",
+                "_LIBCPP_ABI_BOUNDED_ITERATORS",
+                "_LIBCPP_ABI_BOUNDED_UNIQUE_PTR",
+                "/opt/tsan-libcxx/.build_id",
+                "clang-23",
+                "clang-tidy-23",
+                "libclang-23-dev",
+                "libclang-rt-23-dev",
+                "libomp-23-dev",
+                "lld-23",
+                "llvm-23-dev",
+                "llvm-config-23",
+                "ruff==0.17.8",
+                "/data/build-tidy",
+                rag_sha,
+                "data/bitcoin-core/bugs.jsonl",
+            ):
+                self.assertIn(needle, df_txt, msg=f"{rel_wrk} missing {needle!r}")
+            self.assertNotIn("find /tmp/bcore-mutation-rag", df_txt, msg=rel_wrk)
+            self.assertNotIn("clang-19", df_txt, msg=rel_wrk)
+            self.assertNotIn("llvmorg-19.1.7", df_txt, msg=rel_wrk)
+
+        comp_toml = (_PROJECT_ROOT / "companion" / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn(rag_sha, comp_toml)
+        self.assertNotIn("d6a6facfa2915adad115bd0cfa84814f9c8701ed", comp_toml)
+
+        worker_notices = (_PROJECT_ROOT / "deploy" / "startos-worker" / "THIRD_PARTY_NOTICES.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(rag_sha, worker_notices)
+        self.assertIn("llvmorg-23.1.8", worker_notices)
+        self.assertNotIn("d6a6facfa2915adad115bd0cfa84814f9c8701ed", worker_notices)
+        self.assertNotIn("llvmorg-19.1.7", worker_notices)
+
+        # 4. Both fuzzer Dockerfiles + notices pin AFLplusplus v5.05c (staying on Clang 20)
+        for rel_fz in ("deploy/docker-fuzzer/Dockerfile", "deploy/startos-fuzzer/Dockerfile"):
+            df_txt = (_PROJECT_ROOT / rel_fz).read_text(encoding="utf-8")
+            self.assertIn("--branch v5.05c", df_txt, msg=rel_fz)
+            self.assertIn("llvm-toolchain-trixie-20 main", df_txt, msg=rel_fz)
+            self.assertNotIn("v5.03c", df_txt, msg=rel_fz)
+        fuzzer_notices = (_PROJECT_ROOT / "deploy" / "startos-fuzzer" / "THIRD_PARTY_NOTICES.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("v5.05c", fuzzer_notices)
+        self.assertNotIn("v5.03c", fuzzer_notices)
+
+        # 5. Worker entrypoint performs non-root .clang_toolchain_stamp cleanup (both branches, never as root)
+        ep_txt = (_PROJECT_ROOT / "deploy" / "startos-worker" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn("/data/build-tidy", ep_txt)
+        self.assertEqual(ep_txt.count('STAMP_FILE="/data/.clang_toolchain_stamp"'), 2)
+        self.assertEqual(ep_txt.count("/data/mutation/build"), 6)
+        self.assertEqual(ep_txt.count('if [ -d "$STAMP_FILE" ] && [ ! -L "$STAMP_FILE" ]; then'), 2)
+        gosu_block = ep_txt.split("gosu worker bash -euo pipefail -c '", 1)[1].split("' _ ", 1)[0]
+        self.assertIn('STAMP_FILE="/data/.clang_toolchain_stamp"', gosu_block)
+        self.assertIn("/data/build-tidy", gosu_block)
+        self.assertIn("/data/ccache", gosu_block)
+        self.assertIn("/data/mutation/build", gosu_block)
+        for preserved in (
+            "/data/clone",
+            "/data/fuzz_corpora",
+            "/data/fuzz_discovered",
+            "/data/fuzz_crashes",
+            "/data/build-gcc",
+            "/data/mutation/worktree",
+        ):
+            self.assertNotIn(preserved, gosu_block.split("for stale_dir in", 1)[1].split("TMP_STAMP=", 1)[0])
+        root_block = ep_txt.split('if [ "$(id -u)" = "0" ]; then', 1)[1].split("exec gosu worker bitcoin-audit-worker", 1)[0]
+        root_outside_gosu = root_block.replace(gosu_block, "")
+        self.assertNotIn(".clang_toolchain_stamp", root_outside_gosu)
+
+        # 5b. StartOS worker UI copy reflects Clang 23 (no stale Clang 19) with matching i18n key
+        cfg_worker_ts = (
+            _PROJECT_ROOT / "deploy" / "startos-worker" / "startos" / "actions" / "configureWorker.ts"
+        ).read_text(encoding="utf-8")
+        worker_i18n_ts = (
+            _PROJECT_ROOT / "deploy" / "startos-worker" / "startos" / "i18n" / "dictionaries" / "default.ts"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Clang 23 + ASan/UBSan/IntegerSan", cfg_worker_ts)
+        self.assertNotIn("Clang 19", cfg_worker_ts)
+        self.assertIn("Clang 23 + ASan/UBSan/IntegerSan", worker_i18n_ts)
+        self.assertNotIn("Clang 19", worker_i18n_ts)
+
+        # 6. Worker smoke check verifies Clang 23, ruff 0.17.8, aligned TSan flags, Valgrind, clang-tidy plugin, bitcoin-core RAG
+        worker_smoke = (_PROJECT_ROOT / "companion" / "scripts" / "smoke_check_container.sh").read_text(encoding="utf-8")
+        for needle in (
+            "^23\\.",
+            "^ruff 0\\.17\\.8\\b",
+            "_LIBCPP_ABI_BOUNDED_ITERATORS",
+            "_LIBCPP_ABI_BOUNDED_UNIQUE_PTR",
+            "_LIBCPP_HARDENING_MODE_DEFAULT",
+            "-nostdlib++",
+            "-lc++ -lc++abi -lpthread",
+            "valgrind --error-exitcode=1",
+            "ClangTidyModule.h",
+            "smoke-tidy-check",
+            "--list-checks",
+            "bitcoin-core",
+        ):
+            self.assertIn(needle, worker_smoke, msg=f"smoke_check_container.sh missing {needle!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

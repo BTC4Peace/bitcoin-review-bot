@@ -3,7 +3,7 @@
 StartOS 0.4.2+ (`.s9pk`) service package for [`BTC4Peace/bitcoin-review-bot`](https://github.com/BTC4Peace/bitcoin-review-bot).
 
 ## Layout
-- `Dockerfile` & `entrypoint.sh`: Debian Bookworm Python 3.12 container with `git`, `openssl`, `agy`, and `bitcoin-review-bot`.
+- `Dockerfile` & `entrypoint.sh`: Debian Trixie Python 3.12 container with `git`, `openssl`, `agy`, and `bitcoin-review-bot`.
 - `startos/fileModels/store.json.ts`: Stores credentials and configuration on the unmounted `startos` volume.
 - `startos/actions/`: UI actions for credentials, pipeline settings, state import (`direct_sync_state.json`), and dry-run verification.
 - `startos/main.ts`: Runs `bitcoin-review-bot sync-upstream --interval <N>` with persistent `/data` volume (`clone`, `work`, `secrets`, `home`).

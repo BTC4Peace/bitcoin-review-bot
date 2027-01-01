@@ -16,12 +16,12 @@ The `bitcoin-audit-worker` container image installs and uses the following upstr
 
 ## `brunoerg/bcore-mutation-rag`
 - **Repository:** https://github.com/brunoerg/bcore-mutation-rag
-- **Pinned commit:** `d6a6facfa2915adad115bd0cfa84814f9c8701ed`
+- **Pinned commit:** `19b31fa6bc6b3d79c945296d0f9b286f024bc769`
 - **Author:** Bruno Garcia (`brunoerg`)
-- **License:** No explicit `LICENSE` file or `pyproject.toml` license field is declared upstream at the pinned commit.
+- **License:** MIT License
 
 ## LLVM Project (`libc++`, `libc++abi`, `clang-tidy`, `llvm-cov`, `llvm-profdata`)
-- **Repository:** https://github.com/llvm/llvm-project (`llvmorg-19.1.7`)
+- **Repository:** https://github.com/llvm/llvm-project (`llvmorg-23.1.8`)
 - **License:** Apache License 2.0 WITH LLVM-exception
 
 ## GNU Compiler Collection (`g++`)

@@ -14,7 +14,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Python 3.12 for bot unit tests
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -67,7 +67,7 @@ jobs:
           make x86_64
 
       - name: Upload s9pk artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bitcoin-review-bot-startos-x86_64
           path: deploy/startos/bitcoin-review-bot_x86_64.s9pk
