@@ -454,7 +454,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis==6.184.2
+          pip install hypothesis==6.179.0
 
       - name: Run deterministic property and contract suite
         shell: bash
@@ -476,7 +476,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis==6.184.2
+          pip install hypothesis==6.179.0
 
       - name: Run deep randomized property fuzzing
         shell: bash

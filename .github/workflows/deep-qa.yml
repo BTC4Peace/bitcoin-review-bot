@@ -95,7 +95,7 @@ jobs:
       - name: Install hypothesis
         shell: bash
         run: |
-          pip install hypothesis==6.184.2
+          pip install hypothesis==6.179.0
 
       - name: Run extended property fuzzing
         shell: bash
