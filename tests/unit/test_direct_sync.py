@@ -2200,7 +2200,7 @@ class DirectSyncTests(unittest.TestCase):
                 ai_calls_partial += 1
                 return PipelineResult(pr_number=0, final_markdown="Partial Recovery Audit", help_wanted=False, ok=True)
 
-            comment_fail_once = {"failed": False}
+            comment_phase = {"allow_success": False, "pr_created": False}
             rest_log: list[tuple[str, str]] = []
             push_calls = 0
             real_run_git = run_git
@@ -2215,7 +2215,7 @@ class DirectSyncTests(unittest.TestCase):
             def _partial_rest(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
                 rest_log.append((method, path))
                 if method == "GET" and "/pulls?state=all" in path:
-                    if comment_fail_once["failed"]:
+                    if comment_phase["pr_created"]:
                         # PR #77 is now visible in GitHub! Must resume comment instead of skipping!
                         return 200, json.dumps(
                             [
@@ -2228,11 +2228,13 @@ class DirectSyncTests(unittest.TestCase):
                             ]
                         )
                     return 200, "[]"
+                if method == "GET" and "/issues/77/comments" in path:
+                    return 200, "[]"
                 if method == "POST" and path == "/repos/example-org/example-repo/pulls":
+                    comment_phase["pr_created"] = True
                     return 201, json.dumps({"number": 77, "html_url": "https://github.com/example-org/example-repo/pull/77"})
                 if method == "POST" and path == "/repos/example-org/example-repo/issues/77/comments":
-                    if not comment_fail_once["failed"]:
-                        comment_fail_once["failed"] = True
+                    if not comment_phase["allow_success"]:
                         raise GitHubClientError("GitHub HTTP 502: bad gateway")
                     return 201, json.dumps({"id": 9001})
                 return 200, "{}"
@@ -2244,11 +2246,13 @@ class DirectSyncTests(unittest.TestCase):
                 mock.patch("bitcoin_review_bot.direct_sync.revoke_installation_token"),
                 mock.patch("bitcoin_review_bot.direct_sync._extract_upstream_pr_labels", return_value=[]),
                 mock.patch("bitcoin_review_bot.direct_sync.run_git", side_effect=_fake_git),
+                mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
                 mock.patch.object(GitHubClient, "_rest_request", side_effect=_partial_rest),
                 mock.patch("sys.stdout", io.StringIO()),
                 mock.patch("sys.stderr", io.StringIO()),
             ):
                 ok_p1 = run_direct_sync_cycle(cfg, pipeline_runner=_partial_pipeline)
+                comment_phase["allow_success"] = True
                 ok_p2 = run_direct_sync_cycle(cfg, pipeline_runner=_partial_pipeline)
 
             self.assertFalse(ok_p1)
@@ -2256,7 +2260,7 @@ class DirectSyncTests(unittest.TestCase):
             self.assertEqual(ai_calls_partial, 1)
             self.assertEqual(push_calls, 1)
             self.assertEqual(rest_log.count(("POST", "/repos/example-org/example-repo/pulls")), 1)
-            self.assertEqual(rest_log.count(("POST", "/repos/example-org/example-repo/issues/77/comments")), 2)
+            self.assertEqual(rest_log.count(("POST", "/repos/example-org/example-repo/issues/77/comments")), 4)
             self.assertFalse(_pending_upstream_cache_path(cfg.repository.work_dir, c2).exists())
             self.assertEqual(load_direct_sync_state(state_file_path(cfg.repository.work_dir))["last_seen_sha"], c2)
 
@@ -9555,6 +9559,394 @@ class DirectSyncTests(unittest.TestCase):
             self.assertNotIn("security_hold", st2["pr_reviews"]["122"])
             self.assertFalse((work_dir / "private_repros" / f"{hid_state}.json").exists())
             self.assertEqual(st2["held_security_reviews"][0]["dismissed_at_utc"], orig_dismiss_ts)
+
+    def test_idempotent_comment_and_pr_posting_prevents_duplicates_on_5xx_and_resume(self) -> None:
+        from bitcoin_review_bot.direct_sync import _post_upstream_pr_comment_and_labels
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pem = root / "secrets" / "github-app.pem"
+            pem.parent.mkdir(parents=True, exist_ok=True)
+            pem.write_text("dummy", encoding="utf-8")
+
+            cfg_path = _write_direct_cfg(
+                root,
+                upstream_url="https://github.com/bitcoin/bitcoin.git",
+                target_url="https://github.com/example-org/example-repo.git",
+                fork_url="https://github.com/example-user/example-workflow.git",
+                pem_path=pem,
+            )
+            cfg = load_config(cfg_path)
+            assert cfg.direct_sync is not None
+            ds = cfg.direct_sync
+            rest_client = GitHubClient(ds.target_repo, token_env="GH_TOKEN", retry_backoff_s=0.0)
+
+            # 1. PR #164 regression: upstream POST /comments returns 502 AFTER GitHub persisted comment ->
+            #    verifies via GET /comments?since=..., skips duplicate POST, records bot_user_id, and attaches labels!
+            state_1: dict[str, Any] = {}
+            calls_1: list[tuple[str, str, Any]] = []
+
+            def _rest_landed_after_502(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                calls_1.append((method, path, payload))
+                if method == "POST" and path == "/repos/example-org/example-repo/issues/164/comments":
+                    raise GitHubClientError("GitHub HTTP 502: Bad Gateway")
+                if method == "GET" and "/issues/164/comments?" in path:
+                    self.assertIn("since=", path)
+                    return 200, json.dumps(
+                        [
+                            {
+                                "id": 8293004502,
+                                "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                                "body": "Annual copyright year bump review\r\nTriage: routine",
+                            }
+                        ]
+                    )
+                return 200, "{}"
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_landed_after_502),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                cid_1 = _post_upstream_pr_comment_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_num=164,
+                    audit_markdown="Annual copyright year bump review\nTriage: routine\n",
+                    help_wanted=False,
+                    upstream_labels=[{"name": "Docs", "color": "0075ca", "description": "Docs"}],
+                    state=state_1,
+                )
+
+            self.assertEqual(cid_1, 8293004502)
+            self.assertEqual(state_1.get("bot_user_id"), 555)
+            self.assertEqual(state_1.get("bot_login"), "auditbob[bot]")
+            self.assertEqual(sum(1 for m, p, _ in calls_1 if m == "POST" and p.endswith("/issues/164/comments")), 1)
+            label_posts_1 = [pl for m, p, pl in calls_1 if m == "POST" and p.endswith("/issues/164/labels")]
+            self.assertEqual(len(label_posts_1), 1)
+            self.assertEqual(label_posts_1[0]["labels"], ["Docs", "audited"])
+
+            # 2. Upstream POST /comments returns 502 BEFORE commit (GET returns []) -> retries once and succeeds;
+            #    human spoofed comment with identical body is IGNORED (must not suppress bot post).
+            calls_2: list[tuple[str, str]] = []
+            post_2_attempts = 0
+
+            def _rest_absent_and_spoof_ignored(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                nonlocal post_2_attempts
+                calls_2.append((method, path))
+                if method == "POST" and path.endswith("/issues/165/comments"):
+                    post_2_attempts += 1
+                    if post_2_attempts == 1:
+                        raise GitHubClientError("GitHub HTTP 502: Bad Gateway")
+                    return 201, json.dumps({"id": 8293009999, "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"}})
+                if method == "GET" and "/issues/165/comments?" in path:
+                    return 200, json.dumps(
+                        [
+                            # Spoofed by human user -> MUST be ignored
+                            {"id": 1001, "user": {"id": 999, "login": "attacker", "type": "User"}, "body": "Fresh review"},
+                            # Different bot ID when state already knows bot_user_id=555 -> MUST be ignored
+                            {"id": 1002, "user": {"id": 777, "login": "other[bot]", "type": "Bot"}, "body": "Fresh review"},
+                        ]
+                    )
+                return 200, "{}"
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_absent_and_spoof_ignored),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                cid_2 = _post_upstream_pr_comment_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_num=165,
+                    audit_markdown="Fresh review",
+                    help_wanted=False,
+                    upstream_labels=[],
+                    state={"bot_user_id": 555, "bot_login": "auditbob[bot]"},
+                )
+            self.assertEqual(cid_2, 8293009999)
+            self.assertEqual(post_2_attempts, 2)
+
+            # 3. Uncertain GET (503) after POST 502 -> FAIL CLOSED (no blind duplicate POST!)
+            uncertain_posts = 0
+
+            def _rest_uncertain_get(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                nonlocal uncertain_posts
+                if method == "POST" and path.endswith("/issues/166/comments"):
+                    uncertain_posts += 1
+                    raise GitHubClientError("GitHub HTTP 502: Bad Gateway")
+                if method == "GET" and "/issues/166/comments?" in path:
+                    raise GitHubClientError("GitHub HTTP 503: Service Unavailable")
+                return 200, "{}"
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_uncertain_get),
+            ):
+                with self.assertRaises(GitHubClientError):
+                    _post_upstream_pr_comment_and_labels(
+                        cfg,
+                        ds,
+                        app_token="ghs_tok",
+                        rest_client=rest_client,
+                        pr_num=166,
+                        audit_markdown="Uncertain review",
+                        help_wanted=False,
+                        upstream_labels=[],
+                        state={"bot_user_id": 555},
+                    )
+            self.assertEqual(uncertain_posts, 1)
+
+            # 4. Target PR review (_post_target_pr_review_and_labels):
+            #    4a) Older review with SAME marker (pr=122 head=aaaaaaaaaaaa) but different body MUST NOT match!
+            #    4b) New review persisted before network TimeoutError -> recovers new ID, skips 2nd POST, collapses prior #500!
+            head_sha = "a" * 40
+            marker = f"<!-- review-bot-review pr=122 head={head_sha[:12]} -->\n"
+            p2_4a_posts = 0
+
+            def _rest_p2_same_marker_old_body(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                nonlocal p2_4a_posts
+                if method == "POST" and path.endswith("/issues/122/comments"):
+                    p2_4a_posts += 1
+                    if p2_4a_posts == 1:
+                        raise GitHubClientError("GitHub network error (TimeoutError: timed out)")
+                    return 201, json.dumps({"id": 501, "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"}})
+                if method == "GET" and "/issues/122/comments?" in path:
+                    return 200, json.dumps(
+                        [
+                            {
+                                "id": 500,
+                                "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                                "body": marker + "Old review from yesterday",
+                            }
+                        ]
+                    )
+                if method == "GET" and path.endswith("/issues/comments/500"):
+                    return 200, json.dumps(
+                        {
+                            "id": 500,
+                            "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                            "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/122",
+                            "body": marker + "Old review from yesterday",
+                        }
+                    )
+                return 200, "{}"
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_p2_same_marker_old_body),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                cid_4a = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_number=122,
+                    audit_markdown="Brand new re-review",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha=head_sha,
+                    prior_comment_id=500,
+                    collapse_prior=True,
+                    state={"bot_user_id": 555},
+                )
+            self.assertEqual(cid_4a, 501)
+            self.assertEqual(p2_4a_posts, 2)
+
+            p2_4b_calls: list[tuple[str, str]] = []
+
+            def _rest_p2_landed_before_timeout(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                p2_4b_calls.append((method, path))
+                if method == "POST" and path.endswith("/issues/122/comments"):
+                    raise GitHubClientError("GitHub network error (TimeoutError: timed out)")
+                if method == "GET" and "/issues/122/comments?" in path:
+                    return 200, json.dumps(
+                        [
+                            {
+                                "id": 500,
+                                "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                                "body": marker + "Old review from yesterday",
+                            },
+                            {
+                                "id": 502,
+                                "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                                "body": marker + "Brand new re-review",
+                            },
+                        ]
+                    )
+                if method == "GET" and path.endswith("/issues/comments/500"):
+                    return 200, json.dumps(
+                        {
+                            "id": 500,
+                            "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                            "issue_url": "https://api.github.com/repos/example-org/example-repo/issues/122",
+                            "body": marker + "Old review from yesterday",
+                        }
+                    )
+                return 200, "{}"
+
+            with (
+                mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_p2_landed_before_timeout),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                cid_4b = _post_target_pr_review_and_labels(
+                    cfg,
+                    ds,
+                    app_token="ghs_tok",
+                    rest_client=rest_client,
+                    pr_number=122,
+                    audit_markdown="Brand new re-review",
+                    help_wanted=False,
+                    remove_queue_label=False,
+                    head_sha=head_sha,
+                    prior_comment_id=500,
+                    collapse_prior=True,
+                    state={"bot_user_id": 555},
+                )
+            self.assertEqual(cid_4b, 502)
+            self.assertEqual(sum(1 for m, p in p2_4b_calls if m == "POST" and p.endswith("/issues/122/comments")), 1)
+            self.assertIn(("PATCH", "/repos/example-org/example-repo/issues/comments/500"), p2_4b_calls)
+
+            # 5. Partial-publish resume (existing_pr_number=77) checks existing comments (without since=)
+            #    and skips POST if comment already landed on an earlier attempt!
+            resume_calls: list[tuple[str, str]] = []
+            recorded_resume_cid: list[int | None] = []
+
+            def _rest_resume_already_commented(method: str, path: str, token: str, payload: Any = None, **kwargs: Any) -> tuple[int, str]:
+                resume_calls.append((method, path))
+                if method == "GET" and "/issues/77/comments?" in path:
+                    self.assertNotIn("since=", path)
+                    return 200, json.dumps(
+                        [
+                            {
+                                "id": 7701,
+                                "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"},
+                                "body": "Resumed audit body",
+                            }
+                        ]
+                    )
+                return 200, "{}"
+
+            with (
+                mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_resume_already_commented),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                resumed_url = _publish_branch_and_pr(
+                    cfg,
+                    ds,
+                    fork_token="ghp_f",
+                    app_token="ghs_a",
+                    rest_client=rest_client,
+                    mode="resume",
+                    head_sha=head_sha,
+                    target_base_sha="b" * 40,
+                    mirror_branch=f"mirror/pr-{head_sha[:12]}",
+                    cherry_commit_sha="",
+                    cherry_tree_sha="",
+                    cherry_msg="",
+                    pr_title="[Review] Test",
+                    pr_body="Body",
+                    audit_markdown="Resumed audit body",
+                    help_wanted=False,
+                    upstream_labels=[],
+                    existing_pr_number=77,
+                    existing_pr_url="https://github.com/example-org/example-repo/pull/77",
+                    on_comment_posted=lambda _n, cid: recorded_resume_cid.append(cid),
+                    state={"bot_user_id": 555},
+                )
+            self.assertEqual(resumed_url, "https://github.com/example-org/example-repo/pull/77")
+            self.assertEqual(recorded_resume_cid, [7701])
+            self.assertEqual(sum(1 for m, p in resume_calls if m == "POST" and p.endswith("/comments")), 0)
+            self.assertEqual(sum(1 for m, p in resume_calls if m == "POST" and p.endswith("/labels")), 1)
+
+            # 6. POST /pulls recovery on 502-after-create & 422-already-exists (and rejecting foreign fork PRs)
+            for err_msg, recovered_num in (
+                ("GitHub HTTP 502: Bad Gateway", 88),
+                ("GitHub HTTP 422: A pull request already exists", 89),
+            ):
+                pr_calls: list[tuple[str, str]] = []
+                created_cb: list[tuple[int, str]] = []
+                mirror_br = f"mirror/pr-{recovered_num}"
+
+                def _rest_pr_recover(
+                    method: str,
+                    path: str,
+                    token: str,
+                    payload: Any = None,
+                    *,
+                    _err: str = err_msg,
+                    _num: int = recovered_num,
+                    _br: str = mirror_br,
+                    _calls: list[tuple[str, str]] = pr_calls,
+                    **kwargs: Any,
+                ) -> tuple[int, str]:
+                    _calls.append((method, path))
+                    if method == "POST" and path == "/repos/example-org/example-repo/pulls":
+                        raise GitHubClientError(_err)
+                    if method == "GET" and "/pulls?state=open&head=" in path:
+                        return 200, json.dumps(
+                            [
+                                # Foreign fork PR with same branch name must be ignored
+                                {
+                                    "number": 999,
+                                    "state": "open",
+                                    "html_url": "https://github.com/example-org/example-repo/pull/999",
+                                    "head": {"ref": _br, "repo": {"full_name": "attacker/example-workflow"}},
+                                    "base": {"ref": "master"},
+                                },
+                                {
+                                    "number": _num,
+                                    "state": "open",
+                                    "html_url": f"https://github.com/example-org/example-repo/pull/{_num}",
+                                    "head": {"ref": _br, "repo": {"full_name": "example-user/example-workflow"}},
+                                    "base": {"ref": "master"},
+                                },
+                            ]
+                        )
+                    if method == "POST" and path == f"/repos/example-org/example-repo/issues/{_num}/comments":
+                        return 201, json.dumps({"id": _num * 10, "user": {"id": 555, "login": "auditbob[bot]", "type": "Bot"}})
+                    return 200, "{}"
+
+                with (
+                    mock.patch("bitcoin_review_bot.direct_sync.run_git", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+                    mock.patch("bitcoin_review_bot.direct_sync.time.sleep"),
+                    mock.patch.object(GitHubClient, "_rest_request", side_effect=_rest_pr_recover),
+                    mock.patch("sys.stdout", io.StringIO()),
+                ):
+                    out_url = _publish_branch_and_pr(
+                        cfg,
+                        ds,
+                        fork_token="ghp_f",
+                        app_token="ghs_a",
+                        rest_client=rest_client,
+                        mode="fast_path",
+                        head_sha=head_sha,
+                        target_base_sha="b" * 40,
+                        mirror_branch=mirror_br,
+                        cherry_commit_sha="",
+                        cherry_tree_sha="",
+                        cherry_msg="",
+                        pr_title="[Review] Recover PR",
+                        pr_body="Body",
+                        audit_markdown="Recovered PR audit",
+                        help_wanted=False,
+                        upstream_labels=[],
+                        on_pr_created=lambda n, u, _cb=created_cb: _cb.append((n, u)),
+                        state={"bot_user_id": 555},
+                    )
+                self.assertEqual(out_url, f"https://github.com/example-org/example-repo/pull/{recovered_num}")
+                self.assertEqual(created_cb, [(recovered_num, out_url)])
+                self.assertEqual(sum(1 for m, p in pr_calls if m == "POST" and p.endswith("/pulls")), 1)
+                self.assertEqual(
+                    sum(1 for m, p in pr_calls if m == "POST" and p.endswith(f"/issues/{recovered_num}/comments")),
+                    1,
+                )
 
 
 if __name__ == "__main__":

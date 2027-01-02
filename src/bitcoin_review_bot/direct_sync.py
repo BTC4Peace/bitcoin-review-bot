@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,7 +60,12 @@ from bitcoin_review_bot.git_ops import (
     run_git,
 )
 from bitcoin_review_bot.github_app import mint_installation_token, revoke_installation_token
-from bitcoin_review_bot.github_client import GitHubClient, GitHubClientError
+from bitcoin_review_bot.github_client import (
+    GitHubClient,
+    GitHubClientError,
+    is_github_http_status,
+    is_retryable_github_error,
+)
 from bitcoin_review_bot.lock import FileLock
 from bitcoin_review_bot.models import (
     DynamicVerificationResult,
@@ -134,6 +140,8 @@ _DETAILS_TAG_RE = re.compile(r"<(/?)details(?:\s[^>]*)?>", re.IGNORECASE)
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _MAX_SUPERSEDED_COLLAPSES_PER_CYCLE = 10
 _MAX_COMMENT_SCAN_PAGES = 2
+_MAX_DEDUP_COMMENT_SCAN_PAGES = 5
+_COMMENT_DEDUP_SINCE_SKEW_S = 300
 _GITHUB_HARD_COMMENT_CHARS = 65_000
 _PENDING_AUDITS_DIRNAME = "pending_audits"
 _PENDING_AUDIT_TTL_DAYS = 7
@@ -2317,6 +2325,312 @@ def _ensure_label_rest(
     )
 
 
+def _extract_posted_comment_meta(
+    posted: Any,
+    state: dict[str, Any] | None = None,
+) -> tuple[int | None, int | None]:
+    """Extract (comment_id, bot_user_id) from a GitHub comment payload and update bot identity state."""
+    comment_id: int | None = None
+    bot_user_id: int | None = None
+    if isinstance(posted, Mapping):
+        cid = posted.get("id")
+        if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+            comment_id = cid
+        user = posted.get("user")
+        if isinstance(user, Mapping):
+            _record_observed_bot_identity(state, user)
+            uid = user.get("id")
+            if (
+                isinstance(uid, int)
+                and not isinstance(uid, bool)
+                and uid > 0
+                and str(user.get("type") or "").strip().lower() == "bot"
+            ):
+                bot_user_id = uid
+    return comment_id, bot_user_id
+
+
+def _find_existing_matching_comment(
+    rest_client: GitHubClient,
+    token: str,
+    target_repo: str,
+    pr_number: int,
+    expected_body: str,
+    *,
+    expected_bot_user_id: int | None = None,
+    expected_bot_login: str = "",
+    since_iso: str = "",
+) -> tuple[str, Mapping[str, Any] | None]:
+    """Check whether our GitHub App bot already posted an identical comment on pr_number.
+
+    Returns ("found", comment_dict), ("absent", None), or ("uncertain", None) on error/truncation.
+    """
+    expected_norm = expected_body.replace("\r\n", "\n").strip()
+    since_part = f"&since={quote(since_iso, safe=':-')}" if since_iso else ""
+    for page in range(1, _MAX_DEDUP_COMMENT_SCAN_PAGES + 1):
+        try:
+            status, raw = rest_client._rest_request(
+                "GET",
+                f"/repos/{target_repo}/issues/{pr_number}/comments?per_page=100&page={page}{since_part}",
+                token,
+                retry=True,
+            )
+        except GitHubClientError:
+            return "uncertain", None
+        if status != 200:
+            return "uncertain", None
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            return "uncertain", None
+        if not isinstance(items, list):
+            return "uncertain", None
+        for comment_item in items:
+            if not isinstance(comment_item, Mapping):
+                continue
+            cid = comment_item.get("id")
+            if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+                continue
+            user = comment_item.get("user")
+            if not isinstance(user, Mapping):
+                continue
+            if not _is_trusted_bot_identity(
+                user,
+                expected_bot_user_id=expected_bot_user_id,
+                expected_bot_login=expected_bot_login,
+                fork_owner="",
+            ):
+                continue
+            body = comment_item.get("body")
+            if isinstance(body, str) and body.replace("\r\n", "\n").strip() == expected_norm:
+                return "found", comment_item
+        if len(items) < 100:
+            return "absent", None
+    return "uncertain", None
+
+
+def _post_comment_idempotent(
+    rest_client: GitHubClient,
+    app_token: str,
+    target_repo: str,
+    pr_number: int,
+    final_body: str,
+    *,
+    state: dict[str, Any] | None = None,
+    secrets: Sequence[str] = (),
+    check_existing_before_post: bool = False,
+) -> tuple[int | None, int | None]:
+    """Post a PR comment idempotently: never re-POST after a transient failure without confirming absence."""
+    raw_bot_uid = state.get("bot_user_id") if isinstance(state, Mapping) else None
+    expected_bot_uid = (
+        raw_bot_uid if isinstance(raw_bot_uid, int) and not isinstance(raw_bot_uid, bool) and raw_bot_uid > 0 else None
+    )
+    expected_bot_login = str(state.get("bot_login") or "").strip() if isinstance(state, Mapping) else ""
+
+    if check_existing_before_post:
+        pre_verdict, pre_existing = _find_existing_matching_comment(
+            rest_client,
+            app_token,
+            target_repo,
+            pr_number,
+            final_body,
+            expected_bot_user_id=expected_bot_uid,
+            expected_bot_login=expected_bot_login,
+            since_iso="",
+        )
+        if pre_verdict == "found" and pre_existing is not None:
+            _log_info(
+                f"Recovered existing comment #{pre_existing.get('id')} on {target_repo}#{pr_number} "
+                "before resuming publish; skipping duplicate POST.",
+                secrets,
+            )
+            return _extract_posted_comment_meta(pre_existing, state)
+        if pre_verdict == "uncertain":
+            raise GitHubClientError(
+                f"Could not verify existing comments on {target_repo}#{pr_number} before resuming comment publish."
+            )
+
+    max_attempts = max(1, int(getattr(rest_client, "max_retries", 3)))
+    backoff_s = max(0.0, float(getattr(rest_client, "retry_backoff_s", 1.0)))
+    since_iso = (
+        datetime.now(timezone.utc) - timedelta(seconds=_COMMENT_DEDUP_SINCE_SKEW_S)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _, post_raw = rest_client._rest_request(
+                "POST",
+                f"/repos/{target_repo}/issues/{pr_number}/comments",
+                app_token,
+                payload={"body": final_body},
+                retry=False,
+            )
+            try:
+                posted = json.loads(post_raw) if post_raw else None
+            except (json.JSONDecodeError, TypeError):
+                posted = None
+            return _extract_posted_comment_meta(posted, state)
+        except GitHubClientError as exc:
+            if not is_retryable_github_error(exc):
+                raise
+            wait_s = backoff_s * attempt if attempt < max_attempts else backoff_s
+            if wait_s > 0:
+                time.sleep(wait_s)
+            verdict, existing = _find_existing_matching_comment(
+                rest_client,
+                app_token,
+                target_repo,
+                pr_number,
+                final_body,
+                expected_bot_user_id=expected_bot_uid,
+                expected_bot_login=expected_bot_login,
+                since_iso=since_iso,
+            )
+            if verdict == "found" and existing is not None:
+                _log_info(
+                    f"Recovered existing comment #{existing.get('id')} on {target_repo}#{pr_number} "
+                    "after transient POST error; skipping duplicate POST.",
+                    secrets,
+                )
+                return _extract_posted_comment_meta(existing, state)
+            if verdict == "absent" and attempt < max_attempts:
+                _log_info(
+                    f"Transient GitHub error posting comment on {target_repo}#{pr_number} "
+                    f"(attempt {attempt}/{max_attempts}); verified absent, retrying POST.",
+                    secrets,
+                )
+                continue
+            raise
+
+    return None, None
+
+
+def _find_existing_open_pr_for_branch(
+    rest_client: GitHubClient,
+    token: str,
+    target_repo: str,
+    fork_repo: str,
+    mirror_branch: str,
+    target_base: str,
+) -> tuple[str, tuple[int, str] | None]:
+    """Look up an already-opened PR for fork_repo:mirror_branch -> target_base.
+
+    Returns ("found", (pr_num, pr_url)), ("absent", None), or ("uncertain", None).
+    """
+    fork_owner = fork_repo.split("/", 1)[0]
+    head_spec = f"{fork_owner}:{mirror_branch}"
+    path = (
+        f"/repos/{target_repo}/pulls?state=open"
+        f"&head={quote(head_spec, safe=':')}"
+        f"&base={quote(target_base, safe='')}"
+        "&per_page=10"
+    )
+    try:
+        status, raw = rest_client._rest_request("GET", path, token, retry=True)
+    except GitHubClientError:
+        return "uncertain", None
+    if status != 200:
+        return "uncertain", None
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError:
+        return "uncertain", None
+    if not isinstance(items, list):
+        return "uncertain", None
+
+    fork_repo_low = fork_repo.lower()
+    fork_owner_low = fork_owner.lower()
+    for pr_item in items:
+        if not isinstance(pr_item, Mapping):
+            continue
+        state_val = str(pr_item.get("state") or "open").strip().lower()
+        if state_val != "open":
+            continue
+        pnum = pr_item.get("number")
+        if isinstance(pnum, bool) or not isinstance(pnum, int) or pnum <= 0:
+            continue
+        head_obj = _as_mapping(pr_item.get("head"))
+        base_obj = _as_mapping(pr_item.get("base"))
+        if str(head_obj.get("ref") or "").strip() != mirror_branch:
+            continue
+        base_ref_val = str(base_obj.get("ref") or "").strip()
+        if base_ref_val and base_ref_val != target_base:
+            continue
+        head_repo_full = str(_as_mapping(head_obj.get("repo")).get("full_name") or "").strip().lower()
+        head_user_login = str(_as_mapping(head_obj.get("user")).get("login") or "").strip().lower()
+        if head_repo_full:
+            if head_repo_full != fork_repo_low:
+                continue
+        elif head_user_login != fork_owner_low:
+            continue
+        pr_url = str(pr_item.get("html_url") or f"https://github.com/{target_repo}/pull/{pnum}")
+        return "found", (pnum, pr_url)
+    return "absent", None
+
+
+def _create_pr_idempotent(
+    rest_client: GitHubClient,
+    app_token: str,
+    target_repo: str,
+    fork_repo: str,
+    mirror_branch: str,
+    target_base: str,
+    pr_payload: Mapping[str, Any],
+    *,
+    secrets: Sequence[str] = (),
+) -> tuple[int, str]:
+    """Create a PR idempotently, recovering the created PR on 5xx/network/422-already-exists."""
+    max_attempts = max(1, int(getattr(rest_client, "max_retries", 3)))
+    backoff_s = max(0.0, float(getattr(rest_client, "retry_backoff_s", 1.0)))
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _, created_raw = rest_client._rest_request(
+                "POST",
+                f"/repos/{target_repo}/pulls",
+                app_token,
+                payload=pr_payload,
+                retry=False,
+            )
+            created = json.loads(created_raw)
+            pr_num = int(created["number"])
+            pr_url = str(created.get("html_url") or f"https://github.com/{target_repo}/pull/{pr_num}")
+            return pr_num, pr_url
+        except GitHubClientError as exc:
+            if is_github_http_status(exc, 422):
+                verdict, existing = _find_existing_open_pr_for_branch(
+                    rest_client, app_token, target_repo, fork_repo, mirror_branch, target_base
+                )
+                if verdict == "found" and existing is not None:
+                    _log_info(
+                        f"Recovered existing open PR #{existing[0]} for {fork_repo}:{mirror_branch} "
+                        "after HTTP 422; continuing to comment/labels.",
+                        secrets,
+                    )
+                    return existing
+                raise
+            if not is_retryable_github_error(exc):
+                raise
+            wait_s = backoff_s * attempt if attempt < max_attempts else backoff_s
+            if wait_s > 0:
+                time.sleep(wait_s)
+            verdict, existing = _find_existing_open_pr_for_branch(
+                rest_client, app_token, target_repo, fork_repo, mirror_branch, target_base
+            )
+            if verdict == "found" and existing is not None:
+                _log_info(
+                    f"Recovered existing open PR #{existing[0]} for {fork_repo}:{mirror_branch} "
+                    "after transient POST error; skipping duplicate PR creation.",
+                    secrets,
+                )
+                return existing
+            if verdict == "absent" and attempt < max_attempts:
+                continue
+            raise
+
+    raise GitHubClientError(f"Failed to create pull request on {target_repo}.")
+
+
 def _post_upstream_pr_comment_and_labels(
     cfg: BotConfig,
     ds: DirectSyncConfig,
@@ -2332,40 +2646,23 @@ def _post_upstream_pr_comment_and_labels(
     collapse_prior: bool = False,
     secrets: Sequence[str] = (),
     state: dict[str, Any] | None = None,
+    check_existing_before_post: bool = False,
 ) -> int | None:
     """Post the audit comment and attach upstream + review labels to an already-created PR."""
     marker = _format_review_comment_marker(pr_num, marker_head_sha) if marker_head_sha else ""
     safe_body = neutralize_github_refs(audit_markdown)
     max_body = max(0, cfg.pipeline.max_comment_chars - len(marker))
     final_body = marker + safe_body[:max_body]
-    _, post_raw = rest_client._rest_request(
-        "POST",
-        f"/repos/{ds.target_repo}/issues/{pr_num}/comments",
+    comment_id, bot_user_id = _post_comment_idempotent(
+        rest_client,
         app_token,
-        payload={"body": final_body},
-        retry=True,
+        ds.target_repo,
+        pr_num,
+        final_body,
+        state=state,
+        secrets=secrets,
+        check_existing_before_post=check_existing_before_post,
     )
-    comment_id: int | None = None
-    bot_user_id: int | None = None
-    try:
-        posted = json.loads(post_raw)
-        if isinstance(posted, Mapping):
-            cid = posted.get("id")
-            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
-                comment_id = cid
-            user = posted.get("user")
-            if isinstance(user, Mapping):
-                _record_observed_bot_identity(state, user)
-                uid = user.get("id")
-                if (
-                    isinstance(uid, int)
-                    and not isinstance(uid, bool)
-                    and uid > 0
-                    and str(user.get("type") or "").strip().lower() == "bot"
-                ):
-                    bot_user_id = uid
-    except (json.JSONDecodeError, TypeError):
-        pass
 
     labels_to_attach: list[dict[str, str]] = [dict(x) for x in upstream_labels]
     seen_lower = {x["name"].lower() for x in labels_to_attach}
@@ -2453,9 +2750,13 @@ def _publish_branch_and_pr(
     draft: bool = False,
     marker_head_sha: str = "",
     on_comment_posted: Callable[[int, int | None], None] | None = None,
+    secrets: Sequence[str] = (),
+    state: dict[str, Any] | None = None,
 ) -> str:
     """Push PR branch to fork preserving original commits & authors, open PR on target_repo, post audit & labels."""
+    resuming_existing = False
     if isinstance(existing_pr_number, int) and not isinstance(existing_pr_number, bool) and existing_pr_number > 0:
+        resuming_existing = True
         pr_num = existing_pr_number
         pr_url = existing_pr_url or f"https://github.com/{ds.target_repo}/pull/{pr_num}"
     else:
@@ -2481,16 +2782,16 @@ def _publish_branch_and_pr(
         }
         if draft:
             pr_payload["draft"] = True
-        _, created_raw = rest_client._rest_request(
-            "POST",
-            f"/repos/{ds.target_repo}/pulls",
+        pr_num, pr_url = _create_pr_idempotent(
+            rest_client,
             app_token,
-            payload=pr_payload,
-            retry=True,
+            ds.target_repo,
+            ds.fork_repo,
+            mirror_branch,
+            ds.target_base,
+            pr_payload,
+            secrets=secrets,
         )
-        created = json.loads(created_raw)
-        pr_num = int(created["number"])
-        pr_url = str(created.get("html_url") or f"https://github.com/{ds.target_repo}/pull/{pr_num}")
         if on_pr_created is not None:
             on_pr_created(pr_num, pr_url)
 
@@ -2504,6 +2805,9 @@ def _publish_branch_and_pr(
         help_wanted=help_wanted,
         upstream_labels=upstream_labels,
         marker_head_sha=marker_head_sha,
+        secrets=secrets,
+        state=state,
+        check_existing_before_post=resuming_existing,
     )
     if on_comment_posted is not None:
         on_comment_posted(pr_num, comment_id)
@@ -3713,35 +4017,15 @@ def _post_target_pr_review_and_labels(
     safe_audit = neutralize_github_refs(audit_markdown)
     max_body = max(0, cfg.pipeline.max_comment_chars - len(marker))
     final_body = marker + safe_audit[:max_body]
-    _, post_raw = rest_client._rest_request(
-        "POST",
-        f"/repos/{ds.target_repo}/issues/{pr_number}/comments",
+    new_comment_id, bot_user_id = _post_comment_idempotent(
+        rest_client,
         app_token,
-        payload={"body": final_body},
-        retry=True,
+        ds.target_repo,
+        pr_number,
+        final_body,
+        state=state,
+        secrets=secrets,
     )
-
-    new_comment_id: int | None = None
-    bot_user_id: int | None = None
-    try:
-        created = json.loads(post_raw) if post_raw else None
-    except json.JSONDecodeError:
-        created = None
-    if isinstance(created, Mapping):
-        cid = created.get("id")
-        if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
-            new_comment_id = cid
-        user = created.get("user")
-        if isinstance(user, Mapping):
-            _record_observed_bot_identity(state, user)
-            uid = user.get("id")
-            if (
-                isinstance(uid, int)
-                and not isinstance(uid, bool)
-                and uid > 0
-                and str(user.get("type") or "").strip().lower() == "bot"
-            ):
-                bot_user_id = uid
 
     if update_labels:
         add_names: list[str] = []
@@ -5405,6 +5689,8 @@ def _execute_publish_held_queue(
                         draft=draft_pr,
                         marker_head_sha=cherry_commit_sha if auto_resolved else "",
                         on_comment_posted=_on_comment_held,
+                        secrets=secrets,
+                        state=state,
                     )
                     published_pr_num = created_pr_num_holder[0] if created_pr_num_holder else None
                     published_is_draft = draft_pr
@@ -8041,6 +8327,8 @@ def _reconcile_pending_conflicts(
                 draft=draft_pr,
                 marker_head_sha=cherry_commit_sha if draft_pr else "",
                 on_comment_posted=_on_comment,
+                secrets=secrets,
+                state=state,
             )
         except Exception as exc:
             _log_err(f"[Pending conflict] Failed to publish PR for {short_sha}: {_format_exc(exc)}", secrets)
@@ -8984,6 +9272,8 @@ def run_direct_sync_cycle(
                         existing_pr_url=created_pr_url,
                         marker_head_sha=str(cached.get("resolved_head_sha") or ""),
                         on_comment_posted=_record_resumed_comment,
+                        secrets=all_secrets,
+                        state=state,
                     )
                 except Exception as exc:
                     _log_err(
@@ -9620,6 +9910,8 @@ def run_direct_sync_cycle(
                     draft=draft_pr,
                     marker_head_sha=cherry_commit_sha if mode == "auto_resolved" else "",
                     on_comment_posted=_record_posted_comment,
+                    secrets=all_secrets,
+                    state=state,
                 )
             except Exception as exc:
                 _log_err(

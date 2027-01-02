@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,13 @@ _MAX_REST_RESPONSE_BYTES = 4 * 1024 * 1024
 _PR_JSON_FIELDS = "number,title,url,baseRefName,headRefName,baseRefOid,headRefOid,isCrossRepository,labels"
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 _NON_RETRYABLE_STATUSES = frozenset({400, 401, 403, 404, 422})
+_RETRYABLE_REST_ERR_RE = re.compile(
+    r"(?:GitHub HTTP (?:429|500|502|503|504)\b|GitHub network error\b)",
+    re.IGNORECASE,
+)
+_HTTP_STATUS_CODE_RE = re.compile(r"\b(?:GitHub HTTP|HTTP)\s+(\d{3})\b", re.IGNORECASE)
+_MAX_COMMENT_DEDUP_PAGES = 5
+_COMMENT_DEDUP_SINCE_SKEW_S = 300
 DISABLE_GH_ENV = "BITCOIN_REVIEW_BOT_DISABLE_GH"
 
 _GH_SUBPROCESS_ALLOWLIST: tuple[str, ...] = (
@@ -237,6 +245,37 @@ def _is_non_retryable_gh_error(stderr: str) -> bool:
         if code in low:
             return True
     return False
+
+
+def is_github_http_status(exc: GitHubClientError, status_code: int) -> bool:
+    """Return True if a GitHubClientError represents the given HTTP status code."""
+    cause = exc.__cause__
+    if isinstance(cause, urllib.error.HTTPError):
+        return int(cause.code) == status_code
+    match = _HTTP_STATUS_CODE_RE.search(str(exc))
+    return bool(match and int(match.group(1)) == status_code)
+
+
+def is_retryable_github_error(exc: GitHubClientError) -> bool:
+    """Return True if a GitHubClientError reflects a transient 429/5xx or network failure."""
+    cause = exc.__cause__
+    if isinstance(cause, urllib.error.HTTPError):
+        return int(cause.code) in _RETRYABLE_STATUSES
+    if isinstance(
+        cause,
+        (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            subprocess.TimeoutExpired,
+        ),
+    ):
+        return True
+    msg = str(exc)
+    if _is_non_retryable_gh_error(msg):
+        return False
+    return bool(_RETRYABLE_REST_ERR_RE.search(msg))
 
 
 @dataclass(slots=True)
@@ -557,38 +596,128 @@ class GitHubClient:
             raise GitHubClientError(redact_secrets(f"Malformed PR #{num}: {reason}", [token]))
         return pr
 
+    def _verify_comment_absent_before_retry(
+        self,
+        pr_number: int,
+        expected_body: str,
+        token: str,
+        *,
+        since_iso: str,
+        gh_exe: str | None,
+    ) -> str:
+        """Check whether an identical comment already landed on GitHub before retrying a POST.
+
+        Returns:
+          - "found": an identical comment already exists on pr_number (do not re-POST).
+          - "absent": confirmed via a complete 200 list response that no match exists (safe to retry).
+          - "uncertain": lookup failed, returned unexpected payload, or truncated (fail closed).
+        """
+        expected_norm = expected_body.replace("\r\n", "\n").strip()
+        since_part = f"&since={urllib.parse.quote(since_iso, safe=':-')}" if since_iso else ""
+        for page in range(1, _MAX_COMMENT_DEDUP_PAGES + 1):
+            query = f"per_page=100&page={page}{since_part}"
+            try:
+                if gh_exe is not None:
+                    raw = self._run_gh(
+                        gh_exe,
+                        ["api", f"repos/{self.owner_repo}/issues/{pr_number}/comments?{query}"],
+                        token,
+                        retry=True,
+                    )
+                else:
+                    status, raw = self._rest_request(
+                        "GET",
+                        f"/repos/{self.owner_repo}/issues/{pr_number}/comments?{query}",
+                        token,
+                        retry=True,
+                    )
+                    if status != 200:
+                        return "uncertain"
+            except GitHubClientError:
+                return "uncertain"
+
+            try:
+                items = json.loads(raw)
+            except json.JSONDecodeError:
+                return "uncertain"
+            if not isinstance(items, list):
+                return "uncertain"
+
+            for comment_item in items:
+                if not isinstance(comment_item, Mapping):
+                    continue
+                cid = comment_item.get("id")
+                if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+                    continue
+                item_body = comment_item.get("body")
+                if isinstance(item_body, str) and item_body.replace("\r\n", "\n").strip() == expected_norm:
+                    return "found"
+
+            if len(items) < 100:
+                return "absent"
+        return "uncertain"
+
     def post_pr_comment(self, pr_number: int, body: str) -> None:
-        """Post a PR comment via stdin (`--body-file -`) with transient retries."""
+        """Post a PR comment via stdin (`--body-file -`) with idempotent transient retries."""
         num = _validate_pr_number(pr_number)
         if not isinstance(body, str) or not body.strip():
             raise GitHubClientError("PR comment body must not be empty.")
         token = self._resolve_token()
         gh_exe = self._discover_gh_binary()
+        since_iso = (
+            datetime.now(timezone.utc) - timedelta(seconds=_COMMENT_DEDUP_SINCE_SKEW_S)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        if gh_exe is not None:
-            self._run_gh(
-                gh_exe,
-                [
-                    "pr",
-                    "comment",
-                    str(num),
-                    "--repo",
-                    self.owner_repo,
-                    "--body-file",
-                    "-",
-                ],
-                token,
-                stdin_text=body,
-                retry=True,
-            )
-        else:
-            self._rest_request(
-                "POST",
-                f"/repos/{self.owner_repo}/issues/{num}/comments",
-                token,
-                payload={"body": body},
-                retry=True,
-            )
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                if gh_exe is not None:
+                    self._run_gh(
+                        gh_exe,
+                        [
+                            "pr",
+                            "comment",
+                            str(num),
+                            "--repo",
+                            self.owner_repo,
+                            "--body-file",
+                            "-",
+                        ],
+                        token,
+                        stdin_text=body,
+                        retry=False,
+                    )
+                else:
+                    self._rest_request(
+                        "POST",
+                        f"/repos/{self.owner_repo}/issues/{num}/comments",
+                        token,
+                        payload={"body": body},
+                        retry=False,
+                    )
+                return
+            except GitHubClientError as exc:
+                retryable = (
+                    not _is_non_retryable_gh_error(str(exc))
+                    if gh_exe is not None
+                    else is_retryable_github_error(exc)
+                )
+                if not retryable:
+                    raise
+                wait_s = self.retry_backoff_s * attempt if attempt < self.max_retries else self.retry_backoff_s
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                verdict = self._verify_comment_absent_before_retry(
+                    num,
+                    body,
+                    token,
+                    since_iso=since_iso,
+                    gh_exe=gh_exe,
+                )
+                if verdict == "found":
+                    return
+                if verdict == "absent" and attempt < self.max_retries:
+                    continue
+                raise
 
     def ensure_label(self, name: str, *, color: str = "", description: str = "") -> None:
         """Ensure a label exists in the target repository."""
@@ -762,6 +891,8 @@ __all__ = [
     "GitHubClientError",
     "ensure_label",
     "get_pr",
+    "is_github_http_status",
+    "is_retryable_github_error",
     "list_pending_prs",
     "post_pr_comment",
     "update_pr_labels",

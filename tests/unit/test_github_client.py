@@ -155,10 +155,15 @@ class GitHubClientTests(unittest.TestCase):
     def test_post_pr_comment_uses_stdin_retries_5xx_and_redacts_token(self) -> None:
         long_body = "Review finding\n" * 5000  # > 65 KB stdin
         calls: list[tuple[list[str], str | None]] = []
+        comment_attempts = 0
 
         def _fake_run(cmd, **kwargs):  # noqa: ANN001
+            nonlocal comment_attempts
             calls.append((list(cmd), kwargs.get("input")))
-            if len(calls) == 1:
+            if len(cmd) >= 2 and cmd[1] == "api":
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="[]", stderr="")
+            comment_attempts += 1
+            if comment_attempts == 1:
                 return subprocess.CompletedProcess(
                     args=cmd, returncode=1, stdout="", stderr="HTTP 502 Bad Gateway ghp_secret_unit_12345"
                 )
@@ -173,9 +178,13 @@ class GitHubClientTests(unittest.TestCase):
             client = GitHubClient(owner_repo="owner/repo", retry_backoff_s=0.01)
             client.post_pr_comment(42, long_body)
 
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][0], ["gh", "pr", "comment", "42", "--repo", "owner/repo", "--body-file", "-"])
-        self.assertEqual(calls[0][1], long_body)
+        comment_calls = [c for c in calls if len(c[0]) >= 3 and c[0][1:3] == ["pr", "comment"]]
+        api_calls = [c for c in calls if len(c[0]) >= 2 and c[0][1] == "api"]
+        self.assertEqual(len(comment_calls), 2)
+        self.assertEqual(len(api_calls), 1)
+        self.assertIn("repos/owner/repo/issues/42/comments?", api_calls[0][0][2])
+        self.assertEqual(comment_calls[0][0], ["gh", "pr", "comment", "42", "--repo", "owner/repo", "--body-file", "-"])
+        self.assertEqual(comment_calls[0][1], long_body)
 
         # 401 is NOT retried and token MUST be redacted from raised error
         fail_401 = subprocess.CompletedProcess(
@@ -191,6 +200,128 @@ class GitHubClientTests(unittest.TestCase):
         self.assertEqual(mock_401.call_count, 1)
         self.assertNotIn("ghp_secret_unit_12345", str(ctx.exception))
         self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_post_pr_comment_deduplicates_after_5xx_and_fails_closed_on_uncertain_get(self) -> None:
+        self.assertFalse(hasattr(GitHubClient, "get_comments"))
+        self.assertFalse(hasattr(GitHubClient, "list_pr_comments"))
+
+        # 1. gh CLI: 502 after GitHub persisted the comment -> recovers without duplicate POST
+        gh_calls: list[list[str]] = []
+
+        def _fake_gh_already_posted(cmd, **kwargs):  # noqa: ANN001
+            gh_calls.append(list(cmd))
+            if len(cmd) >= 3 and cmd[1:3] == ["pr", "comment"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="HTTP 502 Bad Gateway")
+            if len(cmd) >= 2 and cmd[1] == "api":
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps([{"id": 901, "body": "Review body\r\nline 2"}]),
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_unit_12345"}, clear=False),
+            mock.patch.object(GitHubClient, "_discover_gh_binary", return_value="gh"),
+            mock.patch("subprocess.run", side_effect=_fake_gh_already_posted),
+            mock.patch("time.sleep"),
+        ):
+            GitHubClient(owner_repo="owner/repo", retry_backoff_s=0.01).post_pr_comment(42, "Review body\nline 2\n")
+
+        self.assertEqual(sum(1 for c in gh_calls if c[1:3] == ["pr", "comment"]), 1)
+        self.assertEqual(sum(1 for c in gh_calls if c[1] == "api"), 1)
+
+        # 2. gh CLI: uncertain GET (503) -> fail closed, NEVER blindly re-POST
+        gh_uncertain_calls: list[list[str]] = []
+
+        def _fake_gh_uncertain(cmd, **kwargs):  # noqa: ANN001
+            gh_uncertain_calls.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="HTTP 503 Service Unavailable")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_unit_12345"}, clear=False),
+            mock.patch.object(GitHubClient, "_discover_gh_binary", return_value="gh"),
+            mock.patch("subprocess.run", side_effect=_fake_gh_uncertain),
+            mock.patch("time.sleep"),
+        ):
+            with self.assertRaises(GitHubClientError):
+                GitHubClient(owner_repo="owner/repo", max_retries=3, retry_backoff_s=0.01).post_pr_comment(
+                    42, "Uncertain body"
+                )
+        self.assertEqual(sum(1 for c in gh_uncertain_calls if c[1:3] == ["pr", "comment"]), 1)
+
+        # 3. REST fallback: 502 after commit -> recovers via GET without duplicate POST
+        rest_ops: list[tuple[str, str]] = []
+
+        def _fake_rest_landed(self_client, method, path, token, payload=None, **kwargs):  # noqa: ANN001
+            rest_ops.append((method, path))
+            if method == "POST":
+                raise GitHubClientError("GitHub HTTP 502: Bad Gateway")
+            if method == "GET" and "/issues/42/comments?" in path:
+                return 200, json.dumps([{"id": 902, "body": "REST body"}])
+            raise AssertionError(f"Unexpected REST call: {method} {path}")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_unit_12345"}, clear=False),
+            mock.patch.object(GitHubClient, "_discover_gh_binary", return_value=None),
+            mock.patch.object(GitHubClient, "_rest_request", _fake_rest_landed),
+            mock.patch("time.sleep"),
+        ):
+            GitHubClient(owner_repo="owner/repo", retry_backoff_s=0.01).post_pr_comment(42, "REST body")
+
+        self.assertEqual(sum(1 for m, _ in rest_ops if m == "POST"), 1)
+        self.assertEqual(sum(1 for m, _ in rest_ops if m == "GET"), 1)
+
+        # 4. REST fallback: 502 before commit (GET returns []) -> retries once and succeeds
+        rest_retry_ops: list[str] = []
+        post_count = 0
+
+        def _fake_rest_absent_then_ok(self_client, method, path, token, payload=None, **kwargs):  # noqa: ANN001
+            nonlocal post_count
+            rest_retry_ops.append(method)
+            if method == "POST":
+                post_count += 1
+                if post_count == 1:
+                    raise GitHubClientError("GitHub HTTP 502: Bad Gateway")
+                return 201, json.dumps({"id": 903})
+            if method == "GET":
+                return 200, "[]"
+            raise AssertionError(f"Unexpected method: {method}")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_unit_12345"}, clear=False),
+            mock.patch.object(GitHubClient, "_discover_gh_binary", return_value=None),
+            mock.patch.object(GitHubClient, "_rest_request", _fake_rest_absent_then_ok),
+            mock.patch("time.sleep"),
+        ):
+            GitHubClient(owner_repo="owner/repo", retry_backoff_s=0.01).post_pr_comment(42, "REST retry body")
+
+        self.assertEqual(rest_retry_ops, ["POST", "GET", "POST"])
+
+        # 5. REST fallback: truncated 5 full pages (500 unrelated comments) -> fail closed, no duplicate POST
+        rest_trunc_posts = 0
+
+        def _fake_rest_truncated(self_client, method, path, token, payload=None, **kwargs):  # noqa: ANN001
+            nonlocal rest_trunc_posts
+            if method == "POST":
+                rest_trunc_posts += 1
+                raise GitHubClientError("GitHub HTTP 504: Gateway Timeout")
+            if method == "GET":
+                return 200, json.dumps([{"id": i + 1, "body": f"other {i}"} for i in range(100)])
+            raise AssertionError(f"Unexpected method: {method}")
+
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_secret_unit_12345"}, clear=False),
+            mock.patch.object(GitHubClient, "_discover_gh_binary", return_value=None),
+            mock.patch.object(GitHubClient, "_rest_request", _fake_rest_truncated),
+            mock.patch("time.sleep"),
+        ):
+            with self.assertRaises(GitHubClientError):
+                GitHubClient(owner_repo="owner/repo", max_retries=3, retry_backoff_s=0.01).post_pr_comment(
+                    42, "Truncated body"
+                )
+        self.assertEqual(rest_trunc_posts, 1)
 
     def test_update_pr_labels_creates_missing_labels_and_uses_repeated_flags(self) -> None:
         recorded_cmds: list[list[str]] = []
